@@ -2532,14 +2532,35 @@ mod tests {
         (port, shutdown_sender, server)
     }
 
-    /// Like [`responsive_endpoint`], but answers `extra_ok_replies` further commands
-    /// with `+OK` after the handshake before falling silent — so a test can drive N
-    /// commands cleanly and observe the (N+1)th hang on a reply that never comes.
+    /// How the scope mock server answers commands after the handshake.
+    enum ScopeMock {
+        /// Each post-handshake command gets the next reply, then the server stays quiet.
+        Scripted(Vec<&'static [u8]>),
+        /// A tiny server: `SET`/`GET` apply, and a `MULTI` that queued an error
+        /// (the keyless `GET` refusal probe) makes `EXEC` return `EXECABORT`
+        /// without storing the queued keys.
+        Applying,
+    }
+
+    impl ScopeMock {
+        /// Answer `n` commands with `+OK`, then fall silent, so a test can drive
+        /// N commands cleanly and observe the (N+1)th hang.
+        fn ok(n: usize) -> Self {
+            ScopeMock::Scripted(vec![b"+OK\r\n"; n])
+        }
+    }
+
+    type RecordedRequests = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    /// Like [`responsive_endpoint`], but answers post-handshake commands as `mock`
+    /// says and records the raw request bytes of each one.
     fn endpoint_answering_n_more_commands(
-        extra_ok_replies: usize,
-    ) -> (u16, Sender<()>, JoinHandle<()>) {
+        mock: ScopeMock,
+    ) -> (u16, RecordedRequests, Sender<()>, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let port = listener.local_addr().expect("listener address").port();
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = received.clone();
         let (shutdown_sender, shutdown_receiver) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept scope connection");
@@ -2553,21 +2574,30 @@ mod tests {
                 .write_all(b"+OK\r\n+OK\r\n")
                 .expect("respond to startup commands");
 
-            // Each client write here is one packed RESP command; read it and
-            // answer +OK, then move on.
-            for _ in 0..extra_ok_replies {
-                let mut buf = [0_u8; 1024];
-                match stream.read(&mut buf) {
-                    Ok(n) if n > 0 => {}
-                    _ => break,
+            let shutdown_seen = match mock {
+                // Each client write here is one packed RESP command.
+                ScopeMock::Scripted(replies) => {
+                    for reply in replies {
+                        let mut buf = [0_u8; 1024];
+                        match stream.read(&mut buf) {
+                            Ok(n) if n > 0 => recorded.lock().unwrap().push(buf[..n].to_vec()),
+                            _ => break,
+                        }
+                        if stream.write_all(reply).is_err() {
+                            break;
+                        }
+                    }
+                    false
                 }
-                if stream.write_all(b"+OK\r\n").is_err() {
-                    break;
+                ScopeMock::Applying => {
+                    serve_applying_commands(&mut stream, &recorded, &shutdown_receiver)
                 }
+            };
+            if !shutdown_seen {
+                shutdown_receiver.recv().expect("receive server shutdown");
             }
-            shutdown_receiver.recv().expect("receive server shutdown");
         });
-        (port, shutdown_sender, server)
+        (port, received, shutdown_sender, server)
     }
 
     #[tokio::test]
@@ -3701,11 +3731,17 @@ mod tests {
         NEXT_ISOLATED_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Borrow a standalone connection that falls silent after the given replies.
+    /// Borrow a standalone connection backed by [`endpoint_answering_n_more_commands`].
     async fn borrowed_silent_scope(
-        replies: usize,
-    ) -> (Arc<ScopeMutex>, u64, Sender<()>, JoinHandle<()>) {
-        let (port, shutdown_sender, server) = endpoint_answering_n_more_commands(replies);
+        mock: ScopeMock,
+    ) -> (
+        Arc<ScopeMutex>,
+        u64,
+        RecordedRequests,
+        Sender<()>,
+        JoinHandle<()>,
+    ) {
+        let (port, received, shutdown_sender, server) = endpoint_answering_n_more_commands(mock);
         let request_bytes = request_bytes("", port);
         // A unique parent: `reserved_pool`'s fixed id 1 is a live client id other
         // tests destroy, which purges its scopes mid-test.
@@ -3732,124 +3768,7 @@ mod tests {
                 pool.lock()
                     .try_acquire(registry, ScopeTarget::Standalone, 0, None),
             );
-        (pool, scope_id, shutdown_sender, server)
-    }
-
-    /// How the shared scope mock answers commands after the handshake.
-    enum ScopeMock {
-        /// Each post-handshake command gets the next reply, then the server stays quiet.
-        Scripted(Vec<&'static [u8]>),
-        /// A tiny server: `SET`/`GET` apply, and a `MULTI` that queued an error
-        /// (the keyless `GET` refusal probe) makes `EXEC` return `EXECABORT`
-        /// without storing the queued keys.
-        Applying,
-    }
-
-    /// Borrow a standalone connection backed by [`ScopeMock`]. One server: scripted
-    /// replies, or a transaction that really applies keys. Both record the raw
-    /// request bytes of every post-handshake command.
-    async fn borrowed_scope(
-        mock: ScopeMock,
-    ) -> (
-        Arc<ScopeMutex>,
-        u64,
-        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-        Sender<()>,
-        JoinHandle<()>,
-    ) {
-        let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
-        let port = listener.local_addr().expect("listener address").port();
-        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let recorded = received.clone();
-        let (shutdown_sender, shutdown_receiver) = mpsc::channel();
-        let server = std::thread::spawn(move || {
-            let (mut stream, _) = listener.accept().expect("accept scope connection");
-            stream
-                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
-                .expect("set read timeout");
-            let mut request = [0_u8; 1024];
-            let bytes_read = stream.read(&mut request).expect("read startup commands");
-            assert!(bytes_read > 0, "startup commands must not be empty");
-            stream
-                .write_all(b"+OK\r\n+OK\r\n")
-                .expect("respond to startup commands");
-
-            let shutdown_seen = match mock {
-                ScopeMock::Scripted(replies) => {
-                    for reply in replies {
-                        let mut buf = [0_u8; 1024];
-                        match stream.read(&mut buf) {
-                            Ok(n) if n > 0 => recorded.lock().unwrap().push(buf[..n].to_vec()),
-                            _ => break,
-                        }
-                        if stream.write_all(reply).is_err() {
-                            break;
-                        }
-                    }
-                    false
-                }
-                // Poll the socket briefly so a shutdown between commands is noticed
-                // without waiting out the handshake read timeout.
-                ScopeMock::Applying => {
-                    serve_applying_commands(&mut stream, &recorded, &shutdown_receiver)
-                }
-            };
-            if !shutdown_seen {
-                shutdown_receiver.recv().expect("receive server shutdown");
-            }
-        });
-
-        let request_bytes = request_bytes("", port);
-        let pool = ScopePool::new(
-            ScopePoolConfig::default(),
-            request_bytes.clone(),
-            next_isolated_scope_client_id(),
-        );
-        pool.total_count.store(1, Ordering::Release);
-        let pool = Arc::new(ScopeMutex::new(pool));
-        let reservation = reservation_for(&pool).await;
-        create_scope_connection(
-            pool.clone(),
-            None,
-            &request_bytes,
-            ScopeTarget::Standalone,
-            reservation,
-        )
-        .await
-        .expect("seat connection");
-        let registry = crate::pool::get_scope_registry();
-        let scope_id =
-            reused_scope_id(
-                pool.lock()
-                    .try_acquire(registry, ScopeTarget::Standalone, 0, None),
-            );
         (pool, scope_id, received, shutdown_sender, server)
-    }
-
-    /// Borrow a standalone connection backed by a mock server that sends each
-    /// reply in `replies` to successive post-handshake commands and records the
-    /// raw request bytes it receives, then stays open silently.
-    async fn borrowed_scripted_scope(
-        replies: Vec<&'static [u8]>,
-    ) -> (
-        Arc<ScopeMutex>,
-        u64,
-        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-        Sender<()>,
-        JoinHandle<()>,
-    ) {
-        borrowed_scope(ScopeMock::Scripted(replies)).await
-    }
-
-    /// [`borrowed_scope`] with [`ScopeMock::Applying`].
-    async fn borrowed_applying_scope() -> (
-        Arc<ScopeMutex>,
-        u64,
-        Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
-        Sender<()>,
-        JoinHandle<()>,
-    ) {
-        borrowed_scope(ScopeMock::Applying).await
     }
 
     /// Answer commands the way a standalone server does for `SET`, `GET`, and a
@@ -4081,18 +4000,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn confirmed_scope_read_only_rejection_aborts_transaction_and_reuses_connection() {
+    async fn read_only_rejection_outside_multi_sends_no_probe_and_reuses_connection() {
         let parent = read_only_test_parent(5000).await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
-            b"+OK\r\n",
-            b"-ERR wrong number of arguments for 'get' command\r\n",
-            b"+QUEUED\r\n",
-            b"-EXECABORT Transaction discarded because of previous errors.\r\n",
-        ])
-        .await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::ok(0)).await;
         let registry = get_scope_registry();
 
-        // Outside MULTI: rejected with ReadOnly and sends no keyless GET probe.
         let mut set_args = [b"k".to_vec(), b"v".to_vec()];
         let err = super::send_scope_command(scope_id, "SET", &mut set_args, &parent)
             .await
@@ -4107,8 +4020,28 @@ mod tests {
             assert!(!connection.lock().await.state.must_discard);
         }
 
-        // Inside MULTI: keyless GET probe confirmed by server arity error keeps
-        // the connection healthy, preserves ReadOnly, and yields EXECABORT.
+        assert!(pool.lock().release(scope_id, registry));
+        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// A keyless GET probe confirmed by the server's arity error keeps the
+    /// connection healthy, preserves ReadOnly, and yields EXECABORT.
+    #[tokio::test]
+    async fn confirmed_scope_read_only_rejection_aborts_transaction_and_reuses_connection() {
+        let parent = read_only_test_parent(5000).await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Scripted(vec![
+                b"+OK\r\n",
+                b"-ERR wrong number of arguments for 'get' command\r\n",
+                b"+QUEUED\r\n",
+                b"-EXECABORT Transaction discarded because of previous errors.\r\n",
+            ]))
+            .await;
+        let registry = get_scope_registry();
+
         assert_eq!(
             super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
             Ok(Value::Okay)
@@ -4145,151 +4078,107 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// Any unconfirmed keyless GET probe inside MULTI kills the connection so
+    /// the borrower cannot commit. `hangs` cases cancel the unanswered probe;
+    /// the rest still return ReadOnly.
+    #[rstest::rstest]
+    #[case::cancelled_unanswered_probe(ScopeMock::ok(1), 5000, true)]
+    #[case::unexpected_ok_reply(ScopeMock::ok(2), 5000, false)]
+    #[case::unexpected_non_arity_error(
+        ScopeMock::Scripted(vec![b"+OK\r\n", b"-ERR unexpected\r\n"]),
+        5000,
+        false
+    )]
+    #[case::probe_request_timeout(ScopeMock::ok(1), 50, false)]
     #[tokio::test]
-    async fn unconfirmed_scope_read_only_rejection_kills_connection() {
-        let parent = read_only_test_parent(5000).await;
+    async fn unconfirmed_scope_read_only_rejection_kills_connection(
+        #[case] mock: ScopeMock,
+        #[case] request_timeout_ms: u32,
+        #[case] hangs: bool,
+    ) {
+        let parent = read_only_test_parent(request_timeout_ms).await;
         let registry = get_scope_registry();
-
-        // 1. Cancelled unanswered probe (replies=1) and unexpected +OK reply (replies=2).
-        for replies in [1, 2] {
-            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(replies).await;
-            assert_eq!(
-                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-                Ok(Value::Okay)
-            );
-            let mut set_args = [b"k".to_vec(), b"v".to_vec()];
-            let rejected = super::send_scope_command(scope_id, "SET", &mut set_args, &parent);
-            if replies == 1 {
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(50), rejected)
-                        .await
-                        .is_err()
-                );
-            } else {
-                let err = rejected
+        let (pool, scope_id, _received, shutdown_sender, server) =
+            borrowed_silent_scope(mock).await;
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        let mut set_args = [b"k".to_vec(), b"v".to_vec()];
+        let rejected = super::send_scope_command(scope_id, "SET", &mut set_args, &parent);
+        if hangs {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), rejected)
                     .await
-                    .expect_err("read-only scope still returns ReadOnly");
-                assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "{err}");
-            }
-
-            {
-                let connection = registry.get(&scope_id).unwrap().connection.clone();
-                assert!(connection.lock().await.state.must_discard);
-            }
-            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
-                .await
-                .expect_err("the current borrower must not be able to commit");
-            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
-            assert!(pool.lock().release(scope_id, registry));
-            assert!(pool.lock().idle.is_empty());
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-            tokio::task::yield_now().await;
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
-        }
-
-        // 2. Unexpected non-arity server error still returns ReadOnly and kills socket.
-        {
-            let (pool, scope_id, _received, shutdown_sender, server) =
-                borrowed_scripted_scope(vec![b"+OK\r\n", b"-ERR unexpected\r\n"]).await;
-            assert_eq!(
-                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-                Ok(Value::Okay)
+                    .is_err()
             );
-            let mut set_args = [b"k".to_vec(), b"v".to_vec()];
-            let err = super::send_scope_command(scope_id, "SET", &mut set_args, &parent)
+        } else {
+            let err = rejected
                 .await
                 .expect_err("read-only scope still returns ReadOnly");
             assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "{err}");
-            {
-                let connection = registry.get(&scope_id).unwrap().connection.clone();
-                assert!(connection.lock().await.state.must_discard);
-            }
-            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
-                .await
-                .expect_err("unexpected probe reply must prevent EXEC");
-            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
-            assert!(pool.lock().release(scope_id, registry));
-            assert!(pool.lock().idle.is_empty());
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-            tokio::task::yield_now().await;
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
         }
 
-        // 3. Request timeout on the keyless GET probe still returns ReadOnly and kills socket.
         {
-            let short_timeout_parent = read_only_test_parent(50).await;
-            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(1).await;
-            assert_eq!(
-                super::send_scope_command(scope_id, "MULTI", &mut [], &short_timeout_parent).await,
-                Ok(Value::Okay)
-            );
-            let mut set_args = [b"k".to_vec(), b"v".to_vec()];
-            let err =
-                super::send_scope_command(scope_id, "SET", &mut set_args, &short_timeout_parent)
-                    .await
-                    .expect_err("read-only scope still returns ReadOnly on probe timeout");
-            assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "{err}");
-            {
-                let connection = registry.get(&scope_id).unwrap().connection.clone();
-                assert!(connection.lock().await.state.must_discard);
-            }
-            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &short_timeout_parent)
-                .await
-                .expect_err("timed-out probe must prevent EXEC");
-            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
-            assert!(pool.lock().release(scope_id, registry));
-            assert!(pool.lock().idle.is_empty());
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-            tokio::task::yield_now().await;
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
+            let connection = registry.get(&scope_id).unwrap().connection.clone();
+            assert!(connection.lock().await.state.must_discard);
         }
+        let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+            .await
+            .expect_err("the current borrower must not be able to commit");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+        assert!(pool.lock().release(scope_id, registry));
+        assert!(pool.lock().idle.is_empty());
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+        tokio::task::yield_now().await;
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
     }
 
+    /// The first OK answers MULTI. Either cancel the unanswered GET probe
+    /// (`replies = 1`) or let it receive an unexpected OK instead of an arity
+    /// error (`replies = 2`).
+    #[rstest::rstest]
+    #[case::cancelled_unanswered_probe(1)]
+    #[case::unexpected_ok_reply(2)]
     #[tokio::test]
-    async fn unconfirmed_scope_compression_rejection_kills_connection() {
+    async fn unconfirmed_scope_compression_rejection_kills_connection(#[case] replies: usize) {
         let parent = compression_test_parent().await;
-
-        // The first OK answers MULTI. Either cancel the unanswered GET or
-        // let it receive an unexpected OK instead of an arity error.
-        for replies in [1, 2] {
-            let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(replies).await;
-            assert_eq!(
-                super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
-                Ok(Value::Okay)
+        let (pool, scope_id, _received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::ok(replies)).await;
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        let mut args = [b"counter".to_vec()];
+        let rejected = super::send_scope_command(scope_id, "INCR", &mut args, &parent);
+        if replies == 1 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), rejected)
+                    .await
+                    .is_err()
             );
-            let mut args = [b"counter".to_vec()];
-            let rejected = super::send_scope_command(scope_id, "INCR", &mut args, &parent);
-            if replies == 1 {
-                assert!(
-                    tokio::time::timeout(Duration::from_millis(50), rejected)
-                        .await
-                        .is_err()
-                );
-            } else {
-                assert_eq!(
-                    rejected.await.unwrap_err().kind(),
-                    redis::ErrorKind::ClientError
-                );
-            }
-
-            let registry = get_scope_registry();
-            {
-                let connection = registry.get(&scope_id).unwrap().connection.clone();
-                assert!(connection.lock().await.state.must_discard);
-            }
-            let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
-                .await
-                .expect_err("the current borrower must not be able to commit");
-            assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
-            assert!(pool.lock().release(scope_id, registry));
-            assert!(pool.lock().idle.is_empty());
-            assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
-            shutdown_sender.send(()).unwrap();
-            server.join().unwrap();
+        } else {
+            assert_eq!(
+                rejected.await.unwrap_err().kind(),
+                redis::ErrorKind::ClientError
+            );
         }
+
+        let registry = get_scope_registry();
+        {
+            let connection = registry.get(&scope_id).unwrap().connection.clone();
+            assert!(connection.lock().await.state.must_discard);
+        }
+        let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+            .await
+            .expect_err("the current borrower must not be able to commit");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+        assert!(pool.lock().release(scope_id, registry));
+        assert!(pool.lock().idle.is_empty());
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
     }
 
     #[tokio::test]
@@ -4298,11 +4187,12 @@ mod tests {
         use std::task::{Context, Waker};
 
         let parent = compression_test_parent().await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
-            b"+OK\r\n", // MULTI
-            b"+OK\r\n", // DISCARD
-        ])
-        .await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Scripted(vec![
+                b"+OK\r\n", // MULTI
+                b"+OK\r\n", // DISCARD
+            ]))
+            .await;
         let registry = get_scope_registry();
         let connection = registry.get(&scope_id).unwrap().connection.clone();
 
@@ -4377,12 +4267,13 @@ mod tests {
         use std::task::{Context, Waker};
 
         let parent = compression_test_parent().await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
-            b"+OK\r\n",       // MULTI
-            b"+QUEUED\r\n",   // SET first value
-            b"*1\r\n+OK\r\n", // EXEC
-        ])
-        .await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Scripted(vec![
+                b"+OK\r\n",       // MULTI
+                b"+QUEUED\r\n",   // SET first value
+                b"*1\r\n+OK\r\n", // EXEC
+            ]))
+            .await;
         assert_eq!(
             super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
             Ok(Value::Okay)
@@ -4449,14 +4340,15 @@ mod tests {
         use std::task::{Context, Waker};
 
         let parent = compression_test_parent().await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
-            b"+OK\r\n",                                                          // MULTI
-            b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe #1
-            b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe #2
-            b"+QUEUED\r\n",                                          // SET k v
-            b"-EXECABORT Transaction discarded because of previous errors.\r\n", // EXEC
-        ])
-        .await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Scripted(vec![
+                b"+OK\r\n",                                                          // MULTI
+                b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe #1
+                b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe #2
+                b"+QUEUED\r\n",                                          // SET k v
+                b"-EXECABORT Transaction discarded because of previous errors.\r\n", // EXEC
+            ]))
+            .await;
         assert_eq!(
             super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
             Ok(Value::Okay)
@@ -4536,13 +4428,14 @@ mod tests {
         use std::task::{Context, Waker};
 
         let parent = compression_test_parent().await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
-            b"+OK\r\n",                                                          // MULTI
-            b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe
-            b"+QUEUED\r\n",                                          // SET k v
-            b"-EXECABORT Transaction discarded because of previous errors.\r\n", // EXEC
-        ])
-        .await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Scripted(vec![
+                b"+OK\r\n",                                                          // MULTI
+                b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe
+                b"+QUEUED\r\n",                                          // SET k v
+                b"-EXECABORT Transaction discarded because of previous errors.\r\n", // EXEC
+            ]))
+            .await;
         let registry = get_scope_registry();
         let connection = registry.get(&scope_id).unwrap().connection.clone();
 
@@ -4624,12 +4517,13 @@ mod tests {
         use std::task::{Context, Waker};
 
         let parent = compression_test_parent().await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
-            b"+OK\r\n",       // MULTI
-            b"+QUEUED\r\n",   // SET first value
-            b"*1\r\n+OK\r\n", // EXEC
-        ])
-        .await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Scripted(vec![
+                b"+OK\r\n",       // MULTI
+                b"+QUEUED\r\n",   // SET first value
+                b"*1\r\n+OK\r\n", // EXEC
+            ]))
+            .await;
         let registry = get_scope_registry();
         let connection = registry.get(&scope_id).unwrap().connection.clone();
 
@@ -4707,15 +4601,16 @@ mod tests {
 
         let parent = compression_test_parent().await;
 
-        // 1. Clean DISCARD after a cancelled pre-lock rejection keeps the
+        // A clean DISCARD after a cancelled pre-lock rejection keeps the
         // connection healthy and reusable.
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_scripted_scope(vec![
-            b"+OK\r\n", // MULTI #1
-            b"+OK\r\n", // DISCARD #1
-            b"+OK\r\n", // MULTI #2
-            b"*0\r\n",  // EXEC #2
-        ])
-        .await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Scripted(vec![
+                b"+OK\r\n", // MULTI #1
+                b"+OK\r\n", // DISCARD #1
+                b"+OK\r\n", // MULTI #2
+                b"*0\r\n",  // EXEC #2
+            ]))
+            .await;
         assert_eq!(
             super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
             Ok(Value::Okay)
@@ -4859,12 +4754,13 @@ mod tests {
     /// An in-flight refusal outside MULTI sends nothing. The same refusal of `SET k2`
     /// inside MULTI flags the transaction, so EXEC is EXECABORT and k1/k3 are not stored.
     #[tokio::test]
-    async fn inflight_refusal_inside_multi_aborts_transaction() {
+    async fn inflight_refusal_outside_multi_serializes_without_probing() {
         use std::future::Future as _;
         use std::task::{Context, Waker};
 
         let parent = scoped_parent(|request| request.inflight_requests_limit = Some(1)).await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_applying_scope().await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Applying).await;
         let connection = get_scope_registry()
             .get(&scope_id)
             .unwrap()
@@ -4900,6 +4796,21 @@ mod tests {
             "outside MULTI an inflight refusal must not probe"
         );
 
+        drop(connection);
+        release_borrowed_scope(&pool, scope_id, shutdown_sender, server);
+    }
+
+    #[tokio::test]
+    async fn inflight_refusal_inside_multi_aborts_transaction() {
+        let parent = scoped_parent(|request| request.inflight_requests_limit = Some(1)).await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Applying).await;
+        let connection = get_scope_registry()
+            .get(&scope_id)
+            .unwrap()
+            .connection
+            .clone();
+
         assert_eq!(
             super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
             Ok(Value::Okay)
@@ -4934,6 +4845,39 @@ mod tests {
     /// MULTI flags the transaction, so once the breaker admits again EXEC is EXECABORT
     /// and k1/k3 are not stored.
     #[tokio::test]
+    async fn breaker_open_refusal_outside_multi_sends_no_probe() {
+        let parent = scoped_parent(|request| {
+            request.client_circuit_breaker = Some(crate::client::ClientCircuitBreakerConfig {
+                window_size_ms: 10_000,
+                failure_rate_threshold: 1.0,
+                min_errors: 1,
+                // Long enough that the refusal's own probe cannot outrun the open state,
+                // short enough that the test can send EXEC once the breaker admits again.
+                open_timeout_ms: 200,
+                count_timeouts: false,
+                consecutive_successes: 1,
+            });
+        })
+        .await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Applying).await;
+
+        parent.trip_circuit_breaker_for_test();
+        let mut outside = [b"k2".to_vec(), b"v2".to_vec()];
+        let err = super::send_scope_command(scope_id, "SET", &mut outside, &parent)
+            .await
+            .expect_err("open breaker refuses SET");
+        assert_eq!(err.kind(), redis::ErrorKind::CircuitBreakerOpen, "{err}");
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "outside MULTI a breaker refusal must not probe"
+        );
+        wait_until_breaker_admits(&parent).await;
+
+        release_borrowed_scope(&pool, scope_id, shutdown_sender, server);
+    }
+
+    #[tokio::test]
     async fn breaker_open_refusal_inside_multi_aborts_transaction() {
         let parent = scoped_parent(|request| {
             request.client_circuit_breaker = Some(crate::client::ClientCircuitBreakerConfig {
@@ -4948,19 +4892,8 @@ mod tests {
             });
         })
         .await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_applying_scope().await;
-
-        parent.trip_circuit_breaker_for_test();
-        let mut outside = [b"k2".to_vec(), b"v2".to_vec()];
-        let err = super::send_scope_command(scope_id, "SET", &mut outside, &parent)
-            .await
-            .expect_err("open breaker refuses SET");
-        assert_eq!(err.kind(), redis::ErrorKind::CircuitBreakerOpen, "{err}");
-        assert!(
-            received.lock().unwrap().is_empty(),
-            "outside MULTI a breaker refusal must not probe"
-        );
-        wait_until_breaker_admits(&parent).await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Applying).await;
 
         assert_eq!(
             super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
@@ -4995,9 +4928,10 @@ mod tests {
     /// send. Inside MULTI that refusal aborts the transaction the same way a read-only
     /// write does, so k1 and k3 are not committed.
     #[tokio::test]
-    async fn rdma_and_invalid_timeout_refusals_abort_open_transaction() {
+    async fn rdma_refusal_outside_multi_sends_no_probe() {
         let parent = scoped_parent(|_| {}).await;
-        let (pool, scope_id, received, shutdown_sender, server) = borrowed_applying_scope().await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Applying).await;
 
         let err = super::send_scope_command(scope_id, "BLOB.RDMA_GET", &mut [], &parent)
             .await
@@ -5007,6 +4941,15 @@ mod tests {
             received.lock().unwrap().is_empty(),
             "outside MULTI an RDMA refusal must not probe"
         );
+
+        release_borrowed_scope(&pool, scope_id, shutdown_sender, server);
+    }
+
+    #[tokio::test]
+    async fn rdma_refusal_aborts_open_transaction() {
+        let parent = scoped_parent(|_| {}).await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Applying).await;
 
         assert_eq!(
             super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
@@ -5022,6 +4965,15 @@ mod tests {
             .expect_err("RDMA commands are refused inside MULTI");
         assert!(err.to_string().contains("RDMA transfer methods"), "{err}");
         assert_exec_aborts_uncommitted(scope_id, &parent, &received, b"rdma").await;
+
+        release_borrowed_scope(&pool, scope_id, shutdown_sender, server);
+    }
+
+    #[tokio::test]
+    async fn invalid_timeout_refusal_aborts_open_transaction() {
+        let parent = scoped_parent(|_| {}).await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::Applying).await;
 
         assert_eq!(
             super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
@@ -5056,7 +5008,8 @@ mod tests {
     /// still in flight rather than leaving it open until the server replies.
     #[tokio::test]
     async fn release_cancels_in_flight_blocking_command() {
-        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(0).await;
+        let (pool, scope_id, _received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::ok(0)).await;
         let command = tokio::spawn(async move {
             execute_scope_command(scope_id, "BLPOP", &[b"k".to_vec(), b"0".to_vec()], None).await
         });
@@ -5075,7 +5028,8 @@ mod tests {
     /// the scope is released must fail, not dispatch on a re-idled connection.
     #[tokio::test]
     async fn release_before_dispatch_stops_the_command() {
-        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope(0).await;
+        let (pool, scope_id, _received, shutdown_sender, server) =
+            borrowed_silent_scope(ScopeMock::ok(0)).await;
         let registry = crate::pool::get_scope_registry();
         let connection = registry
             .get(&scope_id)
@@ -6063,7 +6017,8 @@ mod tests {
     /// locally — bounds the fix to the open-transaction case, not a blanket removal.
     #[tokio::test]
     async fn multi_active_scope_skips_local_slot_check_for_queued_commands() {
-        let (port, shutdown_sender, server) = endpoint_answering_n_more_commands(2);
+        let (port, _received, shutdown_sender, server) =
+            endpoint_answering_n_more_commands(ScopeMock::ok(2));
 
         let slot_a = crate::pool::slot_for_key(b"foo");
         let slot_b = crate::pool::slot_for_key(b"bar");
@@ -6116,7 +6071,8 @@ mod tests {
 
         // Companion (A-B bound): the same cross-slot command OUTSIDE a MULTI must
         // still be rejected locally and at once.
-        let (port2, shutdown_sender2, server2) = endpoint_answering_n_more_commands(1);
+        let (port2, _received2, shutdown_sender2, server2) =
+            endpoint_answering_n_more_commands(ScopeMock::ok(1));
         let (scope_id2, pool2, client_id2) = borrow_cluster_scope(port2, slot_a).await;
         let parent2 = get_parent_client(client_id2).expect("parent registered");
         execute_scope_command(
