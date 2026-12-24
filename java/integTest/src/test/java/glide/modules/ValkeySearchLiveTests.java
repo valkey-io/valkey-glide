@@ -69,9 +69,9 @@ import org.junit.jupiter.params.provider.MethodSource;
  * (WITHSCORES/SCORER, ADDSCORES), cursors (WITHCURSOR/FT.CURSOR), FT.HYBRID and LoadField aliases.
  *
  * <p>Carries its own 1.3 capability probe (real command + a 1.3-only argument, classified by error
- * text, never a version string), unlike {@link VectorSearchTests}, which has none: that file's
- * tests all target the 1.2 surface and don't need to tell a pre-1.3 module apart from a missing
- * one. Mirrors the Node and Python references' probe.
+ * text, never a version string). {@link VectorSearchTests} reuses it only in its FT.AGGREGATE
+ * tests, which need the bare {@code *} query; its other tests target the 1.2 surface and don't need
+ * to tell a pre-1.3 module apart from a missing one. Mirrors the Node and Python references' probe.
  */
 public class ValkeySearchLiveTests {
 
