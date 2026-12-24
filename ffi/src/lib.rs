@@ -279,6 +279,8 @@ pub enum ResponseType {
     Sets = 7,
     Ok = 8,
     Error = 9,
+    /// A RESP3 big number: `string_value` holds its decimal digits, with a leading `-` if negative.
+    BigNumber = 10,
 }
 
 /// A Send-safe wrapper around caller-provided response buffers.
@@ -5814,6 +5816,14 @@ impl ResponseArena {
                 // Encoded as Map with 2 entries: wrapper + "kind"->str, wrapper + "values"->array
                 7 + data.iter().map(Self::count_nodes).sum::<usize>()
             }
+            Value::Attribute { data, attributes } => {
+                // Encoded as Map with 2 entries: wrapper + "value"->data, wrapper + "attributes"->map
+                6 + Self::count_nodes(data)
+                    + attributes
+                        .iter()
+                        .map(|(k, v)| 1 + Self::count_nodes(k) + Self::count_nodes(v))
+                        .sum::<usize>()
+            }
             _ => 1,
         }
     }
@@ -6032,7 +6042,26 @@ impl ResponseArena {
                 self.nodes[idx].array_value_len = 2; // 2 map entries
                 self.nodes[idx].array_value = wrapper_start as *mut CommandResponse;
             }
-            _ => todo!(),
+            Value::BigNumber(n) => {
+                let (ptr, len) = self.store_string(n.to_string().into_bytes());
+                self.nodes[idx].response_type = ResponseType::BigNumber;
+                self.nodes[idx].string_value = ptr;
+                self.nodes[idx].string_value_len = len;
+            }
+            // The Map {"value": data, "attributes": attributes}, the shape Node returns.
+            Value::Attribute { data, attributes } => {
+                let map = Value::Map(vec![
+                    (
+                        Value::BulkString(bytes::Bytes::from_static(b"value")),
+                        *data,
+                    ),
+                    (
+                        Value::BulkString(bytes::Bytes::from_static(b"attributes")),
+                        Value::Map(attributes),
+                    ),
+                ]);
+                self.build_into(idx, map, &[])?;
+            }
         }
         Ok(())
     }
@@ -6289,6 +6318,72 @@ mod tests_response_arena {
             }
             free_response_arena(arena_ptr);
         }
+    }
+
+    unsafe fn string_of(node: &CommandResponse) -> &[u8] {
+        unsafe {
+            std::slice::from_raw_parts(
+                node.string_value as *const u8,
+                node.string_value_len as usize,
+            )
+        }
+    }
+
+    /// A RESP3 big number, nested or not, is a `BigNumber` node with its digits (#7211).
+    #[test]
+    fn big_number_node_carries_its_digits() {
+        let value = redis::parse_redis_value(b"*1\r\n(-12345678901234567890\r\n").unwrap();
+        let (root, arena_ptr) = valkey_value_to_arena_response(value, &[]).expect("build failed");
+        unsafe {
+            let node = &*(*root).array_value;
+            assert!(matches!(node.response_type, ResponseType::BigNumber));
+            assert_eq!(string_of(node), b"-12345678901234567890");
+            free_response_arena(arena_ptr);
+        }
+    }
+
+    /// A RESP3 attribute is the Map {"value": data, "attributes": attributes} (#7211).
+    #[test]
+    fn attribute_is_a_value_and_attributes_map() {
+        // The reply to `DEBUG PROTOCOL attrib`.
+        let value = redis::parse_redis_value(
+            b"|1\r\n$14\r\nkey-popularity\r\n*2\r\n$7\r\nkey:123\r\n:90\r\n$4\r\nreal\r\n",
+        )
+        .unwrap();
+        let (root, arena_ptr) = valkey_value_to_arena_response(value, &[]).expect("build failed");
+        unsafe {
+            let root = &*root;
+            assert!(matches!(root.response_type, ResponseType::Map));
+            assert_eq!(root.array_value_len, 2);
+            let value_entry = &*root.array_value;
+            assert_eq!(string_of(&*value_entry.map_key), b"value");
+            assert_eq!(string_of(&*value_entry.map_value), b"real");
+            let attributes_entry = &*root.array_value.add(1);
+            assert_eq!(string_of(&*attributes_entry.map_key), b"attributes");
+            let attributes = &*attributes_entry.map_value;
+            assert!(matches!(attributes.response_type, ResponseType::Map));
+            assert_eq!(
+                string_of(&*(*attributes.array_value).map_key),
+                b"key-popularity"
+            );
+            free_response_arena(arena_ptr);
+        }
+    }
+
+    /// `count_nodes` reserves every node an attribute builds.
+    #[test]
+    fn count_nodes_counts_every_attribute_node() {
+        let value = Value::Attribute {
+            data: Box::new(Value::Array(vec![Value::Int(1), Value::Int(2)])),
+            attributes: vec![(
+                Value::BulkString(bytes::Bytes::from_static(b"ttl")),
+                Value::Int(3),
+            )],
+        };
+        let expected = ResponseArena::count_nodes(&value);
+        let mut arena = ResponseArena::from_pool(&value);
+        arena.build(value, &[]).expect("build failed");
+        assert_eq!(arena.nodes.len(), expected);
     }
 }
 
