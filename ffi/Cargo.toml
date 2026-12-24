@@ -16,6 +16,8 @@ rdma = ["dep:glide-rdma", "glide-core/rdma"]
 # `rdma` plus the `tcp` provider (see `glide_rdma::Provider::Tcp`), for the tests and
 # for development builds of a binding; never a release build.
 rdma-tcp-dev = ["rdma", "glide-core/rdma-tcp-dev"]
+# Replaces the pubsub synchronizer with glide-core's mock; for the Python mock pubsub tests only.
+mock-pubsub = ["glide-core/mock-pubsub"]
 
 [lib]
 crate-type = ["staticlib", "rlib", "cdylib"]

@@ -2,6 +2,8 @@
 name = "glide-shared"
 version = "0.1.0"
 edition = "2021"
+license = "Apache-2.0"
+authors = ["Valkey GLIDE Maintainers"]
 
 [lib]
 name = "_fast_response"
