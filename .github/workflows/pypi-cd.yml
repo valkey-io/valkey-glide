@@ -494,7 +494,7 @@ jobs:
                   # rather than adding to it, so RELEASE_MODE must be repeated here.
                   # One cargo target dir for all interpreters of this run (setup.py reads it too):
                   # libglide_ffi does not use the Python C API, so it builds once and later wheels only
-                  # rebuild _fast_response. Cargo still rebuilds on changed inputs, such as macOS
+                  # rebuild _fast_response. On macOS setup.py builds libglide_ffi at 10.12, so it ignores
                   # x86_64's per-interpreter MACOSX_DEPLOYMENT_TARGET.
                   # CARGO_BUILD_TARGET for x86_64 macOS: cibuildwheel only sets ARCHFLAGS, which cargo ignores.
                   CIBW_ENVIRONMENT: RELEASE_MODE=1 GLIDE_SYNC_RDMA=1 CARGO_TARGET_DIR=/tmp/glide-sync-target${{ matrix.build.TARGET == 'x86_64-apple-darwin' && ' CARGO_BUILD_TARGET=x86_64-apple-darwin' || '' }}

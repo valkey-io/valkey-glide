@@ -194,3 +194,29 @@ def test_build_ext_uses_cargo_target_and_platform_filenames(
             build_lib / "glide_shared" / "_fast_response.ext",
         ),
     ]
+
+
+def test_build_ext_pins_macos_deployment_target_for_ffi_only(
+    monkeypatch, tmp_path, setup_module
+):
+    # What cibuildwheel sets for CPython 3.14 on x86_64.
+    monkeypatch.setenv("MACOSX_DEPLOYMENT_TARGET", "10.15")
+    monkeypatch.setattr(
+        setup_module,
+        "sys",
+        SimpleNamespace(platform="darwin", executable=sys.executable),
+    )
+    monkeypatch.setattr(setup_module.subprocess, "run", Mock())
+    monkeypatch.setattr(setup_module.shutil, "copy2", Mock())
+    monkeypatch.setattr(setup_module.build_ext_orig, "run", Mock())
+    monkeypatch.setattr(setup_module, "cleanup_vendored", Mock())
+    command = setup_module.build_ext(setup_module.BinaryDistribution())
+    command.build_lib = str(tmp_path)
+
+    command.run()
+
+    ffi_run, shared_run = setup_module.subprocess.run.call_args_list
+    # One libglide_ffi build serves every interpreter. _fast_response uses the
+    # Python C API, so it keeps the interpreter's target.
+    assert ffi_run.kwargs["env"]["MACOSX_DEPLOYMENT_TARGET"] == "10.12"
+    assert shared_run.kwargs["env"]["MACOSX_DEPLOYMENT_TARGET"] == "10.15"
