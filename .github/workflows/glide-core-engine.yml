@@ -101,7 +101,7 @@ jobs:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Cache dependencies
-              uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+              uses: Swatinem/rust-cache@770a4141d216c808f6a0edd5ce7e70f2a7731e2f # v2
               with:
                   cache-on-failure: true
                   workspaces: ./glide-core/redis-rs/redis
