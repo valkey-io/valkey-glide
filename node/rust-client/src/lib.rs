@@ -234,14 +234,28 @@ impl ResponseBuffer {
 
 use parking_lot::Mutex as PLMutex2;
 
-/// Global worker pool state with reference counting for clean shutdown.
-/// When the last client is dropped, the pool is dropped, allowing worker threads to exit.
-/// This prevents the process from hanging on exit due to non-daemon worker threads.
+/// Global worker pool state with reference counting.
+/// When the last client is dropped, the pool is dropped, so its worker threads exit
+/// instead of living until the process exits.
 struct WorkerPoolState {
     /// The actual pool handle, None if no clients exist
     pool: Option<LocalPoolHandle>,
     /// Number of active clients using the pool
     client_count: usize,
+}
+
+impl WorkerPoolState {
+    /// Returns the pool, building it with `num_workers` workers if it doesn't exist, and
+    /// counts one more client. The client is counted only once the pool exists, so a panic
+    /// while building it leaves the count unchanged.
+    fn acquire(&mut self, num_workers: usize) -> LocalPoolHandle {
+        let pool = self
+            .pool
+            .get_or_insert_with(|| LocalPoolHandle::new(num_workers))
+            .clone();
+        self.client_count += 1;
+        pool
+    }
 }
 
 static WORKER_POOL_STATE: OnceLock<PLMutex2<WorkerPoolState>> = OnceLock::new();
@@ -259,17 +273,13 @@ fn get_worker_pool_state() -> &'static PLMutex2<WorkerPoolState> {
 /// Creates the pool if it doesn't exist.
 /// Returns a clone of the LocalPoolHandle.
 fn acquire_worker_pool() -> LocalPoolHandle {
-    let mut state = get_worker_pool_state().lock();
-    state.client_count += 1;
-    if state.pool.is_none() {
-        // The shared sizing (glide-core::worker_pool) caps the default at 8: on many-core
-        // hosts the raw CPU count costs file descriptors proportional to it before any
-        // connection exists, and this build aborts (`panic = "abort"`) if a worker cannot
-        // be created.
-        let num_workers = socket_listener_pool_size();
-        state.pool = Some(LocalPoolHandle::new(num_workers));
-    }
-    state.pool.as_ref().unwrap().clone()
+    // The shared sizing (glide-core::worker_pool) caps the default at 8: on many-core
+    // hosts the raw CPU count costs file descriptors proportional to it before any
+    // connection exists, and this build aborts (`panic = "abort"`) if a worker cannot
+    // be created. Computed before taking the lock, so the lock is held only for the
+    // count and, for the first client, the pool build.
+    let num_workers = socket_listener_pool_size();
+    get_worker_pool_state().lock().acquire(num_workers)
 }
 
 /// Release a reference to the worker pool, decrementing the client count.
@@ -284,6 +294,29 @@ fn release_worker_pool() {
             state.pool = None;
         }
     }
+}
+
+/// RAII guard that releases the worker-pool reference when dropped.
+struct ReleaseWorkerPoolOnDrop;
+impl Drop for ReleaseWorkerPoolOnDrop {
+    fn drop(&mut self) {
+        release_worker_pool();
+    }
+}
+
+/// Spawn `create_task` on the worker pool, counted as one client of the pool until the
+/// task ends, however it ends: normal exit, early return, panic, or never running.
+fn spawn_on_worker_pool<F, Fut>(create_task: F) -> task::JoinHandle<()>
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + 'static,
+{
+    let worker_pool = acquire_worker_pool();
+    let worker_pool_guard = ReleaseWorkerPoolOnDrop;
+    worker_pool.spawn_pinned(move || async move {
+        let _worker_pool_guard = worker_pool_guard;
+        create_task().await
+    })
 }
 
 /// RAII guard that clears the pool blocking flag when dropped.
@@ -1008,16 +1041,13 @@ pub(crate) async fn create_handle_for_client(
     // Weak wake handles for the worker / push listener.
     let wake_tsfn_worker = Arc::downgrade(&wake_tsfn);
 
-    // Acquire a worker-pool slot (released when the handle's message loop exits).
-    let worker_pool = acquire_worker_pool();
-
     let response_buffer_push = Arc::clone(&response_buffer);
     let wake_tsfn_push = Arc::downgrade(&wake_tsfn);
 
     // Oneshot channel: worker → caller, delivers the constructed GlideClientHandle.
     let (handle_tx, handle_rx) = tokio::sync::oneshot::channel::<GlideClientHandle>();
 
-    worker_pool.spawn_pinned(move || async move {
+    spawn_on_worker_pool(move || async move {
         // Clone command_tx for the handle; drop the original so the channel
         // closes when the handle is dropped, letting the message loop exit.
         let command_tx_for_handle = command_tx.clone();
@@ -1093,9 +1123,6 @@ pub(crate) async fn create_handle_for_client(
                 &wake_tsfn_worker,
             );
         }
-
-        // Message loop has exited (channel closed by handle.close()).
-        release_worker_pool();
     });
 
     handle_rx
@@ -1580,10 +1607,6 @@ pub fn create_direct_client<'a>(
     // in-flight tasks do not keep the JS callback alive after close().
     let wake_tsfn_worker = Arc::downgrade(&wake_tsfn);
 
-    // Acquire a reference to the worker pool (increments client count).
-    // The pool will be released when the GlideClientHandle is dropped.
-    let worker_pool = acquire_worker_pool();
-
     // Create push notification channel for pub/sub
     let (push_sender, mut push_receiver) = mpsc::unbounded_channel::<PushInfo>();
     let response_buffer_push = Arc::clone(&response_buffer);
@@ -1595,7 +1618,7 @@ pub fn create_direct_client<'a>(
     // notifications (pub/sub messages) arrive before the listener task
     // is running, which would cause them to buffer silently with no wake_callback
     // fired, resulting in PubSub tests timing out.
-    worker_pool.spawn_pinned(move || async move {
+    spawn_on_worker_pool(move || async move {
         // Create the client on this worker thread
         let client = match Client::new(connection_request, Some(push_sender)).await {
             Ok(c) => c,
@@ -1607,8 +1630,6 @@ pub fn create_direct_client<'a>(
                     client_creation_status(&err),
                     format!("Failed to create client: {err}"),
                 ));
-                // Release pool reference since client creation failed
-                release_worker_pool();
                 return;
             }
         };
@@ -1707,9 +1728,6 @@ pub fn create_direct_client<'a>(
                 &wake_tsfn_worker,
             );
         }
-
-        // Message loop has exited (channel closed by handle.close()).
-        release_worker_pool();
     });
 
     Ok(promise)
@@ -4071,5 +4089,61 @@ mod tests {
         ] {
             assert!(!forward_push_to_js(&push(kind)));
         }
+    }
+
+    // Serialises the worker-pool count tests below, which share the global state.
+    static WORKER_POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn worker_pool_counts() -> (usize, bool) {
+        let state = get_worker_pool_state().lock();
+        (state.client_count, state.pool.is_some())
+    }
+
+    #[test]
+    fn worker_pool_task_frees_the_pool_when_it_returns() {
+        let _serial = WORKER_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        rt.block_on(spawn_on_worker_pool(|| async {}))
+            .expect("the pinned task must return");
+        assert_eq!(worker_pool_counts(), (0, false));
+    }
+
+    #[test]
+    fn failed_worker_pool_build_counts_no_client() {
+        let mut state = WorkerPoolState {
+            pool: None,
+            client_count: 0,
+        };
+        let build = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| state.acquire(0)));
+        assert!(build.is_err(), "a pool with no workers must fail to build");
+        assert_eq!((state.client_count, state.pool.is_some()), (0, false));
+    }
+
+    #[test]
+    fn worker_pool_task_holds_the_pool_until_it_panics() {
+        let _serial = WORKER_POOL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (panic_tx, panic_rx) = tokio::sync::oneshot::channel::<()>();
+        let join = spawn_on_worker_pool(move || async move {
+            started_tx.send(()).expect("test is waiting");
+            let _ = panic_rx.await;
+            panic!("boom in pinned task");
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the pinned task must start");
+        assert_eq!(worker_pool_counts(), (1, true));
+        panic_tx.send(()).expect("the pinned task is waiting");
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        assert!(rt.block_on(join).is_err(), "the pinned task must panic");
+        assert_eq!(worker_pool_counts(), (0, false));
     }
 }
