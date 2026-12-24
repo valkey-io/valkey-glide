@@ -45,15 +45,19 @@ public class ConfigurationMapper {
 
         GlideClientConfiguration.GlideClientConfigurationBuilder builder =
                 GlideClientConfiguration.builder();
+        // Shared by the TLS and the advanced settings mapping, so neither replaces the other's.
+        AdvancedGlideClientConfiguration.AdvancedGlideClientConfigurationBuilder advancedBuilder =
+                AdvancedGlideClientConfiguration.builder();
 
         // Map basic connection settings
         mapConnectionSettings(jedisConfig, host, port, builder, jedis5CompatibilityLayer);
 
         // Map authentication and SSL/TLS settings
-        mapCredentialsAndSsl(jedisConfig, builder);
+        mapCredentialsAndSsl(jedisConfig, builder, advancedBuilder);
 
         // Map advanced settings
-        mapAdvancedSettings(jedisConfig, builder);
+        mapAdvancedSettings(jedisConfig, advancedBuilder);
+        builder.advancedConfiguration(advancedBuilder.build());
 
         // Set libName for Jedis compatibility layer
         builder.libName(JEDIS_ADAPTER_LIB_NAME);
@@ -106,7 +110,8 @@ public class ConfigurationMapper {
     /** Maps authentication and SSL/TLS settings with comprehensive certificate conversion. */
     private static void mapCredentialsAndSsl(
             JedisClientConfig jedisConfig,
-            GlideClientConfiguration.GlideClientConfigurationBuilder builder) {
+            GlideClientConfiguration.GlideClientConfigurationBuilder builder,
+            AdvancedGlideClientConfiguration.AdvancedGlideClientConfigurationBuilder advancedBuilder) {
 
         ServerCredentials.ServerCredentialsBuilder credentialsBuilder = null;
 
@@ -134,7 +139,7 @@ public class ConfigurationMapper {
                 credentialsBuilder = ServerCredentials.builder();
             }
 
-            mapSslConfiguration(jedisConfig, credentialsBuilder, builder);
+            mapSslConfiguration(jedisConfig, credentialsBuilder, advancedBuilder);
         }
 
         // Set credentials if any were configured
@@ -150,12 +155,18 @@ public class ConfigurationMapper {
     private static void mapSslConfiguration(
             JedisClientConfig jedisConfig,
             ServerCredentials.ServerCredentialsBuilder credentialsBuilder,
-            GlideClientConfiguration.GlideClientConfigurationBuilder glideBuilder) {
+            AdvancedGlideClientConfiguration.AdvancedGlideClientConfigurationBuilder advancedBuilder) {
 
         logger.info("Mapping SSL/TLS configuration from Jedis to GLIDE");
 
-        AdvancedGlideClientConfiguration.AdvancedGlideClientConfigurationBuilder advancedBuilder =
-                AdvancedGlideClientConfiguration.builder();
+        // Jedis runs a custom HostnameVerifier even with SslOptions set, and GLIDE cannot run it.
+        if (jedisConfig.getHostnameVerifier() != null) {
+            throw new JedisConfigurationException(
+                    "Custom HostnameVerifier is not supported in GLIDE, with or without SslOptions. Please"
+                            + " remove it: GLIDE verifies the hostname itself unless SslVerifyMode.INSECURE is"
+                            + " set.");
+        }
+
         boolean needsAdvancedConfig = false;
 
         if (jedisConfig.getSslOptions() != null) {
@@ -164,10 +175,6 @@ public class ConfigurationMapper {
             throw new JedisConfigurationException(
                     "Custom SSLSocketFactory is not supported in GLIDE. Please use system certificate store"
                             + " or SslOptions with SslVerifyMode.INSECURE for testing.");
-        } else if (jedisConfig.getHostnameVerifier() != null) {
-            throw new JedisConfigurationException(
-                    "Custom HostnameVerifier is not supported in GLIDE. Please use system hostname"
-                            + " verification or SslOptions with SslVerifyMode.INSECURE for testing.");
         }
 
         if (jedisConfig.getSslParameters() != null) {
@@ -176,9 +183,7 @@ public class ConfigurationMapper {
             needsAdvancedConfig = needsAdvancedConfig || sslParamsNeedAdvanced;
         }
 
-        // Apply advanced configuration if needed
         if (needsAdvancedConfig) {
-            glideBuilder.advancedConfiguration(advancedBuilder.build());
             logger.info("Applied advanced TLS configuration to GLIDE client");
         } else {
             logger.info("Using default secure TLS configuration");
@@ -294,17 +299,11 @@ public class ConfigurationMapper {
     /** Maps advanced settings from Jedis to GLIDE configuration. */
     private static void mapAdvancedSettings(
             JedisClientConfig jedisConfig,
-            GlideClientConfiguration.GlideClientConfigurationBuilder builder) {
-
-        AdvancedGlideClientConfiguration.AdvancedGlideClientConfigurationBuilder advancedBuilder =
-                AdvancedGlideClientConfiguration.builder();
-
-        boolean hasAdvancedConfig = false;
+            AdvancedGlideClientConfiguration.AdvancedGlideClientConfigurationBuilder advancedBuilder) {
 
         // Connection timeout - always map if specified
         if (jedisConfig.getConnectionTimeoutMillis() > 0) {
             advancedBuilder.connectionTimeout(jedisConfig.getConnectionTimeoutMillis());
-            hasAdvancedConfig = true;
         }
 
         // Handle blocking socket timeout - warn about architectural difference
@@ -324,11 +323,6 @@ public class ConfigurationMapper {
             throw new JedisConfigurationException(
                     "Custom credentials provider is not supported in GLIDE. GLIDE uses static credentials."
                             + " Please extract credentials manually and use username/password configuration.");
-        }
-
-        // Add advanced configuration if any advanced settings were configured
-        if (hasAdvancedConfig) {
-            builder.advancedConfiguration(advancedBuilder.build());
         }
     }
 
