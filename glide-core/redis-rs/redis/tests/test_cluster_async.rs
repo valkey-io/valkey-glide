@@ -4615,6 +4615,69 @@ mod cluster_async {
         assert_eq!(cloned_moved_requests.load(Ordering::Relaxed), 1);
     }
 
+    /// Creates a cluster connection whose nodes answer the connection setup and fail every
+    /// `CLUSTER SLOTS` with the error `slots_error` makes, and returns the creation error.
+    fn create_with_failing_topology_queries(
+        name: &'static str,
+        slots_error: fn() -> RedisError,
+    ) -> RedisError {
+        let _handler = MockConnectionBehavior::register_new(
+            name,
+            Arc::new(move |cmd, _| {
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    return Err(Err(slots_error()));
+                }
+                respond_startup(name, cmd)?;
+                Err(Ok(Value::Okay))
+            }),
+        );
+        let client = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .build()
+            .unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        match runtime.block_on(client.get_async_generic_connection::<MockConnection>()) {
+            Ok(_) => panic!("creation should fail when every topology query fails"),
+            Err(err) => err,
+        }
+    }
+
+    /// When every node's topology query fails with a connection error, the error keeps
+    /// that node's error and kind, instead of a `ResponseError` "No topology views found".
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_topology_query_connection_error_keeps_node_error() {
+        let name = "test_async_cluster_topology_query_connection_error_keeps_node_error";
+        let err = create_with_failing_topology_queries(name, broken_pipe_error);
+        assert_eq!(err.kind(), ErrorKind::IoError, "{err}");
+        assert!(err.is_unrecoverable_error(), "{err}");
+        let message = err.to_string();
+        assert!(message.contains("No topology views found"), "{message}");
+        assert!(message.contains(name), "{message}");
+        assert!(message.contains("mock-io-error"), "{message}");
+    }
+
+    /// A topology query that fails with a reply from the server, not a connection error,
+    /// is still a `ResponseError`, and its message names the node and its reply.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_topology_query_reply_error_reports_no_views() {
+        let name = "test_async_cluster_topology_query_reply_error_reports_no_views";
+        let err = create_with_failing_topology_queries(name, || {
+            RedisError::from((ErrorKind::ResponseError, "mock reply error"))
+        });
+        assert_eq!(err.kind(), ErrorKind::ResponseError, "{err}");
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "No topology views found - ResponseError: {name}:6379 failed: mock reply error- ResponseError"
+            )
+        );
+    }
+
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_reconnect_even_with_zero_retries() {
