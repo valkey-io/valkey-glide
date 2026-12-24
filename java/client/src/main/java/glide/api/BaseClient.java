@@ -1437,7 +1437,8 @@ public abstract class BaseClient
             @NonNull GlideString key, @NonNull GlideString value, @NonNull SetOptions options) {
         GlideString[] arguments =
                 new ArgsBuilder().add(key).add(value).add(options.toArgsBinary()).toArray();
-        return commandManager.submitNewCommand(Set, arguments, this::handleStringOrNullResponse);
+        return commandManager.submitNewCommandWithResponseType(
+                Set, arguments, this::handleStringOrNullResponse, true);
     }
 
     @Override

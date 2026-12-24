@@ -17,6 +17,7 @@ import redis.clients.jedis.args.BitOP;
 import redis.clients.jedis.args.ExpiryOption;
 import redis.clients.jedis.params.BitPosParams;
 import redis.clients.jedis.params.ScanParams;
+import redis.clients.jedis.params.SetParams;
 import redis.clients.jedis.params.SortingParams;
 import redis.clients.jedis.resps.ScanResult;
 import redis.clients.jedis.util.CompareCondition;
@@ -435,6 +436,24 @@ public class UnifiedJedisTest {
 
         getResult = unifiedJedis.get(testKey);
         assertNull(getResult, "Key should be deleted after GETDEL");
+    }
+
+    @Test
+    void binary_setget_operations() {
+        byte[] testKey = UUID.randomUUID().toString().getBytes();
+
+        byte[] result = unifiedJedis.setGet(testKey, "value".getBytes());
+        assertNull(result, "Binary SETGET should return null for new key");
+
+        result = unifiedJedis.setGet(testKey, "new_value".getBytes());
+        assertArrayEquals("value".getBytes(), result, "Binary SETGET should return old value");
+
+        result = unifiedJedis.getSet(testKey, "newer_value".getBytes());
+        assertArrayEquals("new_value".getBytes(), result, "Binary GETSET should return old value");
+
+        result = unifiedJedis.setGet(testKey, "newest_value".getBytes(), new SetParams());
+        assertArrayEquals(
+                "newer_value".getBytes(), result, "Binary SETGET with params should return old value");
     }
 
     @Test
