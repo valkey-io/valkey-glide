@@ -234,6 +234,10 @@ fn slot_of_unanimous_keys(keys: &[&[u8]]) -> ScopeSlot {
 /// parent client. This function handles:
 /// - State tracking (WATCH, MULTI, SELECT, subscriptions, etc.)
 /// - Cluster slot validation (cross-slot errors)
+/// - Local refusals that never reach the server: a direct RDMA command, or a
+///   blocking command with an invalid timeout. Inside MULTI those flag the
+///   transaction, the same way a read-only write does, so EXEC cannot commit
+///   the rest of the queue.
 /// - Command execution via Client::send_command_on_connection (timeout, decompression, IAM)
 ///
 /// # Arguments
@@ -252,7 +256,6 @@ pub async fn execute_scope_command(
     args: &[Vec<u8>],
     client: Option<&Client>,
 ) -> RedisResult<Value> {
-    crate::rdma::refuse_direct(cmd_name.as_bytes())?;
     if let Some(parent) = client {
         parent.reject_if_pool_discarded()?;
     }
@@ -276,8 +279,26 @@ pub async fn execute_scope_command(
     let mut conn = entry.lock().await;
 
     // Before any state tracking, so a rejected command leaves the tracked state untouched.
+    // Each refusal is local: the command is not sent. Inside an open MULTI that would
+    // let EXEC commit the rest of the queue, so the refusal flags the transaction.
+    // RDMA goes first, as in `send_command` and the batch paths, so a read-only
+    // parent reports the RDMA refusal too.
+    let is_blocking = crate::client::is_blocking_command(&cmd);
+    if let Err(rejected) = crate::rdma::refuse_direct(cmd_name.as_bytes()) {
+        // Without a parent there is nothing to probe with.
+        if let Some(c) = client {
+            abort_open_multi(c, &mut conn).await;
+        }
+        return Err(rejected);
+    }
+    // The raw send path (no parent) has no read-only mode and does not validate
+    // blocking timeouts.
     if let Some(c) = client {
         reject_write_in_read_only_scope(c, &mut conn, cmd_name, &cmd).await?;
+        if is_blocking && let Err(rejected) = c.reject_invalid_blocking_timeout(&cmd) {
+            abort_open_multi(c, &mut conn).await;
+            return Err(rejected);
+        }
     }
 
     // State tracking (for conditional cleanup on release)
@@ -381,7 +402,6 @@ pub async fn execute_scope_command(
     // poisoned and release discards it. Remember whether a *previous* command on
     // this scope already poisoned the connection, so a later command that
     // completes cleanly can't clear that earlier poison.
-    let is_blocking = crate::client::is_blocking_command(&cmd);
     let already_poisoned = conn.state.blocking_in_flight;
     if is_blocking {
         conn.state.blocking_in_flight = true;
@@ -430,7 +450,12 @@ pub async fn execute_scope_command(
 /// commit the rest of the queue. The scope sends a GET with no key in its place:
 /// the server refuses it before queueing it, and that refusal flags the transaction,
 /// so EXEC fails with the server's own EXECABORT, as if it had refused the write.
-/// Outside a transaction that refusal changes nothing.
+/// A direct RDMA command and a blocking command with an invalid timeout, both also
+/// refused before send, take this same path.
+/// If the refusal is not confirmed by the server (e.g., timeout, cancellation, or
+/// an unexpected reply), [`confirm_multi_rejection_on_locked_conn`] kills the
+/// connection and marks it for discard so EXEC cannot commit the queue.
+/// Outside a transaction no probe is sent.
 async fn reject_write_in_read_only_scope(
     client: &Client,
     conn: &mut ScopedConnection,
@@ -446,21 +471,169 @@ async fn reject_write_in_read_only_scope(
     let Err(rejected) = client.reject_write_in_read_only(cmd) else {
         return Ok(());
     };
-    if conn.state.multi_active {
-        let ScopedConnection {
-            connection,
-            last_auth_generation,
-            ..
-        } = conn;
-        // The reply is the refusal. A GET the connection has written stays ahead of any
-        // EXEC, so even unanswered it flags the transaction first; one still unwritten
-        // when its request times out is dropped, and EXEC then commits the queue.
-        // Re-AUTH is deferred: inside the MULTI the server would only queue it.
-        let _ = client
-            .send_command_on_connection(&redis::cmd("GET"), connection, last_auth_generation, true)
-            .await;
-    }
+    abort_open_multi(client, conn).await;
     Err(rejected)
+}
+
+/// Flag an open MULTI so EXEC cannot commit commands queued around a local refusal.
+///
+/// No-op outside a transaction. The caller already holds `conn`'s lock. The probe
+/// is a keyless `GET`; when the server does not confirm it,
+/// [`confirm_multi_rejection_on_locked_conn`] drops the connection.
+async fn abort_open_multi(client: &Client, conn: &mut ScopedConnection) {
+    if conn.state.multi_active {
+        confirm_multi_rejection_on_locked_conn(client, conn).await;
+    }
+}
+
+/// Discard the socket unless the server confirms the refusal probe.
+struct KillUnlessConfirmed<'a> {
+    conn: &'a mut ScopedConnection,
+    confirmed: bool,
+}
+
+impl Drop for KillUnlessConfirmed<'_> {
+    fn drop(&mut self) {
+        if !self.confirmed {
+            self.conn.connection.kill();
+            self.conn.state.must_discard = true;
+        }
+    }
+}
+
+/// Send a keyless `GET` probe on an already-locked scoped connection inside an
+/// active `MULTI` so the server flags the transaction for `EXECABORT` without
+/// leaving `MULTI`.
+///
+/// Only an explicit arity-error reply from the server confirms the probe. On
+/// timeout, cancellation (drop), closed socket, or any other response,
+/// [`KillUnlessConfirmed`] kills the socket and marks the connection for
+/// discard before releasing the lock so `EXEC` cannot commit the queue.
+async fn confirm_multi_rejection_on_locked_conn(client: &Client, conn: &mut ScopedConnection) {
+    // Cancellation or a timeout can drop the GET before it reaches the server.
+    // Kill the socket under the lock so even the current borrower cannot EXEC.
+    let mut guard = KillUnlessConfirmed {
+        conn,
+        confirmed: false,
+    };
+    if redis::aio::ConnectionLike::is_closed(&guard.conn.connection) {
+        return;
+    }
+    // A keyless GET fails the server's arity check at queue time. Defer AUTH
+    // because it too would be queued inside MULTI.
+    let result = client
+        .send_command_on_connection(
+            &redis::cmd("GET"),
+            &mut guard.conn.connection,
+            &mut guard.conn.last_auth_generation,
+            true,
+        )
+        .await;
+    if result.is_err_and(|err| {
+        err.is_server_reply()
+            && err.kind() == redis::ErrorKind::ResponseError
+            && err
+                .detail()
+                .is_some_and(|s| s.starts_with("wrong number of arguments"))
+    }) {
+        guard.confirmed = true;
+    }
+}
+
+/// Make the server reject the queue without ending MULTI, so subsequent writes
+/// still queue until the caller sends EXEC or DISCARD.
+///
+/// Used for a refusal decided before the connection lock is held (circuit
+/// breaker, in-flight limit, compression). The lock is taken even outside a
+/// transaction, so the refusal stays ordered with the commands queued ahead of
+/// it; the probe itself runs only while `multi_active` is set.
+async fn abort_multi_on_local_refusal(scope_id: u64, client: &Client) {
+    let Some(connection) = get_scope_registry()
+        .get(&scope_id)
+        .map(|entry| entry.connection.clone())
+    else {
+        return;
+    };
+
+    // Serialize with other scoped commands under the fair connection lock so
+    // `conn.state.multi_active` reflects any queued MULTI, EXEC, or
+    // DISCARD ahead of this rejection.
+    let mut conn = connection.lock().await;
+    abort_open_multi(client, &mut conn).await;
+}
+
+/// Circuit breaker, in-flight limit, and compression, in that order.
+///
+/// The first refusal aborts an open scoped MULTI once and returns that check's
+/// original error. The in-flight slot, when one was taken, is released before
+/// the abort: the probe goes out on the scoped connection and does not need a slot.
+async fn admit_scope_command(
+    scope_id: u64,
+    cmd_name: &str,
+    args: &mut [Vec<u8>],
+    client: &Client,
+) -> RedisResult<redis::cluster_async::InflightRequestTracker> {
+    match scope_admission(cmd_name, args, client) {
+        Ok(tracker) => Ok(tracker),
+        Err(error) => {
+            abort_multi_on_local_refusal(scope_id, client).await;
+            Err(error)
+        }
+    }
+}
+
+/// The synchronous half of [`admit_scope_command`]. Compression may rewrite `args`.
+fn scope_admission(
+    cmd_name: &str,
+    args: &mut [Vec<u8>],
+    client: &Client,
+) -> RedisResult<redis::cluster_async::InflightRequestTracker> {
+    if !client.is_circuit_breaker_healthy() {
+        return Err(RedisError::from((
+            redis::ErrorKind::CircuitBreakerOpen,
+            "Client circuit breaker is open - core unhealthy",
+        )));
+    }
+    let tracker = client.reserve_inflight_request().ok_or_else(|| {
+        RedisError::from((
+            redis::ErrorKind::ClientError,
+            "Reached maximum inflight requests",
+        ))
+    })?;
+    if let Some(error) = incompatible_compression_error(cmd_name, args, client) {
+        return Err(error);
+    }
+    Ok(tracker)
+}
+
+/// `Some` when `cmd_name` must not run because its value would be compressed bytes.
+///
+/// Other compression failures fall back to the original arguments, matching the
+/// ordinary dispatch paths.
+fn incompatible_compression_error(
+    cmd_name: &str,
+    args: &mut [Vec<u8>],
+    client: &Client,
+) -> Option<RedisError> {
+    let cm = client.compression_manager()?;
+    if !cm.is_enabled() {
+        return None;
+    }
+    let effective_type = crate::request_type::RequestType::from_command_name(cmd_name)
+        .unwrap_or(crate::request_type::RequestType::CustomCommand);
+    match crate::compression::process_command_args_for_compression(
+        args,
+        effective_type,
+        Some(cm.as_ref()),
+    ) {
+        Ok(()) => None,
+        Err(error) if error.is_incompatible_command() => Some(RedisError::from((
+            redis::ErrorKind::ClientError,
+            "Command is incompatible with compression",
+            error.to_string(),
+        ))),
+        Err(_) => None,
+    }
 }
 
 /// Whether a failed blocking command may have left a server-side waiter armed or the
@@ -478,6 +651,11 @@ pub(crate) fn is_poisoning_error(e: &RedisError) -> bool {
 /// 3. Compression on write (if parent has compression enabled)
 /// 4. Command execution via `execute_scope_command`
 /// 5. Latency recording on the parent's tracker
+///
+/// A refusal from 1–3 never reaches the server. While a MULTI is open that would
+/// let EXEC commit the rest of the queue, so the refusal flags the transaction
+/// once, through the same keyless GET probe a read-only write uses, and the
+/// caller's original error is what comes back.
 ///
 /// The watchdog (timeout diagnostics via `tokio::select!`) is NOT included here
 /// because it requires wrapping the future at the call site. Callers should
@@ -500,49 +678,8 @@ pub async fn send_scope_command(
     // A scope must not outlive its parent's borrow once the pool discards it.
     client.reject_if_pool_discarded()?;
 
-    // 1. Circuit breaker check
-    if !client.is_circuit_breaker_healthy() {
-        return Err(RedisError::from((
-            redis::ErrorKind::CircuitBreakerOpen,
-            "Client circuit breaker is open - core unhealthy",
-        )));
-    }
-
-    // 2. Inflight request reservation (reject if exhausted)
-    let _inflight_tracker = match client.reserve_inflight_request() {
-        Some(t) => t,
-        None => {
-            return Err(RedisError::from((
-                redis::ErrorKind::ClientError,
-                "Reached maximum inflight requests",
-            )));
-        }
-    };
-
-    // 3. Compression on write
-    if let Some(cm) = client.compression_manager()
-        && cm.is_enabled()
-    {
-        // Resolve command type for compression routing
-        let effective_type = crate::request_type::RequestType::from_command_name(cmd_name)
-            .unwrap_or(crate::request_type::RequestType::CustomCommand);
-        if let Err(e) = crate::compression::process_command_args_for_compression(
-            args,
-            effective_type,
-            Some(cm.as_ref()),
-        ) {
-            // An incompatible command would operate on compressed bytes — e.g. INCR or
-            // APPEND against a compressed value — so reject it as the ordinary dispatch
-            // paths do. Other compression failures fall back to the original args.
-            if e.is_incompatible_command() {
-                return Err(RedisError::from((
-                    redis::ErrorKind::ClientError,
-                    "Command is incompatible with compression",
-                    e.to_string(),
-                )));
-            }
-        }
-    }
+    // 1–3. Circuit breaker, in-flight limit, compression. A refusal aborts an open MULTI.
+    let _inflight_tracker = admit_scope_command(scope_id, cmd_name, args, client).await?;
 
     // 4. Execute
     let cmd_start = std::time::Instant::now();
@@ -2396,14 +2533,23 @@ mod tests {
         (port, shutdown_sender, server)
     }
 
-    /// Like [`responsive_endpoint`], but answers `extra_ok_replies` further commands
-    /// with `+OK` after the handshake before falling silent — so a test can drive N
-    /// commands cleanly and observe the (N+1)th hang on a reply that never comes.
+    /// Replies for [`endpoint_answering_n_more_commands`]: `n` times `+OK`, so a test
+    /// can drive N commands cleanly and observe the (N+1)th hang.
+    fn ok_replies(n: usize) -> Vec<&'static [u8]> {
+        vec![b"+OK\r\n"; n]
+    }
+
+    type RecordedRequests = Arc<std::sync::Mutex<Vec<Vec<u8>>>>;
+
+    /// Like [`responsive_endpoint`], but answers each post-handshake command with
+    /// the next of `replies`, then stays quiet. Records the raw bytes of each request.
     fn endpoint_answering_n_more_commands(
-        extra_ok_replies: usize,
-    ) -> (u16, Sender<()>, JoinHandle<()>) {
+        replies: Vec<&'static [u8]>,
+    ) -> (u16, RecordedRequests, Sender<()>, JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind test listener");
         let port = listener.local_addr().expect("listener address").port();
+        let received = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = received.clone();
         let (shutdown_sender, shutdown_receiver) = mpsc::channel();
         let server = std::thread::spawn(move || {
             let (mut stream, _) = listener.accept().expect("accept scope connection");
@@ -2417,21 +2563,20 @@ mod tests {
                 .write_all(b"+OK\r\n+OK\r\n")
                 .expect("respond to startup commands");
 
-            // Each client write here is one packed RESP command; read it and
-            // answer +OK, then move on.
-            for _ in 0..extra_ok_replies {
+            // Each client write here is one packed RESP command.
+            for reply in replies {
                 let mut buf = [0_u8; 1024];
                 match stream.read(&mut buf) {
-                    Ok(n) if n > 0 => {}
+                    Ok(n) if n > 0 => recorded.lock().unwrap().push(buf[..n].to_vec()),
                     _ => break,
                 }
-                if stream.write_all(b"+OK\r\n").is_err() {
+                if stream.write_all(reply).is_err() {
                     break;
                 }
             }
             shutdown_receiver.recv().expect("receive server shutdown");
         });
-        (port, shutdown_sender, server)
+        (port, received, shutdown_sender, server)
     }
 
     #[tokio::test]
@@ -3556,17 +3701,33 @@ mod tests {
         server_b.join().expect("mock server b exits cleanly");
     }
 
-    /// Seat one standalone connection on a server that answers no commands after
-    /// the handshake, and borrow it.
-    async fn borrowed_silent_scope() -> (Arc<ScopeMutex>, u64, Sender<()>, JoinHandle<()>) {
-        let (port, shutdown_sender, server) = endpoint_answering_n_more_commands(0);
+    /// Allocate a test-only parent client id well outside `reserved_pool`'s
+    /// fixed id 1 and `pool::allocate_client_id()`'s 1-based sequence.
+    fn next_isolated_scope_client_id() -> u64 {
+        const FIRST_ISOLATED_CLIENT_ID: u64 = 70_580_000;
+        static NEXT_ISOLATED_CLIENT_ID: std::sync::atomic::AtomicU64 =
+            std::sync::atomic::AtomicU64::new(FIRST_ISOLATED_CLIENT_ID);
+        NEXT_ISOLATED_CLIENT_ID.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Borrow a standalone connection backed by [`endpoint_answering_n_more_commands`].
+    async fn borrowed_silent_scope(
+        replies: Vec<&'static [u8]>,
+    ) -> (
+        Arc<ScopeMutex>,
+        u64,
+        RecordedRequests,
+        Sender<()>,
+        JoinHandle<()>,
+    ) {
+        let (port, received, shutdown_sender, server) = endpoint_answering_n_more_commands(replies);
         let request_bytes = request_bytes("", port);
         // A unique parent: `reserved_pool`'s fixed id 1 is a live client id other
         // tests destroy, which purges its scopes mid-test.
         let pool = ScopePool::new(
             ScopePoolConfig::default(),
             request_bytes.clone(),
-            crate::pool::allocate_client_id(),
+            next_isolated_scope_client_id(),
         );
         pool.total_count.store(1, Ordering::Release);
         let pool = Arc::new(ScopeMutex::new(pool));
@@ -3586,7 +3747,863 @@ mod tests {
                 pool.lock()
                     .try_acquire(registry, ScopeTarget::Standalone, 0, None),
             );
-        (pool, scope_id, shutdown_sender, server)
+        (pool, scope_id, received, shutdown_sender, server)
+    }
+
+    async fn compression_test_parent() -> Client {
+        compression_test_parent_with_timeout(5000).await
+    }
+
+    async fn compression_test_parent_with_timeout(request_timeout_ms: u32) -> Client {
+        use crate::compression::{CompressionBackendType, CompressionConfig};
+
+        Client::new(
+            ClientRequest {
+                addresses: vec![ClientAddress {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    unix_socket_path: None,
+                }],
+                lazy_connect: true,
+                request_timeout: Some(request_timeout_ms),
+                compression_config: Some(CompressionConfig::new(CompressionBackendType::Zstd)),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn read_only_test_parent(request_timeout_ms: u32) -> Client {
+        Client::new(
+            ClientRequest {
+                addresses: vec![ClientAddress {
+                    host: "127.0.0.1".into(),
+                    port: 1,
+                    unix_socket_path: None,
+                }],
+                lazy_connect: true,
+                read_only: true,
+                request_timeout: Some(request_timeout_ms),
+                ..Default::default()
+            },
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn scoped_parent(configure: impl FnOnce(&mut ClientRequest)) -> Client {
+        let mut request = ClientRequest {
+            addresses: vec![ClientAddress {
+                host: "127.0.0.1".into(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            request_timeout: Some(5000),
+            ..Default::default()
+        };
+        configure(&mut request);
+        Client::new(request, None).await.unwrap()
+    }
+
+    /// Any unconfirmed keyless GET probe inside MULTI kills the connection so
+    /// the borrower cannot commit. `hangs` cases cancel the unanswered probe;
+    /// the rest still return ReadOnly.
+    #[rstest::rstest]
+    #[case::cancelled_unanswered_probe(ok_replies(1), 5000, true)]
+    #[case::unexpected_ok_reply(ok_replies(2), 5000, false)]
+    #[case::unexpected_non_arity_error(
+        vec![b"+OK\r\n".as_slice(), b"-ERR unexpected\r\n"],
+        5000,
+        false
+    )]
+    #[case::probe_request_timeout(ok_replies(1), 50, false)]
+    #[tokio::test]
+    async fn unconfirmed_scope_read_only_rejection_kills_connection(
+        #[case] replies: Vec<&'static [u8]>,
+        #[case] request_timeout_ms: u32,
+        #[case] hangs: bool,
+    ) {
+        let parent = read_only_test_parent(request_timeout_ms).await;
+        let registry = get_scope_registry();
+        let (pool, scope_id, _received, shutdown_sender, server) =
+            borrowed_silent_scope(replies).await;
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        let mut set_args = [b"k".to_vec(), b"v".to_vec()];
+        let rejected = super::send_scope_command(scope_id, "SET", &mut set_args, &parent);
+        if hangs {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), rejected)
+                    .await
+                    .is_err()
+            );
+        } else {
+            let err = rejected
+                .await
+                .expect_err("read-only scope still returns ReadOnly");
+            assert_eq!(err.kind(), redis::ErrorKind::ReadOnly, "{err}");
+        }
+
+        {
+            let connection = registry.get(&scope_id).unwrap().connection.clone();
+            assert!(connection.lock().await.state.must_discard);
+        }
+        let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+            .await
+            .expect_err("the current borrower must not be able to commit");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+        assert!(pool.lock().release(scope_id, registry));
+        assert!(pool.lock().idle.is_empty());
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+        tokio::task::yield_now().await;
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// The first OK answers MULTI. Either cancel the unanswered GET probe
+    /// (`replies = 1`) or let it receive an unexpected OK instead of an arity
+    /// error (`replies = 2`).
+    #[rstest::rstest]
+    #[case::cancelled_unanswered_probe(1)]
+    #[case::unexpected_ok_reply(2)]
+    #[tokio::test]
+    async fn unconfirmed_scope_compression_rejection_kills_connection(#[case] replies: usize) {
+        let parent = compression_test_parent().await;
+        let (pool, scope_id, _received, shutdown_sender, server) =
+            borrowed_silent_scope(ok_replies(replies)).await;
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        let mut args = [b"counter".to_vec()];
+        let rejected = super::send_scope_command(scope_id, "INCR", &mut args, &parent);
+        if replies == 1 {
+            assert!(
+                tokio::time::timeout(Duration::from_millis(50), rejected)
+                    .await
+                    .is_err()
+            );
+        } else {
+            assert_eq!(
+                rejected.await.unwrap_err().kind(),
+                redis::ErrorKind::ClientError
+            );
+        }
+
+        let registry = get_scope_registry();
+        {
+            let connection = registry.get(&scope_id).unwrap().connection.clone();
+            assert!(connection.lock().await.state.must_discard);
+        }
+        let err = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+            .await
+            .expect_err("the current borrower must not be able to commit");
+        assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "{err}");
+        assert!(pool.lock().release(scope_id, registry));
+        assert!(pool.lock().idle.is_empty());
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn compression_rejection_outside_multi_serializes_without_probing() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let parent = compression_test_parent().await;
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_silent_scope(vec![
+            b"+OK\r\n", // MULTI
+            b"+OK\r\n", // DISCARD
+        ])
+        .await;
+        let registry = get_scope_registry();
+        let connection = registry.get(&scope_id).unwrap().connection.clone();
+
+        // Outside MULTI: a compression rejection still serializes under the fair
+        // connection lock, then returns ClientError without sending a probe.
+        {
+            let held = connection.lock().await;
+            let mut args = [b"counter".to_vec()];
+            let mut rejected = std::pin::pin!(super::send_scope_command(
+                scope_id, "INCR", &mut args, &parent
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                rejected.as_mut().poll(&mut cx).is_pending(),
+                "compression rejection must serialize under the connection lock"
+            );
+            drop(held);
+
+            let err = rejected.await.unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+        }
+        assert!(
+            received.lock().unwrap().is_empty(),
+            "outside-MULTI compression rejection must not send a keyless GET probe"
+        );
+        {
+            let conn = connection.lock().await;
+            assert!(!conn.state.must_discard);
+            assert!(!conn.state.multi_active);
+        }
+
+        // Enter and leave MULTI via DISCARD, then verify outside-MULTI
+        // rejection still serializes without probing.
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        assert_eq!(
+            super::send_scope_command(scope_id, "DISCARD", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        {
+            let held = connection.lock().await;
+            let mut args = [b"counter".to_vec()];
+            let mut rejected = std::pin::pin!(super::send_scope_command(
+                scope_id, "INCR", &mut args, &parent
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(rejected.as_mut().poll(&mut cx).is_pending());
+            drop(held);
+
+            let err = rejected.await.unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+        }
+        assert_eq!(
+            received.lock().unwrap().len(),
+            2,
+            "after DISCARD compression rejection must not send a keyless GET probe"
+        );
+
+        drop(connection);
+        assert!(pool.lock().release(scope_id, registry));
+        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_compression_rejection_while_waiting_on_lock_leaves_transaction_healthy() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let parent = compression_test_parent().await;
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_silent_scope(vec![
+            b"+OK\r\n",       // MULTI
+            b"+QUEUED\r\n",   // SET first value
+            b"*1\r\n+OK\r\n", // EXEC
+        ])
+        .await;
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        let mut set_args = [b"first".to_vec(), b"value".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "SET", &mut set_args, &parent).await,
+            Ok(Value::SimpleString("QUEUED".into()))
+        );
+
+        let registry = get_scope_registry();
+        let connection = registry.get(&scope_id).unwrap().connection.clone();
+
+        // Hold the connection lock, enqueue the rejected command on the lock,
+        // and cancel it before it ever acquires the connection lock.
+        let held = connection.lock().await;
+        let mut args = [b"counter".to_vec()];
+        {
+            let mut rejected = std::pin::pin!(super::send_scope_command(
+                scope_id, "INCR", &mut args, &parent
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                rejected.as_mut().poll(&mut cx).is_pending(),
+                "inside MULTI compression rejection waits on the held lock"
+            );
+        }
+        drop(held);
+
+        // Cancelling before acquiring the lock leaves the connection and active
+        // transaction untouched, matching other commands cancelled in the queue.
+        {
+            let conn = connection.lock().await;
+            assert!(conn.state.multi_active);
+            assert!(!conn.state.must_discard);
+        }
+        assert_eq!(
+            super::send_scope_command(scope_id, "EXEC", &mut [], &parent).await,
+            Ok(Value::Array(vec![Value::Okay]))
+        );
+        {
+            let recorded = received.lock().unwrap();
+            assert_eq!(recorded.len(), 3, "no keyless GET probe should be sent");
+            assert_eq!(recorded[0], b"*1\r\n$5\r\nMULTI\r\n");
+            assert_eq!(recorded[2], b"*1\r\n$4\r\nEXEC\r\n");
+        }
+        {
+            let conn = connection.lock().await;
+            assert!(!conn.state.multi_active);
+            assert!(!conn.state.must_discard);
+        }
+
+        drop(connection);
+        assert!(pool.lock().release(scope_id, registry));
+        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn compression_rejection_waiting_on_lock_confirms_once_lock_released() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let parent = compression_test_parent().await;
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_silent_scope(vec![
+            b"+OK\r\n",                                                          // MULTI
+            b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe #1
+            b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe #2
+            b"+QUEUED\r\n",                                          // SET k v
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n", // EXEC
+        ])
+        .await;
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+
+        let registry = get_scope_registry();
+        let connection = registry.get(&scope_id).unwrap().connection.clone();
+
+        let held = connection.lock().await;
+        let mut args = [b"counter".to_vec()];
+        let mut rejected = std::pin::pin!(super::send_scope_command(
+            scope_id, "INCR", &mut args, &parent
+        ));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(rejected.as_mut().poll(&mut cx).is_pending());
+        drop(held);
+
+        // Once the lock releases, the waiter sends the keyless GET probe and
+        // confirms the server flagged the transaction.
+        let err = rejected.await.unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+        {
+            let conn = connection.lock().await;
+            assert!(conn.state.multi_active);
+            assert!(!conn.state.must_discard);
+        }
+
+        // Subsequent incompatible commands in the same transaction also
+        // serialize under the fair connection lock and confirm with a probe.
+        {
+            let held = connection.lock().await;
+            let mut args2 = [b"counter".to_vec()];
+            let mut rejected2 = std::pin::pin!(super::send_scope_command(
+                scope_id, "INCR", &mut args2, &parent
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(rejected2.as_mut().poll(&mut cx).is_pending());
+            drop(held);
+
+            let err2 = rejected2.await.unwrap_err();
+            assert_eq!(err2.kind(), redis::ErrorKind::ClientError);
+        }
+        {
+            let recorded = received.lock().unwrap();
+            assert_eq!(recorded.len(), 3);
+            assert_eq!(recorded[1], b"*1\r\n$3\r\nGET\r\n");
+            assert_eq!(recorded[2], b"*1\r\n$3\r\nGET\r\n");
+        }
+
+        // Confirmed rejection preserves queueing and server-driven EXECABORT.
+        let mut set_args = [b"k".to_vec(), b"v".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "SET", &mut set_args, &parent).await,
+            Ok(Value::SimpleString("QUEUED".into()))
+        );
+        let abort = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+            .await
+            .unwrap_err();
+        assert_eq!(abort.kind(), redis::ErrorKind::ExecAbortError);
+        {
+            let conn = connection.lock().await;
+            assert!(!conn.state.multi_active);
+            assert!(!conn.state.must_discard);
+        }
+
+        drop(connection);
+        assert!(pool.lock().release(scope_id, registry));
+        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn compression_rejection_queued_behind_multi_aborts_transaction() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let parent = compression_test_parent().await;
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_silent_scope(vec![
+            b"+OK\r\n",                                                          // MULTI
+            b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET probe
+            b"+QUEUED\r\n",                                          // SET k v
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n", // EXEC
+        ])
+        .await;
+        let registry = get_scope_registry();
+        let connection = registry.get(&scope_id).unwrap().connection.clone();
+
+        // Hold the connection lock so MULTI and the compression-rejected INCR
+        // enqueue deterministically in FIFO order: MULTI first, then INCR.
+        let held = connection.lock().await;
+        let mut multi_fut = std::pin::pin!(super::send_scope_command(
+            scope_id,
+            "MULTI",
+            &mut [],
+            &parent
+        ));
+        let mut incr_args = [b"counter".to_vec()];
+        let mut incr_fut = std::pin::pin!(super::send_scope_command(
+            scope_id,
+            "INCR",
+            &mut incr_args,
+            &parent
+        ));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            multi_fut.as_mut().poll(&mut cx).is_pending(),
+            "MULTI must queue on the held connection lock"
+        );
+        assert!(
+            incr_fut.as_mut().poll(&mut cx).is_pending(),
+            "compression rejection must queue behind MULTI on the fair lock"
+        );
+        drop(held);
+
+        let (multi_res, incr_res) = tokio::join!(multi_fut, incr_fut);
+        assert_eq!(multi_res, Ok(Value::Okay));
+        let comp_err = incr_res.expect_err("INCR must fail with compression error");
+        assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError, "{comp_err}");
+
+        {
+            let recorded = received.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                2,
+                "MULTI followed by keyless GET probe must be sent"
+            );
+            assert_eq!(recorded[0], b"*1\r\n$5\r\nMULTI\r\n");
+            assert_eq!(recorded[1], b"*1\r\n$3\r\nGET\r\n");
+        }
+        {
+            let conn = connection.lock().await;
+            assert!(conn.state.multi_active);
+            assert!(!conn.state.must_discard);
+        }
+
+        let mut set_args = [b"k".to_vec(), b"v".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "SET", &mut set_args, &parent).await,
+            Ok(Value::SimpleString("QUEUED".into()))
+        );
+        let abort = super::send_scope_command(scope_id, "EXEC", &mut [], &parent)
+            .await
+            .expect_err("EXEC must fail with EXECABORT");
+        assert_eq!(abort.kind(), redis::ErrorKind::ExecAbortError, "{abort}");
+        {
+            let conn = connection.lock().await;
+            assert!(!conn.state.multi_active);
+            assert!(!conn.state.must_discard);
+        }
+
+        drop(connection);
+        assert!(pool.lock().release(scope_id, registry));
+        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn compression_rejection_queued_behind_exec_does_not_abort_exec() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let parent = compression_test_parent().await;
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_silent_scope(vec![
+            b"+OK\r\n",       // MULTI
+            b"+QUEUED\r\n",   // SET first value
+            b"*1\r\n+OK\r\n", // EXEC
+        ])
+        .await;
+        let registry = get_scope_registry();
+        let connection = registry.get(&scope_id).unwrap().connection.clone();
+
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        let mut set_args = [b"first".to_vec(), b"value".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "SET", &mut set_args, &parent).await,
+            Ok(Value::SimpleString("QUEUED".into()))
+        );
+
+        // Hold the connection lock so EXEC and the compression-rejected INCR
+        // enqueue deterministically in FIFO order: EXEC first, then INCR.
+        let held = connection.lock().await;
+        let mut exec_fut = std::pin::pin!(super::send_scope_command(
+            scope_id,
+            "EXEC",
+            &mut [],
+            &parent
+        ));
+        let mut incr_args = [b"counter".to_vec()];
+        let mut incr_fut = std::pin::pin!(super::send_scope_command(
+            scope_id,
+            "INCR",
+            &mut incr_args,
+            &parent
+        ));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(
+            exec_fut.as_mut().poll(&mut cx).is_pending(),
+            "EXEC must queue on the held connection lock"
+        );
+        assert!(
+            incr_fut.as_mut().poll(&mut cx).is_pending(),
+            "compression rejection must queue behind EXEC on the fair lock"
+        );
+        drop(held);
+
+        let (exec_res, incr_res) = tokio::join!(exec_fut, incr_fut);
+        assert_eq!(exec_res, Ok(Value::Array(vec![Value::Okay])));
+        let comp_err = incr_res.expect_err("INCR must fail with compression error");
+        assert_eq!(comp_err.kind(), redis::ErrorKind::ClientError, "{comp_err}");
+
+        {
+            let recorded = received.lock().unwrap();
+            assert_eq!(
+                recorded.len(),
+                3,
+                "no keyless GET probe may be sent after EXEC already exited MULTI"
+            );
+            assert_eq!(recorded[0], b"*1\r\n$5\r\nMULTI\r\n");
+            assert_eq!(recorded[2], b"*1\r\n$4\r\nEXEC\r\n");
+        }
+        {
+            let conn = connection.lock().await;
+            assert!(!conn.state.multi_active);
+            assert!(!conn.state.must_discard);
+        }
+
+        drop(connection);
+        assert!(pool.lock().release(scope_id, registry));
+        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[tokio::test]
+    async fn discard_after_cancelled_compression_rejection_recovers_for_reuse() {
+        use std::future::Future as _;
+        use std::task::{Context, Waker};
+
+        let parent = compression_test_parent().await;
+
+        // A clean DISCARD after a cancelled pre-lock rejection keeps the
+        // connection healthy and reusable.
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_silent_scope(vec![
+            b"+OK\r\n", // MULTI #1
+            b"+OK\r\n", // DISCARD #1
+            b"+OK\r\n", // MULTI #2
+            b"*0\r\n",  // EXEC #2
+        ])
+        .await;
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+
+        let registry = get_scope_registry();
+        let connection = registry.get(&scope_id).unwrap().connection.clone();
+        let held = connection.lock().await;
+        let mut args = [b"counter".to_vec()];
+        {
+            let mut rejected = std::pin::pin!(super::send_scope_command(
+                scope_id, "INCR", &mut args, &parent
+            ));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(rejected.as_mut().poll(&mut cx).is_pending());
+        }
+        drop(held);
+
+        assert_eq!(
+            super::send_scope_command(scope_id, "DISCARD", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        {
+            let conn = connection.lock().await;
+            assert!(!conn.state.multi_active);
+            assert!(!conn.state.must_discard);
+        }
+        // Outside MULTI again: compression rejection returns ClientError
+        // without sending a keyless GET probe.
+        let mut args = [b"counter".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "INCR", &mut args, &parent)
+                .await
+                .unwrap_err()
+                .kind(),
+            redis::ErrorKind::ClientError
+        );
+        assert_eq!(received.lock().unwrap().len(), 2);
+
+        // Next transaction on the same scope commits cleanly.
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        assert_eq!(
+            super::send_scope_command(scope_id, "EXEC", &mut [], &parent).await,
+            Ok(Value::Array(vec![]))
+        );
+
+        drop(connection);
+        assert!(pool.lock().release(scope_id, registry));
+        assert_eq!(pool.lock().idle.len(), 1);
+        assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+        let reused_id =
+            reused_scope_id(
+                pool.lock()
+                    .try_acquire(registry, ScopeTarget::Standalone, 0, None),
+            );
+        assert!(
+            !registry
+                .get(&reused_id)
+                .unwrap()
+                .connection
+                .lock()
+                .await
+                .state
+                .multi_active
+        );
+        assert!(pool.lock().release(reused_id, registry));
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// Every reason the client refuses a scoped command without sending it.
+    #[derive(Clone, Copy, Debug)]
+    enum Refusal {
+        ReadOnlyWrite,
+        Rdma,
+        RdmaOnReadOnlyParent,
+        InvalidBlockingTimeout,
+        InflightLimit,
+        BreakerOpen,
+        Compression,
+    }
+
+    impl Refusal {
+        async fn parent(self) -> Client {
+            match self {
+                Self::ReadOnlyWrite | Self::RdmaOnReadOnlyParent => {
+                    read_only_test_parent(5000).await
+                }
+                Self::Compression => compression_test_parent().await,
+                Self::Rdma | Self::InvalidBlockingTimeout => scoped_parent(|_| {}).await,
+                Self::InflightLimit => {
+                    scoped_parent(|request| request.inflight_requests_limit = Some(1)).await
+                }
+                Self::BreakerOpen => {
+                    scoped_parent(|request| {
+                        request.client_circuit_breaker =
+                            Some(crate::client::ClientCircuitBreakerConfig {
+                                window_size_ms: 10_000,
+                                failure_rate_threshold: 1.0,
+                                min_errors: 1,
+                                // Long enough that the refusal's own probe cannot outrun the
+                                // open state, short enough to wait for the breaker to admit.
+                                open_timeout_ms: 200,
+                                count_timeouts: false,
+                                consecutive_successes: 1,
+                            });
+                    })
+                    .await
+                }
+            }
+        }
+
+        fn command(self) -> (&'static str, Vec<Vec<u8>>) {
+            match self {
+                Self::ReadOnlyWrite | Self::InflightLimit | Self::BreakerOpen => {
+                    ("SET", vec![b"k".to_vec(), b"v".to_vec()])
+                }
+                Self::Rdma | Self::RdmaOnReadOnlyParent => ("BLOB.RDMA_GET", vec![]),
+                Self::InvalidBlockingTimeout => ("BLPOP", vec![b"k".to_vec(), b"-1".to_vec()]),
+                Self::Compression => ("INCR", vec![b"counter".to_vec()]),
+            }
+        }
+
+        fn assert_error(self, err: &redis::RedisError) {
+            let (kind, text) = match self {
+                Self::ReadOnlyWrite => (redis::ErrorKind::ReadOnly, ""),
+                Self::Rdma | Self::RdmaOnReadOnlyParent => {
+                    (redis::ErrorKind::ClientError, "RDMA transfer methods")
+                }
+                Self::InvalidBlockingTimeout => (redis::ErrorKind::ResponseError, "negative"),
+                Self::InflightLimit => (
+                    redis::ErrorKind::ClientError,
+                    "Reached maximum inflight requests",
+                ),
+                Self::BreakerOpen => (redis::ErrorKind::CircuitBreakerOpen, ""),
+                Self::Compression => (
+                    redis::ErrorKind::ClientError,
+                    "Command is incompatible with compression",
+                ),
+            };
+            assert_eq!(err.kind(), kind, "{err}");
+            assert!(err.to_string().contains(text), "{err}");
+        }
+
+        /// Send the refused command while its cause holds, then clear the cause.
+        /// The refusal must wait for the connection lock before it returns.
+        async fn refuse(self, scope_id: u64, parent: &Client) {
+            use std::future::Future as _;
+            use std::task::{Context, Waker};
+
+            let held_slot = matches!(self, Self::InflightLimit).then(|| {
+                parent
+                    .reserve_inflight_request()
+                    .expect("the single slot is free")
+            });
+            if matches!(self, Self::BreakerOpen) {
+                parent.trip_circuit_breaker_for_test();
+            }
+            let connection = get_scope_registry()
+                .get(&scope_id)
+                .unwrap()
+                .connection
+                .clone();
+            let held_lock = connection.lock().await;
+            let (name, mut args) = self.command();
+            let mut refused =
+                std::pin::pin!(super::send_scope_command(scope_id, name, &mut args, parent));
+            assert!(
+                refused
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending(),
+                "{self:?} must serialize under the connection lock"
+            );
+            drop(held_lock);
+            self.assert_error(&refused.await.expect_err("the client refuses the command"));
+            drop(held_slot);
+            wait_until_breaker_admits(parent).await;
+        }
+    }
+
+    /// Inside MULTI every local refusal sends one keyless GET in place of the refused
+    /// command. A live server answers EXEC with EXECABORT after that arity error; see
+    /// `test_scope_local_refusal_aborts_exec` in `tests/test_client.rs`.
+    #[rstest::rstest]
+    #[case::read_only_write(Refusal::ReadOnlyWrite)]
+    #[case::rdma(Refusal::Rdma)]
+    #[case::rdma_on_read_only_parent(Refusal::RdmaOnReadOnlyParent)]
+    #[case::invalid_blocking_timeout(Refusal::InvalidBlockingTimeout)]
+    #[case::inflight_limit(Refusal::InflightLimit)]
+    #[case::breaker_open(Refusal::BreakerOpen)]
+    #[case::compression(Refusal::Compression)]
+    #[tokio::test]
+    async fn local_refusal_inside_multi_sends_keyless_get(#[case] refusal: Refusal) {
+        let parent = refusal.parent().await;
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_silent_scope(vec![
+            b"+OK\r\n",                                              // MULTI
+            b"-ERR wrong number of arguments for 'get' command\r\n", // keyless GET
+            b"+OK\r\n",                                              // DISCARD
+        ])
+        .await;
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+
+        refusal.refuse(scope_id, &parent).await;
+
+        assert_eq!(
+            *received.lock().unwrap(),
+            [
+                b"*1\r\n$5\r\nMULTI\r\n".to_vec(),
+                b"*1\r\n$3\r\nGET\r\n".to_vec()
+            ]
+        );
+        // A confirmed probe leaves the transaction open and the connection reusable.
+        assert_eq!(
+            super::send_scope_command(scope_id, "DISCARD", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        assert!(pool.lock().release(scope_id, get_scope_registry()));
+        assert_eq!(pool.lock().idle.len(), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// Outside MULTI a local refusal sends nothing and the connection stays reusable.
+    #[rstest::rstest]
+    #[case::read_only_write(Refusal::ReadOnlyWrite)]
+    #[case::rdma(Refusal::Rdma)]
+    #[case::rdma_on_read_only_parent(Refusal::RdmaOnReadOnlyParent)]
+    #[case::invalid_blocking_timeout(Refusal::InvalidBlockingTimeout)]
+    #[case::inflight_limit(Refusal::InflightLimit)]
+    #[case::breaker_open(Refusal::BreakerOpen)]
+    #[case::compression(Refusal::Compression)]
+    #[tokio::test]
+    async fn local_refusal_outside_multi_sends_nothing(#[case] refusal: Refusal) {
+        let parent = refusal.parent().await;
+        let (pool, scope_id, received, shutdown_sender, server) =
+            borrowed_silent_scope(ok_replies(1)).await;
+
+        refusal.refuse(scope_id, &parent).await;
+
+        // The next command is the first one the server sees.
+        let mut key = [b"k".to_vec()];
+        assert_eq!(
+            super::send_scope_command(scope_id, "GET", &mut key, &parent).await,
+            Ok(Value::Okay)
+        );
+        assert_eq!(
+            *received.lock().unwrap(),
+            [b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n".to_vec()]
+        );
+        assert!(pool.lock().release(scope_id, get_scope_registry()));
+        assert_eq!(pool.lock().idle.len(), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    async fn wait_until_breaker_admits(parent: &Client) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !parent.is_circuit_breaker_healthy() {
+            assert!(Instant::now() < deadline, "circuit breaker stayed open");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     async fn assert_released_promptly(command: tokio::task::JoinHandle<RedisResult<Value>>) {
@@ -3602,7 +4619,8 @@ mod tests {
     /// still in flight rather than leaving it open until the server replies.
     #[tokio::test]
     async fn release_cancels_in_flight_blocking_command() {
-        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope().await;
+        let (pool, scope_id, _received, shutdown_sender, server) =
+            borrowed_silent_scope(ok_replies(0)).await;
         let command = tokio::spawn(async move {
             execute_scope_command(scope_id, "BLPOP", &[b"k".to_vec(), b"0".to_vec()], None).await
         });
@@ -3621,7 +4639,8 @@ mod tests {
     /// the scope is released must fail, not dispatch on a re-idled connection.
     #[tokio::test]
     async fn release_before_dispatch_stops_the_command() {
-        let (pool, scope_id, shutdown_sender, server) = borrowed_silent_scope().await;
+        let (pool, scope_id, _received, shutdown_sender, server) =
+            borrowed_silent_scope(ok_replies(0)).await;
         let registry = crate::pool::get_scope_registry();
         let connection = registry
             .get(&scope_id)
@@ -4609,7 +5628,8 @@ mod tests {
     /// locally — bounds the fix to the open-transaction case, not a blanket removal.
     #[tokio::test]
     async fn multi_active_scope_skips_local_slot_check_for_queued_commands() {
-        let (port, shutdown_sender, server) = endpoint_answering_n_more_commands(2);
+        let (port, _received, shutdown_sender, server) =
+            endpoint_answering_n_more_commands(ok_replies(2));
 
         let slot_a = crate::pool::slot_for_key(b"foo");
         let slot_b = crate::pool::slot_for_key(b"bar");
@@ -4662,7 +5682,8 @@ mod tests {
 
         // Companion (A-B bound): the same cross-slot command OUTSIDE a MULTI must
         // still be rejected locally and at once.
-        let (port2, shutdown_sender2, server2) = endpoint_answering_n_more_commands(1);
+        let (port2, _received2, shutdown_sender2, server2) =
+            endpoint_answering_n_more_commands(ok_replies(1));
         let (scope_id2, pool2, client_id2) = borrow_cluster_scope(port2, slot_a).await;
         let parent2 = get_parent_client(client_id2).expect("parent registered");
         execute_scope_command(

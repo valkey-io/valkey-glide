@@ -3000,6 +3000,173 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A scope on a standalone client with Zstd compression, and a normal client on
+    /// the same server.
+    async fn compression_scope() -> (ScopeHandle, TestBasics) {
+        use glide_core::compression::{CompressionBackendType, CompressionConfig};
+        use protobuf::Message as _;
+        let config = TestConfiguration {
+            shared_server: true,
+            ..Default::default()
+        };
+        let checker = setup_test_basics(false, config.clone()).await;
+        let bytes = scope_request_bytes(&checker.server, &config);
+        let mut request: glide_core::client::ConnectionRequest =
+            glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes)
+                .unwrap()
+                .into();
+        request.compression_config = Some(CompressionConfig::new(CompressionBackendType::Zstd));
+        let parent = Client::new(request, None).await.unwrap();
+        (ScopeHandle::setup(parent, bytes, 0).await, checker)
+    }
+
+    fn set_args(key: &str) -> Vec<Vec<u8>> {
+        vec![key.as_bytes().to_vec(), b"value".to_vec()]
+    }
+
+    fn queued() -> redis::RedisResult<Value> {
+        Ok(Value::SimpleString("QUEUED".into()))
+    }
+
+    /// A command the scope refuses before sending, inside MULTI, makes the server
+    /// abort EXEC, so neither the write queued before it nor the one after it lands.
+    #[rstest]
+    #[case::compression("INCR", &[], redis::ErrorKind::ClientError)]
+    #[case::compression_set_ifeq("SET", &["v", "IFEQ", "old"], redis::ErrorKind::ClientError)]
+    #[case::blocking_timeout("BLPOP", &["-1"], redis::ErrorKind::ResponseError)]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_local_refusal_aborts_exec(
+        #[case] command: &str,
+        #[case] extra_args: &[&str],
+        #[case] kind: redis::ErrorKind,
+    ) {
+        block_on_all(async move {
+            let (scope, mut checker) = compression_scope().await;
+            let prefix = generate_random_string(16);
+            let (first, refused, last) = (
+                format!("{prefix}:first"),
+                format!("{prefix}:refused"),
+                format!("{prefix}:last"),
+            );
+            let mut refused_args = vec![refused.as_bytes().to_vec()];
+            refused_args.extend(extra_args.iter().map(|arg| arg.as_bytes().to_vec()));
+
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&first)).await, queued());
+            let err = scope.send(command, &mut refused_args).await.unwrap_err();
+            assert_eq!(err.kind(), kind, "got: {err}");
+            assert_eq!(scope.send("SET", &mut set_args(&last)).await, queued());
+            let abort = scope.send("EXEC", &mut []).await.unwrap_err();
+            assert_eq!(
+                abort.kind(),
+                redis::ErrorKind::ExecAbortError,
+                "got: {abort}"
+            );
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&first).arg(&refused).arg(&last), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+            scope.release();
+        });
+    }
+
+    /// DISCARD after a refusal inside MULTI drops the queue and leaves the scope
+    /// ready for the next transaction.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_discard_after_compression_refusal() {
+        block_on_all(async move {
+            let (scope, mut checker) = compression_scope().await;
+            let prefix = generate_random_string(16);
+            let (discarded, counter, committed) = (
+                format!("{prefix}:discarded"),
+                format!("{prefix}:counter"),
+                format!("{prefix}:committed"),
+            );
+
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&discarded)).await, queued());
+            let err = scope
+                .send("INCR", &mut [counter.as_bytes().to_vec()])
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "got: {err}");
+            assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
+
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&committed)).await, queued());
+            assert_eq!(
+                scope.send("EXEC", &mut []).await,
+                Ok(Value::Array(vec![Value::Okay]))
+            );
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&discarded), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+            assert_eq!(
+                send_get(&mut checker.client, &committed).await,
+                Ok(response_option_string("value"))
+            );
+            scope.release();
+        });
+    }
+
+    /// RESET after a refusal inside MULTI drops the queue on the server, and the
+    /// scope still runs the next transaction.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_reset_after_compression_refusal() {
+        block_on_all(async move {
+            let (scope, mut checker) = compression_scope().await;
+            let prefix = generate_random_string(16);
+            let (dropped, counter, committed) = (
+                format!("{prefix}:dropped"),
+                format!("{prefix}:counter"),
+                format!("{prefix}:committed"),
+            );
+
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&dropped)).await, queued());
+            let err = scope
+                .send("INCR", &mut [counter.as_bytes().to_vec()])
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError, "got: {err}");
+            assert_eq!(
+                scope.send("RESET", &mut []).await,
+                Ok(Value::SimpleString("RESET".into()))
+            );
+
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            assert_eq!(scope.send("SET", &mut set_args(&committed)).await, queued());
+            assert_eq!(
+                scope.send("EXEC", &mut []).await,
+                Ok(Value::Array(vec![Value::Okay]))
+            );
+            assert_eq!(
+                checker
+                    .client
+                    .send_command(cmd("EXISTS").arg(&dropped), None)
+                    .await,
+                Ok(Value::Int(0))
+            );
+            assert_eq!(
+                send_get(&mut checker.client, &committed).await,
+                Ok(response_option_string("value"))
+            );
+            scope.release();
+        });
+    }
+
     /// A scope on a read-only standalone client, its parent's error for a `SET`
     /// of `key`, and a normal client on the same server.
     async fn read_only_scope(key: &str) -> (ScopeHandle, redis::RedisError, TestBasics) {
@@ -3119,14 +3286,18 @@ pub(crate) mod shared_client_tests {
     }
 
     /// A write rejected inside MULTI fails with the parent's error and aborts the
-    /// transaction the way the server does for a command it refuses to queue:
-    /// later commands still queue, and EXEC fails with the server's own EXECABORT.
-    /// `unanswered` holds the scope's GET behind a read on a paused server, and the
-    /// write must still fail within the request timeout.
+    /// transaction. When the server confirms the keyless `GET` probe (`!unanswered`),
+    /// later commands still queue, `EXEC` fails with the server's own `EXECABORT`,
+    /// and the connection stays reusable. When the probe goes unanswered behind a
+    /// paused command (`unanswered`), the write still fails within the request timeout
+    /// with the parent's error, and the unconfirmed probe kills and discards the
+    /// connection so `EXEC` cannot commit the queue.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_scope_write_aborts_transaction(#[values(false, true)] unanswered: bool) {
+        use std::sync::atomic::Ordering;
+
         block_on_all(async move {
             let key = generate_random_string(10);
             let config = TestConfiguration {
@@ -3157,29 +3328,52 @@ pub(crate) mod shared_client_tests {
                 async move { client.send_command(&mut cmd("PING"), None).await.ok() }
             })
             .await;
-            assert_eq!(
-                scope
-                    .send("CLIENT", &mut [b"SETNAME".to_vec(), b"aborted".to_vec()])
-                    .await,
-                Ok(Value::SimpleString("QUEUED".to_string()))
-            );
-            let err = scope.send("exec", &mut []).await.expect_err("EXEC aborts");
 
-            // The server's own EXECABORT, for a command it refused to queue.
-            checker
-                .client
-                .send_command(&mut cmd("MULTI"), None)
-                .await
-                .unwrap();
-            let _ = checker.client.send_command(&mut cmd("GET"), None).await;
-            let server_err = checker
-                .client
-                .send_command(&mut cmd("EXEC"), None)
-                .await
-                .expect_err("the server aborts the transaction");
-            assert_eq!(err.kind(), redis::ErrorKind::ExecAbortError, "got: {err}");
-            assert_eq!(err.to_string(), server_err.to_string());
-            scope.release();
+            let pool = scope.pool.clone();
+            if unanswered {
+                let err = scope
+                    .send("exec", &mut [])
+                    .await
+                    .expect_err("unconfirmed read-only rejection must prevent EXEC");
+                assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "got: {err}");
+                scope.release();
+                assert!(pool.lock().idle.is_empty());
+                assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
+            } else {
+                assert_eq!(
+                    scope
+                        .send("CLIENT", &mut [b"SETNAME".to_vec(), b"aborted".to_vec()])
+                        .await,
+                    Ok(Value::SimpleString("QUEUED".to_string()))
+                );
+                let err = scope.send("exec", &mut []).await.expect_err("EXEC aborts");
+
+                // The server's own EXECABORT, for a command it refused to queue.
+                checker
+                    .client
+                    .send_command(&mut cmd("MULTI"), None)
+                    .await
+                    .unwrap();
+                let _ = checker.client.send_command(&mut cmd("GET"), None).await;
+                let server_err = checker
+                    .client
+                    .send_command(&mut cmd("EXEC"), None)
+                    .await
+                    .expect_err("the server aborts the transaction");
+                assert_eq!(err.kind(), redis::ErrorKind::ExecAbortError, "got: {err}");
+                assert_eq!(err.to_string(), server_err.to_string());
+                assert_eq!(
+                    scope.send("PING", &mut []).await,
+                    Ok(Value::SimpleString("PONG".to_string()))
+                );
+                scope.release();
+                retry(|| {
+                    let pool = pool.clone();
+                    async move { (pool.lock().idle.len() == 1).then_some(()) }
+                })
+                .await;
+                assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 1);
+            }
         });
     }
 
