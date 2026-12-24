@@ -25,46 +25,44 @@ mod pending_snapshot {
         atomic::{AtomicUsize, Ordering},
     };
 
-    /// [`Reader::load`] is the registrations made, less the ones the worker no
-    /// longer counts. The worker drains the channel only when it wakes, so this
-    /// counts a registration from the moment it is made, whether or not the
-    /// worker has taken it yet.
-    #[derive(Default)]
-    struct Counts {
-        registered: AtomicUsize,
-        retired: AtomicUsize,
+    /// One count: the registrations made, less the ones the worker no longer
+    /// counts. A handle adds each registration as it makes it and only the
+    /// worker takes them away, so a single load is always a count the
+    /// instance really had, whether or not the worker has taken them from the
+    /// channel yet.
+    #[derive(Clone)]
+    pub(super) struct Reader(Arc<AtomicUsize>);
+
+    pub(super) struct Writer {
+        count: Arc<AtomicUsize>,
+        retired: usize,
     }
 
-    #[derive(Clone)]
-    pub(super) struct Reader(Arc<Counts>);
-
-    pub(super) struct Writer(Arc<Counts>);
-
     pub(super) fn new() -> (Reader, Writer) {
-        let counts = Arc::new(Counts::default());
-        (Reader(Arc::clone(&counts)), Writer(counts))
+        let count = Arc::new(AtomicUsize::new(0));
+        (Reader(Arc::clone(&count)), Writer { count, retired: 0 })
     }
 
     impl Reader {
         pub(super) fn load(&self) -> usize {
-            // Acquire, so `registered` below includes every registration the
-            // worker had taken from the channel when it published `retired`.
-            let retired = self.0.retired.load(Ordering::Acquire);
-            self.0
-                .registered
-                .load(Ordering::Relaxed)
-                .saturating_sub(retired)
+            self.0.load(Ordering::Relaxed)
         }
 
         pub(super) fn note_registered(&self) {
-            self.0.registered.fetch_add(1, Ordering::Relaxed);
+            self.0.fetch_add(1, Ordering::Relaxed);
         }
     }
 
     impl Writer {
         /// `retired` is how many registrations the worker has stopped counting.
+        /// Each was added before `register` sent it, and the worker received it
+        /// after that, so this never takes the count below zero.
         pub(super) fn publish(&mut self, retired: usize) {
-            self.0.retired.store(retired, Ordering::Release);
+            if retired != self.retired {
+                self.count
+                    .fetch_sub(retired - self.retired, Ordering::Relaxed);
+                self.retired = retired;
+            }
         }
     }
 }
@@ -1241,16 +1239,17 @@ mod tests {
         wait_for_signal(first);
 
         let replacement = TimeoutWatchdog::start();
-        // One fired entry, so the replacement's count depends on its own publication.
-        wait_for_signal(replacement.register(Duration::ZERO, Instant::now()));
         let mut first = replacement.register(Duration::from_secs(60), Instant::now());
         let mut second = replacement.register(Duration::from_secs(60), Instant::now());
         wait_for_pending(&replacement, 2);
 
-        // Force a publication by the retired worker AFTER the replacement's 2.
-        // Joining ensures its final publication has completed before asserting.
+        // Force a publication by the retired worker AFTER the replacement's 2,
+        // and leave it a pending registration of its own, which must not show
+        // in the replacement's count. Joining ensures its final publication has
+        // completed before asserting.
         let wake = retired.register(Duration::ZERO, Instant::now());
         wait_for_signal(wake);
+        let _stray = retired.register(Duration::from_secs(60), Instant::now());
         drop(retired);
         join_worker(worker);
         assert_eq!(replacement.pending.load(), 2);
@@ -1261,18 +1260,17 @@ mod tests {
     #[test]
     fn losing_candidate_cannot_overwrite_elected_snapshot() {
         let elected = TimeoutWatchdog::start();
-        // One fired entry, so the elected count depends on its own publication.
-        wait_for_signal(elected.register(Duration::ZERO, Instant::now()));
         let mut first = elected.register(Duration::from_secs(60), Instant::now());
         let mut second = elected.register(Duration::from_secs(60), Instant::now());
         wait_for_pending(&elected, 2);
 
         // Model a candidate losing the CAS and being dropped before its spawned
-        // worker is first scheduled. The real worker loop publishes its count,
-        // zero, before observing Disconnected; that publication must belong only
-        // to the loser.
+        // worker is first scheduled. The real worker loop publishes before
+        // observing Disconnected; that publication, and the loser's own
+        // pending registration, must belong only to the loser.
         let (loser, rx, writer) = TimeoutWatchdog::prepare();
         let wake = loser.wake.clone();
+        let _stray = loser.register(Duration::from_secs(60), Instant::now());
         drop(loser);
         join_worker(std::thread::spawn(move || {
             TimeoutWatchdog::run(rx, writer, wake, CLEANUP_INTERVAL)
