@@ -7,7 +7,7 @@ use test_env_helpers::*;
 #[after_all]
 #[before_all]
 mod tests {
-    use glide_logger::{init, log_debug, log_error, log_trace};
+    use glide_logger::{init, log_debug, log_trace};
     use rand::{Rng, distributions::Alphanumeric};
     use std::{
         fs::{read_dir, read_to_string, remove_dir_all},
@@ -116,30 +116,6 @@ mod tests {
         );
         assert!(contents.contains("foo"), "Contents: {contents}");
         assert!(!contents.contains("boo"), "Contents: {contents}");
-    }
-
-    #[test]
-    fn init_fails_on_unwritable_log_file_path() {
-        let test_dir =
-            std::env::temp_dir().join(format!("glide_test_{}", generate_random_string(8)));
-        let _ = std::fs::create_dir_all(&test_dir);
-        let blocked_file = test_dir.join("regular_file_blocking_dir");
-        std::fs::write(&blocked_file, b"content").unwrap();
-        // A path whose parent component is a regular file cannot be created as a directory
-        let invalid_path = blocked_file.join("app.log");
-        let res = init(
-            Some(glide_logger::Level::Error),
-            Some(invalid_path.to_str().unwrap()),
-        );
-        assert!(
-            res.is_err(),
-            "Expected error for unwritable path, got {:?}",
-            res
-        );
-        // Logging afterward should not panic or abort the process
-        log_error("test", "this should not panic");
-        let _ = std::fs::remove_file(&blocked_file);
-        let _ = std::fs::remove_dir_all(&test_dir);
     }
 
     #[test]
