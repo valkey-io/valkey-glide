@@ -79,6 +79,7 @@ public class CommandManagerTest {
                             return CompletableFuture.completedFuture("OK");
                         });
         return core;
+    }
     
     @Test
     void submitClusterScan_passesAllowNonCoveredSlots() {
@@ -87,7 +88,7 @@ public class CommandManagerTest {
         when(core.executeClusterScanAsync(
                         any(), any(), anyLong(), any(), eq(true), anyBoolean()))
                 .thenReturn(CompletableFuture.completedFuture(null));
-        CommandManager manager = new CommandManager(core, REQUEST_TIMEOUT_MS, null);
+        CommandManager manager = new CommandManager(core);
 
         manager.submitClusterScan(
                 ClusterScanCursor.INITIAL_CURSOR_INSTANCE,
