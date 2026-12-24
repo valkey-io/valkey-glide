@@ -5719,6 +5719,10 @@ fn resolve_custom_command_type(args: &[Vec<u8>]) -> RequestType {
 /// strings. The returned `Vec<&'a [u8]>` is meant to be copied into Rust code. Storing them
 /// for later use will cause the program to crash as the pointers will be freed by go's gc
 ///
+/// `data` and `data_len` must each point to `len` consecutive elements, and may be null when
+/// `len` is 0. Each string must point to its length in bytes, and may be null when its length
+/// is 0.
+///
 /// `data` holds the strings as the entry point declares them: addresses (`usize`, turned back
 /// into pointers with [`std::ptr::with_exposed_provenance`]) or pointers (`*const u8`).
 unsafe fn convert_double_pointer_to_vec<'a, T: Copy>(
@@ -7925,8 +7929,8 @@ pub(crate) unsafe fn create_route(
 ///
 /// # Safety
 /// * `cmd_ptr` must be able to be safely casted to a valid [`CmdInfo`]
-/// * `args` and `args_len` in a referred [`CmdInfo`] structure must not be `null`.
-/// * `data` in a referred [`CmdInfo`] structure must point to `arg_count` consecutive string pointers.
+/// * `args` and `args_len` in a referred [`CmdInfo`] structure must not be `null`, unless `arg_count` is 0.
+/// * `args` in a referred [`CmdInfo`] structure must point to `arg_count` consecutive string pointers.
 /// * `args_len` in a referred [`CmdInfo`] structure must point to `arg_count` consecutive string lengths. See the safety documentation of [`convert_double_pointer_to_vec`].
 pub(crate) unsafe fn create_cmd(
     ptr: *const CmdInfo,
