@@ -422,6 +422,12 @@ pub trait EvictionStrategy: Send + Sync + Debug {
     /// Evict one entry according to the policy. Returns the evicted entry.
     fn evict_one(&mut self) -> Option<CacheEntry>;
 
+    /// Remove every entry, yielding each one. The default evicts one at a time; a
+    /// policy whose `evict_one` is not O(1) overrides it.
+    fn drain(&mut self) -> Box<dyn Iterator<Item = CacheEntry> + '_> {
+        Box::new(std::iter::from_fn(|| self.evict_one()))
+    }
+
     /// Current number of entries.
     fn len(&self) -> usize;
 
@@ -987,7 +993,7 @@ impl<S: EvictionStrategy + 'static> GlideCache for GlideCacheImpl<S> {
     fn flush_all(&self) {
         let mut store = self.store.write().unwrap();
         self.core.invalidate_all_cache_fills();
-        while let Some(entry) = store.evict_one() {
+        for entry in store.drain() {
             self.core.uncharge(entry.size);
             if let Some(stats) = self.core.stats() {
                 stats.record_invalidation();

@@ -177,6 +177,13 @@ impl EvictionStrategy for LfuStrategy {
         Some(entry.base)
     }
 
+    /// O(n): `evict_one` scans the lowest-frequency bucket, so evicting every entry
+    /// one at a time would be quadratic.
+    fn drain(&mut self) -> Box<dyn Iterator<Item = CacheEntry> + '_> {
+        self.freq_buckets = FrequencyBuckets::new();
+        Box::new(self.cache.drain().map(|(_, entry)| entry.base))
+    }
+
     fn len(&self) -> usize {
         self.cache.len()
     }
@@ -490,6 +497,41 @@ mod tests {
 
         let metrics = cache.metrics().unwrap();
         assert_eq!(metrics.invalidations(), 3);
+    }
+
+    #[test]
+    fn test_flush_all_leaves_eviction_working() {
+        // Small cache to force eviction
+        let cache = new_lfu_cache(make_config(150));
+        for key in [b"old1", b"old2"] {
+            cache.insert(
+                key.to_vec(),
+                CachedKeyType::String,
+                Value::BulkString(b"val1".to_vec().into()),
+            );
+        }
+        cache.flush_all();
+
+        for key in [b"new1", b"new2"] {
+            cache.insert(
+                key.to_vec(),
+                CachedKeyType::String,
+                Value::BulkString(b"val1".to_vec().into()),
+            );
+        }
+        cache.get(b"new1", CachedKeyType::String); // freq = 2
+        cache.get(b"new2", CachedKeyType::String); // freq = 2
+        cache.get(b"new2", CachedKeyType::String); // freq = 3
+
+        // Insert new3 to trigger eviction: new1 is the least frequent live entry.
+        cache.insert(
+            b"new3".to_vec(),
+            CachedKeyType::String,
+            Value::BulkString(b"val1".to_vec().into()),
+        );
+        assert!(cache.get(b"new1", CachedKeyType::String).is_none());
+        assert!(cache.get(b"new2", CachedKeyType::String).is_some());
+        assert!(cache.get(b"new3", CachedKeyType::String).is_some());
     }
 
     #[test]

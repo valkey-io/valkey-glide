@@ -2097,6 +2097,87 @@ pub(crate) mod test_cache {
         });
     }
 
+    /// The cache is keyed by key name only, so a cached read must not survive a database
+    /// change: after it, `GET` returns the value the key has in the new database.
+    #[rstest]
+    #[case::select("SELECT")]
+    #[case::select_in_batch("MULTI SELECT")]
+    #[case::reset("RESET")]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cache_flushed_when_database_changes(#[case] change: &str) {
+        block_on_all(async move {
+            // The cached client starts on db 1 and every change moves it to db 0
+            // (RESET always returns to db 0).
+            let cached = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    database_id: 1,
+                    client_side_cache: Some(ClientSideCache {
+                        cache_id: format!("db_change_{change}").into(),
+                        max_cache_kb: 1024,
+                        // No TTL: only a flush can remove the entry.
+                        entry_ttl_ms: 0,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut client = cached.client;
+            let mut db0_writer = create_client(
+                &cached.server,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+
+            let key = format!("db-change-{change}");
+            db0_writer
+                .send_command(redis::cmd("SET").arg(&key).arg("db0"), None)
+                .await
+                .unwrap();
+            set_and_fill(&mut client, &key, "db1").await;
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
+
+            match change {
+                "SELECT" => {
+                    client
+                        .send_command(redis::cmd("SELECT").arg(0), None)
+                        .await
+                        .unwrap();
+                }
+                "MULTI SELECT" => {
+                    let mut batch = redis::pipe();
+                    batch.atomic().cmd("SELECT").arg(0);
+                    client
+                        .send_transaction(&batch, None, None, true)
+                        .await
+                        .unwrap();
+                }
+                "RESET" => {
+                    client
+                        .send_command(&mut redis::cmd("RESET"), None)
+                        .await
+                        .unwrap();
+                }
+                other => unreachable!("unknown database change {other}"),
+            }
+
+            assert_eq!(
+                client
+                    .send_command(redis::cmd("GET").arg(&key), None)
+                    .await
+                    .unwrap(),
+                Value::BulkString(b"db0".to_vec().into()),
+                "GET after {change} must read db 0, not the entry cached in db 1"
+            );
+        });
+    }
+
     // ---- Client::peek_cached_string: the cache lookup a binding makes on the caller's
     // thread. Each state in which it declines gets a test here, and so does each
     // connection state in which it still answers. ----
