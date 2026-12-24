@@ -178,15 +178,14 @@ jobs:
             - name: Set up JDK ${{ matrix.java }}
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  # Temurin doesn't have Java 8; use corretto (or zulu for ARM64 macOS)
-                  distribution: ${{ matrix.java == '8' && (runner.arch == 'ARM64' && runner.os == 'macOS' && 'zulu' || 'corretto') || 'temurin' }}
+                  distribution: "corretto"
                   java-version: ${{ matrix.java }}
 
             - name: Set up JDK 11 (for Java 8 compilation)
               if: matrix.java == '8'
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: ${{ runner.arch == 'ARM64' && runner.os == 'macOS' && 'zulu' || 'temurin' }}
+                  distribution: "corretto"
                   java-version: 11
 
             - name: Install shared software dependencies
@@ -238,7 +237,7 @@ jobs:
                       fi
                   else
                       if [[ "${{ matrix.java }}" == "8" ]]; then
-                          ./gradlew --build-cache --continue build test -x javadoc -PtestJava8=true ${{ runner.arch == 'ARM64' && runner.os == 'macOS' && '-Pjava8Vendor=AZUL' || '' }}
+                          ./gradlew --build-cache --continue build test -x javadoc -PtestJava8=true
                       else
                           ./gradlew --build-cache --continue build test -x javadoc
                       fi
@@ -304,15 +303,14 @@ jobs:
             - name: Set up JDK ${{ matrix.java }}
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  # Temurin doesn't have Java 8; use corretto (or zulu for ARM64 macOS)
-                  distribution: ${{ matrix.java == '8' && (runner.arch == 'ARM64' && runner.os == 'macOS' && 'zulu' || 'corretto') || 'temurin' }}
+                  distribution: "corretto"
                   java-version: ${{ matrix.java }}
 
             - name: Set up JDK 11 (for Java 8 compilation)
               if: matrix.java == '8'
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: ${{ runner.arch == 'ARM64' && runner.os == 'macOS' && 'zulu' || 'temurin' }}
+                  distribution: "corretto"
                   java-version: 11
 
             - name: Install shared software dependencies
@@ -351,7 +349,7 @@ jobs:
                       if [[ "${{ matrix.host.OS }}" == "windows" ]]; then
                           ./gradlew.bat --build-cache :integTest:pubsubTest -PtestJava8=true
                       else
-                          ./gradlew --build-cache :integTest:pubsubTest -PtestJava8=true ${{ runner.arch == 'ARM64' && runner.os == 'macOS' && '-Pjava8Vendor=AZUL' || '' }}
+                          ./gradlew --build-cache :integTest:pubsubTest -PtestJava8=true
                       fi
                   else
                       if [[ "${{ matrix.host.OS }}" == "windows" ]]; then
@@ -386,7 +384,7 @@ jobs:
             - name: Set up JDK 11
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
                   java-version: 11
 
             - name: Install shared software dependencies
@@ -447,7 +445,7 @@ jobs:
             - name: Set up JDK 21
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
                   java-version: 21
 
             - name: Install shared software dependencies
