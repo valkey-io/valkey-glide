@@ -1341,7 +1341,7 @@ mod tests {
         }));
         let wake = watchdog.wake.clone();
         std::thread::spawn(move || TimeoutWatchdog::run(rx, writer, wake, CLEANUP_INTERVAL));
-        wait_for_signal(signal_rx.recv().unwrap());
+        wait_for_signal(signal_rx.recv_timeout(Duration::from_secs(2)).unwrap());
     }
 
     /// The thread takes registrations from the channel and cleans up at least
