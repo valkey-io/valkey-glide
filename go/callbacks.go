@@ -21,60 +21,166 @@ const (
 	maxGoStringNLength        = int64(C.GLIDE_GO_STRING_N_MAX)
 )
 
-type requestRegistryShard struct {
-	mu       sync.Mutex
-	requests map[uintptr]chan payload
-}
-
-// requestRegistry maps FFI request IDs to their Go result channels. FFI retains
-// an ID until it invokes a callback, so the ID must be safe to look up even
-// after the initiating Go call has returned. Sharding avoids serializing every
-// command from every client through one process-wide mutex.
+// requestRegistry holds every pending FFI request. FFI retains a request ID until it invokes a callback, so the ID
+// must be safe to look up even after the initiating Go call has returned. Sharding avoids serializing every command
+// from every client through one process-wide mutex, and each shard is a slab indexed by the ID, so registering and
+// claiming a request is a slice access instead of a map insert and delete.
 var (
 	requestRegistry [requestRegistryShardCount]requestRegistryShard
-	nextRequestID   atomic.Uint64
+	nextShard       atomic.Uint64
 )
 
-func requestRegistryShardFor(requestID uintptr) *requestRegistryShard {
-	return &requestRegistry[requestID&(requestRegistryShardCount-1)]
+type requestRegistryShard struct {
+	mu    sync.Mutex
+	slots []requestSlot
+	// free holds the indexes of unused slots.
+	free []uint32
+}
+
+// requestSlot holds one pending request. gen counts the uses of the slot, so the ID of an earlier use no longer
+// matches once the slot is reused.
+type requestSlot struct {
+	gen     uint32
+	used    bool
+	request pendingRequest
+}
+
+// pendingRequest is a registered request: the channel that receives its result, and the lock of the client that sent
+// it, which identifies that client to Close (copies of a baseClient share the lock). owner is nil for requests that no
+// Close has to fail, such as the requests of an isolated scope.
+type pendingRequest struct {
+	resultChannel chan payload
+	owner         *clientLock
+	// pending is owner.pending, kept here so that claiming a request does not read the client's lock.
+	pending *atomic.Int64
+}
+
+// clientLock is a client's lock, shared by every copy of its baseClient.
+type clientLock struct {
+	sync.RWMutex
+	// pending counts the registered, unclaimed requests of a pooled client, and is nil for other clients. A pooled
+	// client is released after every borrow, and release stops scanning the registry once the count is zero, so
+	// returning a client with nothing in flight takes no shard lock. Other clients are closed once, so their
+	// goroutines do not update a shared counter on every command.
+	pending *atomic.Int64
+}
+
+// newPooledClientLock returns the lock of a pooled client, which counts its pending requests.
+func newPooledClientLock() *clientLock {
+	return &clientLock{pending: new(atomic.Int64)}
+}
+
+// countClaim records that a request of a counting client was claimed. The caller holds the request's shard lock.
+func (request pendingRequest) countClaim() {
+	if request.pending != nil {
+		request.pending.Add(-1)
+	}
+}
+
+// A request ID holds the shard in bits 0-5, the slot index in bits 6-31 and the slot generation in bits 32-63.
+// Generations start at 1, so no ID is 0.
+const (
+	requestShardBits = 6
+	requestIndexBits = 26
+	maxSlotsPerShard = 1 << requestIndexBits
+)
+
+// The request ID layout needs a 64-bit uintptr: this fails to compile where uintptr is narrower.
+var _ [unsafe.Sizeof(uintptr(0)) - 8]struct{}
+
+func requestIDFor(shard, index, gen uint32) uintptr {
+	return uintptr(uint64(gen)<<(requestShardBits+requestIndexBits) | uint64(index)<<requestShardBits | uint64(shard))
+}
+
+func splitRequestID(requestID uintptr) (shard, index, gen uint32) {
+	id := uint64(requestID)
+	return uint32(id % requestRegistryShardCount), uint32(id>>requestShardBits) % maxSlotsPerShard,
+		uint32(id >> (requestShardBits + requestIndexBits))
 }
 
 // registerRequest assigns a unique FFI request ID to resultChannel. Production callers must provide a buffered
 // channel with capacity one so callbacks and failPendingRequests can deliver while client.mu is held. An unbuffered
 // channel is valid only in tests that claim the request before waiting; production use can block Close indefinitely.
 func registerRequest(resultChannel chan payload) uintptr {
-	for {
-		requestID := uintptr(nextRequestID.Add(1))
-		if requestID == 0 {
-			continue
-		}
+	return registerOwnedRequest(resultChannel, nil)
+}
 
-		shard := requestRegistryShardFor(requestID)
-		shard.mu.Lock()
-		if shard.requests == nil {
-			shard.requests = make(map[uintptr]chan payload)
+// registerOwnedRequest is registerRequest for a request that takeRequestsOwnedBy(owner) claims if it is still pending.
+func registerOwnedRequest(resultChannel chan payload, owner *clientLock) uintptr {
+	shardIndex := uint32(nextShard.Add(1) % requestRegistryShardCount)
+	shard := &requestRegistry[shardIndex]
+	shard.mu.Lock()
+	defer shard.mu.Unlock()
+
+	var index uint32
+	if n := len(shard.free); n > 0 {
+		index = shard.free[n-1]
+		shard.free = shard.free[:n-1]
+	} else {
+		if len(shard.slots) == maxSlotsPerShard {
+			panic("glide: too many pending requests")
 		}
-		if _, exists := shard.requests[requestID]; !exists {
-			shard.requests[requestID] = resultChannel
-			shard.mu.Unlock()
-			return requestID
-		}
-		shard.mu.Unlock()
+		index = uint32(len(shard.slots))
+		shard.slots = append(shard.slots, requestSlot{})
 	}
+	slot := &shard.slots[index]
+	slot.gen++
+	if slot.gen == 0 {
+		slot.gen = 1
+	}
+	slot.used = true
+	slot.request = pendingRequest{resultChannel: resultChannel, owner: owner}
+	if owner != nil && owner.pending != nil {
+		slot.request.pending = owner.pending
+		slot.request.pending.Add(1)
+	}
+	return requestIDFor(shardIndex, index, slot.gen)
+}
+
+// claim frees the slot at index and returns its request. The caller holds shard.mu.
+func (shard *requestRegistryShard) claim(index uint32) pendingRequest {
+	slot := &shard.slots[index]
+	request := slot.request
+	slot.used = false
+	slot.request = pendingRequest{}
+	shard.free = append(shard.free, index)
+	request.countClaim()
+	return request
 }
 
 // takeRequest atomically claims a request. Exactly one of a callback,
 // cancellation, or Close can claim a request ID.
 func takeRequest(requestID uintptr) (chan payload, bool) {
-	shard := requestRegistryShardFor(requestID)
+	shardIndex, index, gen := splitRequestID(requestID)
+	shard := &requestRegistry[shardIndex]
 	shard.mu.Lock()
 	defer shard.mu.Unlock()
 
-	resultChannel, ok := shard.requests[requestID]
-	if ok {
-		delete(shard.requests, requestID)
+	if int(index) >= len(shard.slots) || !shard.slots[index].used || shard.slots[index].gen != gen {
+		return nil, false
 	}
-	return resultChannel, ok
+	return shard.claim(index).resultChannel, true
+}
+
+// takeRequestsOwnedBy claims every pending request registered with owner. Close uses it instead of a per-client
+// pending set, so sending a command does not need the client's lock exclusively. The caller holds owner exclusively,
+// so no request of owner is registered meanwhile, and a pending count of zero means none is left in the registry.
+func takeRequestsOwnedBy(owner *clientLock) []chan payload {
+	var claimed []chan payload
+	for i := range requestRegistry {
+		if owner.pending != nil && owner.pending.Load() == 0 {
+			break
+		}
+		shard := &requestRegistry[i]
+		shard.mu.Lock()
+		for index := range shard.slots {
+			if slot := &shard.slots[index]; slot.used && slot.request.owner == owner {
+				claimed = append(claimed, shard.claim(uint32(index)).resultChannel)
+			}
+		}
+		shard.mu.Unlock()
+	}
+	return claimed
 }
 
 // Registry to track clients by their pointer address

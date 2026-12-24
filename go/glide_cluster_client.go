@@ -704,9 +704,9 @@ func (client *ClusterClient) clusterScan(
 	// make the channel buffered, so that we don't need to acquire the client.mu in the successCallback and failureCallback.
 	resultChannel := make(chan payload, 1)
 
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
 		return nil, NewClosingError("Cluster Scan failed. The client is closed.")
 	}
 	requestID := client.beginRequest(resultChannel)
@@ -724,7 +724,7 @@ func (client *ClusterClient) clusterScan(
 		cArgsPtr,
 		argLengthsPtr,
 	)
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {

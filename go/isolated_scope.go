@@ -243,13 +243,13 @@ func parseScopeResponse(resp *C.struct_CommandResponse) string {
 //	scope.Set(ctx, "counter", incrementedVal)
 //	scope.Exec(ctx)
 func (client *Client) ScopedConnection(ctx context.Context, timeout time.Duration, routingKey string) (*IsolatedScope, error) {
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
 		return nil, errors.New("client is closed")
 	}
 	clientID := uint64(uintptr(client.coreClient))
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
 	// Use pre-serialized connection request bytes if available (pool-borrowed clients),
 	// otherwise serialize from the client configuration.
@@ -377,13 +377,13 @@ func (client *ClusterClient) ScopedConnection(
 	timeout time.Duration,
 	routingKey string,
 ) (*IsolatedScope, error) {
-	client.mu.Lock()
+	client.mu.RLock()
 	if client.coreClient == nil {
-		client.mu.Unlock()
+		client.mu.RUnlock()
 		return nil, errors.New("client is closed")
 	}
 	clientID := uint64(uintptr(client.coreClient))
-	client.mu.Unlock()
+	client.mu.RUnlock()
 
 	// Use pre-serialized connection request bytes if available (pool-borrowed clients),
 	// otherwise serialize from the client configuration.
