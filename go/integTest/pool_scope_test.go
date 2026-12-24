@@ -1577,7 +1577,7 @@ func (suite *GlideTestSuite) TestScopeAcquireLazyMtlsParentFailsWithoutWaiting()
 	_, err = client.ScopedConnection(context.Background(), 5*time.Second, "")
 	elapsed := time.Since(started)
 
-	// Go maps an Unspecified error type to a plain error, so the cause is
+	// Go maps an Unspecified error type to a RequestError, so the cause is
 	// visible only in the message; what matters is that it is not a timeout.
 	require.Error(t, err)
 	var timeoutErr *glide.TimeoutError
