@@ -1,6 +1,6 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
-use redis::{ErrorKind, RedisError};
+use redis::{ErrorCategory, ErrorKind, RedisError};
 
 #[repr(C)]
 #[derive(Debug, Clone, PartialEq)]
@@ -13,19 +13,15 @@ pub enum RequestErrorType {
     Closing = 5,
 }
 
+/// The wire code of `error`, one per [`ErrorCategory`].
 pub fn error_type(error: &RedisError) -> RequestErrorType {
-    if error.is_timeout() {
-        RequestErrorType::Timeout
-    } else if error.is_unrecoverable_error() {
-        RequestErrorType::Disconnect
-    } else if matches!(error.kind(), redis::ErrorKind::ExecAbortError) {
-        RequestErrorType::ExecAbort
-    } else if matches!(error.kind(), redis::ErrorKind::CircuitBreakerOpen) {
-        RequestErrorType::CircuitBreakerOpen
-    } else if matches!(error.kind(), redis::ErrorKind::ClientClosed) {
-        RequestErrorType::Closing
-    } else {
-        RequestErrorType::Unspecified
+    match error.error_category() {
+        ErrorCategory::Request => RequestErrorType::Unspecified,
+        ErrorCategory::ExecAbort => RequestErrorType::ExecAbort,
+        ErrorCategory::Timeout => RequestErrorType::Timeout,
+        ErrorCategory::Connection => RequestErrorType::Disconnect,
+        ErrorCategory::CircuitBreaker => RequestErrorType::CircuitBreakerOpen,
+        ErrorCategory::Closing => RequestErrorType::Closing,
     }
 }
 
@@ -58,12 +54,70 @@ mod tests {
     use super::*;
 
     #[test]
-    fn circuit_breaker_rejection_error_type() {
-        let err = redis::RedisError::from((
-            redis::ErrorKind::CircuitBreakerOpen,
-            "Client circuit breaker is open - core unhealthy",
-        ));
-        assert_eq!(error_type(&err), RequestErrorType::CircuitBreakerOpen);
+    fn every_error_kind_keeps_its_wire_code() {
+        use RequestErrorType::*;
+        for (kind, code) in [
+            (ErrorKind::ResponseError, Unspecified),
+            (ErrorKind::ParseError, Disconnect),
+            (ErrorKind::AuthenticationFailed, Disconnect),
+            (ErrorKind::PermissionDenied, Unspecified),
+            (ErrorKind::TypeError, Unspecified),
+            (ErrorKind::ExecAbortError, ExecAbort),
+            (ErrorKind::BusyLoadingError, Unspecified),
+            (ErrorKind::NoScriptError, Unspecified),
+            (ErrorKind::InvalidClientConfig, Unspecified),
+            (ErrorKind::Moved, Unspecified),
+            (ErrorKind::Ask, Unspecified),
+            (ErrorKind::TryAgain, Unspecified),
+            (ErrorKind::ClusterDown, Unspecified),
+            (ErrorKind::CrossSlot, Unspecified),
+            (ErrorKind::MasterDown, Unspecified),
+            // An io error kind without an io error inside, such as a TLS error.
+            (ErrorKind::IoError, Unspecified),
+            (ErrorKind::FatalSendError, Disconnect),
+            (ErrorKind::FatalReceiveError, Disconnect),
+            (ErrorKind::ClientError, Unspecified),
+            (ErrorKind::CircuitBreakerOpen, CircuitBreakerOpen),
+            (ErrorKind::ClientClosed, Closing),
+            (ErrorKind::ExtensionError, Unspecified),
+            (ErrorKind::ReadOnly, Unspecified),
+            (ErrorKind::MasterNameNotFoundBySentinel, Unspecified),
+            (ErrorKind::NoValidReplicasFoundBySentinel, Unspecified),
+            (ErrorKind::EmptySentinelList, Unspecified),
+            (ErrorKind::NotBusy, Unspecified),
+            (ErrorKind::AllConnectionsUnavailable, Disconnect),
+            (ErrorKind::ConnectionNotFoundForRoute, Disconnect),
+            (ErrorKind::RESP3NotSupported, Unspecified),
+            (ErrorKind::NotAllSlotsCovered, Unspecified),
+            (ErrorKind::UserOperationError, Unspecified),
+            (ErrorKind::ProtocolDesync, Unspecified),
+        ] {
+            let error = RedisError::from((kind, "an error"));
+            assert_eq!(error_type(&error), code, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn every_io_error_keeps_its_wire_code() {
+        use RequestErrorType::*;
+        use std::io::ErrorKind as Io;
+        for (kind, code) in [
+            (Io::TimedOut, Timeout),
+            (Io::WouldBlock, Timeout),
+            (Io::ConnectionRefused, Disconnect),
+            (Io::NotFound, Disconnect),
+            (Io::ConnectionReset, Disconnect),
+            (Io::ConnectionAborted, Disconnect),
+            (Io::NotConnected, Disconnect),
+            (Io::BrokenPipe, Disconnect),
+            (Io::UnexpectedEof, Disconnect),
+            (Io::PermissionDenied, Unspecified),
+            (Io::Unsupported, Unspecified),
+            (Io::Other, Unspecified),
+        ] {
+            let error = RedisError::from(std::io::Error::from(kind));
+            assert_eq!(error_type(&error), code, "{kind:?}");
+        }
     }
 
     /// An error reply exactly as the parser builds it from the wire.
