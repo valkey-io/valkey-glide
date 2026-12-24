@@ -509,7 +509,7 @@ class _AsyncBorrowContext:
         if self._pool._create_pid != os.getpid():
             return False
         self._pool.release(self._client_id)
-        # Yield to event loop so the async release (state reset) can
-        # complete via the pipe reader before the next acquire attempt.
+        # Yield so a waiter this release woke can take the connection before
+        # this task acquires again.
         await anyio.sleep(0)
         return False
