@@ -222,6 +222,8 @@ Before starting this step, make sure you've installed all software dependencies.
     ./gradlew :client:buildAll
     ```
 
+    To build the Rust library with mimalloc as its allocator (off by default), add `-PrustFeatures=mimalloc`.
+
 ### Linters
 
 Development on the Java wrapper may involve changes in either the Java or Rust code. Each language has distinct linter tests that must be passed before committing changes.

@@ -120,14 +120,17 @@ tasks.register('buildRust', Exec) {
         }
     }
 
+    // Cargo features of the Rust library, e.g. `./gradlew :client:buildAll -PrustFeatures=mimalloc`.
+    def features = project.hasProperty('rustFeatures') && project.rustFeatures ? ['--features', project.rustFeatures] : []
+
     print("Building Rust with target: '$target'\n")
     if (target.contains("linux") && !target.contains("musl")) {
-        commandLine 'cargo', 'zigbuild', '--locked', '--target', "$target", '--release'
+        commandLine(['cargo', 'zigbuild', '--locked', '--target', "$target", '--release'] + features)
     } else if (target.contains("musl")) {
-        commandLine 'cargo', 'zigbuild', '--locked', '--target', "$target", '--release'
+        commandLine(['cargo', 'zigbuild', '--locked', '--target', "$target", '--release'] + features)
         environment RUSTFLAGS: '-C target-feature=-crt-static'
     } else {
-        commandLine 'cargo', 'build', '--locked', '--release'
+        commandLine(['cargo', 'build', '--locked', '--release'] + features)
     }
     workingDir project.rootDir
     environment CARGO_TERM_COLOR: 'always'
