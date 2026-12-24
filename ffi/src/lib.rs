@@ -5756,10 +5756,32 @@ pub struct ResponseArena {
     /// its slices came from; bindings free the arena promptly after
     /// materializing values, keeping that window short.
     strings: Vec<bytes::Bytes>,
+    /// The aggregates [`Self::build`] queued, past [`BUILD_RECURSION`]
+    /// levels. Empty outside `build`; kept so a pooled arena reuses the
+    /// allocation, up to 64 entries.
+    queued: Vec<Queued>,
 }
 
 const MAX_ARENA_POOL_SIZE: usize = 16;
 thread_local! { static ARENA_POOL: std::cell::RefCell<Vec<ResponseArena>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+/// How many levels [`ResponseArena::build`] and [`ResponseArena::count_nodes`]
+/// recurse. Deeper aggregates are queued and taken from their loop, so the
+/// stack they use stays bounded however deep a reply nests: a sync client
+/// builds on the foreign caller's thread, whose stack can be 128 KiB (musl).
+const BUILD_RECURSION: usize = 4;
+
+/// An aggregate [`ResponseArena::build_child`] queued: its node, its value and
+/// its caller buffer.
+type Queued = (usize, Value, Option<(*mut u8, usize)>);
+
+fn is_aggregate(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Array(_) | Value::Map(_) | Value::Set(_) | Value::Push { .. }
+    )
+}
+
 impl ResponseArena {
     fn from_pool(value: &Value) -> Self {
         let nc = Self::count_nodes(value);
@@ -5774,6 +5796,7 @@ impl ResponseArena {
                 ResponseArena {
                     nodes: Vec::with_capacity(nc),
                     strings: Vec::new(),
+                    queued: Vec::new(),
                 }
             }
         })
@@ -5800,19 +5823,40 @@ impl ResponseArena {
 impl ResponseArena {
     /// Count total CommandResponse nodes needed for a Value tree.
     /// Maps use wrapper nodes: 1 wrapper per entry + key nodes + value nodes.
+    ///
+    /// Recurses at most [`BUILD_RECURSION`] levels, as [`Self::build`] does.
     fn count_nodes(value: &Value) -> usize {
+        let mut queued = Vec::new();
+        let mut count = Self::count_into(value, 0, &mut queued);
+        while let Some(value) = queued.pop() {
+            count += Self::count_into(value, 0, &mut queued);
+        }
+        count
+    }
+
+    /// Counts `value`, `depth` levels below where counting started, queueing
+    /// the aggregates in it past [`BUILD_RECURSION`] levels.
+    fn count_into<'v>(value: &'v Value, depth: usize, queued: &mut Vec<&'v Value>) -> usize {
+        let mut child = |value: &'v Value| {
+            if depth < BUILD_RECURSION || !is_aggregate(value) {
+                Self::count_into(value, depth + 1, queued)
+            } else {
+                queued.push(value);
+                0
+            }
+        };
         match value {
-            Value::Array(arr) => 1 + arr.iter().map(Self::count_nodes).sum::<usize>(),
+            Value::Array(arr) => 1 + arr.iter().map(&mut child).sum::<usize>(),
             Value::Map(map) => {
                 1 + map
                     .iter()
-                    .map(|(k, v)| 1 + Self::count_nodes(k) + Self::count_nodes(v))
+                    .map(|(k, v)| 1 + child(k) + child(v))
                     .sum::<usize>()
             }
-            Value::Set(arr) => 1 + arr.iter().map(Self::count_nodes).sum::<usize>(),
+            Value::Set(arr) => 1 + arr.iter().map(&mut child).sum::<usize>(),
             Value::Push { data, .. } => {
                 // Encoded as Map with 2 entries: wrapper + "kind"->str, wrapper + "values"->array
-                7 + data.iter().map(Self::count_nodes).sum::<usize>()
+                7 + data.iter().map(&mut child).sum::<usize>()
             }
             _ => 1,
         }
@@ -5845,13 +5889,45 @@ impl ResponseArena {
     }
 
     /// Build the response tree into the arena. Returns index of the root node.
+    ///
+    /// Recurses at most [`BUILD_RECURSION`] levels: deeper aggregates are
+    /// queued and built here, in turn, so the stack it uses does not grow with
+    /// the nesting.
     fn build(&mut self, value: Value, bufs: &[(*mut u8, usize)]) -> RedisResult<usize> {
         let idx = self.alloc_node();
-        self.build_into(idx, value, bufs)?;
-        Ok(idx)
+        let built = self.build_into(idx, value, bufs, 0).and_then(|()| {
+            while let Some((idx, value, buf)) = self.queued.pop() {
+                self.build_into(idx, value, buf.as_slice(), 0)?;
+            }
+            Ok(())
+        });
+        // Empty after a failed build too; a queue a wide reply grew is given
+        // back rather than kept in the pool.
+        self.queued.clear();
+        self.queued.shrink_to(64);
+        built.map(|()| idx)
     }
 
-    /// Build a value into a pre-allocated node at the given index.
+    /// Build a child of a value `depth` levels below where building started:
+    /// in place, or queued for [`Self::build`] if it is an aggregate past
+    /// [`BUILD_RECURSION`] levels.
+    fn build_child(
+        &mut self,
+        idx: usize,
+        value: Value,
+        bufs: &[(*mut u8, usize)],
+        depth: usize,
+    ) -> RedisResult<()> {
+        if depth < BUILD_RECURSION || !is_aggregate(&value) {
+            self.build_into(idx, value, bufs, depth + 1)
+        } else {
+            self.queued.push((idx, value, bufs.first().copied()));
+            Ok(())
+        }
+    }
+
+    /// Build a value into a pre-allocated node at the given index, `depth`
+    /// levels below where building started.
     ///
     /// `bufs` carries caller-owned response buffers consumed positionally: a
     /// scalar value uses `bufs[0]`; an `Array` distributes `bufs[i]` to child
@@ -5862,6 +5938,7 @@ impl ResponseArena {
         idx: usize,
         value: Value,
         bufs: &[(*mut u8, usize)],
+        depth: usize,
     ) -> RedisResult<()> {
         match value {
             Value::Nil => {}
@@ -5936,7 +6013,7 @@ impl ResponseArena {
                 for (i, item) in arr.into_iter().enumerate() {
                     let ci = child_start + i;
                     let child_bufs = bufs.get(i).map(core::slice::from_ref).unwrap_or(&[]);
-                    self.build_into(ci, item, child_bufs)?;
+                    self.build_child(ci, item, child_bufs, depth)?;
                 }
                 self.nodes[idx].response_type = ResponseType::Array;
                 self.nodes[idx].array_value_len = child_count as i64;
@@ -5951,10 +6028,10 @@ impl ResponseArena {
                     self.alloc_node();
                 }
                 for (i, (k, v)) in map.into_iter().enumerate() {
-                    let ki = self.nodes.len();
-                    self.build(k, &[])?;
-                    let vi = self.nodes.len();
-                    self.build(v, &[])?;
+                    let ki = self.alloc_node();
+                    self.build_child(ki, k, &[], depth)?;
+                    let vi = self.alloc_node();
+                    self.build_child(vi, v, &[], depth)?;
                     // Pointers fixed up in finalize() along with array_value
                     self.nodes[wrapper_start + i].map_key = ki as *mut CommandResponse;
                     self.nodes[wrapper_start + i].map_value = vi as *mut CommandResponse;
@@ -5971,7 +6048,7 @@ impl ResponseArena {
                 }
                 for (i, item) in arr.into_iter().enumerate() {
                     let ci = child_start + i;
-                    self.build_into(ci, item, &[])?;
+                    self.build_child(ci, item, &[], depth)?;
                 }
                 self.nodes[idx].response_type = ResponseType::Sets;
                 self.nodes[idx].sets_value_len = child_count as i64;
@@ -6023,8 +6100,8 @@ impl ResponseArena {
                 self.nodes[vk].string_value = ptr;
                 self.nodes[vk].string_value_len = len;
                 // values value (array)
-                let vv = self.nodes.len();
-                self.build(Value::Array(data), &[])?;
+                let vv = self.alloc_node();
+                self.build_child(vv, Value::Array(data), &[], depth)?;
                 self.nodes[w1].map_key = vk as *mut CommandResponse;
                 self.nodes[w1].map_value = vv as *mut CommandResponse;
 
@@ -6249,6 +6326,59 @@ mod tests_response_arena {
         let res = valkey_value_to_arena_response(value, &[(small.as_mut_ptr(), small.len())]);
         assert!(res.is_err(), "oversized value must not be copied");
         assert_eq!(&small[..], &[0u8; 4], "no partial write on error");
+    }
+
+    /// A reply nested as deep as the codec allows (256 levels) converts on a
+    /// 64 KiB stack, for every aggregate: a sync client converts on the
+    /// caller's thread, and musl gives a thread 128 KiB.
+    #[test]
+    fn a_reply_at_the_nesting_limit_converts_on_a_small_stack() {
+        let wraps: [fn(Value) -> Value; 4] = [
+            |v| Value::Array(vec![v]),
+            |v| Value::Set(vec![v]),
+            |v| Value::Map(vec![(Value::Okay, v)]),
+            |v| Value::Push {
+                kind: redis::PushKind::Message,
+                data: vec![v],
+            },
+        ];
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(move || {
+                for wrap in wraps {
+                    let mut value = Value::Int(7);
+                    for _ in 0..256 {
+                        value = wrap(value);
+                    }
+                    let (root, arena_ptr) =
+                        valkey_value_to_arena_response(value, &[]).expect("arena build failed");
+                    // Follow each aggregate's last child down to the scalar.
+                    let mut node = unsafe { &*root };
+                    loop {
+                        let last = |len: i64| len as usize - 1;
+                        node = unsafe {
+                            match node.response_type {
+                                ResponseType::Array => {
+                                    &*node.array_value.add(last(node.array_value_len))
+                                }
+                                ResponseType::Sets => {
+                                    &*node.sets_value.add(last(node.sets_value_len))
+                                }
+                                ResponseType::Map => {
+                                    &*(*node.array_value.add(last(node.array_value_len))).map_value
+                                }
+                                _ => break,
+                            }
+                        };
+                    }
+                    assert!(matches!(node.response_type, ResponseType::Int));
+                    assert_eq!(node.int_value, 7);
+                    unsafe { free_response_arena(arena_ptr) };
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     /// Map-shaped tree: exercises `finalize`'s index->pointer fixups for
