@@ -24,6 +24,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
 
 use super::boxed_sleep;
+use super::key_slot;
 use super::CmdArg;
 use super::PendingRequest;
 use super::PipelineRetryStrategy;
@@ -1147,15 +1148,22 @@ where
         .await?;
     }
 
+    let refresh_slots =
+        matches!(retry_method, RetryMethod::MovedRedirect) && !normal_redirect_entries.is_empty();
+
     // Handle normal redirects
     for (indices, address, mut error, resolved_moved_redirect) in normal_redirect_entries {
         // Convert the ServerError to a RedisError and try to extract redirect info.
         let redis_error: RedisError = error.clone().into();
         let (index, inner_index) = indices;
+        let original_cmd = get_original_cmd(pipeline, index, inner_index, Some(response_policies));
 
         // Handle MOVED redirect by updating the topology
         if matches!(retry_method, RetryMethod::MovedRedirect) {
+            // `original_cmd` is the command as sent, a multi-slot command's part for one slot.
+            let cmd_key_slot = original_cmd.as_ref().ok().and_then(|cmd| key_slot(cmd));
             let update_result = match resolved_moved_redirect.as_ref() {
+                Some(redirect) if !redirect.names_key_slot(cmd_key_slot) => Ok(()),
                 Some(redirect) => pipeline_handle_moved_redirect(core.clone(), redirect).await,
                 None => Err(ServerError::ExtensionError {
                     code: "ParsingError".to_string(),
@@ -1194,7 +1202,7 @@ where
             };
 
             // Retrieve the original command and attempt to get a new connection.
-            match get_original_cmd(pipeline, index, inner_index, Some(response_policies)) {
+            match original_cmd {
                 Ok(cmd) => {
                     match ClusterConnInner::get_connection(routing, core.clone(), Some(cmd.clone()))
                         .await
@@ -1235,6 +1243,11 @@ where
             Value::ServerError(error),
             address,
         )?;
+    }
+    // A MOVED updates one slot; refresh the rest of the slot map in the background, as a
+    // single command's MOVED does.
+    if refresh_slots {
+        ClusterConnInner::request_background_slot_refresh(&core);
     }
     Ok(())
 }

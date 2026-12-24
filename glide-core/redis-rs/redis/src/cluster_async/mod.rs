@@ -1412,6 +1412,16 @@ impl<C> CmdArg<C> {
             );
         }
     }
+
+    /// The slot of this request's keys, if they are all in one slot. A request that gets a
+    /// `MOVED` is a command or a transaction, and a transaction's keys are all in one slot.
+    fn key_slot(&self) -> Option<u16> {
+        match self {
+            CmdArg::Cmd { cmd, .. } => key_slot(cmd),
+            CmdArg::Pipeline { pipeline, .. } => pipeline.cmd_iter().find_map(|cmd| key_slot(cmd)),
+            CmdArg::ClusterScan { .. } | CmdArg::OperationRequest(_) => None,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1536,6 +1546,34 @@ impl RedirectNode {
             address: address.to_string(),
             slot,
         })
+    }
+
+    /// Whether this `MOVED` redirect may update the slot map, for a request whose keys are in
+    /// `key_slot`. A node answers `MOVED` with the slot of the keys it was sent, so a `MOVED`
+    /// that names another slot says nothing reliable about that slot's owner.
+    pub(crate) fn names_key_slot(&self, key_slot: Option<u16>) -> bool {
+        match key_slot {
+            Some(key_slot) if key_slot != self.slot => {
+                log_warn_rate_limited!(
+                    "moved_error",
+                    10,
+                    format!(
+                        "Not updating the slot map: MOVED names slot {} ({}), but the request's keys are in slot {}",
+                        self.slot, self.address, key_slot
+                    )
+                );
+                false
+            }
+            _ => true,
+        }
+    }
+}
+
+/// The slot of `cmd`'s keys, if they are all in one slot.
+pub(crate) fn key_slot(cmd: &Cmd) -> Option<u16> {
+    match RoutingInfo::for_routable(cmd)? {
+        RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route)) => Some(route.slot()),
+        _ => None,
     }
 }
 
@@ -2315,10 +2353,12 @@ where
                                 .as_ref()
                                 .map(|redirect| Redirect::Moved(redirect.address.clone())),
                         );
+                        let key_slot = request.info.cmd.key_slot();
                         Next::RefreshSlots {
                             request: Some(request),
                             sleep_duration: None,
-                            moved_redirect: resolved_redirect_node,
+                            moved_redirect: resolved_redirect_node
+                                .filter(|redirect| redirect.names_key_slot(key_slot)),
                         }
                         .into()
                     }
@@ -3201,6 +3241,23 @@ where
         }
         log_debug_lazy!("cluster", "trigger_refresh_connection_tasks: Done");
         notifiers
+    }
+
+    /// Starts a throttled slot refresh in the background, unless one is already running or the
+    /// client is closed. The caller does not wait for it.
+    pub(crate) fn request_background_slot_refresh(core: &Core<C>) {
+        let mut connections = core.conn_lock.write();
+        if !connections.closed
+            && connections
+                .background_refresh
+                .as_ref()
+                .map_or(true, JoinHandle::is_finished)
+        {
+            connections.background_refresh = Some(Self::spawn_refresh_slots_task(
+                core.clone(),
+                &RefreshPolicy::Throttable,
+            ));
+        }
     }
 
     fn spawn_refresh_slots_task(
@@ -4323,18 +4380,7 @@ where
             if matches!(collected, Ok((_, true))) {
                 // The node may have failed over, so ask for a throttled slot
                 // refresh in the background. The command is not retried.
-                let mut connections = core.conn_lock.write();
-                if !connections.closed
-                    && connections
-                        .background_refresh
-                        .as_ref()
-                        .map_or(true, JoinHandle::is_finished)
-                {
-                    connections.background_refresh = Some(Self::spawn_refresh_slots_task(
-                        core.clone(),
-                        &RefreshPolicy::Throttable,
-                    ));
-                }
+                Self::request_background_slot_refresh(&core);
             }
             collected.map(|(value, _)| value)
         } else {
@@ -10080,6 +10126,24 @@ pub(super) mod refresh_task_resolution_tests {
             "nothing is re-sent"
         );
         assert!(matches!(connection.state, ConnectionState::PollComplete));
+    }
+
+    /// A transaction's MOVED names the slot of its first keyed command, so that is the slot
+    /// the MOVED is checked against; a keyless transaction has none.
+    #[test]
+    fn transaction_key_slot_is_its_first_keyed_command_slot() {
+        let transaction =
+            |pipeline: &mut crate::Pipeline| CmdArg::<RecordingConnection>::Pipeline {
+                pipeline: Arc::new(pipeline.atomic().to_owned()),
+                offset: 0,
+                count: 1,
+                route: None,
+                sub_pipeline: false,
+                pipeline_retry_strategy: PipelineRetryStrategy::default(),
+            };
+        let keyed = transaction(crate::pipe().cmd("PING").cmd("SET").arg("a").arg("x"));
+        assert_eq!(keyed.key_slot(), Some(15495));
+        assert_eq!(transaction(crate::pipe().cmd("PING")).key_slot(), None);
     }
 
     /// A request kept for a reconnect or a busy-loading retry reads queued for the
