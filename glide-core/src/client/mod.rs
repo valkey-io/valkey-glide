@@ -754,6 +754,9 @@ fn last_attempt_error(error: &str) -> String {
         .replace('\n', " ")
 }
 
+/// The provider's error can carry credential material, so the retry log shows only this.
+const IAM_TOKEN_FETCH_FAILED: &str = "IAM token fetch failed";
+
 fn background_password(config: &ConnectionRequest) -> Option<String> {
     config
         .authentication_info
@@ -800,9 +803,14 @@ fn spawn_background_connect(
             let Some(delay) = backoff.next() else {
                 return;
             };
+            let logged = if error.starts_with(IAM_TOKEN_FETCH_FAILED) {
+                IAM_TOKEN_FETCH_FAILED
+            } else {
+                error.as_str()
+            };
             log_warn(
                 "background connect",
-                format!("Connect failed ({error}), retrying in {delay:?}"),
+                format!("Connect failed ({logged}), retrying in {delay:?}"),
             );
             tokio::time::sleep(delay).await;
         }
@@ -1685,6 +1693,15 @@ impl Client {
             };
             (lazy.config.clone(), lazy.push_sender.clone())
         };
+        if let Some(manager) = &self.iam_token_manager {
+            manager.ensure_token().await.map_err(|error| {
+                RedisError::from((
+                    ErrorKind::ClientError,
+                    IAM_TOKEN_FETCH_FAILED,
+                    error.to_string(),
+                ))
+            })?;
+        }
         let password = background_password(&config);
         let (mut wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
         // Read-only and static discovery build a client even when every node failed.
@@ -3377,9 +3394,11 @@ impl Client {
     /// Reject an IAM-configured client when TLS is disabled before the manager (and
     /// thus any token) is created, so initial AUTH, background refresh, and reconnect
     /// all fail closed rather than leaking the token in a cleartext `AUTH`.
+    /// With `connect_in_background`, the background attempt fetches the first token.
     async fn create_iam_token_manager(
         auth_info: &crate::client::types::AuthenticationInfo,
         tls_mode: TlsMode,
+        connect_in_background: bool,
     ) -> Result<Option<std::sync::Arc<crate::iam::IAMTokenManager>>, ConnectionError> {
         if let Some(iam_config) = &auth_info.iam_config {
             // TODO #7707: Also reject IAM authentication with `TlsMode::InsecureTls`.
@@ -3403,7 +3422,9 @@ impl Client {
                 ));
             }
             if let Some(username) = &auth_info.username {
-                match crate::iam::IAMTokenManager::new(
+                let iam_error =
+                    |e: crate::iam::GlideIAMError| ConnectionError::IAMError(e.to_string());
+                let mut token_manager = crate::iam::IAMTokenManager::new_without_token(
                     iam_config.cluster_name.clone(),
                     username.clone(),
                     iam_config.region.clone(),
@@ -3411,14 +3432,12 @@ impl Client {
                     iam_config.refresh_interval_seconds,
                     iam_config.credentials_provider.clone(),
                 )
-                .await
-                {
-                    Ok(mut token_manager) => {
-                        token_manager.start_refresh_task();
-                        Ok(Some(std::sync::Arc::new(token_manager)))
-                    }
-                    Err(e) => Err(ConnectionError::IAMError(e.to_string())),
+                .map_err(iam_error)?;
+                if !connect_in_background {
+                    token_manager.ensure_token().await.map_err(iam_error)?;
                 }
+                token_manager.start_refresh_task();
+                Ok(Some(std::sync::Arc::new(token_manager)))
             } else {
                 Err(ConnectionError::IAMError(
                     "IAM authentication requires a username".to_string(),
@@ -4359,8 +4378,12 @@ impl Client {
             // TODO #7707: Warn once when a password is configured with `TlsMode::NoTls`.
             // Create IAM token manager if needed
             let iam_token_manager = if let Some(auth_info) = &request.authentication_info {
-                Self::create_iam_token_manager(auth_info, request.tls_mode.unwrap_or_default())
-                    .await?
+                Self::create_iam_token_manager(
+                    auth_info,
+                    request.tls_mode.unwrap_or_default(),
+                    request.connect_in_background,
+                )
+                .await?
             } else {
                 None
             };
@@ -4720,6 +4743,14 @@ impl Client {
         {
             let current_token = iam_manager.get_token().await;
             if current_token.is_empty() {
+                // The background attempt fetches the first token, so until then the
+                // command fails as not connected.
+                if self
+                    .background_placeholder(&*self.internal_client.read().await)
+                    .is_some()
+                {
+                    return Ok(());
+                }
                 return Err(RedisError::from((
                     ErrorKind::ClientError,
                     "IAM token not available",
@@ -8450,17 +8481,15 @@ mod tests {
 
     /// Polls until a command reports a failed background attempt.
     async fn wait_for_failed_attempt(client: &mut Client) {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while !client
-            .send_command(&mut redis::cmd("PING"), None)
-            .await
-            .unwrap_err()
-            .to_string()
-            .contains("last attempt")
-        {
-            assert!(std::time::Instant::now() < deadline, "no failed attempt");
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        crate::iam::tests::wait_until("no failed attempt", async || {
+            client
+                .send_command(&mut redis::cmd("PING"), None)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("last attempt")
+        })
+        .await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -8503,6 +8532,97 @@ mod tests {
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+    }
+
+    /// A background-connecting IAM request to a port nothing listens on.
+    fn iam_background_request(provider: crate::iam::CredentialsProvider) -> ConnectionRequest {
+        ConnectionRequest {
+            tls_mode: Some(TlsMode::SecureTls),
+            authentication_info: Some(crate::client::types::AuthenticationInfo {
+                username: Some("iam-test-user".to_string()),
+                password: None,
+                iam_config: Some(crate::client::types::IamAuthenticationConfig {
+                    cluster_name: "test-cluster".to_string(),
+                    region: "us-east-1".to_string(),
+                    service_type: crate::iam::ServiceType::ElastiCache,
+                    refresh_interval_seconds: None,
+                    credentials_provider: Some(provider),
+                }),
+            }),
+            ..refused_background_request()
+        }
+    }
+
+    /// Polls until the IAM token manager has a token.
+    async fn wait_for_iam_token(client: &Client) {
+        let manager = client.iam_token_manager().unwrap();
+        crate::iam::tests::wait_until("no IAM token", async || {
+            !manager.get_token().await.is_empty()
+        })
+        .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_fetches_the_iam_token_after_creation() {
+        // The provider answers only once creation has returned.
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let provider: crate::iam::CredentialsProvider = Arc::new(move || {
+            let _ = released.lock().unwrap().recv();
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let client = Client::new(iam_background_request(provider), None)
+            .await
+            .expect("creation does not wait for the IAM token");
+        release.send(()).unwrap();
+        wait_for_iam_token(&client).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_iam_token_fetch_outlives_its_attempt() {
+        // The attempt gives up after 2.5 s, the provider answers after 3 s and the next
+        // attempt comes a minute later, so only the first fetch can fill the cache.
+        let provider: crate::iam::CredentialsProvider = Arc::new(|| {
+            std::thread::sleep(Duration::from_secs(3));
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let request = ConnectionRequest {
+            connection_retry_strategy: Some(crate::client::types::ConnectionRetryStrategy {
+                exponent_base: 2,
+                factor: 30_000,
+                number_of_retries: 1,
+                jitter_percent: Some(0),
+            }),
+            ..iam_background_request(provider)
+        };
+        let client = Client::new(request, None).await.unwrap();
+        wait_for_iam_token(&client).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[cfg(feature = "proto")]
+    async fn test_background_connect_reports_a_failed_iam_token_fetch() {
+        let provider: crate::iam::CredentialsProvider = Arc::new(|| {
+            Err(crate::iam::GlideIAMError::CredentialsError(
+                "provider down".to_string(),
+            ))
+        });
+        let mut client = Client::new(iam_background_request(provider), None)
+            .await
+            .unwrap();
+        wait_for_failed_attempt(&mut client).await;
+        let err = client
+            .send_command(&mut redis::cmd("PING"), None)
+            .await
+            .unwrap_err();
+        assert_eq!(
+            err.kind(),
+            redis::ErrorKind::AllConnectionsUnavailable,
+            "{err}"
+        );
+        assert!(err.to_string().contains("IAM token fetch failed"), "{err}");
     }
 
     #[test]
