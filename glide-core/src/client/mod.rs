@@ -724,32 +724,42 @@ pub struct Client {
 /// A command submitted for execution: borrowed when the caller keeps the
 /// [`Cmd`] after the call, owned when the caller hands it over.
 ///
-/// A cluster client moves an owned command into the `Arc` that redis-rs routes,
-/// so the command is never copied. A borrowed command is sent as it is when the
-/// cluster fast path applies, and copied when the event loop routes it.
+/// A cluster client routes an owned command as its `Arc`, so the command is
+/// never copied. A borrowed command is sent as it is when the cluster fast path
+/// applies, and copied when the event loop routes it. The owned command is held
+/// behind its `Arc`, so this stays two words and does not grow the send future
+/// of borrowed commands.
 enum CommandInput<'a> {
     Borrowed(&'a mut Cmd),
-    Owned(Cmd),
+    /// Not yet shared: unique until [`Self::sendable`] shares it.
+    Owned(Arc<Cmd>),
 }
 
 impl CommandInput<'_> {
     #[inline]
+    fn owned(cmd: Cmd) -> Self {
+        Self::Owned(Arc::new(cmd))
+    }
+
+    /// The command, to prepare before it is sent. Call only before
+    /// [`Self::sendable`].
+    #[inline]
     fn as_mut(&mut self) -> &mut Cmd {
         match self {
             Self::Borrowed(cmd) => cmd,
-            Self::Owned(cmd) => cmd,
+            Self::Owned(cmd) => {
+                Arc::get_mut(cmd).expect("an owned command is not shared before it is sent")
+            }
         }
     }
 
-    /// The command to send. With `share` (a cluster client), an owned command
-    /// moves into `shared`, the `Arc` that redis-rs then routes with no copy,
-    /// leaving an empty command in its place. Otherwise the command stays where
-    /// it is.
+    /// The command to send. With `share` (a cluster client), an owned command's
+    /// `Arc` goes into `shared`, which redis-rs then routes with no copy.
     #[inline]
     fn sendable<'s>(&'s mut self, share: bool, shared: &'s OnceLock<Arc<Cmd>>) -> &'s Cmd {
         match self {
             Self::Borrowed(cmd) => cmd,
-            Self::Owned(cmd) if share => shared.get_or_init(|| Arc::new(std::mem::take(cmd))),
+            Self::Owned(cmd) if share => shared.get_or_init(|| Arc::clone(cmd)),
             Self::Owned(cmd) => cmd,
         }
     }
@@ -1907,7 +1917,7 @@ impl Client {
         cmd: Cmd,
         routing: Option<RoutingInfo>,
     ) -> impl Future<Output = RedisResult<Value>> + Send + '_ {
-        self.send_command_gated(CommandInput::Owned(cmd), routing)
+        self.send_command_gated(CommandInput::owned(cmd), routing)
     }
 
     async fn send_command_gated(
@@ -2225,9 +2235,9 @@ impl Client {
             .store(redis::PHASE_QUEUED, Ordering::Release);
         cmd.watchdog_retry_count.store(0, Ordering::Relaxed);
         // The copy of a cluster command that redis-rs routes, so the timeout arm
-        // can read its watchdog fields. An owned cluster command moves in here
-        // up front and is routed with no copy; otherwise redis-rs stores the copy
-        // it makes, if it makes one.
+        // can read its watchdog fields. An owned cluster command's `Arc` goes in
+        // here up front and is routed with no copy; otherwise redis-rs stores the
+        // copy it makes, if it makes one.
         let shared_cmd = OnceLock::new();
         let is_cluster = matches!(client, ClientWrapper::Cluster { .. });
         let owned_cmd = command.sendable(is_cluster, &shared_cmd);
@@ -3417,7 +3427,7 @@ impl Client {
         // Ungated: this AUTH is itself the pool-borrow reconcile's dispatch, so it
         // must not re-enter the borrow gate.
         let cmd_name = CmdName::of(&cmd);
-        self.send_command_ungated(CommandInput::Owned(cmd), cmd_name, Some(routing))
+        self.send_command_ungated(CommandInput::owned(cmd), cmd_name, Some(routing))
             .await
     }
 
@@ -5552,7 +5562,7 @@ mod tests {
         cmd.arg("key");
         let data_ptr = cmd.arg_idx(1).unwrap().as_ptr();
         let shared = std::sync::OnceLock::new();
-        let mut input = CommandInput::Owned(cmd);
+        let mut input = CommandInput::owned(cmd);
 
         let sent = input.sendable(true, &shared);
 
@@ -5567,7 +5577,7 @@ mod tests {
         cmd.arg("key");
         let data_ptr = cmd.arg_idx(1).unwrap().as_ptr();
         let shared = std::sync::OnceLock::new();
-        let mut input = CommandInput::Owned(cmd);
+        let mut input = CommandInput::owned(cmd);
 
         let sent = input.sendable(false, &shared);
 
