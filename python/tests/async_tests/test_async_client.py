@@ -14069,3 +14069,40 @@ class TestCompatFutureThreadSafety:
             not scope.cancel_called
         ), "set_exception() from a worker thread did not wake the parked waiter"
         assert raised == [True]
+
+    @pytest.mark.anyio
+    async def test_set_result_from_another_trio_run_wakes_waiter(self):
+        """A completion from another trio run on another thread (a pool release
+        there) must hop to the owning run too, not set its event directly."""
+        import threading
+
+        import trio
+        from glide.glide_client import _CompatFuture
+
+        fut = _CompatFuture()
+        received = []
+        setter_error = []
+
+        async def _set_from_other_run():
+            try:
+                fut.set_result("from-other-run")
+            except BaseException as exc:  # noqa: BLE001 - reported below
+                setter_error.append(exc)
+
+        async def _wait():
+            received.append(await fut)
+
+        with anyio.move_on_after(10) as scope:
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_wait)
+                await self._await_parked_waiter(fut)
+                other_run = threading.Thread(
+                    target=trio.run, args=(_set_from_other_run,), daemon=True
+                )
+                other_run.start()
+                await anyio.to_thread.run_sync(other_run.join)
+        assert not setter_error, f"set_result() raised in the other run: {setter_error}"
+        assert (
+            not scope.cancel_called
+        ), "set_result() from another trio run did not wake the parked waiter"
+        assert received == ["from-other-run"]

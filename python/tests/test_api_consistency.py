@@ -99,6 +99,7 @@ EXCLUDED_TESTS = {
         # sync counterpart (the sync client blocks on FFI calls instead).
         "test_set_result_from_worker_thread_wakes_waiter",
         "test_set_exception_from_worker_thread_wakes_waiter",
+        "test_set_result_from_another_trio_run_wakes_waiter",
         # Backend-pinning fixture override for the _CompatFuture tests above
         "anyio_backend",
         # Nested helper functions in lifecycle tests
