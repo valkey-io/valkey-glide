@@ -11,6 +11,7 @@ pub mod bitmap;
 pub mod connection_management;
 pub mod generic;
 pub mod geo;
+pub mod graph;
 pub mod hash;
 pub mod json;
 pub mod pubsub;
@@ -28,6 +29,7 @@ pub mod prelude {
     pub use super::connection_management::ConnectionManagementCommands;
     pub use super::generic::GenericCommands;
     pub use super::geo::GeoCommands;
+    pub use super::graph::GraphCommands;
     pub use super::hash::HashCommands;
     pub use super::json::JsonCommands;
     pub use super::pubsub::PubSubCommands;
