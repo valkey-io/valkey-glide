@@ -933,33 +933,49 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Authenticate with the server.
+     * Authenticate with the server. The connection keeps the new credentials, reconnects included,
+     * until the next AUTH. Unless the server rejects the AUTH, a pooled connection is marked {@link
+     * #isBroken() broken} and is destroyed instead of being lent again.
      *
      * @param password the password
      * @return "OK" if successful
+     * @throws JedisException if the server rejects the credentials or the connection fails
      */
     public String auth(String password) {
-        checkNotClosed();
-        // TO DO: GLIDE handles auth differently. This is a placeholder for runtime authentication.
-        // In case of Glide, the auth is set in  ServerCredentials.
-        // Will need to call the constructor again for this to work.
-
-        return "OK";
+        return sendAuth("AUTH", password);
     }
 
     /**
-     * Authenticate with username and password.
+     * Authenticate with username and password. The connection keeps the new user, reconnects
+     * included, until the next AUTH. Unless the server rejects the AUTH, a pooled connection is
+     * marked {@link #isBroken() broken} and is destroyed instead of being lent again.
      *
      * @param user the username
      * @param password the password
      * @return "OK" if successful
+     * @throws JedisException if the server rejects the credentials or the connection fails
      */
     public String auth(String user, String password) {
+        return sendAuth("AUTH", user, password);
+    }
+
+    /**
+     * Sends AUTH. Any outcome except a server error reply ({@link RequestException}) may have changed
+     * the user, and the pool does not restore it, so a pooled connection is marked broken.
+     */
+    private String sendAuth(String... args) {
         checkNotClosed();
-        // TO DO: GLIDE handles auth differently. This is a placeholder for runtime authentication.
-        // In case of Glide, the auth is set in  ServerCredentials.
-        // Will need to call the constructor again for this to work.
-        return "OK";
+        boolean rejected = false;
+        try {
+            return executeCommandWithGlide("AUTH", () -> (String) glideClient.customCommand(args).get());
+        } catch (JedisException e) {
+            rejected = e.getCause() instanceof RequestException;
+            throw e;
+        } finally {
+            if (isPooled && !rejected) {
+                broken = true;
+            }
+        }
     }
 
     /**
