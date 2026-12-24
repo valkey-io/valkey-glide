@@ -338,9 +338,13 @@ jobs:
                   (cd ffi && "$RUNNER_TEMP/cargo-cyclonedx-$TARGET/cargo-cyclonedx" cyclonedx \
                     --format json --spec-version 1.5 --features rdma --target "$TARGET" \
                     --override-filename glide-ffi.cyclonedx)
+                  # The sdist builds on any platform, so the SBOM it carries covers every target.
+                  (cd ffi && "$RUNNER_TEMP/cargo-cyclonedx-$TARGET/cargo-cyclonedx" cyclonedx \
+                    --format json --spec-version 1.5 --features rdma --target all \
+                    --override-filename glide-ffi-all-targets.cyclonedx)
                   # target/ is ignored, so the worktree check below stays clean.
                   mkdir -p python/glide-async/target
-                  mv ffi/glide-ffi.cyclonedx.json python/glide-async/target/
+                  mv ffi/glide-ffi.cyclonedx.json ffi/glide-ffi-all-targets.cyclonedx.json python/glide-async/target/
 
             - name: Build Python Async client wheels (linux)
               if: startsWith(matrix.build.NAMED_OS, 'linux')
@@ -581,6 +585,19 @@ jobs:
 
             ### UPLOAD WHEELS ###
 
+            # The sdists ship the same generated protobuf modules as the wheels, and the async
+            # one an SBOM of the FFI library; their jobs check out a fresh tree.
+            - name: Upload the generated files for the source distributions
+              if: github.event_name != 'pull_request' && matrix.build.TARGET == 'x86_64-unknown-linux-gnu'
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: sdist-inputs
+                  path: |
+                      python/glide-shared/glide_shared/protobuf/*_pb2.py
+                      python/glide-shared/glide_shared/protobuf/*_pb2.pyi
+                      python/glide-async/target/glide-ffi-all-targets.cyclonedx.json
+                  if-no-files-found: error
+
             - name: Upload Python Async client wheels
               # Pull requests upload the x86_64 macOS wheels too, for smoke-test-macos-x86_64 (kept one day).
               if: github.event_name != 'pull_request' || matrix.build.TARGET == 'x86_64-apple-darwin'
@@ -689,26 +706,52 @@ jobs:
                   cp README.md glide-sync/README.md
                   cp README.md glide-async/README.md
 
+            - name: Download the generated files for the source distribution
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              with:
+                  name: sdist-inputs
+                  path: python
+
+            # The sdist carries the FFI library's sources; configure them as the wheel builds do.
+            - name: Update package version in config.toml for the FFI library
+              uses: ./.github/actions/update-glide-version
+              with:
+                  folder_path: "${{ github.workspace }}/ffi/.cargo"
+
             ### ASYNC CLIENT ###
 
-            # maturin builds the glide_shared._fast_response module, so it needs the
-            # glide_shared package next to the async client sources.
-            - name: Async client - Vendor the glide-shared code
-              working-directory: ./python
-              run: cp -r glide-shared/glide_shared glide-async/python
-
+            # The build backend (build_backend/glide_build_backend.py) vendors glide_shared and
+            # the FFI library's sources, so a wheel built from the sdist holds the FFI library.
             - name: Async client - Build source distributions
-              uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
+              working-directory: ./python/glide-async
+              env:
+                  GLIDE_FFI_SBOM: ${{ github.workspace }}/python/glide-async/target/glide-ffi-all-targets.cyclonedx.json
+              run: |
+                  python3 -m pip install build
+                  python3 -m build --sdist --outdir sdist
+
+            - name: Install protoc for the source distribution tests
+              uses: ./.github/actions/install-protoc
               with:
-                  # sdist only: maturin 0.14.17 (the pyproject.toml pin, still used for wheels)
-                  # cannot package glide-rdma's optional path dependency (glide-libfabric-sys).
-                  # Remove once the pyproject.toml pin moves to maturin 1.x.
-                  maturin-version: 1.16.0
-                  working-directory: ./python/glide-async
-                  # `maturin sdist` has no --locked flag (only build/develop do);
-                  # the sdist embeds Cargo.lock, and the wheel builds are locked.
-                  command: sdist
-                  args: --out sdist
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            # pip builds from the sdist wherever no wheel fits, so never publish one that
+            # does not install.
+            - name: Async client - Test the source distribution
+              run: |
+                  python3 -m venv "$RUNNER_TEMP/sdist-async"
+                  "$RUNNER_TEMP/sdist-async/bin/pip" install python/glide-async/sdist/*.tar.gz
+                  cd "$RUNNER_TEMP" && "$RUNNER_TEMP/sdist-async/bin/python" - <<'PYEOF'
+                  from importlib.metadata import files
+
+                  from glide import GlideClient  # noqa: F401
+                  from glide_shared._glide_ffi import LIB_FILE
+
+                  assert LIB_FILE.parent.name == "glide_shared", f"FFI library not in the package: {LIB_FILE}"
+                  sboms = sorted(f.name for f in files("valkey-glide") if f.parent.name == "sboms")
+                  assert "glide-ffi.cyclonedx.json" in sboms, sboms
+                  print("Async sdist installs; FFI library:", LIB_FILE, "SBOMs:", sboms)
+                  PYEOF
 
             - name: Async client - Download binaries
               uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
@@ -729,6 +772,7 @@ jobs:
                   set -euo pipefail
 
                   allowed_paths=(
+                    "ffi/.cargo/config.toml"
                     "python/glide-async/pyproject.toml"
                     "python/glide-shared/pyproject.toml"
                     "python/glide-sync/pyproject.toml"
@@ -813,6 +857,12 @@ jobs:
                   cp README.md glide-sync/README.md
                   cp README.md glide-async/README.md
 
+            - name: Download the generated files for the source distribution
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              with:
+                  name: sdist-inputs
+                  path: python
+
             ### SYNC CLIENT ###
 
             - name: Install build and release tools
@@ -825,6 +875,24 @@ jobs:
               working-directory: ./python/glide-sync
               run: |
                   python3 -m build --sdist
+
+            - name: Install protoc for the source distribution tests
+              uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            # pip builds from the sdist wherever no wheel fits, so never publish one that
+            # does not install.
+            - name: Sync client - Test the source distribution
+              run: |
+                  python3 -m venv "$RUNNER_TEMP/sdist-sync"
+                  "$RUNNER_TEMP/sdist-sync/bin/pip" install python/glide-sync/dist/*.tar.gz
+                  cd "$RUNNER_TEMP" && "$RUNNER_TEMP/sdist-sync/bin/python" - <<'PYEOF'
+                  from glide_sync import GlideClient
+
+                  assert GlideClient.rdma_available(), "the sdist built the FFI library without RDMA"
+                  print("Sync sdist installs, with RDMA")
+                  PYEOF
 
             - name: Sync client - Download binaries
               uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1

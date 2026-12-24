@@ -18,7 +18,7 @@ The `python/` directory contains three separate components:
 - Async frameworks: asyncio, uvloop, trio (via anyio)
 - Import path: `import glide`
 - PyPI package name: `valkey-glide`
-- Build backend: Maturin (Rust-based). The wheel's only compiled extension is `glide_shared._fast_response`, which maturin builds from the `glide-shared` crate.
+- Build backend: Maturin (Rust-based). The wheel's only compiled extension is `glide_shared._fast_response`, which maturin builds from the `glide-shared` crate. pip calls it through `build_backend/glide_build_backend.py`, which also builds the FFI library when installing from the sdist.
 
 #### 🔹 glide-sync/
 
@@ -455,7 +455,10 @@ This section explains how the `valkey-glide` (async client) and `valkey-glide-sy
     To build wheels for PyPI, we use the `PyO3/maturin-action` GitHub Action, which builds manylinux and macOS wheels for different Python versions (both CPython and PyPy). This action runs in CI and uses prebuilt Docker containers for compatibility.
     The built wheels and sdist are then uploaded to PyPI with the `pypa/gh-action-pypi-publish` action via Trusted Publishing (OIDC) with PEP 740 attestations, rather than an API token.
 
-5. **Local testing**
+5. **Source distribution**
+    `python3 -m build --sdist` in `glide-async` runs the in-tree build backend (`build_backend/glide_build_backend.py`). It copies `glide_shared` (which must hold the generated protobuf modules, `python3 dev.py protobuf`) and the FFI library's crates (`ffi`, `glide-core`, `glide-logger`, `glide-telemetry`, `glide-rdma`, into `ffi-src/`) next to the client, and maturin packs them. Installing from that sdist builds the FFI library from `ffi-src/` first (release, with `rdma` on x86_64 and arm64 Linux and macOS unless `GLIDE_ASYNC_RDMA=0`), then maturin builds the wheel. The release jobs call maturin directly, so the backend does not take part in the wheels they publish.
+
+6. **Local testing**
     You can test building a wheel and installing it locally using:
 
     ```bash
@@ -477,7 +480,7 @@ This section explains how the `valkey-glide` (async client) and `valkey-glide-sy
 
 2. **Build steps**
    - The necessary dependencies are vendored into the `glide-sync` directory before the build starts.
-   - We run `cargo build` in the `glide-sync/ffi/` folder to compile the Rust FFI library. With `GLIDE_SYNC_RDMA=1`, it is built with the `rdma` feature. Published wheels set it, so every published sync wheel includes RDMA; libfabric is loaded only when a client asks for RDMA.
+   - We run `cargo build` in the `glide-sync/ffi/` folder to compile the Rust FFI library. With `GLIDE_SYNC_RDMA=1`, it is built with the `rdma` feature. Published wheels set it, so every published sync wheel includes RDMA; libfabric is loaded only when a client asks for RDMA. A build from the sdist defaults to `RELEASE_MODE=1` and, on x86_64 and arm64 Linux and macOS, `GLIDE_SYNC_RDMA=1`, so it matches the wheels; the sdist needs the generated protobuf modules, so run `python3 dev.py protobuf` before `python3 -m build --sdist`.
    - The resulting shared object file (e.g. `libglide_ffi.so`) is copied into the `glide-sync/glide_sync/` directory.
    - We then build the Python package, either as a wheel or as an sdist.
 

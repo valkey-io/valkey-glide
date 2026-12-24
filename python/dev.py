@@ -430,8 +430,10 @@ def build_sync_client(
     env = activate_venv(no_cache)
     generate_protobuf_files()
     env["GLIDE_VERSION"] = glide_version
-    if release:
-        env["RELEASE_MODE"] = "1"
+    # Set explicitly: setup.py builds in release mode with RDMA by default when it
+    # builds from an sdist, which is what `--wheel` does.
+    env["RELEASE_MODE"] = "1" if release else "0"
+    env["GLIDE_SYNC_RDMA"] = "1" if ffi_features else "0"
 
     # Optionally clean build artifacts
     if no_cache:
@@ -442,11 +444,9 @@ def build_sync_client(
             env=env,
         )
 
-    if ffi_features:
-        # setup.py reads these for the sdist/wheel path.
-        env["GLIDE_SYNC_RDMA"] = "1"
-        if ffi_features == "rdma-tcp-dev":
-            env["GLIDE_SYNC_RDMA_TCP"] = "1"
+    if ffi_features == "rdma-tcp-dev":
+        # setup.py reads this for the sdist/wheel path.
+        env["GLIDE_SYNC_RDMA_TCP"] = "1"
 
     if wheel:
         return build_sync_client_wheel(env)
