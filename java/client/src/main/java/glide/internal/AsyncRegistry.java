@@ -50,8 +50,25 @@ public final class AsyncRegistry {
     /** Suppressed disconnect log count since last emitted log */
     private static final AtomicLong suppressedDisconnectLogs = new AtomicLong(0);
 
-    /** Thread-safe storage for active futures. Using ConcurrentHashMap for lock-free operations. */
-    private static final ConcurrentHashMap<Long, CompletableFuture<Object>> activeFutures =
+    /**
+     * A registered request: its future and, when the client has a Java-side inflight limit, the
+     * counter it holds a slot in. Whoever removes the request from {@link #activeFutures} frees that
+     * slot, so it is freed exactly once.
+     */
+    private static final class Pending {
+        final CompletableFuture<Object> future;
+        final boolean holdsSlot;
+        final long counterKey;
+
+        Pending(CompletableFuture<Object> future, boolean holdsSlot, long counterKey) {
+            this.future = future;
+            this.holdsSlot = holdsSlot;
+            this.counterKey = counterKey;
+        }
+    }
+
+    /** Thread-safe storage for active requests. Using ConcurrentHashMap for lock-free operations. */
+    private static final ConcurrentHashMap<Long, Pending> activeFutures =
             new ConcurrentHashMap<>(estimateInitialCapacity());
 
     /** Scheduled timeout tasks mapped by correlation ID for cancellation on completion. */
@@ -209,17 +226,15 @@ public final class AsyncRegistry {
         CompletableFuture<Object> originalFuture = (CompletableFuture<Object>) future;
 
         // Store original future for completion by native code
-        activeFutures.put(correlationId, originalFuture);
+        activeFutures.put(
+                correlationId, new Pending(originalFuture, maxInflightRequests > 0, counterKey));
         registrationTimestamps.put(correlationId, System.nanoTime());
 
         // Double-check shutdown flag after insertion to handle race with shutdown()
         // If shutdown started between our first check and the put(), clean up and fail
         if (isShutdown.get()) {
-            activeFutures.remove(correlationId);
+            removeAndFreeSlot(correlationId);
             registrationTimestamps.remove(correlationId);
-            if (maxInflightRequests > 0) {
-                decrementInflightCount(counterKey);
-            }
             future.completeExceptionally(
                     new ClosingException("Client is shutting down, cannot register new requests"));
             return 0L;
@@ -232,7 +247,7 @@ public final class AsyncRegistry {
 
         // Set up cleanup on the original future
         // This ensures proper resource cleanup when completed
-        setupCleanup(correlationId, originalFuture, maxInflightRequests, counterKey);
+        setupCleanup(correlationId, originalFuture);
 
         return correlationId;
     }
@@ -261,6 +276,7 @@ public final class AsyncRegistry {
                 timeoutScheduler.schedule(
                         () -> {
                             timeoutTasks.remove(correlationId);
+                            removeAndFreeSlot(correlationId);
                             if (future.completeExceptionally(new TimeoutException("Request timed out"))) {
                                 GlideNativeBridge.markTimedOut(correlationId);
                             }
@@ -271,18 +287,32 @@ public final class AsyncRegistry {
     }
 
     /**
-     * Set up cleanup handler for when the future completes (success, error, or timeout). Performs
-     * atomic cleanup to avoid races and leaks.
+     * Remove a request from the registry and free its inflight slot. The completion paths call this
+     * before completing the future: {@code CompletableFuture} runs the caller's stages before the
+     * cleanup stage registered in {@link #register}, so a caller that sends its next command from
+     * there must already find the slot free.
+     *
+     * @return the request, or null if another path already removed it
      */
-    private static void setupCleanup(
-            long correlationId,
-            CompletableFuture<Object> future,
-            int maxInflightRequests,
-            long clientHandle) {
+    private static Pending removeAndFreeSlot(long correlationId) {
+        Pending pending = activeFutures.remove(correlationId);
+        if (pending != null && pending.holdsSlot) {
+            decrementInflightCount(pending.counterKey);
+        }
+        return pending;
+    }
+
+    /**
+     * Set up the cleanup stage that runs whenever the future completes: it drops the registration
+     * timestamp and cancels the timeout task, and frees the inflight slot of a future completed
+     * outside the registry's completion paths (for example cancelled by {@link #shutdown()}).
+     */
+    private static void setupCleanup(long correlationId, CompletableFuture<Object> future) {
         future.whenComplete(
                 (result, error) -> {
-                    // Atomic cleanup - no race conditions
-                    activeFutures.remove(correlationId);
+                    // Frees the slot of a future completed another way (for example cancelled);
+                    // a no-op when a completion path already took the request.
+                    removeAndFreeSlot(correlationId);
                     registrationTimestamps.remove(correlationId);
 
                     // Cancel the timeout task if it hasn't fired yet
@@ -290,11 +320,6 @@ public final class AsyncRegistry {
                     ScheduledFuture<?> timeoutTask = timeoutTasks.remove(correlationId);
                     if (timeoutTask != null) {
                         timeoutTask.cancel(false);
-                    }
-
-                    // Decrement per-client counter if applicable
-                    if (maxInflightRequests > 0) {
-                        decrementInflightCount(clientHandle);
                     }
                 });
     }
@@ -320,11 +345,10 @@ public final class AsyncRegistry {
      * @return true if completed, false if already done
      */
     public static boolean completeCallback(long correlationId, Object result) {
-        CompletableFuture<Object> future = activeFutures.get(correlationId);
+        Pending pending = removeAndFreeSlot(correlationId);
         // complete() returns false if already completed
         // This prevents IllegalStateException from completing twice
-        // Note: cleanup happens automatically in whenComplete()
-        return future != null && future.complete(result);
+        return pending != null && pending.future.complete(result);
     }
 
     /**
@@ -338,8 +362,8 @@ public final class AsyncRegistry {
      */
     public static boolean completeCallbackWithErrorCode(
             long correlationId, int errorTypeCode, String errorMessage) {
-        CompletableFuture<Object> future = activeFutures.get(correlationId);
-        if (future == null) {
+        Pending pending = removeAndFreeSlot(correlationId);
+        if (pending == null) {
             return false;
         }
 
@@ -395,7 +419,7 @@ public final class AsyncRegistry {
                 break;
         }
 
-        return future.completeExceptionally(ex);
+        return pending.future.completeExceptionally(ex);
     }
 
     /** Get current pending operation count. */
@@ -421,7 +445,7 @@ public final class AsyncRegistry {
         timeoutTasks.clear();
 
         // Cancel user futures with interrupt (may be blocked waiting)
-        activeFutures.values().forEach(future -> future.cancel(true));
+        activeFutures.values().forEach(pending -> pending.future.cancel(true));
         activeFutures.clear();
         registrationTimestamps.clear();
         clientInflightCounts.clear();
@@ -446,7 +470,8 @@ public final class AsyncRegistry {
                 (errorMessage == null || errorMessage.isEmpty())
                         ? "Native callback infrastructure failed"
                         : errorMessage;
-        activeFutures.forEach((id, future) -> future.completeExceptionally(new ClosingException(msg)));
+        activeFutures.forEach(
+                (id, pending) -> pending.future.completeExceptionally(new ClosingException(msg)));
         activeFutures.clear();
         registrationTimestamps.clear();
 
