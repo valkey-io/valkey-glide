@@ -288,12 +288,11 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
             .collect(),
     ))
 }
-/// Aggregate array responses into a single map.
-// TODO #7689: Count each channel once per node reply before summing across nodes.
+/// Sum counts across array responses, counting each key once per response.
 pub fn combine_map_results(values: Vec<Value>) -> RedisResult<Value> {
-    let mut map: HashMap<bytes::Bytes, i64> = HashMap::new();
+    let mut map: HashMap<bytes::Bytes, (i64, usize)> = HashMap::new();
 
-    for value in values {
+    for (response_index, value) in values.into_iter().enumerate() {
         match value {
             Value::Array(elements) => {
                 let mut iter = elements.into_iter();
@@ -301,7 +300,16 @@ pub fn combine_map_results(values: Vec<Value>) -> RedisResult<Value> {
                 while let Some(key) = iter.next() {
                     if let Value::BulkString(key_bytes) = key {
                         if let Some(Value::Int(value)) = iter.next() {
-                            *map.entry(key_bytes).or_insert(0) += value;
+                            // Duplicate channel arguments repeat the same count within a node's
+                            // response. Track its index to add each node's count only once.
+                            map.entry(key_bytes)
+                                .and_modify(|(count, last_response_index)| {
+                                    if *last_response_index != response_index {
+                                        *count += value;
+                                        *last_response_index = response_index;
+                                    }
+                                })
+                                .or_insert((value, response_index));
                         } else {
                             return Err((ErrorKind::ResponseError, "expected integer value").into());
                         }
@@ -322,7 +330,7 @@ pub fn combine_map_results(values: Vec<Value>) -> RedisResult<Value> {
 
     let result_vec: Vec<(Value, Value)> = map
         .into_iter()
-        .map(|(k, v)| (Value::BulkString(k), Value::Int(v)))
+        .map(|(k, (v, _))| (Value::BulkString(k), Value::Int(v)))
         .collect();
 
     Ok(Value::Map(result_vec))
@@ -2707,7 +2715,6 @@ mod tests_routing {
         assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
     }
 
-    // TODO #7689: Add a case with a channel repeated within one node's reply.
     #[test]
     fn test_combine_map_results() {
         let input = vec![];
@@ -2751,6 +2758,103 @@ mod tests_routing {
         let input = vec![Value::Int(5)];
         let result = super::combine_map_results(input);
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn test_combine_map_results_duplicate_channel_single_node() {
+        let channel = Value::BulkString(b"channel".to_vec().into());
+        let result = super::combine_map_results(vec![Value::Array(vec![
+            channel.clone(),
+            Value::Int(2),
+            channel.clone(),
+            Value::Int(2),
+            channel.clone(),
+            Value::Int(2),
+        ])]);
+        assert_eq!(result.unwrap(), Value::Map(vec![(channel, Value::Int(2))]));
+    }
+
+    #[test]
+    fn test_combine_map_results_duplicate_channel_multiple_nodes() {
+        let channel = Value::BulkString(b"channel".to_vec().into());
+        let result = super::combine_map_results(vec![
+            Value::Array(vec![
+                channel.clone(),
+                Value::Int(2),
+                channel.clone(),
+                Value::Int(2),
+            ]),
+            Value::Array(vec![
+                channel.clone(),
+                Value::Int(3),
+                channel.clone(),
+                Value::Int(3),
+            ]),
+        ]);
+        assert_eq!(result.unwrap(), Value::Map(vec![(channel, Value::Int(5))]));
+    }
+
+    #[test]
+    fn test_combine_map_results_binary_and_empty_channels() {
+        let binary = Value::BulkString(vec![0, 255, 128].into());
+        let empty = Value::BulkString(vec![].into());
+        let result = super::combine_map_results(vec![
+            Value::Array(vec![
+                binary.clone(),
+                Value::Int(2),
+                empty.clone(),
+                Value::Int(0),
+                binary.clone(),
+                Value::Int(2),
+            ]),
+            Value::Array(vec![empty.clone(), Value::Int(1)]),
+            Value::Array(vec![]),
+        ])
+        .unwrap();
+        let Value::Map(mut pairs) = result else {
+            panic!("Expected Map");
+        };
+        pairs.sort_unstable_by(|a, b| match (&a.0, &b.0) {
+            (Value::BulkString(a), Value::BulkString(b)) => a.cmp(b),
+            _ => panic!("Expected string keys"),
+        });
+        assert_eq!(pairs, vec![(empty, Value::Int(1)), (binary, Value::Int(2))]);
+        assert_eq!(
+            super::combine_map_results(vec![Value::Array(vec![])]).unwrap(),
+            Value::Map(vec![])
+        );
+    }
+
+    #[test]
+    fn test_combine_map_results_rejects_malformed_pairs() {
+        let channel = Value::BulkString(b"channel".to_vec().into());
+        for (input, expected_detail) in [
+            (Value::Int(1), "expected array of values as response"),
+            (
+                Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                "expected string key",
+            ),
+            (
+                Value::Array(vec![channel.clone(), Value::Nil]),
+                "expected integer value",
+            ),
+            (
+                Value::Array(vec![channel.clone()]),
+                "expected integer value",
+            ),
+            (
+                Value::Array(vec![channel.clone(), Value::Int(1), channel.clone()]),
+                "expected integer value",
+            ),
+            (
+                Value::Array(vec![channel.clone(), Value::Int(1), channel, Value::Nil]),
+                "expected integer value",
+            ),
+        ] {
+            let error = super::combine_map_results(vec![input]).unwrap_err();
+            assert_eq!(error.kind(), crate::ErrorKind::ResponseError);
+            assert!(error.to_string().contains(expected_detail));
+        }
     }
 
     fn create_shard_addrs(primary: &str, replicas: Vec<&str>) -> ShardAddrs {
