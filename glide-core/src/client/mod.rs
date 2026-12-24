@@ -1869,7 +1869,8 @@ impl Client {
             // by every name-based check below instead of one `Routable::command()`
             // allocation per check.
             let cmd_name = CmdName::of(cmd);
-            self.send_command_ungated(cmd, cmd_name, routing).await
+            let result = self.send_command_ungated(cmd, cmd_name, routing).await;
+            self.closed_if_discarded(result)
         }
     }
 
@@ -2983,7 +2984,7 @@ impl Client {
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
                 &result,
             );
-            result
+            self.closed_if_discarded(result)
         })
     }
 
@@ -3132,7 +3133,7 @@ impl Client {
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
                 &result,
             );
-            result
+            self.closed_if_discarded(result)
         })
     }
 
@@ -4793,6 +4794,16 @@ impl Client {
         unreachable!("Lazy client should have been initialized")
     }
 
+    /// `result`, or `ClientClosed` when it failed after the pool discarded the
+    /// client: the discard closed the connection under the send. A server's error
+    /// reply is kept, since the server answered before the connection closed.
+    fn closed_if_discarded<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
+        if result.as_ref().is_err_and(|error| !error.is_server_reply()) {
+            self.reject_if_pool_discarded()?;
+        }
+        result
+    }
+
     pub(crate) fn reject_if_pool_discarded(&self) -> RedisResult<()> {
         if self.pool_discarded.load(Ordering::Acquire) {
             return Err(RedisError::from((
@@ -5176,8 +5187,11 @@ impl Client {
         // Keep the stored password in step with the live session, as
         // `update_connection_password(.., true)` does; IAM reconnect itself re-reads
         // the manager's cache, so this is not what protects the reconnect path.
-        self.update_connection_password(Some(current_token.clone()), false)
-            .await?;
+        // A lazy client connects here, so a discard can cut this off too.
+        let stored = self
+            .update_connection_password(Some(current_token.clone()), false)
+            .await;
+        self.closed_if_discarded(stored)?;
 
         // `AuthenticationFailed` is never emitted by the server, so it lets the
         // borrower tell a stale-token failure from a command's own auth error (same
@@ -5187,17 +5201,19 @@ impl Client {
         // `send_immediate_auth` so `UpdateConnectionPassword` keeps its own kinds.
         // Every node's reply, not the last one: a transaction is open on one node,
         // and its QUEUED would hide behind the others' OK.
-        let reply = self
+        let auth = self
             .send_immediate_auth(Some(current_token), ResponsePolicy::Special)
-            .await
-            .map_err(|e| match e.kind() {
-                ErrorKind::CircuitBreakerOpen | ErrorKind::ClientError => e,
-                _ => RedisError::from((
-                    ErrorKind::AuthenticationFailed,
-                    "IAM borrow re-authentication failed",
-                    e.to_string(),
-                )),
-            })?;
+            .await;
+        // The discard check runs first, so an AUTH the pool cut off reports
+        // `ClientClosed` while the server's own error reply is still wrapped.
+        let reply = self.closed_if_discarded(auth).map_err(|e| match e.kind() {
+            ErrorKind::CircuitBreakerOpen | ErrorKind::ClientError | ErrorKind::ClientClosed => e,
+            _ => RedisError::from((
+                ErrorKind::AuthenticationFailed,
+                "IAM borrow re-authentication failed",
+                e.to_string(),
+            )),
+        })?;
         // A transaction the client doesn't track (a DISCARD the server rejected
         // clears `multi_active` but leaves it open) queues the AUTH instead of
         // running it. Keep the bookmark, so the connection is re-authenticated
@@ -7072,6 +7088,7 @@ mod tests {
                     name: b"AUTH",
                     received: received.clone(),
                     release: release.clone(),
+                    reply: None,
                 }),
                 Some(b"AUTH"),
             ));
@@ -8550,11 +8567,13 @@ mod tests {
     }
 
     /// Lets a test hold one command's reply: the server signals `received` when
-    /// a command named `name` arrives, then waits for `release` before replying.
+    /// a command named `name` arrives, then waits for `release` before replying,
+    /// with `reply` when given.
     struct HeldReply {
         name: &'static [u8],
         received: std::sync::Arc<tokio::sync::Notify>,
         release: std::sync::Arc<tokio::sync::Notify>,
+        reply: Option<&'static [u8]>,
     }
 
     /// [`serve_as_a_primary`], except that the reply to `held`'s command waits
@@ -8614,19 +8633,21 @@ mod tests {
                     while let Some((name, used)) = first_command_name(&pending) {
                         pending.drain(..used);
                         let upper = name.to_ascii_uppercase();
+                        let mut held_reply = None;
                         if let Some(held) = held.as_ref().filter(|h| h.name == upper) {
                             held.received.notify_one();
                             held.release.notified().await;
+                            held_reply = held.reply;
                         }
                         if upper == b"INFO" {
                             tokio::time::sleep(info_delay).await;
                         }
-                        let reply: &[u8] = match upper.as_slice() {
+                        let reply: &[u8] = held_reply.unwrap_or(match upper.as_slice() {
                             name if Some(name) == queued => b"+QUEUED\r\n",
                             b"PING" => b"+PONG\r\n",
                             b"INFO" => info,
                             _ => b"+OK\r\n",
-                        };
+                        });
                         if socket.write_all(reply).await.is_err() {
                             return;
                         }
@@ -8634,6 +8655,173 @@ mod tests {
                 }
             });
         }
+    }
+
+    /// A pool-managed IAM client after a token rotation, on a test server that
+    /// holds its borrow-time re-AUTH and then answers it with `auth_reply` (`OK`
+    /// when `None`). Returns the client, the server's release, and a PING
+    /// whose re-AUTH the server has received.
+    async fn borrow_reauth_held(
+        auth_reply: Option<&'static [u8]>,
+    ) -> (
+        Client,
+        std::sync::Arc<tokio::sync::Notify>,
+        tokio::task::JoinHandle<redis::RedisResult<redis::Value>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"AUTH",
+                received: received.clone(),
+                release: release.clone(),
+                reply: auth_reply,
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            // Above the discard in the tests, so the AUTH can't time out first.
+            request_timeout: Some(5_000),
+            ..Default::default()
+        };
+        let (client, ping) = ping_after_rotation(request, &received).await;
+        (client, release, ping)
+    }
+
+    /// A pool-managed IAM client for `request` after a token rotation, and a
+    /// PING running its borrow-time re-AUTH, once the server signals `received`.
+    async fn ping_after_rotation(
+        request: ConnectionRequest,
+        received: &tokio::sync::Notify,
+    ) -> (
+        Client,
+        tokio::task::JoinHandle<redis::RedisResult<redis::Value>>,
+    ) {
+        let manager = test_iam_manager().await;
+        let client = Client::new(request, None).await.expect("connects");
+        let client = attach_iam(client, manager.clone(), manager.token_generation());
+        manager.refresh_token().await.unwrap();
+        client.mark_pool_managed();
+        let mut sender = client.clone();
+        let ping =
+            tokio::spawn(async move { sender.send_command(&mut redis::cmd("PING"), None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), received.notified())
+            .await
+            .expect("the re-AUTH reaches the server");
+        (client, ping)
+    }
+
+    /// A borrow-time re-AUTH the pool cuts off by discarding its client fails as
+    /// closed, like the send it runs before. A-B: it failed with
+    /// `AuthenticationFailed` without the discard check after the re-AUTH.
+    #[tokio::test]
+    async fn discard_during_borrow_reauth_fails_as_closed() {
+        let (client, _release, ping) = borrow_reauth_held(None).await;
+
+        client.mark_pool_discarded();
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), ping)
+            .await
+            .expect("the send returns once its socket closes")
+            .expect("join")
+            .expect_err("the re-AUTH was cut off");
+        assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
+    }
+
+    /// A lazy client connects during its borrow-time re-AUTH; a discard that cuts
+    /// that connect off fails it as closed. A-B: it failed with `IoError` (the
+    /// update's timeout) without the discard check on the password update.
+    #[tokio::test]
+    async fn discard_during_lazy_borrow_reauth_connect_fails_as_closed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        let release = std::sync::Arc::new(tokio::sync::Notify::new());
+        // Hold the connect's first bytes, then drop the socket and the listener,
+        // so the connect fails and any retry is refused.
+        tokio::spawn({
+            let (received, release) = (received.clone(), release.clone());
+            async move {
+                use tokio::io::AsyncReadExt;
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let _ = socket.read(&mut [0; 64]).await;
+                received.notify_one();
+                release.notified().await;
+            }
+        });
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            ..Default::default()
+        };
+        let (client, ping) = ping_after_rotation(request, &received).await;
+
+        client.mark_pool_discarded();
+        release.notify_one();
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), ping)
+            .await
+            .expect("the send returns once the connect fails")
+            .expect("join")
+            .expect_err("the connect was cut off");
+        assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
+    }
+
+    /// The server's error reply to a borrow-time re-AUTH that races a discard
+    /// stays `AuthenticationFailed`: the server answered, so the discard did not
+    /// cut the AUTH off. A-B: it was `ClientClosed` with the discard check after
+    /// the `AuthenticationFailed` wrap.
+    #[tokio::test]
+    async fn borrow_reauth_reply_racing_a_discard_stays_authentication_failed() {
+        let (client, release, ping) = borrow_reauth_held(Some(
+            b"-WRONGPASS invalid username-password pair or user is disabled.\r\n",
+        ))
+        .await;
+
+        // The discard's flag without its kill, so the held reply still arrives.
+        client
+            .pool_discarded
+            .store(true, std::sync::atomic::Ordering::Release);
+        release.notify_one();
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(5), ping)
+            .await
+            .expect("the send returns once the server answers")
+            .expect("join")
+            .expect_err("the server rejected the AUTH");
+        assert_eq!(
+            error.kind(),
+            redis::ErrorKind::AuthenticationFailed,
+            "{error:?}"
+        );
+    }
+
+    /// A server's error reply that comes back after the pool discarded the client
+    /// is kept: the server answered, so the discard did not cause it.
+    #[test]
+    fn discard_keeps_a_server_error_reply() {
+        let client = create_test_client();
+        client.mark_pool_discarded();
+        let reply = redis::RedisError::from((
+            redis::ErrorKind::ResponseError,
+            redis::SERVER_ERROR_DESCRIPTION,
+            "WRONGTYPE Operation against a key holding the wrong kind of value".to_string(),
+        ));
+        let error = client
+            .closed_if_discarded::<()>(Err(reply))
+            .expect_err("still an error");
+        assert_eq!(error.kind(), redis::ErrorKind::ResponseError, "{error:?}");
     }
 
     /// The name of the first whole RESP command in `bytes`, and how many bytes the
@@ -8725,6 +8913,7 @@ mod tests {
                 name: b"SET",
                 received: received.clone(),
                 release: release.clone(),
+                reply: None,
             }),
         ));
         let request = ConnectionRequest {
@@ -8788,6 +8977,7 @@ mod tests {
                 name: b"BLPOP",
                 received: received.clone(),
                 release: release.clone(),
+                reply: None,
             }),
         ));
         let address = NodeAddress {
