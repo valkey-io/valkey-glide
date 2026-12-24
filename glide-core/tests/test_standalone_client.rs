@@ -3025,6 +3025,46 @@ mod standalone_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_mode_prefer_replica_reads_from_all_nodes() {
+        let mocks: Vec<_> = (0..3).map(|_| create_replica_only_mock()).collect();
+        let addresses = get_mock_addresses(&mocks);
+
+        let mut connection_request =
+            create_connection_request(addresses.as_slice(), &Default::default());
+        connection_request.read_only = Some(true);
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+
+        let mut cmd = redis::cmd("GET");
+        cmd.arg("hello");
+
+        for mock in &mocks {
+            for _ in 0..30 {
+                mock.add_response(&cmd, "$-1\r\n".to_string());
+            }
+        }
+
+        block_on_all(async {
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+
+            for _ in 0..30 {
+                client.send_command(&cmd).await.unwrap();
+            }
+        });
+
+        let reads: Vec<_> = mocks
+            .iter()
+            .map(|mock| mock.get_number_of_received_commands())
+            .collect();
+
+        assert_eq!(reads, vec![10; mocks.len()]);
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_mode_accepts_primary_read_from() {
         let mock = create_replica_only_mock();
         let addresses = get_mock_addresses(&[mock]);
