@@ -120,8 +120,10 @@ mod tests {
 
     #[test]
     fn init_fails_on_empty_filename_prefix() {
-        let res = init(Some(glide_logger::Level::Error), Some("some_dir/"));
-        assert!(res.is_err());
+        for file_name in ["", "some_dir/"] {
+            let res = init(Some(glide_logger::Level::Error), Some(file_name));
+            assert!(res.is_err(), "Expected an error for {file_name:?}");
+        }
     }
 
     fn clean() -> Result<(), std::io::Error> {
