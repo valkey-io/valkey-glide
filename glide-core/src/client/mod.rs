@@ -2131,9 +2131,24 @@ impl Client {
             let Some(Value::Array(replies)) = reply else {
                 return None;
             };
-            // A count that differs means the log missed a queued command, so the
-            // positions can't be trusted.
-            return (!log.pending.is_empty() && log.queued == replies.len()).then_some(log.pending);
+            if log.pending.is_empty() {
+                return None;
+            }
+            // A count that differs means the log missed a queued command (one
+            // that timed out, or sent concurrently), so the positions can't be
+            // trusted and nothing is recorded.
+            if log.queued != replies.len() {
+                log_warn(
+                    "track_queued_state_change",
+                    format!(
+                        "EXEC returned {} replies for {} commands seen queued, so the SELECT, CLIENT SETNAME, AUTH or HELLO it ran are not recorded",
+                        replies.len(),
+                        log.queued
+                    ),
+                );
+                return None;
+            }
+            return Some(log.pending);
         }
         let reply = reply?;
         // Only a plain reply: scanning every map reply would cost every command.
