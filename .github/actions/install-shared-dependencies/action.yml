@@ -19,6 +19,9 @@ inputs:
     language:
         description: "The language being built (optional, for language-specific setup)"
         required: false
+    protoc-version:
+        description: "Explicit protoc version to install, including on musl"
+        required: false
     github-token:
         description: "GITHUB_TOKEN, GitHub App installation access token"
         required: true
@@ -94,9 +97,16 @@ runs:
               target: ${{ inputs.target }}
 
         - name: Install protoc
-          if: "${{ !contains(inputs.target, 'musl') }}"
+          if: "${{ !inputs.protoc-version && !contains(inputs.target, 'musl') }}"
           uses: ./.github/actions/install-protoc
           with:
+              github-token: ${{ inputs.github-token }}
+
+        - name: Install protoc
+          if: "${{ inputs.protoc-version }}"
+          uses: ./.github/actions/install-protoc
+          with:
+              version: ${{ inputs.protoc-version }}
               github-token: ${{ inputs.github-token }}
 
         - name: Install engine
