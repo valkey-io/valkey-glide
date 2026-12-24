@@ -489,7 +489,9 @@ pub(crate) mod shared_client_tests {
                         .await
                         .unwrap();
                     pipeline.add_command(cmd("PING"));
-                    Some(100)
+                    // The default request timeout, which the pause outlasts. The
+                    // cluster test client has a longer one.
+                    Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32)
                 }
             };
             let result = if atomic {
@@ -634,7 +636,7 @@ pub(crate) mod shared_client_tests {
                             &pipeline,
                             None,
                             false,
-                            Some(100),
+                            Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32),
                             PipelineRetryStrategy::default(),
                         )
                         .await;
