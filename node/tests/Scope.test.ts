@@ -10,7 +10,6 @@ import * as fs from "fs";
 import {
     ClientPool,
     ClosingError,
-    ConnectionError,
     GlideClient,
     GlideClusterClient,
     IsolatedScope,
@@ -753,9 +752,16 @@ describe("IsolatedScope", () => {
 
                 setTimeout(() => c.close(), 200);
                 const started = Date.now();
-                await expect(
-                    IsolatedScope.acquire(c, connReqBytes, undefined, 5000),
-                ).rejects.toThrow(ConnectionError);
+                const attempt = IsolatedScope.acquire(
+                    c,
+                    connReqBytes,
+                    undefined,
+                    5000,
+                );
+                await expect(attempt).rejects.toThrow(ClosingError);
+                await expect(attempt).rejects.toThrow(
+                    /^cannot acquire isolated scope: /,
+                );
                 expect(Date.now() - started).toBeLessThan(2000);
             },
             TIMEOUT,
