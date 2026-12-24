@@ -5718,19 +5718,53 @@ fn resolve_custom_command_type(args: &[Vec<u8>]) -> RequestType {
 /// `convert_double_pointer_to_vec` returns a `Vec` of u8 slice which holds pointers of `go`
 /// strings. The returned `Vec<&'a [u8]>` is meant to be copied into Rust code. Storing them
 /// for later use will cause the program to crash as the pointers will be freed by go's gc
-unsafe fn convert_double_pointer_to_vec<'a>(
-    data: *const *const c_void,
+///
+/// `data` and `data_len` must each point to `len` consecutive elements, and may be null when
+/// `len` is 0. Each string must point to its length in bytes, and may be null when its length
+/// is 0.
+///
+/// `data` holds the strings as the entry point declares them: addresses (`usize`, turned back
+/// into pointers with [`std::ptr::with_exposed_provenance`]) or pointers (`*const u8`).
+unsafe fn convert_double_pointer_to_vec<'a, T: Copy>(
+    data: *const T,
     len: c_ulong,
     data_len: *const c_ulong,
+    to_ptr: fn(T) -> *const u8,
 ) -> Vec<&'a [u8]> {
+    // A binding may pass null for an empty list or an empty string (#7849).
+    if len == 0 {
+        return Vec::new();
+    }
     let string_ptrs = unsafe { from_raw_parts(data, len as usize) };
     let string_lengths = unsafe { from_raw_parts(data_len, len as usize) };
     let mut result = Vec::<&[u8]>::with_capacity(string_ptrs.len());
     for (i, &str_ptr) in string_ptrs.iter().enumerate() {
-        let slice = unsafe { from_raw_parts(str_ptr as *const u8, string_lengths[i] as usize) };
+        let slice: &[u8] = match string_lengths[i] {
+            0 => &[],
+            len => unsafe { from_raw_parts(to_ptr(str_ptr), len as usize) },
+        };
         result.push(slice);
     }
     result
+}
+
+#[cfg(test)]
+mod tests_convert_double_pointer_to_vec {
+    use super::*;
+
+    /// The Go client sends a batch command with no arguments as null arrays.
+    #[test]
+    fn null_argument_list_is_empty() {
+        let args = unsafe {
+            convert_double_pointer_to_vec::<*const u8>(
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                |arg| arg,
+            )
+        };
+        assert!(args.is_empty());
+    }
 }
 
 fn convert_vec_to_pointer<T>(vec: Vec<T>) -> (*mut T, i64) {
@@ -6566,7 +6600,14 @@ unsafe fn execute_command(
     };
 
     let arg_vec: Vec<&[u8]> = if !args.is_null() && !args_len.is_null() {
-        unsafe { convert_double_pointer_to_vec(args as *const *const c_void, arg_count, args_len) }
+        unsafe {
+            convert_double_pointer_to_vec(
+                args,
+                arg_count,
+                args_len,
+                std::ptr::with_exposed_provenance,
+            )
+        }
     } else {
         Vec::new()
     };
@@ -7073,7 +7114,12 @@ pub unsafe extern "C-unwind" fn request_cluster_scan(
 
     let cluster_scan_args: ClusterScanArgs = if arg_count > 0 {
         let arg_vec = unsafe {
-            convert_double_pointer_to_vec(args as *const *const c_void, arg_count, args_len)
+            convert_double_pointer_to_vec(
+                args,
+                arg_count,
+                args_len,
+                std::ptr::with_exposed_provenance,
+            )
         };
 
         let mut pattern: &[u8] = &[];
@@ -7446,14 +7492,28 @@ pub unsafe extern "C-unwind" fn invoke_script(
 
     // Convert keys to Vec<&[u8]>
     let keys_vec: Vec<&[u8]> = if !keys.is_null() && !keys_len.is_null() && keys_count > 0 {
-        unsafe { convert_double_pointer_to_vec(keys as *const *const c_void, keys_count, keys_len) }
+        unsafe {
+            convert_double_pointer_to_vec(
+                keys,
+                keys_count,
+                keys_len,
+                std::ptr::with_exposed_provenance,
+            )
+        }
     } else {
         Vec::new()
     };
 
     // Convert args to Vec<&[u8]>
     let args_vec: Vec<&[u8]> = if !args.is_null() && !args_len.is_null() && args_count > 0 {
-        unsafe { convert_double_pointer_to_vec(args as *const *const c_void, args_count, args_len) }
+        unsafe {
+            convert_double_pointer_to_vec(
+                args,
+                args_count,
+                args_len,
+                std::ptr::with_exposed_provenance,
+            )
+        }
     } else {
         Vec::new()
     };
@@ -7869,8 +7929,8 @@ pub(crate) unsafe fn create_route(
 ///
 /// # Safety
 /// * `cmd_ptr` must be able to be safely casted to a valid [`CmdInfo`]
-/// * `args` and `args_len` in a referred [`CmdInfo`] structure must not be `null`.
-/// * `data` in a referred [`CmdInfo`] structure must point to `arg_count` consecutive string pointers.
+/// * `args` and `args_len` in a referred [`CmdInfo`] structure must not be `null`, unless `arg_count` is 0.
+/// * `args` in a referred [`CmdInfo`] structure must point to `arg_count` consecutive string pointers.
 /// * `args_len` in a referred [`CmdInfo`] structure must point to `arg_count` consecutive string lengths. See the safety documentation of [`convert_double_pointer_to_vec`].
 pub(crate) unsafe fn create_cmd(
     ptr: *const CmdInfo,
@@ -7879,9 +7939,10 @@ pub(crate) unsafe fn create_cmd(
     let info = unsafe { *ptr };
     let arg_vec = unsafe {
         convert_double_pointer_to_vec(
-            info.args as *const *const c_void,
+            info.args,
             info.arg_count as c_ulong,
             info.args_len as *const c_ulong,
+            |arg| arg,
         )
     };
 

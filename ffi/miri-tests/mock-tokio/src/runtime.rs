@@ -63,8 +63,16 @@ impl Runtime {
         F: Future + Send + 'static,
         F::Output: Send + 'static,
     {
-        JoinHandle {
-            future: Box::pin(future),
+        // Polled once right away, as a worker thread would, so a task that needs
+        // no I/O (a command on the mock client) finishes and runs its callbacks.
+        // A task still pending (a pubsub listener) is never polled again.
+        let mut future = Box::pin(future);
+        let context = &mut Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(context) {
+            Poll::Ready(output) => JoinHandle {
+                future: Box::pin(std::future::ready(output)),
+            },
+            Poll::Pending => JoinHandle { future },
         }
     }
 }
