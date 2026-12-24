@@ -1609,6 +1609,11 @@ fn convert_inner_map_by_type(
     key_type: Option<ExpectedReturnType>,
     value_type: Option<ExpectedReturnType>,
 ) -> RedisResult<Value> {
+    // With no key or value type every pair comes back unchanged, so return the map
+    // as is instead of rebuilding it (HGETALL, HELLO, PUBSUB NUMSUB).
+    if key_type.is_none() && value_type.is_none() {
+        return Ok(Value::Map(map));
+    }
     let result = map
         .into_iter()
         .map(|(key, inner_value)| {
@@ -3501,6 +3506,27 @@ mod tests {
         let (key, value) = &converted_map[2];
         assert_eq!(*key, Value::Double(18.5));
         assert_eq!(*value, Value::BulkString(b"30.2".to_vec().into()));
+    }
+
+    #[test]
+    fn test_convert_map_with_key_type_only_converts_keys() {
+        // The LCS IDX shape: a key type and no value type.
+        let map = Value::Map(vec![(
+            Value::BulkString(b"matches".to_vec().into()),
+            Value::Int(1),
+        )]);
+        let expected_type = ExpectedReturnType::Map {
+            key_type: &Some(ExpectedReturnType::SimpleString),
+            value_type: &None,
+        };
+
+        assert_eq!(
+            convert_to_expected_type(map, Some(expected_type)),
+            Ok(Value::Map(vec![(
+                Value::SimpleString("matches".to_string()),
+                Value::Int(1),
+            )]))
+        );
     }
 
     #[test]
