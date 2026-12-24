@@ -474,11 +474,7 @@ impl ScanState {
     where
         C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
     {
-        ClusterConnInner::check_topology_and_refresh_if_diff(
-            core.clone(),
-            &RefreshPolicy::NotThrottable,
-        )
-        .await?;
+        check_topology_and_refresh_if_diff(core.clone()).await?;
 
         let mut scanned_slots_map = self.scanned_slots_map;
         // If the address epoch changed it mean that some slots in the address are new, so we cant know which slots been there from the beginning and which are new, or out and in later.
@@ -720,6 +716,29 @@ where
     conn.req_packed_command(&scan_command).await
 }
 
+/// Refreshes the topology if it changed, on a task of its own.
+///
+/// The scan runs as one of the connection's in-flight requests. A refresh awaited inline would
+/// be cancelled when the caller's timeout drops the scan. It would also stop being polled while
+/// the connection recovers through another slot refresh, which waits for the lock it holds.
+async fn check_topology_and_refresh_if_diff<C>(core: Arc<InnerCore<C>>) -> RedisResult<bool>
+where
+    C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
+{
+    tokio::spawn(ClusterConnInner::check_topology_and_refresh_if_diff(
+        core,
+        &RefreshPolicy::NotThrottable,
+    ))
+    .await
+    .map_err(|err| {
+        RedisError::from((
+            ErrorKind::ClientError,
+            "Topology refresh task failed",
+            err.to_string(),
+        ))
+    })?
+}
+
 /// Checks if the error is retryable during scanning.
 /// Retryable errors include network issues, cluster topology changes, and unavailable connections.
 /// Scan operations are not keyspace operations, so they are not affected by keyspace errors like `MOVED`.
@@ -806,11 +825,7 @@ where
             Err(err) if is_scanwise_retryable_error(&err) => err,
             Err(err) => return Err(err),
         };
-        let topology_changed = ClusterConnInner::check_topology_and_refresh_if_diff(
-            core.clone(),
-            &RefreshPolicy::NotThrottable,
-        )
-        .await?;
+        let topology_changed = check_topology_and_refresh_if_diff(core.clone()).await?;
 
         let Some(next) = next_scan_state(&core, &new_scan_state, cluster_scan_args).await? else {
             return Ok(((0, Vec::new()), ScanState::create_finished_state()));
