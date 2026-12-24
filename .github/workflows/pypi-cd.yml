@@ -374,7 +374,9 @@ jobs:
                       # Note: working directory inside container is python/glide-async
                       # Built with RDMA like the sync wheel's: with both wheels installed,
                       # the sync client loads this copy.
-                      cd ../../ffi && cargo build --locked --release --features rdma && cd ..
+                      # cargo rustc --crate-type cdylib, as in setup.py: cargo build skips the
+                      # release profile's fat LTO because ffi/Cargo.toml also lists rlib.
+                      cd ../../ffi && cargo rustc --lib --crate-type cdylib --locked --release --features rdma && cd ..
                       cp ffi/target/release/libglide_ffi.so python/glide-async/python/glide_shared/
                       cd python/glide-shared
                       pip install maturin
@@ -399,7 +401,9 @@ jobs:
               run: |
                   # Build FFI library, with RDMA like the sync wheel's: with both wheels
                   # installed, the sync client loads this copy.
-                  cd ffi && cargo build --locked --release --features rdma --target ${{ matrix.build.TARGET }}
+                  # cargo rustc --crate-type cdylib, as in setup.py: cargo build skips the
+                  # release profile's fat LTO because ffi/Cargo.toml also lists rlib.
+                  cd ffi && cargo rustc --lib --crate-type cdylib --locked --release --features rdma --target ${{ matrix.build.TARGET }}
                   cp target/${{ matrix.build.TARGET }}/release/libglide_ffi.dylib ../python/glide-async/python/glide_shared/
                   cd ..
                   # Build glide-shared native extension (_fast_response) for all target interpreters
