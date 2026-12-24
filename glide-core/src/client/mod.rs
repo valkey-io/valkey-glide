@@ -8989,6 +8989,126 @@ mod tests {
         }
     }
 
+    /// Answer every command the way a cluster primary would, well enough for a
+    /// cluster client to connect and send: `CLUSTER` (`CLUSTER SLOTS`) gets
+    /// `slots`, `GET` gets `get`, and the rest as [`serve_as_a_primary`].
+    async fn serve_as_a_cluster_node(
+        listener: tokio::net::TcpListener,
+        slots: Vec<u8>,
+        get: Vec<u8>,
+    ) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let replies = std::sync::Arc::new((slots, get));
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let replies = replies.clone();
+            tokio::spawn(async move {
+                let mut pending = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while let Ok(read @ 1..) = socket.read(&mut chunk).await {
+                    pending.extend_from_slice(&chunk[..read]);
+                    while let Some((name, used)) = first_command_name(&pending) {
+                        pending.drain(..used);
+                        let reply: &[u8] = match name.to_ascii_uppercase().as_slice() {
+                            b"CLUSTER" => &replies.0,
+                            b"GET" => &replies.1,
+                            b"PING" => b"+PONG\r\n",
+                            b"INFO" => b"$13\r\nrole:master\r\n\r\n",
+                            _ => b"+OK\r\n",
+                        };
+                        if socket.write_all(reply).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
+    /// While one primary has no connection, calls to it wait in the cluster
+    /// event loop to be retried (1,280 ms with the default retry settings), and
+    /// a call to a healthy primary must still get an in-flight slot once the
+    /// waiting calls have timed out. Here the limit is 4 and four `GET`s for a
+    /// slot of the primary with no connection time out first: each is sent to
+    /// the live node, redirected by `MOVED` to the dead one, finds no
+    /// connection there and waits to be retried, as on a killed primary. A-B: without the wake in
+    /// redis-rs's `Request::poll`, their requests keep the four slots until their
+    /// wait ends, and the call to the healthy primary is refused with
+    /// `Reached maximum inflight requests`.
+    #[tokio::test]
+    async fn calls_to_a_healthy_primary_get_slots_after_calls_to_a_dead_one_time_out() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // A port nothing listens on: every dial to it is refused.
+        let dead_port = {
+            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            closed.local_addr().unwrap().port()
+        };
+        let shard = |first: u16, last: u16, port: u16| {
+            format!("*3\r\n:{first}\r\n:{last}\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n")
+        };
+        let slots = format!(
+            "*2\r\n{}{}",
+            shard(0, 8191, port),
+            shard(8192, 16383, dead_port)
+        );
+        let dead_key = (0..)
+            .map(|i| format!("key{i}"))
+            .find(|key| redis::cluster_topology::get_slot(key.as_bytes()) >= 8192)
+            .unwrap();
+        let moved = format!(
+            "-MOVED {} 127.0.0.1:{dead_port}\r\n",
+            redis::cluster_topology::get_slot(dead_key.as_bytes())
+        );
+        tokio::spawn(serve_as_a_cluster_node(
+            listener,
+            slots.into_bytes(),
+            moved.into_bytes(),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: true,
+            request_timeout: Some(100),
+            inflight_requests_limit: Some(4),
+            ..Default::default()
+        };
+        let mut client = Client::new(request, None).await.expect("connects");
+        let live_key = (0..)
+            .map(|i| format!("key{i}"))
+            .find(|key| redis::cluster_topology::get_slot(key.as_bytes()) < 8192)
+            .unwrap();
+        let set = || redis::cmd("SET").arg(&live_key).arg("value").to_owned();
+        let get = |key: &str| redis::cmd("GET").arg(key).to_owned();
+        assert_eq!(
+            client.send_command(&mut set(), None).await,
+            Ok(redis::Value::Okay)
+        );
+
+        let calls_to_the_dead_primary = (0..4).map(|_| {
+            let mut client = client.clone();
+            let mut cmd = get(&dead_key);
+            async move { client.send_command(&mut cmd, None).await }
+        });
+        for reply in futures::future::join_all(calls_to_the_dead_primary).await {
+            let error = reply.expect_err("the primary has no connection");
+            assert!(error.is_timeout(), "{error}");
+        }
+        // Well inside the 1,280 ms retry wait of the requests that timed out.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            client.send_command(&mut set(), None).await,
+            Ok(redis::Value::Okay),
+            "a call to the healthy primary gets a slot"
+        );
+        assert_eq!(client.available_inflight_count(), 4);
+    }
+
     /// `Client::new` rejects an IAM-configured request when TLS is disabled, before
     /// any token manager (and therefore any AUTH) exists, so initial AUTH, refresh
     /// and reconnect all fail closed.
