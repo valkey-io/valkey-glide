@@ -3,12 +3,19 @@
 from typing import Any, Generator, Union, cast
 
 import pytest
-from glide_shared.config import NodeAddress, ProtocolVersion
+from glide_shared.config import (
+    BackoffStrategy,
+    GlideClientConfiguration,
+    NodeAddress,
+    ProtocolVersion,
+)
+from glide_shared.exceptions import ConnectionError
 from glide_shared.routes import AllNodes
 from glide_sync.glide_client import GlideClient, GlideClusterClient
 
 from tests.sync_tests.conftest import create_sync_client
 from tests.utils.cluster import ValkeyCluster
+from tests.utils.utils import sync_wait_for
 
 
 def get_client_list_output_count(output: Union[bytes, str, None]) -> int:
@@ -305,3 +312,37 @@ class TestSyncLazyConnection:
         finally:
             if monitoring_client:
                 monitoring_client.close()
+
+
+@pytest.mark.requires_tcp
+def test_sync_connect_in_background_fails_fast_until_connected(refused_port: int):
+    """A background-connecting client is created with no server, fails commands with
+    `ConnectionError` meanwhile, and runs them once a server starts on its port."""
+    client = GlideClient.create(
+        GlideClientConfiguration(
+            [NodeAddress("127.0.0.1", refused_port)],
+            reconnect_strategy=BackoffStrategy(
+                num_of_retries=1, factor=10, exponent_base=2
+            ),
+            connect_in_background=True,
+        )
+    )
+
+    def connected() -> bool:
+        try:
+            return client.ping() == b"PONG"
+        except ConnectionError:
+            return False
+
+    try:
+        with pytest.raises(ConnectionError, match="Not connected yet"):
+            client.get("key")
+        server = ValkeyCluster(
+            tls=False, cluster_mode=False, replica_count=0, ports=[refused_port]
+        )
+        try:
+            sync_wait_for(connected, "the client did not connect to the started server")
+        finally:
+            del server
+    finally:
+        client.close()

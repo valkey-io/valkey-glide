@@ -401,7 +401,8 @@ class RdmaConfiguration:
     this unset means that no fabric is opened and libfabric is never loaded.
 
     Creating a client fails if RDMA is combined with enabled compression,
-    ``lazy_connect``, read-only mode, or static node discovery.
+    ``lazy_connect``, ``connect_in_background``, read-only mode, or static
+    node discovery.
 
     Attributes:
         provider (Union[RdmaProvider.EfaDirect, RdmaProvider.Tcp]): The fabric
@@ -1158,6 +1159,13 @@ class BaseClientConfiguration:
 
             If not set, connections are established immediately during client creation (equivalent to `False`).
 
+        connect_in_background (Optional[bool]): Connects in the background instead of during client creation
+            or the first command. Creating the client returns at once, and the client retries, as set by
+            `reconnect_strategy`, until the first connection is up. Until then every command fails at once
+            with a `ConnectionError` that includes the last attempt's error, such as `WRONGPASS`, and
+            `update_connection_password` with `immediate_auth=False` stores the password for the next
+            attempt. When set, `lazy_connect` has no effect. If not set, defaults to `False`.
+
         compression (Optional[CompressionConfiguration]): Configuration for automatic compression of values.
             When enabled, the client will automatically compress values for set-type commands and decompress
             values for get-type commands. This can reduce bandwidth usage and storage requirements.
@@ -1244,6 +1252,7 @@ class BaseClientConfiguration:
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
+        connect_in_background: Optional[bool] = None,
     ):
         self.addresses = addresses
         self.use_tls = use_tls
@@ -1262,6 +1271,7 @@ class BaseClientConfiguration:
         self.client_az = client_az
         self.advanced_config = advanced_config
         self.lazy_connect = lazy_connect
+        self.connect_in_background = connect_in_background
         self.compression = compression
         self.rdma = rdma
         self.client_side_cache = client_side_cache
@@ -1452,6 +1462,9 @@ class BaseClientConfiguration:
             self.advanced_config._create_a_protobuf_conn_request(request)
         if self.lazy_connect is not None:
             request.lazy_connect = self.lazy_connect
+        request.connect_in_background = (
+            False if self.connect_in_background is None else self.connect_in_background
+        )
         if self.compression is not None:
             request.compression_config.CopyFrom(self.compression._to_protobuf())
         if self.rdma is not None:
@@ -1637,6 +1650,7 @@ class GlideClientConfiguration(BaseClientConfiguration):
         lib_name: Optional[str] = None,
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
+        connect_in_background: Optional[bool] = None,
     ):
         super().__init__(
             addresses=addresses,
@@ -1654,6 +1668,7 @@ class GlideClientConfiguration(BaseClientConfiguration):
             client_az=client_az,
             advanced_config=advanced_config,
             lazy_connect=lazy_connect,
+            connect_in_background=connect_in_background,
             compression=compression,
             rdma=rdma,
             client_side_cache=client_side_cache,
@@ -1926,6 +1941,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
         client_info_tag: Optional[str] = None,
         rdma: Optional[RdmaConfiguration] = None,
         search_coordinator: Optional[bool] = None,
+        connect_in_background: Optional[bool] = None,
     ):
         super().__init__(
             addresses=addresses,
@@ -1943,6 +1959,7 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
             client_az=client_az,
             advanced_config=advanced_config,
             lazy_connect=lazy_connect,
+            connect_in_background=connect_in_background,
             compression=compression,
             rdma=rdma,
             client_side_cache=client_side_cache,
