@@ -221,9 +221,20 @@ jobs:
               with:
                   os: ${{ matrix.host.OS }}
 
+            - name: DIAG4902 kernel state and mbuf sampler
+              if: ${{ matrix.host.OS == 'macos' }}
+              run: |
+                  sw_vers || true
+                  sysctl hw.memsize hw.ncpu kern.ipc.nmbclusters kern.ipc.maxsockbuf net.inet.tcp.sendspace net.inet.tcp.recvspace net.inet.tcp.autorcvbufmax net.inet.tcp.autosndbufmax net.inet.tcp.win_scale_factor net.local.stream.sendspace net.local.stream.recvspace || true
+                  netstat -m || true
+                  nohup python3 utils/diag4902_sampler.py "$RUNNER_TEMP/diag4902_sampler.log" > "$RUNNER_TEMP/diag4902_summary.txt" 2>&1 &
+                  echo $! > "$RUNNER_TEMP/diag4902_sampler.pid"
+
             - name: Build java client
               working-directory: java
               shell: bash
+              env:
+                  DIAG4902_REPS: "5"
               run: |
                   ulimit -n 65536 2>/dev/null || true
                   export AWS_ACCESS_KEY_ID=test_access_key
@@ -243,6 +254,21 @@ jobs:
                           ./gradlew --build-cache --continue build test -x javadoc
                       fi
                   fi
+
+            - name: DIAG4902 evidence
+              if: ${{ always() && matrix.host.OS == 'macos' }}
+              run: |
+                  kill -TERM "$(cat "$RUNNER_TEMP/diag4902_sampler.pid")" 2>/dev/null || true
+                  sleep 2
+                  cat "$RUNNER_TEMP/diag4902_summary.txt" || true
+                  netstat -m || true
+                  echo "== large-value test results"
+                  grep -h -o '<testcase name="[^"]*large_values[^"]*" classname="[^"]*" time="[^"]*"' java/integTest/build/test-results/test/*.xml 2>/dev/null | head -40 || true
+                  grep -h -A3 '<testcase name="[^"]*large_values' java/integTest/build/test-results/test/*.xml 2>/dev/null | grep -A3 "<failure" | head -40 || true
+                  echo "== kernel mbuf log"
+                  log show --last 2h --predicate 'sender == "kernel"' 2>/dev/null | grep -i -E "mbuf|nobuf|jumbo" | tail -20 || true
+                  echo "== sampler peaks"
+                  sort -t= -k5 -n "$RUNNER_TEMP/diag4902_sampler.log" 2>/dev/null | tail -3 || true
 
             - name: Ensure no skipped files by linter
               working-directory: java
@@ -283,7 +309,7 @@ jobs:
     test-pubsub:
         name: Java PubSubTests - ${{ matrix.java }}, EngineVersion - ${{ matrix.engine.version }}, Target - ${{ matrix.host.TARGET }}
         needs: [get-matrices, approve-self-hosted]
-        if: always() && needs.get-matrices.result == 'success' && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped')
+        if: false # DIAG4902
         timeout-minutes: 35
         strategy:
             fail-fast: false
@@ -378,6 +404,7 @@ jobs:
 
     test-lambda-test:
         name: Lambda Test (Linux ARM64)
+        if: false # DIAG4902
         timeout-minutes: 30
         runs-on: ubuntu-24.04-arm
         steps:
@@ -439,6 +466,7 @@ jobs:
 
     test-dns-failover:
         name: DNS Failover Test
+        if: false # DIAG4902
         timeout-minutes: 30
         runs-on: ubuntu-24.04
         steps:
@@ -627,6 +655,7 @@ jobs:
                       java/client/build/reports/spotbugs/**
 
     lint-rust:
+        if: false # DIAG4902
         timeout-minutes: 15
         runs-on: ubuntu-24.04
         steps:

@@ -217,8 +217,11 @@ public class ClusterBatchTests {
                     value, // batch.get(key);
                 };
 
-        Object[] result = clusterClient.exec(batch, true).get();
-        assertArrayEquals(expectedResult, result);
+        int reps = Integer.parseInt(System.getenv().getOrDefault("DIAG4902_REPS", "1"));
+        for (int rep = 0; rep < reps; rep++) { // DIAG4902
+            Object[] result = clusterClient.exec(batch, true).get();
+            assertArrayEquals(expectedResult, result);
+        }
     }
 
     @SneakyThrows

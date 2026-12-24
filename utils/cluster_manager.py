@@ -568,6 +568,8 @@ def start_server(
         # one replica per shard and an empty dataset, so the delay is pure wait.
         "--repl-diskless-sync-delay",
         "0",
+        "--loglevel",  # DIAG4902: log "Error writing to client" reasons
+        "verbose",
     ]
 
     server = Server(host, port)

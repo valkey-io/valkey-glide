@@ -219,6 +219,16 @@ jobs:
               with:
                   os: ${{ matrix.host.OS }}
 
+            - name: DIAG4902 kernel state and mbuf sampler
+              if: ${{ matrix.host.OS == 'macos' }}
+              run: |
+                  sw_vers || true
+                  sysctl hw.memsize hw.ncpu kern.ipc.nmbclusters kern.ipc.maxsockbuf net.inet.tcp.sendspace net.inet.tcp.recvspace net.inet.tcp.autorcvbufmax net.inet.tcp.autosndbufmax net.inet.tcp.win_scale_factor net.local.stream.sendspace net.local.stream.recvspace || true
+                  netstat -m || true
+                  mkdir -p "$GITHUB_WORKSPACE/utils/clusters"
+                  nohup python3 utils/diag4902_sampler.py "$GITHUB_WORKSPACE/utils/clusters/diag4902_sampler.log" > "$RUNNER_TEMP/diag4902_summary.txt" 2>&1 &
+                  echo $! > "$RUNNER_TEMP/diag4902_sampler.pid"
+
             - name: Test with pytest
               if: ${{ env.RUN_FULL_MATRIX != 'true' && env.RUN_SYNC_ONLY == 'false' && env.RUN_ASYNC_ONLY == 'false' }}
               working-directory: ./python
@@ -236,7 +246,8 @@ jobs:
                   fi
                   # With a filter, pytest exits 5 when it matches only serial tests. Let the
                   # serial step decide: it fails the job only if both steps matched nothing.
-                  python3 dev.py test --args -n 4 --dist loadgroup -m "not serial_only" --async-backend=asyncio --html=pytest_report.html --self-contained-html "${filter[@]}" \
+                  # DIAG4902 control arm: the large-value tests also run inside the xdist step.
+                  python3 dev.py test --args -n 4 --dist loadgroup -m "not serial_only or diag4902" --async-backend=asyncio --html=pytest_report.html --self-contained-html "${filter[@]}" \
                       || { rc=$?; [ "$rc" -eq 5 ] && [ -n "$TEST_FILTER" ] && echo "MAIN_RUN_EMPTY=true" >> "$GITHUB_ENV" || exit "$rc"; }
 
             - name: Test with pytest (full matrix, all async backends)
@@ -273,8 +284,10 @@ jobs:
                   python3 dev.py test --args -n 4 --dist loadgroup -m "not serial_only" tests/sync_tests --html=pytest_report.html --self-contained-html
 
             - name: Test with pytest (serial-only tests)
+              if: ${{ !cancelled() }}
               working-directory: ./python
               env:
+                  DIAG4902_REPS: "5"
                   TEST_FILTER: ${{ inputs.test-filter }}
                   AWS_ACCESS_KEY_ID: test_access_key
                   AWS_SECRET_ACCESS_KEY: test_secret_key
@@ -298,6 +311,20 @@ jobs:
                       python3 dev.py test --args -m serial_only --async-backend=asyncio --html=pytest_report_serial.html --self-contained-html "${filter[@]}" \
                           || { rc=$?; [ "$rc" -eq 5 ] && [ -n "$TEST_FILTER" ] && [ "$MAIN_RUN_EMPTY" != "true" ] || exit "$rc"; }
                   fi
+
+            - name: DIAG4902 evidence
+              if: ${{ always() && matrix.host.OS == 'macos' }}
+              run: |
+                  kill -TERM "$(cat "$RUNNER_TEMP/diag4902_sampler.pid")" 2>/dev/null || true
+                  sleep 2
+                  cat "$RUNNER_TEMP/diag4902_summary.txt" || true
+                  netstat -m || true
+                  echo "== server-side write errors"
+                  grep -h -E "No buffer space|Error writing to client|Connection with replica .* lost" "$GITHUB_WORKSPACE"/utils/clusters/*/*/*.log 2>/dev/null | sed -E 's/^[0-9]+:[A-Z] [0-9]+ [A-Za-z]+ [0-9]+ [0-9:.]+ //; s/id=[0-9]+ addr=[^ ]+ laddr=[^ ]+ fd=[0-9]+ //' | cut -c1-160 | sort | uniq -c | sort -rn | head -20 || true
+                  echo "== kernel mbuf log"
+                  log show --last 2h --predicate 'sender == "kernel"' 2>/dev/null | grep -i -E "mbuf|nobuf|jumbo" | tail -20 || true
+                  echo "== sampler peaks"
+                  sort -t= -k5 -n "$GITHUB_WORKSPACE/utils/clusters/diag4902_sampler.log" 2>/dev/null | tail -3 || true
 
             - name: Test with pytest (Unix socket)
               if: >-
@@ -344,10 +371,7 @@ jobs:
         name: Python PubSubTests (async) - ${{ matrix.python }}, EngineVersion - ${{ matrix.engine.version }}, Target - ${{ matrix.host.TARGET }}
         runs-on: ${{ matrix.host.RUNNER }}
         needs: [get-matrices, approve-self-hosted]
-        if: >-
-            always() && needs.get-matrices.result == 'success'
-            && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped') && inputs.containers-only != true
-            && (needs.get-matrices.outputs.run-full-matrix == 'true' || needs.get-matrices.outputs.run-sync-only != 'true')
+        if: false # DIAG4902
         timeout-minutes: 120
         strategy: &pubsub-strategy
             fail-fast: false
@@ -476,10 +500,7 @@ jobs:
         name: Python PubSubTests (sync) - ${{ matrix.python }}, EngineVersion - ${{ matrix.engine.version }}, Target - ${{ matrix.host.TARGET }}
         runs-on: ${{ matrix.host.RUNNER }}
         needs: [get-matrices, approve-self-hosted]
-        if: >-
-            always() && needs.get-matrices.result == 'success'
-            && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped') && inputs.containers-only != true
-            && (needs.get-matrices.outputs.run-full-matrix == 'true' || needs.get-matrices.outputs.run-async-only != 'true')
+        if: false # DIAG4902
         timeout-minutes: 120
         strategy: *pubsub-strategy
         env:
@@ -491,7 +512,7 @@ jobs:
 
     lint:
         runs-on: ubuntu-24.04
-        if: ${{ inputs.containers-only != true }}
+        if: false # DIAG4902
         timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -521,7 +542,7 @@ jobs:
 
     docs-test:
         runs-on: ubuntu-24.04
-        if: ${{ inputs.containers-only != true }}
+        if: false # DIAG4902
         timeout-minutes: 15
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

@@ -187,7 +187,9 @@ class TestGlideClients:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     @pytest.mark.serial_only
-    def test_sync_send_and_receive_large_values(self, request, cluster_mode, protocol):
+    @pytest.mark.diag4902
+    @pytest.mark.parametrize("diag_rep", range(int(os.environ.get("DIAG4902_REPS", "1"))))
+    def test_sync_send_and_receive_large_values(self, request, cluster_mode, protocol, diag_rep):
         glide_sync_client = create_sync_client(
             request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
         )

@@ -376,7 +376,9 @@ class TestBatch:
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     @pytest.mark.parametrize("is_atomic", [True, False])
     @pytest.mark.serial_only
-    async def test_batch_large_values(self, request, cluster_mode, protocol, is_atomic):
+    @pytest.mark.diag4902
+    @pytest.mark.parametrize("diag_rep", range(int(os.environ.get("DIAG4902_REPS", "1"))))
+    async def test_batch_large_values(self, request, cluster_mode, protocol, is_atomic, diag_rep):
         glide_client = await create_client(
             request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
         )
