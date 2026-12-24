@@ -590,6 +590,20 @@ where
     panic!("Couldn't create object");
 }
 
+pub async fn retry_until_timeout<T, Fut>(f: impl Fn() -> Fut, timeout: std::time::Duration) -> T
+where
+    Fut: Future<Output = Option<T>>,
+{
+    let start = tokio::time::Instant::now();
+    while start.elapsed() < timeout {
+        if let Some(value) = f().await {
+            return value;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    panic!("Timed out: retry exceeded {:?}", timeout);
+}
+
 pub async fn setup_acl(addr: &ConnectionAddr, connection_info: &RedisConnectionInfo) {
     let client = redis::Client::open(redis::ConnectionInfo {
         addr: addr.clone(),

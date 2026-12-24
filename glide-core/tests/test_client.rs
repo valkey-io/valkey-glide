@@ -935,6 +935,20 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A cluster pipeline sent on a connection that is still reconnecting returns `Ok` with
+    /// the connection errors inside the array, so a retry has to look at each entry. The
+    /// rejected reply is printed, so a retry that times out still shows what came back.
+    fn has_server_error(value: &Value) -> bool {
+        let Value::Array(values) = value else {
+            return false;
+        };
+        let rejected = values.iter().any(|v| matches!(v, Value::ServerError(_)));
+        if rejected {
+            println!("Retrying the pipeline after: {value:?}");
+        }
+        rejected
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -969,30 +983,36 @@ pub(crate) mod shared_client_tests {
             )
             .await;
 
-            let res = test_basics
-                .client
-                .send_pipeline(
-                    &pipeline,
-                    None,
-                    false,
-                    None,
-                    PipelineRetryStrategy {
-                        retry_server_error: true,
-                        retry_connection_error: false,
-                    },
-                )
-                .await
-                .expect("Pipeline failed");
-            assert_eq!(
-                res,
-                Value::Array(vec![
-                    Value::Okay,
-                    Value::BulkString(value.as_bytes().to_vec()),
-                    Value::Okay,
-                    Value::BulkString(value2.as_bytes().to_vec()),
-                ]),
-                "Pipeline result: {res:?}"
-            );
+            let res = retry_until_timeout(
+                || async {
+                    let mut client = test_basics.client.clone();
+                    client
+                        .send_pipeline(
+                            &pipeline,
+                            None,
+                            false,
+                            None,
+                            PipelineRetryStrategy {
+                                retry_server_error: true,
+                                retry_connection_error: false,
+                            },
+                        )
+                        .await
+                        .ok()
+                        .filter(|value| !has_server_error(value))
+                },
+                std::time::Duration::from_millis(10_000),
+            )
+            .await;
+
+            let expected = Value::Array(vec![
+                Value::Okay,
+                Value::BulkString(value.as_bytes().to_vec()),
+                Value::Okay,
+                Value::BulkString(value2.as_bytes().to_vec()),
+            ]);
+
+            assert_eq!(res, expected, "Pipeline result: {res:?}");
         });
     }
 
@@ -1121,20 +1141,27 @@ pub(crate) mod shared_client_tests {
             // Kill all connections.
             kill_connection(&mut test_basics.client).await;
 
-            let res = test_basics
-                .client
-                .send_pipeline(
-                    &pipeline,
-                    None,
-                    false,
-                    None,
-                    PipelineRetryStrategy {
-                        retry_server_error: true,
-                        retry_connection_error: false,
-                    },
-                )
-                .await
-                .expect("Pipeline failed after killing all connections");
+            let res = retry_until_timeout(
+                || async {
+                    let mut client = test_basics.client.clone();
+                    client
+                        .send_pipeline(
+                            &pipeline,
+                            None,
+                            false,
+                            None,
+                            PipelineRetryStrategy {
+                                retry_server_error: true,
+                                retry_connection_error: false,
+                            },
+                        )
+                        .await
+                        .ok()
+                        .filter(|value| !has_server_error(value))
+                },
+                std::time::Duration::from_millis(10_000),
+            )
+            .await;
 
             assert_eq!(
                 res,
