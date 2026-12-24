@@ -123,6 +123,7 @@ fn standalone_request_defaults() {
     assert!(req.client_name.is_none());
     assert!(!req.lazy_connect);
     assert!(req.inflight_requests_limit.is_none());
+    assert!(req.recovery_requests_queue_size.is_none());
 }
 
 #[test]
@@ -134,6 +135,8 @@ fn cluster_request_defaults() {
     assert_eq!(req.protocol, Some(redis::ProtocolVersion::RESP3));
     // Default periodic checks are Enabled.
     assert!(matches!(req.periodic_checks, Some(PeriodicCheck::Enabled)));
+    // Leave the default queue size to glide-core.
+    assert!(req.recovery_requests_queue_size.is_none());
 }
 
 // ---- TLS modes -------------------------------------------------------
@@ -404,6 +407,7 @@ fn non_iam_credentials_have_no_iam_config() {
 
 // ---- runtime pub/sub opt-in ------------------------------------------
 
+// TODO #7683: Add tests that `subscriptions` and `enable_pubsub` combined with RESP2 are rejected.
 #[test]
 fn enable_pubsub_sets_flag_standalone() {
     let cfg = GlideClientConfiguration::with_address("h", 1);
@@ -660,6 +664,18 @@ fn periodic_checks_default_is_enabled() {
     assert_eq!(PeriodicChecks::default(), PeriodicChecks::Enabled);
 }
 
+// ---- recovery request queue size (cluster only) ---------------------
+
+#[test]
+fn recovery_requests_queue_size_is_forwarded() {
+    for size in [0, u32::MAX] {
+        let req = GlideClusterClientConfiguration::with_address("h", 1)
+            .recovery_requests_queue_size(size)
+            .to_request();
+        assert_eq!(req.recovery_requests_queue_size, Some(size));
+    }
+}
+
 // ---- pub/sub subscriptions ------------------------------------------
 
 #[test]
@@ -690,6 +706,7 @@ fn pubsub_subscriptions_lowered_to_core() {
     assert!(pattern.contains(&b"news.*".to_vec()));
 }
 
+// TODO #7691: Update for `ClusterPubSubSubscriptions::with_sharded_channel`.
 #[test]
 fn pubsub_subscriptions_cluster_sharded() {
     let subs = PubSubSubscriptions::new().subscribe(PubSubChannelMode::Sharded, "shard-ch");

@@ -28,6 +28,7 @@ import static command_request.CommandRequestOuterClass.RequestType.DBSize;
 import static command_request.CommandRequestOuterClass.RequestType.Decr;
 import static command_request.CommandRequestOuterClass.RequestType.DecrBy;
 import static command_request.CommandRequestOuterClass.RequestType.Del;
+import static command_request.CommandRequestOuterClass.RequestType.DelEx;
 import static command_request.CommandRequestOuterClass.RequestType.DelIfEq;
 import static command_request.CommandRequestOuterClass.RequestType.Dump;
 import static command_request.CommandRequestOuterClass.RequestType.Echo;
@@ -303,10 +304,15 @@ import static glide.utils.Java8Utils.createList;
 import static glide.utils.Java8Utils.createMap;
 import static glide.utils.Java8Utils.createSet;
 import static glide.utils.Java8Utils.repeat;
+import static java.nio.charset.StandardCharsets.UTF_8;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyBoolean;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.mockStatic;
+import static org.mockito.Mockito.never;
+import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import command_request.CommandRequestOuterClass.RequestType;
@@ -315,6 +321,7 @@ import glide.api.models.GlideString;
 import glide.api.models.Script;
 import glide.api.models.commands.ClientPauseMode;
 import glide.api.models.commands.ConditionalChange;
+import glide.api.models.commands.DelexOptions;
 import glide.api.models.commands.ExpireOptions;
 import glide.api.models.commands.FailoverOptions;
 import glide.api.models.commands.FlushMode;
@@ -393,6 +400,7 @@ import glide.api.models.commands.stream.StreamTrimOptions;
 import glide.api.models.commands.stream.StreamTrimOptions.MaxLen;
 import glide.api.models.commands.stream.StreamTrimOptions.MinId;
 import glide.managers.CommandManager;
+import glide.managers.ConnectionManager;
 import glide.utils.ArgsBuilder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
@@ -416,6 +424,7 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.mockito.MockedStatic;
 
 public class GlideClientTest {
 
@@ -758,6 +767,96 @@ public class GlideClientTest {
         // verify
         assertEquals(testResponse, response);
         assertEquals(value, payload);
+    }
+
+    /** A client whose connection has the client-side cache {@code GET} fast path enabled. */
+    private GlideClient clientWithClientSideCache() {
+        ConnectionManager connectionManager = mock(ConnectionManager.class);
+        when(connectionManager.isCacheFastPathEnabled()).thenReturn(true);
+        return new GlideClient(
+                new BaseClient.ClientBuilder(connectionManager, commandManager, null, null));
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_client_side_cache_hit_completes_without_dispatch() {
+        String key = "testKey";
+        String value = "testValue";
+        when(commandManager.tryGetCached(eq(key.getBytes(UTF_8)), eq(true)))
+                .thenReturn(value.getBytes(UTF_8));
+
+        CompletableFuture<String> response = clientWithClientSideCache().get(key);
+
+        assertTrue(response.isDone());
+        assertEquals(value, response.get());
+        verify(commandManager, never()).submitNewCommand(eq(Get), any(String[].class), any());
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_binary_client_side_cache_hit_completes_without_dispatch() {
+        GlideString key = gs(new byte[] {(byte) 0xFF, 0x01});
+        byte[] value = new byte[] {(byte) 0xC3, 0x28, 0x00}; // not valid UTF-8
+        when(commandManager.tryGetCached(eq(key.getBytes()), eq(false))).thenReturn(value);
+
+        CompletableFuture<GlideString> response = clientWithClientSideCache().get(key);
+
+        assertTrue(response.isDone());
+        assertArrayEquals(value, response.get().getBytes());
+        verify(commandManager, never()).submitNewCommand(eq(Get), any(GlideString[].class), any());
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_client_side_cache_miss_dispatches_command() {
+        String key = "testKey";
+        String value = "testValue";
+        when(commandManager.tryGetCached(any(), anyBoolean())).thenReturn(null);
+        CompletableFuture<String> testResponse = CompletableFuture.completedFuture(value);
+        when(commandManager.<String>submitNewCommand(eq(Get), eq(new String[] {key}), any()))
+                .thenReturn(testResponse);
+
+        CompletableFuture<String> response = clientWithClientSideCache().get(key);
+
+        assertEquals(testResponse, response);
+        assertEquals(value, response.get());
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_without_client_side_cache_does_not_probe_cache() {
+        String key = "testKey";
+        CompletableFuture<String> testResponse = CompletableFuture.completedFuture("testValue");
+        when(commandManager.<String>submitNewCommand(eq(Get), eq(new String[] {key}), any()))
+                .thenReturn(testResponse);
+        when(commandManager.<GlideString>submitNewCommand(
+                        eq(Get), eq(new GlideString[] {gs(key)}), any()))
+                .thenReturn(CompletableFuture.completedFuture(gs("testValue")));
+
+        GlideClient client =
+                new GlideClient(
+                        new BaseClient.ClientBuilder(
+                                mock(ConnectionManager.class), commandManager, null, null));
+        client.get(key).get();
+        client.get(gs(key)).get();
+
+        verify(commandManager, never()).tryGetCached(any(), anyBoolean());
+    }
+
+    @SneakyThrows
+    @Test
+    public void get_with_open_telemetry_does_not_probe_cache() {
+        String key = "testKey";
+        when(commandManager.<String>submitNewCommand(eq(Get), eq(new String[] {key}), any()))
+                .thenReturn(CompletableFuture.completedFuture("testValue"));
+        GlideClient client = clientWithClientSideCache();
+
+        try (MockedStatic<OpenTelemetry> openTelemetry = mockStatic(OpenTelemetry.class)) {
+            openTelemetry.when(OpenTelemetry::isInitialized).thenReturn(true);
+            assertEquals("testValue", client.get(key).get());
+        }
+
+        verify(commandManager, never()).tryGetCached(any(), anyBoolean());
     }
 
     @SneakyThrows
@@ -11416,7 +11515,91 @@ public class GlideClientTest {
 
     @SneakyThrows
     @Test
-    public void delifeq() {
+    public void delex_ifeq_returns_success() {
+        // setup
+        String key = "testKey";
+        String value = "testValue";
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelEx), eq(new GlideString[] {gs(key), gs("IFEQ"), gs(value)}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delex(key, DelexOptions.onlyIfEqualTo(value));
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delex_ifeq_binary_returns_success() {
+        // setup
+        GlideString key = gs("testKey");
+        GlideString value = gs("testValue");
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelEx), eq(new GlideString[] {key, gs("IFEQ"), value}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delex(key, DelexOptions.onlyIfEqualTo(value));
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delex_ifne_returns_success() {
+        // setup
+        String key = "testKey";
+        String value = "testValue";
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelEx), eq(new GlideString[] {gs(key), gs("IFNE"), gs(value)}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delex(key, DelexOptions.onlyIfNotEqualTo(value));
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delex_ifne_binary_returns_success() {
+        // setup
+        GlideString key = gs("testKey");
+        GlideString value = gs("testValue");
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelEx), eq(new GlideString[] {key, gs("IFNE"), value}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delex(key, DelexOptions.onlyIfNotEqualTo(value));
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delifeq_returns_success() {
         // setup
         String key = "testKey";
         String value = "testValue";
@@ -11424,6 +11607,27 @@ public class GlideClientTest {
         testResponse.complete(true);
         when(commandManager.<Boolean>submitNewCommand(
                         eq(DelIfEq), eq(new String[] {key, value}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<Boolean> response = service.delifeq(key, value);
+        Boolean payload = response.get();
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(true, payload);
+    }
+
+    @SneakyThrows
+    @Test
+    public void delifeq_binary_returns_success() {
+        // setup
+        GlideString key = gs("testKey");
+        GlideString value = gs("testValue");
+        CompletableFuture<Boolean> testResponse = new CompletableFuture<>();
+        testResponse.complete(true);
+        when(commandManager.<Boolean>submitNewCommand(
+                        eq(DelIfEq), eq(new GlideString[] {key, value}), any()))
                 .thenReturn(testResponse);
 
         // exercise
@@ -16593,6 +16797,88 @@ public class GlideClientTest {
                         0L,
                         5000L,
                         MigrateOptions.builder().replace(true).build());
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(OK, response.get());
+    }
+
+    @SneakyThrows
+    @Test
+    public void migrate_returns_success() {
+        // setup
+        CompletableFuture<String> testResponse = new CompletableFuture<>();
+        testResponse.complete(OK);
+        when(commandManager.<String>submitNewCommand(
+                        eq(Migrate), eq(new String[] {"host", "6380", "key", "3", "5000"}), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<String> response = service.migrate("host", 6380L, "key", 3L, 5000L);
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(OK, response.get());
+    }
+
+    @SneakyThrows
+    @Test
+    public void migrate_binary_returns_success() {
+        // setup
+        CompletableFuture<String> testResponse = new CompletableFuture<>();
+        testResponse.complete(OK);
+        when(commandManager.<String>submitNewCommand(
+                        eq(Migrate),
+                        eq(new GlideString[] {gs("host"), gs("6380"), gs("key"), gs("3"), gs("5000")}),
+                        any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<String> response = service.migrate("host", 6380L, gs("key"), 3L, 5000L);
+
+        // verify
+        assertEquals(testResponse, response);
+        assertEquals(OK, response.get());
+    }
+
+    private static List<Arguments> getMigrateOptions() {
+        return Arrays.asList(
+                Arguments.of(
+                        "String key, COPY REPLACE",
+                        false,
+                        MigrateOptions.builder().copy(true).replace(true).build(),
+                        new GlideString[] {gs("COPY"), gs("REPLACE")}),
+                Arguments.of(
+                        "GlideString key, AUTH",
+                        true,
+                        MigrateOptions.builder().password("pass").build(),
+                        new GlideString[] {gs("AUTH"), gs("pass")}),
+                Arguments.of(
+                        "String key, AUTH2",
+                        false,
+                        MigrateOptions.builder().username("user").password("pass").build(),
+                        new GlideString[] {gs("AUTH2"), gs("user"), gs("pass")}));
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("getMigrateOptions")
+    public void migrate_with_options_returns_success(
+            String testName, boolean binaryKey, MigrateOptions options, GlideString[] optionArgs) {
+        // setup
+        CompletableFuture<String> testResponse = new CompletableFuture<>();
+        testResponse.complete(OK);
+        GlideString[] args =
+                concatenateArrays(
+                        new GlideString[] {gs("host"), gs("6380"), gs("key"), gs("3"), gs("5000")}, optionArgs);
+        when(commandManager.<String>submitNewCommand(eq(Migrate), eq(args), any()))
+                .thenReturn(testResponse);
+
+        // exercise
+        CompletableFuture<String> response =
+                binaryKey
+                        ? service.migrate("host", 6380L, gs("key"), 3L, 5000L, options)
+                        : service.migrate("host", 6380L, "key", 3L, 5000L, options);
 
         // verify
         assertEquals(testResponse, response);

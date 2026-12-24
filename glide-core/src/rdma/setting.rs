@@ -36,6 +36,13 @@ pub enum RdmaUnavailable {
     #[error("an RDMA configuration requires a provider; none was set")]
     NoProviderConfigured,
 
+    /// The `tcp` provider was asked for, but this build has only `efa-direct`.
+    #[error(
+        "this build of GLIDE has no `tcp` RDMA provider; it is for development and \
+         tests only, in a build with the `rdma-tcp-dev` feature."
+    )]
+    TcpProviderNotBuilt,
+
     /// A node did not recognise the RDMA commands, so whatever module serves them
     /// is not loaded there.
     #[error("node {node} has no RDMA module loaded")]
@@ -102,7 +109,7 @@ pub enum RdmaUnavailable {
 pub enum IncompatibleSetting {
     /// Compression is enabled.
     Compression,
-    /// `lazy_connect` is set.
+    /// `lazy_connect` or `connect_in_background` is set.
     LazyConnect,
     /// The client is in read-only mode.
     ReadOnly,
@@ -121,7 +128,7 @@ impl std::fmt::Display for IncompatibleSetting {
                 "compression: an RDMA read transfers stored bytes directly and does \
                  not decompress them. Use separate clients, one per feature."
             }
-            Self::LazyConnect => "lazy_connect yet.",
+            Self::LazyConnect => "lazy_connect or connect_in_background yet.",
             Self::ReadOnly => {
                 "read-only mode: the transfer commands are not recognised as readonly \
                  commands, so a read-only client rejects them. RDMA transfers run \
@@ -154,7 +161,15 @@ impl RdmaSetting {
                     .bind()
                     .map(|bind| format!(", bind: {bind}"))
                     .unwrap_or_default();
-                format!("\nRDMA: {:?}{interface}{bind}", config.provider())
+                let device_memory = if config.device_memory() {
+                    ", device memory"
+                } else {
+                    ""
+                };
+                format!(
+                    "\nRDMA: {:?}{interface}{bind}{device_memory}",
+                    config.provider()
+                )
             }
         }
     }
@@ -167,6 +182,20 @@ mod tests {
     #[test]
     fn an_absent_setting_logs_nothing() {
         assert_eq!(RdmaSetting::Absent.log_summary(), "");
+    }
+
+    #[cfg(feature = "rdma")]
+    #[test]
+    fn a_setting_with_device_memory_says_so_in_the_log() {
+        let config = glide_rdma::FabricConfig::new(glide_rdma::Provider::EfaDirect);
+        assert_eq!(
+            RdmaSetting::Configured(config.clone()).log_summary(),
+            "\nRDMA: EfaDirect"
+        );
+        assert_eq!(
+            RdmaSetting::Configured(config.with_device_memory()).log_summary(),
+            "\nRDMA: EfaDirect, device memory"
+        );
     }
 
     #[test]

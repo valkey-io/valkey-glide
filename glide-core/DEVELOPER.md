@@ -61,6 +61,18 @@ To run [DNS tests](tests/test_dns.rs) locally:
 
 If the environment variable is not set, DNS tests will be skipped.
 
+### Unix Socket Tests
+
+To run the standalone tests over a Unix domain socket, set `GLIDE_TEST_UNIX_SOCKET=1`.
+The non-TLS standalone test servers then listen only on a socket, with no TCP port:
+
+```bash
+GLIDE_TEST_UNIX_SOCKET=1 cargo test --features "proto,socket-layer,standalone_heartbeat"
+```
+
+Unset it or use any other value to keep the default TCP transport.
+Tests that start a TCP server of their own still use TCP. CI runs this in the nightly full matrix.
+
 ### RDMA Tests
 
 RDMA is opt-in at build time through the `rdma` feature. `libfabric` 2.4 or newer is
@@ -73,7 +85,7 @@ opens a fabric over the `tcp` provider and runs mostly against mock servers, plu
 the test suite starts:
 
 ```bash
-cargo test --features rdma --test test_rdma
+cargo test --features rdma-tcp-dev --test test_rdma
 ```
 
 [`tests/test_rdma_remote.rs`](tests/test_rdma_remote.rs) performs real transfers and is
@@ -83,10 +95,12 @@ and pick the provider:
 ```bash
 export GLIDE_RDMA_SERVER=<host>:<port>
 export GLIDE_RDMA_PROVIDER=efa-direct  # on a machine with an EFA device, or tcp
-cargo test --features rdma --test test_rdma_remote -- --ignored --nocapture
+cargo test --features rdma-tcp-dev --test test_rdma_remote -- --ignored --nocapture
 ```
 
-For `tcp`, load the module with `fabric-provider Emulated`; its default is `EfaDirect`. Set
+`rdma-tcp-dev` is `rdma` plus the `tcp` provider, which a release build does not carry (see
+`glide_rdma::Provider::Tcp`). For `tcp`, load the module with `fabric-provider Emulated`; its
+default is `EfaDirect`. Set
 `GLIDE_RDMA_INTERFACE` to choose a network interface when the machine has more than one.
 
 ## Timeout Watchdog Diagnostics
@@ -125,21 +139,23 @@ Timeout: cmd=GET node=10.0.0.1:6379 cause=ServerUnresponsive phase=Sent
 | `cmd` | The Valkey command that timed out |
 | `node` | The resolved target node address (or `"unknown"` if routing didn't complete) |
 | `cause` | Classified root cause (see below) |
-| `phase` | `Queued` = command never left the client; `Sent` = command was sent, awaiting response |
+| `phase` | `Queued` = command is not on the wire (not sent yet, or waiting to retry); `Sent` = command was sent, awaiting response |
 | `elapsed` | Actual wall-clock time since submission |
 | `configured` | The timeout duration that was set |
 | `pending` | Total commands registered with the watchdog at fire time |
 | `inflight` | Format: `at_register→at_timeout`. Shows how backpressure changed during the timeout window |
 | `p99` | Recent p99 latency for this client (from the last 4096 commands) |
 | `suggested_timeout` | 3× observed p99, floored at the configured timeout |
+| `retries` | Failed attempts so far on this command; omitted when 0 |
 | `rss` | Process resident set size in MB at fire time (Linux/macOS) |
 
 ### Timeout Causes
 
 | Cause | Meaning | Typical Action |
 |-------|---------|----------------|
-| `ServerUnresponsive` | Command was sent but the server didn't respond | Check server health, network, slow queries |
-| `ClientBackpressure` | Command never left the client (phase=Queued) | Tokio runtime is starved or connection pool is exhausted |
+| `ServerUnresponsive` | Command was sent but the server didn't respond. For a multi-slot command it also covers a part that is waiting to retry, since only the command as a whole is tracked | Check server health, network, slow queries; for a multi-slot command, also look for a failing node or slot migration |
+| `ClientBackpressure` | Command never left the client (phase=Queued, no retries) | Tokio runtime is starved or connection pool is exhausted |
+| `WaitingToRetry` | An attempt failed and the command timed out before its retry was sent (phase=Queued, `retries` > 0), for example while sleeping before a cluster retry | Look for the failure the client is retrying (node down, failover, topology change) |
 | `SystemOverload` | >100 commands pending across many nodes | Local resource exhaustion (CPU, memory, FDs) |
 
 ### Inflight Trend

@@ -2,6 +2,7 @@
 package glide.api.commands;
 
 import glide.api.models.GlideString;
+import glide.api.models.commands.DelexOptions;
 import glide.api.models.commands.GetExOptions;
 import glide.api.models.commands.SetOptions;
 import glide.api.models.commands.SetOptions.SetOptionsBuilder;
@@ -63,6 +64,12 @@ public interface StringBaseCommands {
      * Gets the value associated with the given <code>key</code>, or <code>null</code> if no such
      * <code>key</code> exists.
      *
+     * <p>With a {@link glide.api.models.configuration.ClientSideCache} whose {@code fastPath} is
+     * enabled, a cache hit returns an already completed future, so non-async stages run on the
+     * calling thread. A hit is served even at the in-flight requests limit, with the circuit breaker
+     * open, or while reconnecting. Some hits still take the regular path, for example with a
+     * server-assisted cache, compression, OpenTelemetry or a {@code ClientPool} client.
+     *
      * @see <a href="https://valkey.io/commands/get/">valkey.io</a> for details.
      * @param key The <code>key</code> to retrieve from the database.
      * @return If <code>key</code> exists, returns the <code>value</code> of <code>key</code> as a
@@ -81,6 +88,12 @@ public interface StringBaseCommands {
     /**
      * Gets the value associated with the given <code>key</code>, or <code>null</code> if no such
      * <code>key</code> exists.
+     *
+     * <p>With a {@link glide.api.models.configuration.ClientSideCache} whose {@code fastPath} is
+     * enabled, a cache hit returns an already completed future, so non-async stages run on the
+     * calling thread. A hit is served even at the in-flight requests limit, with the circuit breaker
+     * open, or while reconnecting. Some hits still take the regular path, for example with a
+     * server-assisted cache, compression, OpenTelemetry or a {@code ClientPool} client.
      *
      * @see <a href="https://valkey.io/commands/get/">valkey.io</a> for details.
      * @param key The <code>key</code> to retrieve from the database.
@@ -725,15 +738,49 @@ public interface StringBaseCommands {
     CompletableFuture<Long> append(GlideString key, GlideString value);
 
     /**
+     * Deletes <code>key</code> if its value meets the given condition.
+     *
+     * @since Valkey 9.2.0.
+     * @see <a href="https://valkey.io/commands/delex/">valkey.io</a> for details.
+     * @param key The key to delete.
+     * @param options The condition for deleting the key.
+     * @return <code>true</code> if <code>key</code> was deleted, <code>false</code> otherwise.
+     * @example
+     *     <pre>{@code
+     * client.set("key", "value").get();
+     * assert !client.delex("key", DelexOptions.onlyIfEqualTo("other_value")).get();
+     * assert !client.delex("key", DelexOptions.onlyIfNotEqualTo("value")).get();
+     * assert client.delex("key", DelexOptions.onlyIfEqualTo("value")).get();
+     * }</pre>
+     */
+    CompletableFuture<Boolean> delex(String key, DelexOptions options);
+
+    /**
+     * Deletes <code>key</code> if its value meets the given condition.
+     *
+     * @since Valkey 9.2.0.
+     * @see <a href="https://valkey.io/commands/delex/">valkey.io</a> for details.
+     * @param key The key to delete.
+     * @param options The condition for deleting the key.
+     * @return <code>true</code> if <code>key</code> was deleted, <code>false</code> otherwise.
+     * @example
+     *     <pre>{@code
+     * client.set(gs("key"), gs("value")).get();
+     * assert !client.delex(gs("key"), DelexOptions.onlyIfEqualTo(gs("other_value"))).get();
+     * assert !client.delex(gs("key"), DelexOptions.onlyIfNotEqualTo(gs("value"))).get();
+     * assert client.delex(gs("key"), DelexOptions.onlyIfEqualTo(gs("value"))).get();
+     * }</pre>
+     */
+    CompletableFuture<Boolean> delex(GlideString key, DelexOptions options);
+
+    /**
      * Deletes <code>key</code> if its value equals <code>value</code>.
      *
      * @since Valkey 9.0.0.
      * @see <a href="https://valkey.io/commands/delifeq/">valkey.io</a> for details.
      * @param key The key to delete.
-     * @param value The comparison value. The key is only deleted if its current value matches
-     *     exactly.
-     * @return <code>true</code> if <code>key</code> was deleted, <code>false</code> if <code>key
-     *     </code> did not exist or its value did not match <code>value</code>.
+     * @param value The value to compare against the key.
+     * @return <code>true</code> if <code>key</code> was deleted, <code>false</code> otherwise.
      * @example
      *     <pre>{@code
      * Boolean deleted = client.delifeq("key", "value").get();
@@ -748,10 +795,8 @@ public interface StringBaseCommands {
      * @since Valkey 9.0.0.
      * @see <a href="https://valkey.io/commands/delifeq/">valkey.io</a> for details.
      * @param key The key to delete.
-     * @param value The comparison value. The key is only deleted if its current value matches
-     *     exactly.
-     * @return <code>true</code> if <code>key</code> was deleted, <code>false</code> if <code>key
-     *     </code> did not exist or its value did not match <code>value</code>.
+     * @param value The value to compare against the key.
+     * @return <code>true</code> if <code>key</code> was deleted, <code>false</code> otherwise.
      * @example
      *     <pre>{@code
      * Boolean deleted = client.delifeq(gs("key"), gs("value")).get();

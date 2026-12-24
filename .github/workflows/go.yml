@@ -10,13 +10,28 @@ on:
             - release-*
             - v*
         paths:
-            - glide-core/src/**
-            - glide-core/redis-rs/redis/src/**
+            - glide-core/**
+            - glide-logger/**
+            - glide-telemetry/**
+            - glide-rdma/**
             - ffi/src/**
+            - ffi/Cargo.toml
+            - ffi/Cargo.lock
+            - ffi/cbindgen.toml
+            - ffi/clippy.toml
+            - ffi/tests/**
+            - ffi/.cargo/config.toml
+            - .cargo/config.toml
+            - deny.toml
             - utils/cluster_manager.py
             - go/**
             - .github/workflows/go.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-shared-dependencies/action.yml
+            - .github/actions/install-rust/action.yml
+            - .github/actions/install-protoc/action.yml
+            - .github/actions/install-zig/action.yml
+            - .github/actions/setup-dns-tests/**
             - .github/actions/test-benchmark/action.yml
             - .github/actions/lint-rust/action.yml
             - .github/actions/install-engine/action.yml
@@ -26,13 +41,28 @@ on:
             - "!**/THIRD_PARTY_LICENSES*"
     pull_request:
         paths:
-            - glide-core/src/**
-            - glide-core/redis-rs/redis/src/**
+            - glide-core/**
+            - glide-logger/**
+            - glide-telemetry/**
+            - glide-rdma/**
             - ffi/src/**
+            - ffi/Cargo.toml
+            - ffi/Cargo.lock
+            - ffi/cbindgen.toml
+            - ffi/clippy.toml
+            - ffi/tests/**
+            - ffi/.cargo/config.toml
+            - .cargo/config.toml
+            - deny.toml
             - utils/cluster_manager.py
             - go/**
             - .github/workflows/go.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-shared-dependencies/action.yml
+            - .github/actions/install-rust/action.yml
+            - .github/actions/install-protoc/action.yml
+            - .github/actions/install-zig/action.yml
+            - .github/actions/setup-dns-tests/**
             - .github/actions/test-benchmark/action.yml
             - .github/actions/lint-rust/action.yml
             - .github/actions/install-engine/action.yml
@@ -68,6 +98,10 @@ on:
                 description: "(Optional) Test run name"
     workflow_call:
         inputs:
+            ffi-lint-covered:
+                description: "The caller also runs the FFI lint job"
+                type: boolean
+                default: false
             full-matrix:
                 description: "Run the full engine, host, and language version matrix"
                 type: boolean
@@ -166,6 +200,12 @@ jobs:
                       ${{ matrix.host.TARGET }}-glide-core
                       ${{ matrix.host.TARGET }}
 
+            - name: Ensure worktree is clean before RC changes
+              if: ${{ inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go RC pre-script baseline
+
             - name: Run patch to test with RC
               working-directory: go
               if: ${{ inputs.rc-version }}
@@ -173,6 +213,10 @@ jobs:
                   RC_VERSION: ${{ inputs.rc-version }}
               run: |
                   ./scripts/rc-testing/rc-test.sh "$RC_VERSION"
+
+            - name: Validate RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
 
             - uses: ./.github/actions/setup-dns-tests
               with:
@@ -190,13 +234,11 @@ jobs:
                   ulimit -n 65536 2>/dev/null || true
                   if [[ -n "$RC_VERSION" ]]; then
                     make install-tools
-                    make -k integ-test
+                    make -k integ-test tls-test opentelemetry-test
                   else
                     make install-tools build
-                    make -k unit-test integ-test
+                    make -k unit-test integ-test tls-test opentelemetry-test
                   fi
-                  make -k tls-test tls=true
-                  make -k opentelemetry-test
 
             - name: Run Example Tests
               # Runs on the newest Valkey engine in the matrix so that examples for
@@ -204,8 +246,7 @@ jobs:
               # that actually implements them. Older engines remain covered by the
               # version-gated integration tests.
               working-directory: go
-              # TODO #7312: Bump to 9.2.0 once released
-              if: ${{ matrix.engine.type == 'valkey' && matrix.engine.version == '9.2.0-rc1' && !inputs.rc-version }}
+              if: ${{ matrix.engine.type == 'valkey' && matrix.engine.version == '9.2' && !inputs.rc-version }}
               run: |
                   make -k example-test
 
@@ -216,6 +257,16 @@ jobs:
                   target: ${{ matrix.host.TARGET }}
                   language-version: ${{ matrix.go }}
                   base-language-version: ${{ env.BASE_GO_VERSION }}
+
+            - name: Validate final RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC workload"
+
+            - name: Ensure build and tests leave the worktree clean
+              if: ${{ !inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go build, tests, examples, and benchmarks
 
             - name: Upload logs and reports
               if: always()
@@ -232,6 +283,9 @@ jobs:
         timeout-minutes: 10
         runs-on: ubuntu-24.04
         if: ${{ !inputs.rc-version }}
+        env:
+            # ffi.yml covers FFI changes on PRs and pushes. Standalone Go runs still check for toolchain drift.
+            RUN_FFI_LINT: ${{ !inputs.ffi-lint-covered && github.event_name != 'pull_request' && github.event_name != 'push' }}
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -246,7 +300,9 @@ jobs:
               with:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
 
-            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+            - name: Cache FFI lint dependencies
+              if: env.RUN_FFI_LINT == 'true'
+              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       ffi/target
@@ -255,7 +311,12 @@ jobs:
                       x86_64-unknown-linux-gnu-glide-core
                       x86_64-unknown-linux-gnu
 
+            - name: Install Rust for Go build tools
+              if: env.RUN_FFI_LINT != 'true'
+              uses: ./.github/actions/install-rust
+
             - name: lint rust
+              if: env.RUN_FFI_LINT == 'true'
               uses: ./.github/actions/lint-rust
               with:
                   cargo-toml-folder: ffi
@@ -265,6 +326,27 @@ jobs:
               working-directory: go
               run: |
                   make install-dev-tools install-build-tools gen-c-bindings generate-protobuf lint-ci
+
+            - name: Check integration tests build in release-candidate mode
+              # rc-test.sh turns go/ into a separate go-test-rc module that depends on the
+              # client module, so the integration tests must only use its exported packages.
+              # Rebuild that layout against the local source and vet it, without servers.
+              working-directory: go
+              run: |
+                  rc_dir="$RUNNER_TEMP/go-test-rc"
+                  mkdir -p "$rc_dir"
+                  cp -r go.mod go.sum integTest "$rc_dir"/
+                  cd "$rc_dir"
+                  go mod edit -module=github.com/valkey-io/valkey-glide/go-test-rc \
+                      -require=github.com/valkey-io/valkey-glide/go/v2@v2.0.0 \
+                      -replace=github.com/valkey-io/valkey-glide/go/v2="$GITHUB_WORKSPACE/go"
+                  go mod tidy
+                  go vet ./integTest/...
+
+            - name: Ensure lint, generation and the RC build check leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go cbindgen, protobuf generation, lint and RC build check
 
     get-containers:
         runs-on: ubuntu-24.04
@@ -288,7 +370,7 @@ jobs:
         runs-on: ${{ matrix.host.RUNNER }}
         needs: [get-containers, approve-self-hosted]
         if: always() && needs.get-containers.result == 'success' && (needs.approve-self-hosted.result == 'success' || needs.approve-self-hosted.result == 'skipped')
-        timeout-minutes: 25
+        timeout-minutes: 35
         strategy:
             fail-fast: false
             matrix:
@@ -352,6 +434,12 @@ jobs:
                   key: ${{ matrix.host.IMAGE }}-go
                   restore-keys: ${{ matrix.host.IMAGE }}
 
+            - name: Ensure worktree is clean before RC changes
+              if: ${{ inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go RC pre-script baseline
+
             - name: Run patch to test with RC
               working-directory: go
               if: ${{ inputs.rc-version }}
@@ -359,6 +447,10 @@ jobs:
                   RC_VERSION: ${{ inputs.rc-version }}
               run: |
                   ./scripts/rc-testing/rc-test.sh "$RC_VERSION"
+
+            - name: Validate RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
 
             - uses: ./.github/actions/setup-dns-tests
               with:
@@ -376,11 +468,21 @@ jobs:
                   ulimit -n 65536 2>/dev/null || true
                   if [[ -n "$RC_VERSION" ]]; then
                     make install-tools
-                    make -k integ-test
+                    make -k integ-test tls-test
                   else
                     make install-tools build
-                    make -k unit-test integ-test
+                    make -k unit-test integ-test tls-test
                   fi
+
+            - name: Validate final RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC workload"
+
+            - name: Ensure container build and tests leave the worktree clean
+              if: ${{ !inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go container build and tests
 
             - name: Upload test reports
               if: always()
@@ -438,6 +540,12 @@ jobs:
                       ${{ matrix.host.TARGET }}-glide-core
                       ${{ matrix.host.TARGET }}
 
+            - name: Ensure worktree is clean before RC changes
+              if: ${{ inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go RC pre-script baseline
+
             - name: Run patch to test with RC
               working-directory: go
               if: ${{ inputs.rc-version }}
@@ -446,6 +554,10 @@ jobs:
               run: |
                   ./scripts/rc-testing/rc-test.sh "$RC_VERSION"
 
+            - name: Validate RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC script"
+
             - name: Install & build & test
               working-directory: go
               env:
@@ -453,12 +565,20 @@ jobs:
               run: |
                   if [[ -n "$RC_VERSION" ]]; then
                     make install-tools
-                    make -k long-timeout-test test-filter=TestLongTimeout
                   else
                     make install-tools build
-                    make -k long-timeout-test test-filter=TestLongTimeout
                   fi
-                  make -k pubsub-test
+                  make -k long-timeout-test pubsub-test test-filter=TestLongTimeout
+
+            - name: Validate final RC worktree changes
+              if: ${{ inputs.rc-version }}
+              run: bash .github/scripts/validate-go-rc-changes.sh "Go RC workload"
+
+            - name: Ensure long-timeout tests leave the worktree clean
+              if: ${{ !inputs.rc-version }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Go long-timeout and PubSub tests
 
             - name: Upload logs and reports
               if: always()

@@ -59,6 +59,7 @@ pub enum GlideOTELError {
 
 /// Default interval in milliseconds for flushing open telemetry data to the collector.
 pub const DEFAULT_FLUSH_SIGNAL_INTERVAL_MS: u32 = 5000;
+const SHUTDOWN_TIMEOUT_SECS: u64 = 5;
 
 /// Default trace sampling percentage for sending OpenTelemetry data to the collector.
 pub const DEFAULT_TRACE_SAMPLE_PERCENTAGE: u32 = 1;
@@ -638,6 +639,9 @@ static SCOPE_RELEASE_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = O
 /// shutdown now goes through the owned [`SdkTracerProvider`].
 static TRACER_PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
 
+/// Keeps the meter provider available for explicit shutdown and export.
+static METER_PROVIDER: OnceLock<SdkMeterProvider> = OnceLock::new();
+
 /// Singleton instance of GlideOpenTelemetry. Ensures that telemetry setup happens only once across the application.
 static OTEL: OnceCell<RwLock<GlideOpenTelemetry>> = OnceCell::new();
 
@@ -770,6 +774,7 @@ impl GlideOpenTelemetry {
     /// Returns an error if the configuration is invalid:
     /// - `flush_interval_ms` cannot be zero
     /// - `trace_sample_percentage` must be between 0 and 100
+    /// - at least one of `traces` or `metrics` must be provided
     fn validate_config(config: GlideOpenTelemetryConfig) -> Result<(), GlideOTELError> {
         // Validate flush_interval_ms
         if config.flush_interval_ms.is_zero() {
@@ -786,6 +791,15 @@ impl GlideOpenTelemetry {
                 "Trace sample percentage must be between 0 and 100".into(),
             ));
         }
+
+        // At least one of traces or metrics must be provided
+        if config.traces.is_none() && config.metrics.is_none() {
+            return Err(GlideOTELError::Other(
+                "At least one of traces or metrics must be provided for OpenTelemetry configuration"
+                    .to_string(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -949,6 +963,7 @@ impl GlideOpenTelemetry {
             }
         };
 
+        let _ = METER_PROVIDER.set(meter_provider.clone());
         global::set_meter_provider(meter_provider);
 
         Ok(())
@@ -1219,14 +1234,66 @@ impl GlideOpenTelemetry {
         GlideSpan::new(name)
     }
 
-    /// Trigger a shutdown procedure flushing all remaining traces
+    /// Run one provider's shutdown on its own thread and return a receiver for the result.
+    fn start_shutdown(
+        signal: &'static str,
+        shutdown: impl FnOnce() -> Result<(), OTelSdkError> + Send + 'static,
+    ) -> std::io::Result<std::sync::mpsc::Receiver<Result<(), OTelSdkError>>> {
+        let (send, receive) = std::sync::mpsc::sync_channel(1);
+        std::thread::Builder::new()
+            .name(format!("glide-{signal}-shutdown"))
+            .spawn(move || {
+                let _ = send.send(shutdown());
+            })?;
+        Ok(receive)
+    }
+
+    /// Shut down the tracer and meter providers, flushing pending telemetry.
+    ///
+    /// Traces and metrics share a single five-second deadline. OTLP exporters
+    /// need the Tokio runtime used by [`Self::initialise`] to keep running.
+    /// Calling this on that runtime's only thread or in a forked child can
+    /// prevent export until the deadline expires. In that case shutdown
+    /// returns without guaranteeing delivery of pending telemetry.
     pub fn shutdown() {
-        if let Some(provider) = TRACER_PROVIDER.get()
-            && let Err(e) = provider.shutdown()
-        {
+        use std::sync::mpsc::RecvTimeoutError;
+
+        // An async exporter may need the same runtime thread that called shutdown.
+        // Start both providers before waiting so they share one deadline.
+        let deadline = std::time::Instant::now() + Duration::from_secs(SHUTDOWN_TIMEOUT_SECS);
+        let traces = TRACER_PROVIDER
+            .get()
+            .map(|provider| Self::start_shutdown("traces", move || provider.shutdown()));
+        let metrics = METER_PROVIDER
+            .get()
+            .map(|provider| Self::start_shutdown("metrics", move || provider.shutdown()));
+
+        for (signal, pending) in [("traces", traces), ("metrics", metrics)] {
+            let Some(pending) = pending else { continue };
+            let error = match pending {
+                Ok(receive) => match receive
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                {
+                    Ok(Ok(())) => continue,
+                    Ok(Err(error)) => error.to_string(),
+                    Err(RecvTimeoutError::Timeout) => {
+                        log_warn(
+                            "opentelemetry",
+                            format!(
+                                "Shutdown timed out after {SHUTDOWN_TIMEOUT_SECS} s. Pending {signal} may not have been exported."
+                            ),
+                        );
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => {
+                        "shutdown worker disconnected".to_string()
+                    }
+                },
+                Err(error) => error.to_string(),
+            };
             log_warn(
                 "opentelemetry",
-                format!("Failed to shut down tracer provider: {e}"),
+                format!("Failed to shut down {signal} provider: {error}"),
             );
         }
     }
@@ -1897,5 +1964,44 @@ mod tests {
                 );
             }
         });
+    }
+
+    #[test]
+    fn test_validate_config_rejects_no_exporter() {
+        let config = GlideOpenTelemetryConfigBuilder::default()
+            .with_flush_interval(Duration::from_millis(1000))
+            .build();
+        let result = GlideOpenTelemetry::validate_config(config);
+        assert!(result.is_err());
+        let err = result.unwrap_err().to_string();
+        assert!(
+            err.contains(
+                "At least one of traces or metrics must be provided for OpenTelemetry configuration"
+            ),
+            "Unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_config_accepts_traces_only() {
+        let config = GlideOpenTelemetryConfigBuilder::default()
+            .with_flush_interval(Duration::from_millis(1000))
+            .with_trace_exporter(
+                GlideOpenTelemetrySignalsExporter::File(PathBuf::from("/tmp/traces.json")),
+                Some(50),
+            )
+            .build();
+        assert!(GlideOpenTelemetry::validate_config(config).is_ok());
+    }
+
+    #[test]
+    fn test_validate_config_accepts_metrics_only() {
+        let config = GlideOpenTelemetryConfigBuilder::default()
+            .with_flush_interval(Duration::from_millis(1000))
+            .with_metrics_exporter(GlideOpenTelemetrySignalsExporter::File(PathBuf::from(
+                "/tmp/metrics.json",
+            )))
+            .build();
+        assert!(GlideOpenTelemetry::validate_config(config).is_ok());
     }
 }

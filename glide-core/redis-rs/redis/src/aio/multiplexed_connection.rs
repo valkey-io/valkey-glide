@@ -19,7 +19,7 @@ use futures_util::{
     future::{AbortHandle, Abortable, Future, FutureExt},
     ready,
     sink::Sink,
-    stream::{self, Stream, StreamExt, TryStreamExt as _},
+    stream::{self, Stream, StreamExt},
 };
 use glide_logger::log_error;
 use pin_project_lite::pin_project;
@@ -130,9 +130,19 @@ impl<W: AsyncWrite> Sink<crate::cmd::SendBuf> for VectoredSink<W> {
             crate::cmd::SendBuf::Contiguous(buf) => {
                 if !buf.is_empty() {
                     *this.queued_bytes += buf.len();
-                    // from_owner: avoids Bytes::from(Vec)'s shrink-realloc
-                    // on excess capacity.
-                    this.queue.push_back(bytes::Bytes::from_owner(buf));
+                    // `Cmd::get_packed_command` reserves the exact packed
+                    // length, so its Vec has no spare capacity and
+                    // `Bytes::from` takes it over as a boxed slice: no
+                    // allocation. `from_owner` would allocate an owner box per
+                    // command. A Vec with spare capacity costs one header box
+                    // either way (`Bytes::from` allocates a `Shared` header
+                    // for it), so it keeps the existing `from_owner` path.
+                    let queued = if buf.len() == buf.capacity() {
+                        bytes::Bytes::from(buf)
+                    } else {
+                        bytes::Bytes::from_owner(buf)
+                    };
+                    this.queue.push_back(queued);
                 }
             }
             crate::cmd::SendBuf::Segmented(segments) => {
@@ -176,9 +186,9 @@ pin_project! {
 
 impl<R, W> Stream for SplitSinkStream<R, W>
 where
-    R: Stream<Item = RedisResult<Value>>,
+    R: Stream,
 {
-    type Item = RedisResult<Value>;
+    type Item = R::Item;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Option<Self::Item>> {
         self.project().read.poll_next(cx)
@@ -205,6 +215,29 @@ where
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Result<(), Self::Error>> {
         self.project().write.poll_close(cx)
+    }
+}
+
+/// An item of a connection's read stream, with the codec's two error layers
+/// kept apart: an outer `Err` is a read or codec error and ends the stream,
+/// while an inner `Err` is a reply the codec returns as an error (a reply
+/// nested too deeply), which fails only its request.
+type ReadItem = RedisResult<RedisResult<Value>>;
+
+/// The codec a multiplexed connection reads and writes `stream` through:
+/// replies decoded by [`ValueCodec`], commands written by [`VectoredSink`].
+/// Tests build their connections with it too, so they decode exactly as
+/// production does.
+fn codec_over<C>(
+    stream: C,
+) -> impl Sink<crate::cmd::SendBuf, Error = RedisError> + Stream<Item = ReadItem> + Send + 'static
+where
+    C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (read_half, write_half) = ::tokio::io::split(stream);
+    SplitSinkStream {
+        read: tokio_util::codec::FramedRead::new(read_half, ValueCodec::default()),
+        write: VectoredSink::new(write_half),
     }
 }
 
@@ -242,6 +275,8 @@ struct InFlight {
     response_aggregate: ResponseAggregate,
     is_fenced: bool,
     fenced_result: Option<RedisResult<Value>>,
+    /// The request was written after `ASKING`, whose reply comes first and is discarded.
+    asking: bool,
 }
 
 // A single message sent through the pipeline
@@ -252,6 +287,7 @@ struct PipelineMessage<S> {
     pipeline_response_count: Option<usize>,
     is_transaction: bool,
     is_fenced: bool,
+    asking: bool,
 }
 
 /// Wrapper around a `Stream + Sink` where each item sent through the `Sink` results in one or more
@@ -275,6 +311,10 @@ pub(crate) struct Pipeline<SinkItem> {
     progress: Arc<AtomicU64>,
     /// Aborts the driver task that owns the socket. See [`Pipeline::kill`].
     abort_handle: AbortHandle,
+    /// Set once the server tracks keys for the client-side cache on this connection
+    /// (`CLIENT TRACKING ON`). Shared with the `PipelineSink`, which flushes the cache
+    /// when the connection closes.
+    tracking_on: Arc<AtomicBool>,
 }
 
 impl<SinkItem> Debug for Pipeline<SinkItem>
@@ -283,6 +323,26 @@ where
 {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_tuple("Pipeline").field(&self.sender).finish()
+    }
+}
+
+/// Flushes the server-assisted cache when a connection that turned on tracking closes.
+/// Invalidations for it stop when it closes, and the ones the server sends before the client
+/// reconnects are lost, so anything cached until now may already be stale. This runs for any
+/// closed tracking connection, including one glide replaces on purpose, and the cache may be
+/// shared with other clients. Skipping it while another tracking connection to the node is
+/// open isn't safe: that one only has the invalidations sent since it turned tracking on, and
+/// glide can connect a replacement before the old connection is dropped.
+///
+/// It clears the flag, so it flushes once per connection. The read loop calls it on EOF,
+/// before glide is told the connection is gone and reconnects, and the drop then leaves alone
+/// what the new connection has cached since. The drop covers a connection that closes without
+/// an EOF: killed, or its last handle dropped.
+fn flush_if_tracking(tracking_on: &AtomicBool, cache: Option<&dyn GlideCache>) {
+    if tracking_on.swap(false, Ordering::AcqRel) {
+        if let Some(cache) = cache {
+            cache.flush_all_server_assisted();
+        }
     }
 }
 
@@ -297,12 +357,22 @@ pin_project! {
         is_stream_closed: Arc<AtomicBool>,
         response_sync_lost: bool,
         cache: Option<Arc<dyn GlideCache>>,
+        tracking_on: Arc<AtomicBool>,
         progress: Arc<AtomicU64>,
     }
 
         impl<T> PinnedDrop for PipelineSink<T> {
         fn drop(this: Pin<&mut Self>) {
             let this = this.project();
+
+            // Before the fields drop: dropping `in_flight` fails every pending
+            // request, and a caller woken by that must not read `false`.
+            this.is_stream_closed.store(true, Ordering::Relaxed);
+
+            // The read loop flushes on EOF. This covers a connection that closes without one:
+            // killed, or its last handle dropped.
+            flush_if_tracking(this.tracking_on, this.cache.as_deref());
+
             let push_manager = this.push_manager.load();
             let address = push_manager.get_address();
 
@@ -318,7 +388,7 @@ pin_project! {
 
 impl<T> PipelineSink<T>
 where
-    T: Stream<Item = RedisResult<Value>> + 'static,
+    T: Stream<Item = ReadItem> + 'static,
 {
     fn new<SinkItem>(
         sink_stream: T,
@@ -326,10 +396,11 @@ where
         disconnect_notifier: Option<Box<dyn DisconnectNotifier>>,
         is_stream_closed: Arc<AtomicBool>,
         cache: Option<Arc<dyn GlideCache>>,
+        tracking_on: Arc<AtomicBool>,
         progress: Arc<AtomicU64>,
     ) -> Self
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
     {
         PipelineSink {
             sink_stream,
@@ -340,6 +411,7 @@ where
             is_stream_closed,
             response_sync_lost: false,
             cache,
+            tracking_on,
             progress,
         }
     }
@@ -352,13 +424,33 @@ where
                 // The redis response stream is not going to produce any more items so we `Err`
                 // to break out of the `forward` combinator and stop handling requests
                 None => {
+                    // Flush before glide hears about the disconnect and reconnects.
+                    let this = self.as_mut().project();
+                    flush_if_tracking(this.tracking_on, this.cache.as_deref());
+                    // Before the notification and before `Err` is returned, which
+                    // drops the in-flight senders: neither the notified checker nor a
+                    // woken caller may read `false`.
+                    self.is_stream_closed.store(true, Ordering::Relaxed);
                     // this is the right place to notify about the passive TCP disconnect
                     // In other places we cannot distinguish between the active destruction of MultiplexedConnection and passive disconnect
                     if let Some(disconnect_notifier) = self.as_mut().project().disconnect_notifier {
                         disconnect_notifier.notify_disconnect();
                     }
-                    self.is_stream_closed.store(true, Ordering::Relaxed);
                     return Poll::Ready(Err(()));
+                }
+            };
+            // A read error (the outer `Err`) is fatal to the stream (server
+            // errors arrive as `Value::ServerError`, not `Err`), and `FramedRead`
+            // yields `None` on the next poll. Store before the error reaches a
+            // caller, as at EOF. A reply the codec returns as an error (the inner
+            // `Err`, for a reply nested past the parser's limit) leaves the
+            // stream in sync: the connection stays open and only that reply's
+            // request fails.
+            let item = match item {
+                Ok(reply) => reply,
+                Err(read_error) => {
+                    self.is_stream_closed.store(true, Ordering::Relaxed);
+                    Err(read_error)
                 }
             };
             // A response (or push) arrived from the server: record liveness so
@@ -417,6 +509,15 @@ where
             None => return,
         };
 
+        // The first reply of a request (a command or a pipeline) sent after `ASKING` answers
+        // `ASKING`; drop it before any aggregation, also when it is an error, as the request's
+        // own replies follow.
+        if entry.asking {
+            entry.asking = false;
+            self_.in_flight.push_front(entry);
+            return;
+        }
+
         // Handle fenced commands
         if entry.is_fenced {
             Self::handle_fenced_command(entry, result, self_.in_flight, self_.response_sync_lost);
@@ -443,6 +544,8 @@ where
                         // If we receive a `ServerError` here, it means the error occurred between `MULTI` and `EXEC`.
                         // After `EXEC`, the response is always a single array of results, so any error at this stage must have happened before `EXEC` was sent.
                         // As a result, the entire transaction will be discarded (and can be retried).
+
+                        // TODO #7654: Return an `ExecAbortError` with this error in its message.
                         if first_err.is_none() {
                             *first_err = Some(err.into());
                         }
@@ -570,7 +673,7 @@ where
 
 impl<SinkItem, T> Sink<PipelineMessage<SinkItem>> for PipelineSink<T>
 where
-    T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+    T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
 {
     type Error = ();
 
@@ -612,6 +715,7 @@ where
             pipeline_response_count,
             is_transaction,
             is_fenced,
+            asking,
         }: PipelineMessage<SinkItem>,
     ) -> Result<(), Self::Error> {
         // A message was pulled from the channel into the sink, so a channel slot
@@ -636,11 +740,17 @@ where
 
         let self_ = self.as_mut().project();
 
+        // A sink error, parked by `poll_ready` or returned by `start_send` below,
+        // ends the driver. The flag is stored before the request is failed, so the
+        // caller it wakes cannot read `false`.
         if let Some(err) = self_.error.take() {
+            self_.is_stream_closed.store(true, Ordering::Relaxed);
             let _ = output.send(Err(err));
             return Err(());
         }
 
+        // The flag is left to the destructor, which runs when this `Err` ends the
+        // driver, so the caller woken here may read `false` until then.
         if *self_.response_sync_lost {
             let err = RedisError::from((
                 crate::ErrorKind::ProtocolDesync,
@@ -659,12 +769,17 @@ where
                     response_aggregate,
                     is_fenced,
                     fenced_result: None,
+                    asking,
                 };
 
+                // TODO #7666: Stop a request that never gets a reply (e.g. an empty command)
+                // from shifting every later reply, e.g. by closing the connection when a request
+                // times out.
                 self_.in_flight.push_back(entry);
                 Ok(())
             }
             Err(err) => {
+                self_.is_stream_closed.store(true, Ordering::Relaxed);
                 let _ = output.send(Err(err));
                 Err(())
             }
@@ -681,6 +796,7 @@ where
             .sink_stream
             .poll_flush(cx)
             .map_err(|err| {
+                self.is_stream_closed.store(true, Ordering::Relaxed);
                 self.as_mut().send_result(Err(err));
             })?;
         if flush_result.is_ready() {
@@ -712,7 +828,12 @@ where
         // No new requests will come in after the first call to `close` but we need to complete any
         // in progress requests before closing
         if !self.in_flight.is_empty() {
-            ready!(self.as_mut().poll_flush(cx))?;
+            // `poll_flush` reads replies until the socket has nothing more to give, so it
+            // returns Pending right after the last owed reply arrives, and nothing wakes
+            // this task again. Only wait while replies are still owed.
+            if self.as_mut().poll_flush(cx)?.is_pending() && !self.in_flight.is_empty() {
+                return Poll::Pending;
+            }
         }
         let this = self.as_mut().project();
         this.sink_stream.poll_close(cx).map_err(|err| {
@@ -739,7 +860,7 @@ where
         cache: Option<Arc<dyn GlideCache>>,
     ) -> (Self, impl Future<Output = ()>)
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         T: Send + 'static,
         T::Item: Send,
         T::Error: Send,
@@ -769,7 +890,7 @@ where
         buffer_size: usize,
     ) -> (Self, impl Future<Output = ()>)
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         T: Send + 'static,
         T::Item: Send,
         T::Error: Send,
@@ -780,12 +901,14 @@ where
             Arc::new(ArcSwap::new(Arc::new(PushManager::default())));
         let is_stream_closed = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU64::new(0));
+        let tracking_on = Arc::new(AtomicBool::new(false));
         let sink = PipelineSink::new::<SinkItem>(
             sink_stream,
             push_manager.clone(),
             disconnect_notifier,
             is_stream_closed.clone(),
             cache,
+            tracking_on.clone(),
             progress.clone(),
         );
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
@@ -800,25 +923,29 @@ where
                 is_stream_closed,
                 progress,
                 abort_handle,
+                tracking_on,
             },
             f,
         )
     }
 
     // `None` means that the stream was out of items causing that poll loop to shut down.
+    // `send_packed_command` calls `send_recv` directly, to pass the command's `asking` flag.
+    #[cfg(test)]
     async fn send_single(
-        &mut self,
+        &self,
         item: SinkItem,
         timeout: Duration,
         is_fenced: bool,
         is_blocking: bool,
     ) -> RedisResult<Value> {
-        self.send_recv(item, None, timeout, true, is_fenced, is_blocking)
+        self.send_recv(item, None, timeout, true, is_fenced, is_blocking, false)
             .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn send_recv(
-        &mut self,
+        &self,
         input: SinkItem,
         // If `None`, this is a single request, not a pipeline of multiple requests.
         pipeline_response_count: Option<usize>,
@@ -826,6 +953,8 @@ where
         is_atomic: bool,
         is_fenced: bool,
         is_blocking: bool,
+        // The input starts with `ASKING`, whose reply is discarded.
+        asking: bool,
     ) -> Result<Value, RedisError> {
         let (sender, receiver) = oneshot::channel();
 
@@ -910,6 +1039,7 @@ where
             output: sender,
             is_transaction: is_atomic,
             is_fenced,
+            asking,
         });
         let send_elapsed = send_start.elapsed();
         let send_warn_threshold = std::cmp::min(timeout / 4, std::time::Duration::from_millis(500));
@@ -964,7 +1094,12 @@ where
         self.push_manager.store(Arc::new(push_manager));
     }
 
-    /// Checks if the pipeline is closed.
+    /// Whether the pipeline can no longer carry a request.
+    ///
+    /// Set by the sink before it fails a request on a write error, a read error
+    /// or EOF, and before it notifies the EOF disconnect; by the sink's destructor
+    /// before its in-flight requests are dropped (a driver that exits, is aborted
+    /// or is dropped unfinished); and by [`Self::kill`].
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
     }
@@ -979,6 +1114,11 @@ where
     pub fn kill(&self) {
         self.is_stream_closed.store(true, Ordering::Relaxed);
         self.abort_handle.abort();
+    }
+
+    /// Records that the server tracks keys for the client-side cache on this connection.
+    fn set_tracking_on(&self) {
+        self.tracking_on.store(true, Ordering::Release);
     }
 }
 
@@ -1036,15 +1176,8 @@ impl MultiplexedConnection {
     where
         C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
     {
-        let (read_half, write_half) = ::tokio::io::split(stream);
-        let read_stream = tokio_util::codec::FramedRead::new(read_half, ValueCodec::default())
-            .and_then(|msg| async move { msg });
-        let codec = SplitSinkStream {
-            read: read_stream,
-            write: VectoredSink::new(write_half),
-        };
         let (mut pipeline, driver) = Pipeline::new(
-            codec,
+            codec_over(stream),
             glide_connection_options.disconnect_notifier,
             connection_info.redis.cache.clone(),
         );
@@ -1090,6 +1223,12 @@ impl MultiplexedConnection {
                 }
             }
         };
+        // Setup succeeded, so it turned tracking on. A failed setup may have turned tracking
+        // on too (it can fail later, on the AZ `INFO`), but that connection was never handed
+        // out, so nothing in the cache came from it and closing it needn't flush.
+        if connection_info.redis.server_assisted_cache {
+            con.pipeline.set_tracking_on();
+        }
 
         Ok((con, driver))
     }
@@ -1109,7 +1248,11 @@ impl MultiplexedConnection {
 
     /// Sends an already encoded (packed) command into the TCP socket and
     /// reads the single response from it.
-    pub async fn send_packed_command(&mut self, cmd: &Cmd) -> RedisResult<Value> {
+    ///
+    /// Takes `&self`: nothing here mutates the connection (the pipeline sender is
+    /// shared by every clone), so a caller can send through a shared
+    /// `Arc<MultiplexedConnection>` without cloning it.
+    pub async fn send_packed_command(&self, cmd: &Cmd) -> RedisResult<Value> {
         let cache = self.cache.clone();
 
         if let Some(cache) = &cache {
@@ -1126,6 +1269,7 @@ impl MultiplexedConnection {
                 misses_cmd
                     .set_span(cmd.span())
                     .set_fenced(cmd.is_fenced())
+                    .set_asking(cmd.is_asking())
                     .set_is_blocking(cmd.is_blocking());
                 misses_cmd.set_response_timeout(cmd.response_timeout());
 
@@ -1160,11 +1304,11 @@ impl MultiplexedConnection {
         result
     }
 
-    async fn send_packed_command_inner(&mut self, cmd: &Cmd) -> RedisResult<Value> {
+    async fn send_packed_command_inner(&self, cmd: &Cmd) -> RedisResult<Value> {
         let timeout = cmd.response_timeout().unwrap_or(self.response_timeout);
         let result = self
             .pipeline
-            .send_single(
+            .send_recv(
                 // Commands with no out-of-line payloads skip the segmented
                 // representation entirely (see SendBuf::Contiguous).
                 if cmd.has_out_of_line_args() {
@@ -1172,9 +1316,12 @@ impl MultiplexedConnection {
                 } else {
                     crate::cmd::SendBuf::Contiguous(cmd.get_packed_command())
                 },
+                None,
                 timeout,
+                true,
                 cmd.is_fenced(),
                 cmd.is_blocking(),
+                cmd.is_asking(),
             )
             .await;
         if self.protocol != ProtocolVersion::RESP2 {
@@ -1194,6 +1341,11 @@ impl MultiplexedConnection {
     /// Sends multiple already encoded (packed) command into the TCP socket
     /// and reads `count` responses from it.  This is used to implement
     /// pipelining.
+    ///
+    /// A pipeline that starts with `ASKING` (`Pipeline::with_asking`) gets the reply to
+    /// `ASKING` discarded before its replies are aggregated, as a single command sent after
+    /// `ASKING` does, so `offset` and `count` do not count it and an `ASKING` error does not
+    /// become the pipeline's error.
     pub async fn send_packed_commands(
         &mut self,
         cmd: &crate::Pipeline,
@@ -1209,6 +1361,7 @@ impl MultiplexedConnection {
                 cmd.is_atomic(),
                 false,
                 false,
+                cmd.is_asking(),
             )
             .await;
 
@@ -1473,6 +1626,13 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
+    /// Turns an item a test stream's channel carries into a read-stream item:
+    /// a reply is `Ok(Ok(..))`, and an `Err` is a read error, which ends the
+    /// stream, as from the codec.
+    fn as_read(item: Option<RedisResult<Value>>) -> Option<ReadItem> {
+        item.map(|reply| reply.map(Ok))
+    }
+
     /// A Sink+Stream where poll_ready/poll_flush return Pending when stall flag is set,
     /// simulating a dead TCP connection where the send buffer is full.
     struct StallingSink {
@@ -1482,9 +1642,9 @@ mod tests {
     }
 
     impl Stream for StallingSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.inner_rx).poll_next(cx)
+            Pin::new(&mut self.inner_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -1538,10 +1698,10 @@ mod tests {
     }
 
     impl Stream for ResponseSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.response_rx).poll_next(cx)
+            Pin::new(&mut self.response_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -1605,10 +1765,7 @@ mod tests {
             .await
             .unwrap();
 
-        let request = tokio::spawn(async move {
-            let mut connection = connection;
-            connection.send_packed_command(&command).await
-        });
+        let request = tokio::spawn(async move { connection.send_packed_command(&command).await });
         command_rx.recv().await.expect("command must be sent");
 
         // Queue both frames before waking the driver. `poll_read` drains them in
@@ -1631,6 +1788,862 @@ mod tests {
             "cache fill did not match the invalidation scope"
         );
 
+        driver.abort();
+    }
+
+    fn sent_bytes(buf: crate::cmd::SendBuf) -> Vec<u8> {
+        match buf {
+            crate::cmd::SendBuf::Contiguous(bytes) => bytes,
+            crate::cmd::SendBuf::Segmented(segments) => segments.to_contiguous(),
+        }
+    }
+
+    /// A connection over `ResponseSink`, with the channels that see its writes and feed it
+    /// replies.
+    async fn connection_over_response_sink(
+        response_timeout: Duration,
+    ) -> (
+        MultiplexedConnection,
+        mpsc::UnboundedReceiver<crate::cmd::SendBuf>,
+        futures_mpsc::Sender<RedisResult<Value>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (response_tx, response_rx) = futures_mpsc::channel(8);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, None, None);
+        let driver = tokio::spawn(driver);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .with_response_timeout(response_timeout)
+            .build()
+            .await
+            .unwrap();
+        (connection, command_rx, response_tx, driver)
+    }
+
+    /// A connection that decodes the bytes written to the returned stream end
+    /// through production's codec ([`codec_over`]), without the connection
+    /// setup.
+    async fn connection_over_bytes() -> (
+        MultiplexedConnection,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let (pipeline, driver) = Pipeline::new(codec_over(client_end), None, None);
+        let driver = tokio::spawn(driver);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .with_response_timeout(Duration::from_secs(5))
+            .build()
+            .await
+            .unwrap();
+        (connection, server_end, driver)
+    }
+
+    /// Sends `GET key` on a clone of `connection`, fenced or not, and returns
+    /// once `server` has read it (and the fence's `PING`), so requests reach
+    /// the server in the order sent.
+    async fn send_get(
+        connection: &MultiplexedConnection,
+        server: &mut tokio::io::DuplexStream,
+        key: &str,
+        fenced: bool,
+    ) -> tokio::task::JoinHandle<RedisResult<Value>> {
+        use tokio::io::AsyncReadExt;
+        let mut command = crate::cmd("GET");
+        command.arg(key).set_fenced(fenced);
+        // The packed command includes a fenced command's `PING`.
+        let mut sent = vec![0; command.get_packed_command().len()];
+        let connection = connection.clone();
+        let request = tokio::spawn(async move { connection.send_packed_command(&command).await });
+        server.read_exact(&mut sent).await.unwrap();
+        request
+    }
+
+    /// A reply nested past the parser's depth limit fails only its own
+    /// request: the request after it gets its own reply, and the connection
+    /// stays open. A reply exactly at the limit decodes.
+    #[tokio::test]
+    async fn test_too_deep_reply_fails_only_its_own_request() {
+        use tokio::io::AsyncWriteExt;
+        let limit = crate::parser::MAX_RECURSE_DEPTH;
+        for agg in *b"*%~" {
+            let (connection, mut server, driver) = connection_over_bytes().await;
+            let deep = send_get(&connection, &mut server, "deep", false).await;
+            let next = send_get(&connection, &mut server, "next", false).await;
+            let at_limit = send_get(&connection, &mut server, "at_limit", false).await;
+
+            let mut replies = crate::parser::complete_nested(agg, limit + 1);
+            replies.extend_from_slice(b"+OK\r\n");
+            replies.extend_from_slice(&crate::parser::complete_nested(agg, limit));
+            server.write_all(&replies).await.unwrap();
+
+            let err = deep.await.unwrap().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                crate::ErrorKind::ResponseError,
+                "{:?}: {err:?}",
+                agg as char
+            );
+            assert_eq!(next.await.unwrap(), Ok(Value::Okay), "{:?}", agg as char);
+            assert!(at_limit.await.unwrap().is_ok(), "{:?}", agg as char);
+
+            let after = send_get(&connection, &mut server, "after", false).await;
+            server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+            assert_eq!(
+                after.await.unwrap(),
+                Ok(Value::BulkString(b"after".to_vec().into()))
+            );
+            assert!(!driver.is_finished(), "the connection must stay open");
+            assert!(
+                !connection.is_closed(),
+                "the connection must not read closed"
+            );
+        }
+    }
+
+    /// A fenced command whose reply is too deep gets the error once the
+    /// fence's `PONG` (which follows that reply) arrives, and the connection
+    /// stays in sync.
+    #[tokio::test]
+    async fn test_too_deep_reply_to_a_fenced_command_keeps_the_connection_in_sync() {
+        use tokio::io::AsyncWriteExt;
+        let (connection, mut server, driver) = connection_over_bytes().await;
+        let fenced = send_get(&connection, &mut server, "deep", true).await;
+        let mut replies =
+            crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        replies.extend_from_slice(b"+PONG\r\n");
+        server.write_all(&replies).await.unwrap();
+        let err = fenced.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError, "{err:?}");
+
+        let after = send_get(&connection, &mut server, "after", false).await;
+        server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+        assert_eq!(
+            after.await.unwrap(),
+            Ok(Value::BulkString(b"after".to_vec().into()))
+        );
+        assert!(!driver.is_finished(), "the connection must stay open");
+        assert!(
+            !connection.is_closed(),
+            "the connection must not read closed"
+        );
+    }
+
+    /// A too-deep reply anywhere in a batch fails the whole batch, once all of
+    /// its replies have arrived, and the next request gets its own reply: the
+    /// batch takes exactly its own frames. A transaction whose `EXEC` reply is
+    /// too deep fails the same way.
+    #[tokio::test]
+    async fn test_too_deep_reply_in_a_batch_fails_the_batch_and_keeps_the_connection_in_sync() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let deep = crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        let ok = b"+OK\r\n".to_vec();
+        let queued = b"+QUEUED\r\n".to_vec();
+        let mut pipeline = crate::pipe();
+        pipeline.get("a").get("b").get("c");
+        let mut transaction = crate::pipe();
+        transaction.atomic().get("a").get("b");
+        for (case, batch, offset, count, replies) in [
+            ("middle", &pipeline, 0, 3, [&ok, &deep, &ok].as_slice()),
+            ("last", &pipeline, 0, 3, &[&ok, &ok, &deep]),
+            (
+                "transaction",
+                &transaction,
+                3,
+                1,
+                &[&ok, &queued, &queued, &deep],
+            ),
+        ] {
+            let (connection, mut server, driver) = connection_over_bytes().await;
+            let mut sent = vec![0; batch.get_packed_pipeline().len()];
+            let mut sender = connection.clone();
+            let batch = batch.clone();
+            let request =
+                tokio::spawn(
+                    async move { sender.send_packed_commands(&batch, offset, count).await },
+                );
+            server.read_exact(&mut sent).await.unwrap();
+            for reply in replies {
+                server.write_all(reply).await.unwrap();
+            }
+            let err = request.await.unwrap().expect_err(case);
+            assert_eq!(
+                err.kind(),
+                crate::ErrorKind::ResponseError,
+                "{case}: {err:?}"
+            );
+
+            let after = send_get(&connection, &mut server, "after", false).await;
+            server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+            assert_eq!(
+                after.await.unwrap(),
+                Ok(Value::BulkString(b"after".to_vec().into())),
+                "{case}"
+            );
+            assert!(
+                !driver.is_finished(),
+                "{case}: the connection must stay open"
+            );
+            assert!(
+                !connection.is_closed(),
+                "{case}: the connection must not read closed"
+            );
+        }
+    }
+
+    /// A connection whose driver exited on a protocol desync reads closed. The
+    /// driver is spawned and awaited as a caller would, so this also covers the
+    /// drop of the finished driver future.
+    #[tokio::test]
+    async fn desync_failure_marks_the_connection_closed_once_the_driver_exits() {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+
+        let fenced = tokio::spawn({
+            let connection = connection.clone();
+            async move {
+                let mut command = crate::cmd("GET");
+                command.arg("key").set_fenced(true);
+                connection.send_packed_command(&command).await
+            }
+        });
+        command_rx
+            .recv()
+            .await
+            .expect("fenced command must be sent");
+        response_tx
+            .try_send(Ok(Value::BulkString(b"value".to_vec().into())))
+            .unwrap();
+        response_tx.try_send(Ok(Value::Okay)).unwrap();
+        let desynced = fenced
+            .await
+            .unwrap()
+            .expect_err("a fence answered with something other than PONG must fail");
+        assert_eq!(desynced.kind(), crate::ErrorKind::ProtocolDesync);
+
+        let next = connection
+            .send_packed_command(&crate::cmd("PING"))
+            .await
+            .expect_err("a command after a desync must fail");
+        assert_eq!(next.kind(), crate::ErrorKind::ProtocolDesync);
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("driver must exit after failing a command on a desynced connection")
+            .expect("driver task must not panic");
+
+        assert!(connection.is_closed());
+    }
+
+    /// A waker that records `flag` the first time it is woken. `oneshot::Sender::send`
+    /// wakes the registered receiver synchronously, so the recorded value is what a
+    /// caller woken by the request's failure would read.
+    struct FlagAtWake {
+        flag: Arc<AtomicBool>,
+        seen: std::sync::Mutex<Option<bool>>,
+    }
+
+    impl std::task::Wake for FlagAtWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.seen
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| self.flag.load(Ordering::Relaxed));
+        }
+    }
+
+    fn noop_context() -> Context<'static> {
+        Context::from_waker(futures_util::task::noop_waker_ref())
+    }
+
+    /// One request sent to a `PipelineSink` driven by hand, with `FlagAtWake`
+    /// registered on its reply.
+    struct SentRequest {
+        sent: Result<(), ()>,
+        reply: oneshot::Receiver<RedisResult<Value>>,
+        at_wake: Arc<FlagAtWake>,
+    }
+
+    impl SentRequest {
+        fn new<T, SinkItem>(sink_stream: T, input: SinkItem) -> (Pin<Box<PipelineSink<T>>>, Self)
+        where
+            T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
+        {
+            let is_stream_closed = Arc::new(AtomicBool::new(false));
+            let mut sink = Box::pin(PipelineSink::new::<SinkItem>(
+                sink_stream,
+                Arc::new(ArcSwap::new(Arc::new(PushManager::default()))),
+                None,
+                is_stream_closed.clone(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            ));
+            assert!(matches!(
+                sink.as_mut().poll_ready(&mut noop_context()),
+                Poll::Ready(Ok(()))
+            ));
+
+            let (output, mut reply) = oneshot::channel();
+            let at_wake = Arc::new(FlagAtWake {
+                flag: is_stream_closed,
+                seen: std::sync::Mutex::new(None),
+            });
+            let reply_waker = std::task::Waker::from(at_wake.clone());
+            assert!(
+                Pin::new(&mut reply)
+                    .poll(&mut Context::from_waker(&reply_waker))
+                    .is_pending(),
+                "the reply waker must be registered before the request is failed"
+            );
+
+            let sent = sink.as_mut().start_send(PipelineMessage {
+                input,
+                output,
+                pipeline_response_count: None,
+                is_transaction: false,
+                is_fenced: false,
+                asking: false,
+            });
+            (
+                sink,
+                Self {
+                    sent,
+                    reply,
+                    at_wake,
+                },
+            )
+        }
+
+        fn assert_closed_at_wake(&self) {
+            assert_eq!(
+                *self.at_wake.seen.lock().unwrap(),
+                Some(true),
+                "the caller woken by the failure must read is_closed() == true"
+            );
+        }
+
+        fn assert_failed_after_closed(mut self) {
+            assert!(
+                matches!(self.reply.try_recv(), Ok(Err(_))),
+                "the request must be answered with an error"
+            );
+            self.assert_closed_at_wake();
+        }
+
+        fn assert_dropped_after_closed(mut self) {
+            assert!(
+                matches!(
+                    self.reply.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ),
+                "the request's reply sender must be dropped unanswered"
+            );
+            self.assert_closed_at_wake();
+        }
+    }
+
+    fn ping() -> crate::cmd::SendBuf {
+        crate::cmd::SendBuf::from(crate::cmd("PING").get_packed_command())
+    }
+
+    /// A driver dropped unfinished fails its in-flight requests by dropping their
+    /// reply senders, with no error path run first.
+    #[test]
+    fn dropped_sink_marks_closed_before_in_flight_requests_are_failed() {
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        let (sink, request) = SentRequest::new(
+            ResponseSink {
+                command_tx,
+                response_rx,
+            },
+            ping(),
+        );
+        assert!(request.sent.is_ok(), "the request must be in flight");
+
+        drop(sink);
+
+        request.assert_dropped_after_closed();
+    }
+
+    /// `ResponseSink::poll_ready` is always ready, so the failure comes from
+    /// `start_send`.
+    #[test]
+    fn start_send_failure_marks_closed_before_the_request_is_failed() {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        drop(command_rx);
+        let (_sink, request) = SentRequest::new(
+            ResponseSink {
+                command_tx,
+                response_rx,
+            },
+            ping(),
+        );
+
+        assert!(request.sent.is_err(), "the sink error must end the driver");
+        request.assert_failed_after_closed();
+    }
+
+    /// `StallingSink::poll_ready` fails once its receiver is gone, so the error is
+    /// parked in `PipelineSink::error` and taken by `start_send`.
+    #[test]
+    fn poll_ready_failure_marks_closed_before_the_request_is_failed() {
+        let (inner_tx, inner_rx) = futures_mpsc::channel(1);
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        drop(inner_rx);
+        let (_sink, request) = SentRequest::new(
+            StallingSink {
+                stall: Arc::new(AtomicBool::new(false)),
+                inner_tx,
+                inner_rx: response_rx,
+            },
+            crate::cmd("PING").get_packed_command(),
+        );
+
+        assert!(request.sent.is_err(), "the sink error must end the driver");
+        request.assert_failed_after_closed();
+    }
+
+    /// The write fails in `poll_flush`, when `VectoredSink` drains its queue into
+    /// a stream whose peer is gone, so the request is in flight by then.
+    #[test]
+    fn flush_failure_marks_closed_before_the_request_is_failed() {
+        let (ours, peer) = tokio::io::duplex(64);
+        drop(peer);
+        let (mut sink, request) = SentRequest::new(
+            SplitSinkStream {
+                read: stream::pending(),
+                write: VectoredSink::new(ours),
+            },
+            ping(),
+        );
+        assert!(request.sent.is_ok(), "the request must be in flight");
+
+        let flushed = sink.as_mut().poll_flush(&mut noop_context());
+
+        assert!(
+            matches!(flushed, Poll::Ready(Err(()))),
+            "the flush error must end the driver"
+        );
+        request.assert_failed_after_closed();
+    }
+
+    /// `ResponseSink`'s stream does not end after an `Err` item, so the only store
+    /// that can run here is the one in `poll_read`'s error arm.
+    #[test]
+    fn read_error_marks_closed_before_the_request_is_failed() {
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (mut response_tx, response_rx) = futures_mpsc::channel(1);
+        let (mut sink, request) = SentRequest::new(
+            ResponseSink {
+                command_tx,
+                response_rx,
+            },
+            ping(),
+        );
+        assert!(request.sent.is_ok(), "the request must be in flight");
+        response_tx
+            .try_send(Err(RedisError::from(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            ))))
+            .unwrap();
+
+        assert!(sink.as_mut().poll_read(&mut noop_context()).is_pending());
+
+        request.assert_failed_after_closed();
+    }
+
+    fn asking_get(key: &str, fenced: bool) -> Cmd {
+        let mut command = crate::cmd("GET");
+        command.arg(key).set_fenced(fenced).set_asking(true);
+        command
+    }
+
+    /// A command sent with `ASKING` is one write; the reply to `ASKING` (and the fence's
+    /// `PONG`) are discarded, and the next request gets the next reply.
+    #[tokio::test]
+    async fn test_asking_command_discards_exactly_the_asking_reply() {
+        let asking_replies = [
+            Ok(Value::Okay),
+            Err(RedisError::from((
+                crate::ErrorKind::ResponseError,
+                "asking failed",
+            ))),
+            Ok(Value::ServerError(
+                crate::types::ServerError::ExtensionError {
+                    code: "ERR".to_string(),
+                    detail: Some("asking failed".to_string()),
+                },
+            )),
+        ];
+        for (fenced, asking_reply) in [false, true]
+            .into_iter()
+            .flat_map(|fenced| asking_replies.iter().map(move |reply| (fenced, reply)))
+        {
+            let (connection, mut command_rx, mut response_tx, driver) =
+                connection_over_response_sink(Duration::from_secs(5)).await;
+
+            let asked = connection.clone();
+            let first = tokio::spawn(async move {
+                asked
+                    .send_packed_command(&asking_get("asked", fenced))
+                    .await
+            });
+            let sent = sent_bytes(command_rx.recv().await.expect("first write"));
+            assert_eq!(sent, asking_get("asked", fenced).get_packed_command());
+            assert!(sent.starts_with(b"*1\r\n$6\r\nASKING\r\n*2\r\n$3\r\nGET\r\n"));
+
+            let plain = connection.clone();
+            let second = tokio::spawn(async move {
+                let mut command = crate::cmd("GET");
+                command.arg("plain");
+                plain.send_packed_command(&command).await
+            });
+            let sent = sent_bytes(command_rx.recv().await.expect("second write"));
+            assert!(sent.starts_with(b"*2\r\n$3\r\nGET\r\n"));
+
+            response_tx
+                .try_send(match asking_reply {
+                    Ok(value) => Ok(value.clone()),
+                    Err(error) => Err(error.clone_mostly("asking failed")),
+                })
+                .unwrap();
+            response_tx
+                .try_send(Ok(Value::BulkString(b"asked".to_vec().into())))
+                .unwrap();
+            if fenced {
+                response_tx
+                    .try_send(Ok(Value::SimpleString("PONG".into())))
+                    .unwrap();
+            }
+            response_tx
+                .try_send(Ok(Value::BulkString(b"plain".to_vec().into())))
+                .unwrap();
+
+            assert_eq!(
+                first.await.unwrap(),
+                Ok(Value::BulkString(b"asked".to_vec().into())),
+                "fenced={fenced} asking_reply={asking_reply:?}"
+            );
+            assert_eq!(
+                second.await.unwrap(),
+                Ok(Value::BulkString(b"plain".to_vec().into())),
+                "fenced={fenced} asking_reply={asking_reply:?}"
+            );
+            driver.abort();
+        }
+    }
+
+    /// The replies `ASKING` may get: OK, an error, or a server error (e.g. `NOPERM`).
+    #[cfg(feature = "cluster-async")]
+    const ASKING_REPLY_KINDS: usize = 3;
+
+    #[cfg(feature = "cluster-async")]
+    fn asking_reply(index: usize) -> RedisResult<Value> {
+        match index {
+            0 => Ok(Value::Okay),
+            1 => Err(RedisError::from((
+                crate::ErrorKind::ResponseError,
+                "asking failed",
+            ))),
+            _ => Ok(Value::ServerError(crate::types::ServerError::KnownError {
+                kind: crate::types::ServerErrorKind::PermissionDenied,
+                detail: Some("asking failed".to_string()),
+            })),
+        }
+    }
+
+    /// `MULTI`, `SET k v`, `GET k`, `EXEC`, with `ASKING` packed first; the caller reads the
+    /// `EXEC` reply at `offset` 3, as without `ASKING`.
+    #[cfg(feature = "cluster-async")]
+    fn asking_transaction() -> crate::Pipeline {
+        let mut pipeline = crate::pipe();
+        pipeline.atomic().set("k", "v").get("k");
+        pipeline.with_asking()
+    }
+
+    #[cfg(feature = "cluster-async")]
+    fn queued() -> RedisResult<Value> {
+        Ok(Value::SimpleString("QUEUED".into()))
+    }
+
+    /// A transaction sent with `ASKING` is one write. The reply to `ASKING` is discarded
+    /// before aggregation, whether it is OK, an error or a server error, with a push frame
+    /// after it or not, and also when the caller has gone away; the caller gets the `EXEC`
+    /// reply, and the next request gets the next reply.
+    #[cfg(feature = "cluster-async")]
+    #[tokio::test]
+    async fn test_asking_transaction_discards_exactly_the_asking_reply() {
+        for index in 0..ASKING_REPLY_KINDS {
+            for (push, caller_gone) in [(false, false), (true, false), (false, true)] {
+                let case = format!("asking_reply={index} push={push} caller_gone={caller_gone}");
+                let (connection, mut command_rx, mut response_tx, driver) =
+                    connection_over_response_sink(Duration::from_secs(5)).await;
+
+                let mut asked = connection.clone();
+                let first = tokio::spawn(async move {
+                    asked
+                        .send_packed_commands(&asking_transaction(), 3, 1)
+                        .await
+                });
+                let sent = sent_bytes(command_rx.recv().await.expect("first write"));
+                assert_eq!(sent, asking_transaction().get_packed_pipeline(), "{case}");
+                assert!(
+                    sent.starts_with(b"*1\r\n$6\r\nASKING\r\n*1\r\n$5\r\nMULTI\r\n"),
+                    "{case}"
+                );
+
+                let plain = connection.clone();
+                let second = tokio::spawn(async move {
+                    let mut command = crate::cmd("GET");
+                    command.arg("plain");
+                    plain.send_packed_command(&command).await
+                });
+                let sent = sent_bytes(command_rx.recv().await.expect("second write"));
+                assert!(sent.starts_with(b"*2\r\n$3\r\nGET\r\n"), "{case}");
+
+                // The caller of the transaction goes away after the write, before any reply.
+                let first = if caller_gone {
+                    first.abort();
+                    assert!(first.await.unwrap_err().is_cancelled(), "{case}");
+                    None
+                } else {
+                    Some(first)
+                };
+
+                let exec = Value::Array(vec![Value::Okay, Value::BulkString(b"v".to_vec().into())]);
+                let mut replies = vec![asking_reply(index)];
+                if push {
+                    replies.push(Ok(Value::Push {
+                        kind: PushKind::Invalidate,
+                        data: vec![Value::Array(vec![Value::BulkString(b"x".to_vec().into())])],
+                    }));
+                }
+                replies.extend([
+                    Ok(Value::Okay),
+                    queued(),
+                    queued(),
+                    Ok(exec.clone()),
+                    Ok(Value::BulkString(b"plain".to_vec().into())),
+                ]);
+                for reply in replies {
+                    response_tx.try_send(reply).unwrap();
+                }
+
+                if let Some(first) = first {
+                    assert_eq!(first.await.unwrap(), Ok(vec![exec]), "{case}");
+                }
+                assert_eq!(
+                    second.await.unwrap(),
+                    Ok(Value::BulkString(b"plain".to_vec().into())),
+                    "{case}"
+                );
+                driver.abort();
+            }
+        }
+    }
+
+    /// Sends a plain `GET` on `connection` after a transaction has ended, feeds it one reply,
+    /// and checks it gets that reply, so the transaction consumed exactly its own replies.
+    #[cfg(feature = "cluster-async")]
+    async fn assert_next_request_gets_its_own_reply(
+        connection: &mut MultiplexedConnection,
+        command_rx: &mut mpsc::UnboundedReceiver<crate::cmd::SendBuf>,
+        response_tx: &mut futures_mpsc::Sender<RedisResult<Value>>,
+        case: &str,
+    ) {
+        let next = connection.clone();
+        let request = tokio::spawn(async move {
+            let mut command = crate::cmd("GET");
+            command.arg("next");
+            next.send_packed_command(&command).await
+        });
+        let sent = sent_bytes(command_rx.recv().await.expect("next write"));
+        assert!(sent.starts_with(b"*2\r\n$3\r\nGET\r\n"), "{case}");
+        response_tx
+            .try_send(Ok(Value::BulkString(b"next".to_vec().into())))
+            .unwrap();
+        assert_eq!(
+            request.await.unwrap(),
+            Ok(Value::BulkString(b"next".to_vec().into())),
+            "{case}"
+        );
+    }
+
+    /// With the reply to `ASKING` discarded, an error between `MULTI` and `EXEC` (including
+    /// a `-ASK` or `-MOVED` redirect, which the cluster client acts on), or `EXECABORT`,
+    /// still reaches the caller, rather than the `ASKING` reply, and the next request on the
+    /// connection gets its own reply.
+    #[cfg(feature = "cluster-async")]
+    #[tokio::test]
+    async fn test_asking_transaction_still_reports_the_transaction_error() {
+        use crate::types::ServerErrorKind;
+        fn server_error(kind: ServerErrorKind, detail: &str) -> RedisResult<Value> {
+            Ok(Value::ServerError(crate::types::ServerError::KnownError {
+                kind,
+                detail: Some(detail.to_string()),
+            }))
+        }
+        fn execabort() -> RedisResult<Value> {
+            server_error(
+                ServerErrorKind::ExecAbortError,
+                "Transaction discarded because of previous errors.",
+            )
+        }
+        // The first queued command answers `error`; the transaction is aborted.
+        fn queued_error(error: RedisResult<Value>) -> Vec<RedisResult<Value>> {
+            vec![Ok(Value::Okay), error, queued(), execabort()]
+        }
+        // The replies after `ASKING`'s, the error the caller must get, and the redirect it
+        // carries, if any.
+        type ErrorCase = (
+            Vec<RedisResult<Value>>,
+            crate::ErrorKind,
+            &'static str,
+            Option<(&'static str, u16)>,
+        );
+        let cases: [ErrorCase; 4] = [
+            // An error between `MULTI` and `EXEC`: the first error is returned.
+            (
+                queued_error(server_error(
+                    ServerErrorKind::ResponseError,
+                    "unknown command",
+                )),
+                crate::ErrorKind::ResponseError,
+                "unknown command",
+                None,
+            ),
+            // A redirect between `MULTI` and `EXEC`.
+            (
+                queued_error(server_error(ServerErrorKind::Ask, "3999 127.0.0.1:6381")),
+                crate::ErrorKind::Ask,
+                "3999 127.0.0.1:6381",
+                Some(("127.0.0.1:6381", 3999)),
+            ),
+            (
+                queued_error(server_error(ServerErrorKind::Moved, "3999 127.0.0.1:6380")),
+                crate::ErrorKind::Moved,
+                "3999 127.0.0.1:6380",
+                Some(("127.0.0.1:6380", 3999)),
+            ),
+            // `EXEC` itself answers `EXECABORT`.
+            (
+                vec![Ok(Value::Okay), queued(), queued(), execabort()],
+                crate::ErrorKind::ExecAbortError,
+                "Transaction discarded",
+                None,
+            ),
+        ];
+        for index in 0..ASKING_REPLY_KINDS {
+            for (replies, kind, detail, redirect) in &cases {
+                let case = format!("asking_reply={index} expected={kind:?}");
+                let (connection, mut command_rx, mut response_tx, driver) =
+                    connection_over_response_sink(Duration::from_secs(5)).await;
+                let mut asked = connection.clone();
+                let request = tokio::spawn(async move {
+                    asked
+                        .send_packed_commands(&asking_transaction(), 3, 1)
+                        .await
+                });
+                command_rx.recv().await.expect("write");
+                response_tx.try_send(asking_reply(index)).unwrap();
+                for reply in replies {
+                    response_tx
+                        .try_send(match reply {
+                            Ok(value) => Ok(value.clone()),
+                            Err(error) => Err(error.clone_mostly("reply")),
+                        })
+                        .unwrap();
+                }
+                let error = request.await.unwrap().unwrap_err();
+                assert_eq!(error.kind(), *kind, "{case}: {error:?}");
+                assert!(error.to_string().contains(detail), "{case}: {error:?}");
+                assert_eq!(error.redirect_node(), *redirect, "{case}: {error:?}");
+                assert!(
+                    !error.to_string().contains("asking failed"),
+                    "{case}: {error:?}"
+                );
+                let mut connection = connection;
+                assert_next_request_gets_its_own_reply(
+                    &mut connection,
+                    &mut command_rx,
+                    &mut response_tx,
+                    &case,
+                )
+                .await;
+                driver.abort();
+            }
+        }
+    }
+
+    /// With the reply to `ASKING` discarded, an `EXEC` that returns Nil (a `WATCH` abort)
+    /// reaches the caller as Nil, whatever `ASKING` was answered, and the next request on
+    /// the connection gets its own reply.
+    #[cfg(feature = "cluster-async")]
+    #[tokio::test]
+    async fn test_asking_transaction_returns_a_watch_abort() {
+        for index in 0..ASKING_REPLY_KINDS {
+            let case = format!("asking_reply={index}");
+            let (mut connection, mut command_rx, mut response_tx, driver) =
+                connection_over_response_sink(Duration::from_secs(5)).await;
+            let mut asked = connection.clone();
+            let request = tokio::spawn(async move {
+                asked
+                    .send_packed_commands(&asking_transaction(), 3, 1)
+                    .await
+            });
+            command_rx.recv().await.expect("write");
+            for reply in [
+                asking_reply(index),
+                Ok(Value::Okay),
+                queued(),
+                queued(),
+                Ok(Value::Nil),
+            ] {
+                response_tx.try_send(reply).unwrap();
+            }
+            assert_eq!(request.await.unwrap(), Ok(vec![Value::Nil]), "{case}");
+            assert_next_request_gets_its_own_reply(
+                &mut connection,
+                &mut command_rx,
+                &mut response_tx,
+                &case,
+            )
+            .await;
+            driver.abort();
+        }
+    }
+
+    /// A blocking command sent with `ASKING` keeps its own response timeout rather than the
+    /// connection's.
+    #[tokio::test]
+    async fn test_asking_blocking_command_keeps_its_response_timeout() {
+        let (connection, mut command_rx, _response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(60)).await;
+        let mut command = crate::cmd("BLPOP");
+        command.arg("list").arg(1).set_asking(true);
+        command.set_is_blocking(true);
+        command.set_response_timeout(Some(Duration::from_millis(200)));
+
+        let started = std::time::Instant::now();
+        let request = tokio::spawn(async move { connection.send_packed_command(&command).await });
+        let sent = sent_bytes(command_rx.recv().await.expect("write"));
+        assert!(sent.starts_with(b"*1\r\n$6\r\nASKING\r\n*3\r\n$5\r\nBLPOP\r\n"));
+        let error = tokio::time::timeout(Duration::from_secs(10), request)
+            .await
+            .expect("the command's own timeout applies")
+            .unwrap()
+            .unwrap_err();
+        assert!(error.is_timeout(), "{error:?}");
+        assert!(started.elapsed() < Duration::from_secs(10));
         driver.abort();
     }
 
@@ -1684,6 +2697,237 @@ mod tests {
             1,
         )
         .await;
+    }
+
+    /// How a test connection closes.
+    enum Close {
+        /// The server closes it, so the read loop gets an EOF.
+        Server,
+        /// `Pipeline::kill` aborts the driver, with no EOF.
+        Kill,
+        /// Its last handle is dropped, so the driver closes the sink and ends, with no EOF.
+        LastHandle,
+    }
+
+    /// Closes a connection under a cache holding one entry, and returns how many entries
+    /// are left once the driver has stopped.
+    async fn entries_left_after_connection_closes(tracking_on: bool, close: Close) -> u64 {
+        let cache = new_lru_cache(CacheConfig {
+            max_memory_bytes: 10_000,
+            ttl: None,
+            enable_metrics: false,
+        });
+        let mut cached = crate::cmd("GET");
+        cached.arg("key");
+        cache.set_cached_cmd(&cached, Value::BulkString(b"value".to_vec().into()));
+        assert_eq!(cache.entry_count(), 1);
+
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (response_tx, response_rx) = futures_mpsc::channel(1);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, None, Some(cache.clone()));
+        if tracking_on {
+            pipeline.set_tracking_on();
+        }
+        let driver = tokio::spawn(driver);
+
+        match close {
+            Close::Server => drop(response_tx),
+            Close::Kill => pipeline.kill(),
+            Close::LastHandle => drop(pipeline),
+        }
+        driver.await.unwrap();
+        cache.entry_count()
+    }
+
+    #[tokio::test]
+    async fn test_cache_flushed_when_tracking_connection_closes() {
+        assert_eq!(
+            entries_left_after_connection_closes(true, Close::Server).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cache_kept_when_connection_without_tracking_closes() {
+        // A TTL-only cache, or a connection whose setup failed before tracking was on.
+        assert_eq!(
+            entries_left_after_connection_closes(false, Close::Server).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cache_flushed_when_tracking_connection_is_killed() {
+        assert_eq!(
+            entries_left_after_connection_closes(true, Close::Kill).await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cache_flushed_when_last_handle_of_tracking_connection_is_dropped() {
+        assert_eq!(
+            entries_left_after_connection_closes(true, Close::LastHandle).await,
+            0
+        );
+    }
+
+    /// Records how many entries the cache holds when the disconnect is notified, then caches a
+    /// new entry, as the reconnected connection would.
+    #[derive(Clone)]
+    struct RefillOnDisconnect {
+        cache: Arc<dyn GlideCache>,
+        entries_at_notify: Arc<std::sync::Mutex<Option<u64>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DisconnectNotifier for RefillOnDisconnect {
+        fn notify_disconnect(&mut self) {
+            *self.entries_at_notify.lock().unwrap() = Some(self.cache.entry_count());
+            let mut cmd = crate::cmd("GET");
+            cmd.arg("new-key");
+            self.cache
+                .set_cached_cmd(&cmd, Value::BulkString(b"new".to_vec().into()));
+        }
+
+        async fn wait_for_disconnect_with_timeout(&self, _max_wait: &Duration) {}
+
+        fn clone_box(&self) -> Box<dyn DisconnectNotifier> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// Records the closed flag at the moment the disconnect is notified.
+    #[derive(Clone)]
+    struct ClosedAtNotify {
+        flag: Arc<std::sync::OnceLock<Arc<AtomicBool>>>,
+        seen: Arc<std::sync::Mutex<Option<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DisconnectNotifier for ClosedAtNotify {
+        fn notify_disconnect(&mut self) {
+            let closed = self.flag.get().unwrap().load(Ordering::Relaxed);
+            *self.seen.lock().unwrap() = Some(closed);
+        }
+
+        async fn wait_for_disconnect_with_timeout(&self, _max_wait: &Duration) {}
+
+        fn clone_box(&self) -> Box<dyn DisconnectNotifier> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// The notification wakes glide's connection checker, which reconnects only if
+    /// it reads the connection as closed.
+    #[tokio::test]
+    async fn closed_flag_is_set_before_the_disconnect_is_notified() {
+        let flag = Arc::new(std::sync::OnceLock::new());
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let notifier: Box<dyn DisconnectNotifier> = Box::new(ClosedAtNotify {
+            flag: flag.clone(),
+            seen: seen.clone(),
+        });
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (response_tx, response_rx) = futures_mpsc::channel(1);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, Some(notifier), None);
+        flag.set(pipeline.is_stream_closed.clone()).unwrap();
+        let driver = tokio::spawn(driver);
+
+        // The server closes the connection.
+        drop(response_tx);
+        driver.await.unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+    }
+
+    #[tokio::test]
+    async fn test_cache_flushed_before_disconnect_is_notified() {
+        let cache = new_lru_cache(CacheConfig {
+            max_memory_bytes: 10_000,
+            ttl: None,
+            enable_metrics: false,
+        });
+        let mut cached = crate::cmd("GET");
+        cached.arg("key");
+        cache.set_cached_cmd(&cached, Value::BulkString(b"old".to_vec().into()));
+
+        let entries_at_notify = Arc::new(std::sync::Mutex::new(None));
+        let notifier: Box<dyn DisconnectNotifier> = Box::new(RefillOnDisconnect {
+            cache: cache.clone(),
+            entries_at_notify: entries_at_notify.clone(),
+        });
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (response_tx, response_rx) = futures_mpsc::channel(1);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, Some(notifier), Some(cache.clone()));
+        pipeline.set_tracking_on();
+        let driver = tokio::spawn(driver);
+
+        // The server closes the connection.
+        drop(response_tx);
+        driver.await.unwrap();
+
+        // The notification starts glide's reconnect, so the entry the closed connection can
+        // no longer invalidate must be gone by then.
+        assert_eq!(*entries_at_notify.lock().unwrap(), Some(0));
+        // The drop doesn't flush again, so what the reconnected connection cached stays.
+        assert_eq!(cache.entry_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn test_response_read_before_tracking_connection_closes_is_not_cached() {
+        let cache = new_lru_cache(CacheConfig {
+            max_memory_bytes: 10_000,
+            ttl: None,
+            enable_metrics: false,
+        });
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let (mut response_tx, response_rx) = futures_mpsc::channel(1);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, None, Some(cache.clone()));
+        pipeline.set_tracking_on();
+        let driver = tokio::spawn(driver);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .with_cache(Some(cache.clone()))
+            .build()
+            .await
+            .unwrap();
+
+        let request = tokio::spawn(async move {
+            let mut command = crate::cmd("GET");
+            command.arg("key");
+            connection.send_packed_command(&command).await
+        });
+        command_rx.recv().await.expect("command must be sent");
+
+        // The reply and the close reach the driver together. Whichever runs first, the
+        // fill or the flush, no entry may be left.
+        response_tx
+            .try_send(Ok(Value::BulkString(b"value".to_vec().into())))
+            .unwrap();
+        drop(response_tx);
+
+        assert_eq!(
+            request.await.unwrap().unwrap(),
+            Value::BulkString(b"value".to_vec().into())
+        );
+        driver.await.unwrap();
+        assert_eq!(cache.entry_count(), 0);
     }
 
     /// A mock connection used to benchmark the pipeline buffer in isolation,
@@ -1757,9 +3001,9 @@ mod tests {
     }
 
     impl Stream for MockServerSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.get_mut().resp_rx.poll_recv(cx)
+            self.get_mut().resp_rx.poll_recv(cx).map(as_read)
         }
     }
 
@@ -1830,12 +3074,12 @@ mod tests {
         };
 
         // Create pipeline but don't drive it, the channel will fill and send() will block
-        let (mut pipeline, driver) = Pipeline::new(stalling_sink, None, None);
+        let (pipeline, driver) = Pipeline::new(stalling_sink, None, None);
         std::mem::forget(driver);
 
         // Fill the 50-slot pipeline channel
         for _ in 0..50 {
-            let mut pipeline_clone = pipeline.clone();
+            let pipeline_clone = pipeline.clone();
             tokio::spawn(async move {
                 let _ = pipeline_clone
                     .send_single(
@@ -1899,9 +3143,9 @@ mod tests {
     }
 
     impl Stream for DeadlockProneStream {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.inner_rx).poll_next(cx)
+            Pin::new(&mut self.inner_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -1982,7 +3226,7 @@ mod tests {
         let driver_handle = tokio::spawn(driver);
 
         // Send first command — this should go through fine
-        let mut pipeline1 = pipeline.clone();
+        let pipeline1 = pipeline.clone();
         let cmd1_handle = tokio::spawn(async move {
             pipeline1
                 .send_single(
@@ -2001,7 +3245,7 @@ mod tests {
         write_blocked.store(true, Ordering::SeqCst);
 
         // Send second command — this will block in poll_ready because write is blocked
-        let mut pipeline2 = pipeline.clone();
+        let pipeline2 = pipeline.clone();
         let cmd2_handle = tokio::spawn(async move {
             pipeline2
                 .send_single(
@@ -2080,12 +3324,12 @@ mod tests {
             inner_rx: resp_rx,
         };
 
-        let (mut pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 3);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 3);
         std::mem::forget(driver); // never drain, so the channel stays full
 
         // Fill the 3 buffer slots with sends that then park awaiting responses.
         for _ in 0..3 {
-            let mut pipeline_clone = pipeline.clone();
+            let pipeline_clone = pipeline.clone();
             tokio::spawn(async move {
                 let _ = pipeline_clone
                     .send_single(
@@ -2138,7 +3382,7 @@ mod tests {
 
         let mut handles = Vec::new();
         for _ in 0..200 {
-            let mut p = pipeline.clone();
+            let p = pipeline.clone();
             handles.push(tokio::spawn(async move {
                 p.send_single(
                     crate::cmd("PING").get_packed_command(),
@@ -2173,7 +3417,7 @@ mod tests {
 
         let mut handles = Vec::new();
         for _ in 0..200 {
-            let mut p = pipeline.clone();
+            let p = pipeline.clone();
             handles.push(tokio::spawn(async move {
                 p.send_single(
                     crate::cmd("PING").get_packed_command(),
@@ -2224,7 +3468,7 @@ mod tests {
         let timeout = Duration::from_millis(150);
         let mut handles = Vec::new();
         for _ in 0..300 {
-            let mut p = pipeline.clone();
+            let p = pipeline.clone();
             handles.push(tokio::spawn(async move {
                 p.send_single(
                     crate::cmd("PING").get_packed_command(),
@@ -2279,7 +3523,7 @@ mod tests {
         // producer's send must fail promptly with FatalSendError rather than spin
         // in the liveness loop waiting for capacity that will never free.
         let (sink, _server) = MockServerSink::new(Duration::ZERO, usize::MAX);
-        let (mut pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50);
         drop(driver); // writer/receiver gone -> channel closed
 
         let start = std::time::Instant::now();
@@ -2311,6 +3555,42 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn test_driver_stops_when_last_owed_reply_arrives_after_close() {
+        // With every handle gone the driver waits for the replies it still owes. It must
+        // stop once the last one is read, while the server keeps the connection open.
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let (mut response_tx, response_rx) = futures_mpsc::channel(1);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, None, None);
+        let driver = tokio::spawn(driver);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .build()
+            .await
+            .unwrap();
+
+        // The caller gives up before the reply arrives, like a timed-out request.
+        let request = tokio::spawn(async move {
+            let mut command = crate::cmd("GET");
+            command.arg("key");
+            connection.send_packed_command(&command).await
+        });
+        command_rx.recv().await.expect("command must be sent");
+        request.abort();
+        let _ = request.await;
+
+        response_tx
+            .try_send(Ok(Value::BulkString(b"value".to_vec().into())))
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(1), driver)
+            .await
+            .expect("the driver must stop once the last owed reply arrives")
+            .unwrap();
+    }
+
     /// Runs `total` concurrent commands of `payload` bytes through a pipeline with
     /// the given internal `buffer` capacity, against a mock server with `latency`
     /// RTT and a `window`-command in-flight limit. Returns total wall-clock time.
@@ -2337,7 +3617,7 @@ mod tests {
         let start = std::time::Instant::now();
         let mut handles = Vec::with_capacity(total);
         for _ in 0..total {
-            let mut p = pipeline.clone();
+            let p = pipeline.clone();
             let packed = packed.clone();
             handles.push(tokio::spawn(async move {
                 p.send_single(packed, Duration::from_secs(60), false, false)
@@ -2455,9 +3735,9 @@ mod tests {
     }
 
     impl Stream for ReadProgressSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.resp_rx).poll_next(cx)
+            Pin::new(&mut self.resp_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -2523,7 +3803,7 @@ mod tests {
         // buffer_size (1) in the channel + 1 buffered by `Forward` = 2 absorbed.
         let mut fillers = Vec::new();
         for _ in 0..2 {
-            let mut f = pipeline.clone();
+            let f = pipeline.clone();
             fillers.push(tokio::spawn(async move {
                 f.send_single(
                     crate::cmd("PING").get_packed_command(),
@@ -2536,7 +3816,7 @@ mod tests {
             settle().await; // let the writer absorb this filler before the next
         }
 
-        let mut subject = pipeline.clone();
+        let subject = pipeline.clone();
         let subject_handle = tokio::spawn(async move {
             subject
                 .send_single(
@@ -2621,5 +3901,54 @@ mod tests {
             f.abort();
         }
         driver.abort();
+    }
+
+    /// `VectoredSink` queues an exact-capacity `Contiguous` buffer through
+    /// `Bytes::from` (no allocation) and one with spare capacity through
+    /// `Bytes::from_owner`. Both must reach the writer byte-identical and in
+    /// order, interleaved with segmented sends.
+    #[tokio::test]
+    async fn test_vectored_sink_contiguous_exact_and_spare_capacity() {
+        let exact = crate::cmd("GET").arg("key").get_packed_command();
+        assert_eq!(exact.len(), exact.capacity());
+        let mut spare = Vec::with_capacity(64);
+        spare.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
+        assert!(spare.len() < spare.capacity());
+        let mut segmented_cmd = crate::cmd("SET");
+        segmented_cmd
+            .arg("k")
+            .arg_shared(bytes::Bytes::from(vec![b'v'; 8 * 1024]));
+        let segmented = segmented_cmd.get_packed_segments();
+
+        let mut expected = exact.clone();
+        expected.extend_from_slice(&spare);
+        expected.extend_from_slice(&segmented_cmd.get_packed_command());
+        expected.extend_from_slice(&exact);
+
+        let mut sink = VectoredSink::new(Vec::<u8>::new());
+        Pin::new(&mut sink)
+            .start_send(crate::cmd::SendBuf::Contiguous(exact.clone()))
+            .unwrap();
+        // The exact-capacity branch hands the Vec to `Bytes::from` (a unique,
+        // promotable `Bytes`); `from_owner` buffers never report unique.
+        assert!(sink.queue.back().unwrap().is_unique());
+        Pin::new(&mut sink)
+            .start_send(crate::cmd::SendBuf::Contiguous(spare))
+            .unwrap();
+        assert!(!sink.queue.back().unwrap().is_unique());
+        Pin::new(&mut sink)
+            .start_send(crate::cmd::SendBuf::Segmented(segmented))
+            .unwrap();
+        Pin::new(&mut sink)
+            .start_send(crate::cmd::SendBuf::Contiguous(exact))
+            .unwrap();
+        assert_eq!(sink.queued_bytes, expected.len());
+
+        futures_util::future::poll_fn(|cx| Pin::new(&mut sink).poll_flush(cx))
+            .await
+            .unwrap();
+        assert!(sink.queue.is_empty());
+        assert_eq!(sink.queued_bytes, 0);
+        assert_eq!(sink.writer, expected);
     }
 }

@@ -19,6 +19,8 @@
 # Environment Variables:
 # - `GLIDE_SYNC_RELEASE=1` — Enables release mode and triggers vendoring during sdist creation.
 # - `GLIDE_SYNC_RDMA=1` — Builds the FFI layer with RDMA support.
+# - `GLIDE_SYNC_RDMA_TCP=1` — With `GLIDE_SYNC_RDMA=1`, also the `tcp` provider, for
+#   development and tests only; `RdmaProvider.Tcp()` is refused by a build without it.
 #
 # Typical usage:
 #   python setup.py build_ext      # Build the Rust shared library
@@ -91,6 +93,14 @@ def cargo_target_dir(crate_dir: Path) -> Path:
     which is cargo's cwd at every build site here."""
     override = os.environ.get("CARGO_TARGET_DIR")
     return crate_dir / override if override else crate_dir / "target"
+
+
+def cargo_output_dir(crate_dir: Path, profile: str) -> Path:
+    """Where cargo writes `profile` artifacts. CARGO_BUILD_TARGET (a cross build,
+    e.g. x86_64-apple-darwin on an arm64 runner) nests them under the triple."""
+    triple = os.environ.get("CARGO_BUILD_TARGET")
+    base = cargo_target_dir(crate_dir)
+    return base / triple / profile if triple else base / profile
 
 
 # Helper to safely remove files, directories, or symlinks
@@ -210,6 +220,7 @@ class build_ext(build_ext_orig):
         # Builds the RDMA support in. libfabric is dynamically loaded only
         # when a client provides an optional RDMA configuration.
         rdma = os.environ.get("GLIDE_SYNC_RDMA", "0") == "1"
+        rdma_tcp = os.environ.get("GLIDE_SYNC_RDMA_TCP", "0") == "1"
         cargo_cmd = [
             "cargo",
             "rustc",
@@ -218,7 +229,9 @@ class build_ext(build_ext_orig):
             "cdylib",
             "--locked",
         ] + (["--release"] if release else [])
-        if rdma:
+        if rdma and rdma_tcp:
+            cargo_cmd += ["--features", "rdma-tcp-dev"]
+        elif rdma:
             cargo_cmd += ["--features", "rdma"]
 
         ffi_path = VENDORED_DEPENDENCIES["ffi"].dist
@@ -237,7 +250,7 @@ class build_ext(build_ext_orig):
         target_dir = "release" if release else "debug"
         lib_name = rust_cdylib_filename("glide_ffi", sys.platform)
 
-        built_lib = cargo_target_dir(ffi_path) / target_dir / lib_name
+        built_lib = cargo_output_dir(ffi_path, target_dir) / lib_name
         dest_dir = Path(self.build_lib) / "glide_sync"
         dest_dir.mkdir(parents=True, exist_ok=True)
         print(f"[INFO] Copying {built_lib} -> {dest_dir / lib_name}")
@@ -268,10 +281,8 @@ class build_ext(build_ext_orig):
         ext_suffix = sysconfig.get_config_var(
             "EXT_SUFFIX"
         )  # e.g. .cpython-311-darwin.so
-        src_lib = (
-            cargo_target_dir(glide_shared_rs)
-            / target_dir
-            / rust_cdylib_filename("_fast_response", sys.platform)
+        src_lib = cargo_output_dir(glide_shared_rs, target_dir) / rust_cdylib_filename(
+            "_fast_response", sys.platform
         )
         dest_shared = Path(self.build_lib) / "glide_shared"
         dest_shared.mkdir(parents=True, exist_ok=True)

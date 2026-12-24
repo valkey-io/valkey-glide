@@ -19,6 +19,7 @@ import {
     PubSubMsg,
     convertGlideRecordToRecord,
     isGlideRecord,
+    restoreErrorPrototype,
 } from "./BaseClient";
 import { RequestError } from "./Errors";
 import { ClusterBatch } from "./Batch";
@@ -175,6 +176,20 @@ export namespace GlideClusterClientConfiguration {
         channelsAndPatterns: Partial<Record<PubSubChannelModes, Set<string>>>;
 
         /**
+         * Decoder for incoming pub/sub messages. It applies to every message the client
+         * receives, including those of channels subscribed later with `subscribe()`, and
+         * does not affect command replies or subscription acknowledgements. Defaults to the
+         * client's `defaultDecoder`.
+         *
+         * Use `Decoder.Bytes` to receive messages as `Buffer`s, for binary payloads, without
+         * changing `defaultDecoder` for other commands.
+         *
+         * With `Decoder.String`, a message, channel or pattern that is not valid UTF-8 is
+         * delivered as a `Buffer` instead of being dropped.
+         */
+        decoder?: Decoder;
+
+        /**
          * Optional callback to accept the incoming messages.
          */
         /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
@@ -289,6 +304,34 @@ export type GlideClusterClientConfiguration = BaseClientConfiguration & {
      * Set to 0 to disable the recovery queue and use fail-fast behavior.
      */
     recoveryRequestsQueueSize?: number;
+
+    /**
+     * Routes `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE` to a random slot so that queries are
+     * spread across the shards of a cluster, instead of always going to the shard that owns the
+     * index slot.
+     *
+     * - **Default**: `false` – search commands use the default index-slot routing.
+     *
+     * @remarks
+     * Queries sent with `WITHCURSOR` or `LOCALONLY` are not affected and keep their default
+     * routing. Only the slot changes; the configured `readFrom` strategy still picks the node
+     * within that shard.
+     *
+     * Requires the valkey-search coordinator (the module loaded with `--use-coordinator`) to be
+     * running on **every** shard. Without it, queries fail with an `Index not found` error on
+     * shards that do not hold the index, or, when the index exists on every primary, return only
+     * the documents of the shard they reach.
+     *
+     * @example
+     * ```typescript
+     * const client = await GlideClusterClient.createClient({
+     *   addresses: [{ host: "localhost", port: 6379 }],
+     *   searchCoordinator: true
+     * });
+     * client.close();
+     * ```
+     */
+    searchCoordinator?: boolean;
 
     /**
      * PubSub subscriptions to be used for the client.
@@ -452,7 +495,8 @@ export interface SlotIdTypes {
     type: "primarySlotId" | "replicaSlotId";
     /**
      * Slot number. There are 16384 slots in a Valkey cluster, and each shard manages a slot range.
-     * Unless the slot is known, it's better to route using `SlotKeyTypes`
+     * Unless the slot is known, it's better to route using `SlotKeyTypes`. Value must be an integer
+     * between 0 and 16383; any other value rejects the request with a {@link RequestError}.
      */
     id: number;
 }
@@ -670,6 +714,7 @@ export class GlideClusterClient extends BaseClient {
     ): connection_request.IConnectionRequest {
         const configuration = super.createClientRequest(options);
         configuration.clusterModeEnabled = true;
+        configuration.searchCoordinator = options.searchCoordinator ?? false;
 
         // "enabledDefaultConfigs" is the default configuration and doesn't need setting
         if (
@@ -775,7 +820,7 @@ export class GlideClusterClient extends BaseClient {
     ): Promise<GlideClusterClient> {
         return await super.createClientInternal(
             options,
-            (options?: GlideClusterClientConfiguration) =>
+            (options: GlideClusterClientConfiguration) =>
                 new GlideClusterClient(options),
         );
     }
@@ -825,8 +870,8 @@ export class GlideClusterClient extends BaseClient {
     } {
         return super.serializeConnectionRequest(
             options,
-            (opts?: BaseClientConfiguration) =>
-                new GlideClusterClient(opts as GlideClusterClientConfiguration),
+            (opts: GlideClusterClientConfiguration) =>
+                new GlideClusterClient(opts),
         );
     }
 
@@ -914,6 +959,10 @@ export class GlideClusterClient extends BaseClient {
      * The same key may be returned in multiple scan iterations.
      * The API does not accept `route` as it go through all slots in the cluster.
      *
+     * Each iteration is bounded by the client's `requestTimeout`. After a timeout, retry with the
+     * same cursor to resume. If an iteration keeps timing out, use a smaller `count` or a longer
+     * `requestTimeout`.
+     *
      * @see {@link https://valkey.io/commands/scan/ | valkey.io} for more details.
      *
      * @param cursor - The cursor object that wraps the scan state.
@@ -963,6 +1012,19 @@ export class GlideClusterClient extends BaseClient {
         cursor: ClusterScanCursor,
         options?: ClusterScanOptions & DecoderOption,
     ): Promise<[ClusterScanCursor, GlideString[]]> {
+        if (typeof cursor?.getCursor !== "function") {
+            const cursorType =
+                cursor === null
+                    ? "null"
+                    : Array.isArray(cursor)
+                      ? "array"
+                      : typeof cursor;
+            throw new RequestError(
+                `Invalid cursor parameter: expected instance of ClusterScanCursor, received ${cursorType}. ` +
+                    `Use 'new ClusterScanCursor()' to start a cluster scan.`,
+            );
+        }
+
         return this.createClusterScanPromise(cursor, options);
     }
 
@@ -1116,6 +1178,7 @@ export class GlideClusterClient extends BaseClient {
      * Starting from server version 7, command supports multiple section arguments.
      *
      * @see {@link https://valkey.io/commands/info/|valkey.io} for details.
+     * @see {@link infoWithPartialResults} for each node's reply or error.
      *
      * @param options - (Optional) Additional parameters:
      * - (Optional) `sections`: a list of {@link InfoOptions} values specifying which sections of information to retrieve.
@@ -1139,6 +1202,49 @@ export class GlideClusterClient extends BaseClient {
             createInfo(options?.sections),
             { decoder: Decoder.String, ...options },
         ).then((res) => convertClusterGlideRecord(res, false, options?.route));
+    }
+
+    /**
+     * Gets information and statistics about the server from all primaries (the default) or all nodes.
+     * Any other route rejects with a {@link RequestError}.
+     *
+     * @see {@link https://valkey.io/commands/info/|valkey.io} for details.
+     *
+     * @param options - (Optional) `sections` to retrieve and `route`: `"allPrimaries"` or `"allNodes"`.
+     * @returns A map from each node address to its reply, or to its error. Each target node maps to its reply, or to
+     *     its error if it fails or does not answer before the request timeout. If every connected node fails, you still
+     *     get the map, with an error in every entry. The call itself fails when the client has no connection to any
+     *     target node, or when the client is too busy to return the map within the request timeout plus a small margin.
+     */
+    public async infoWithPartialResults(options?: {
+        sections?: InfoOptions[];
+        route?: "allPrimaries" | "allNodes";
+    }): Promise<Record<string, string | RequestError>> {
+        const route: unknown = options?.route;
+
+        // Plain JavaScript can pass any route.
+        if (
+            route !== undefined &&
+            route !== "allPrimaries" &&
+            route !== "allNodes"
+        ) {
+            throw new RequestError(
+                'infoWithPartialResults needs a multi-node route: "allPrimaries" or "allNodes"',
+            );
+        }
+
+        const res = await this.createWritePromise<
+            GlideRecord<string | RequestError>
+        >(
+            createInfo(options?.sections),
+            { decoder: Decoder.String, route: options?.route },
+            false,
+            false,
+            true,
+        );
+        const result = convertGlideRecordToRecord(res);
+        Object.values(result).forEach(restoreErrorPrototype);
+        return result;
     }
 
     /**

@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from glide_sync import (
     AdvancedGlideClientConfiguration,
-    ConnectionError,
+    ClosingError,
     GlideClient,
     GlideClientConfiguration,
     NodeAddress,
@@ -49,6 +49,15 @@ class TestIsolatedScopeBasic:
             result = scope.ping()
             assert result == "PONG" or result == "OK"
         assert scope.is_released
+
+    def test_scope_noscript_error_keeps_the_server_text(self, client):
+        """A NOSCRIPT reply keeps the server's text after the scope's own prefix."""
+        with client.scoped_connection() as scope:
+            with pytest.raises(
+                RuntimeError,
+                match=r"^Scope command error: NOSCRIPT No matching script\.( Please use EVAL\.)?$",
+            ):
+                scope.execute_command("EVALSHA", "f" * 40, "0")
 
     def test_scope_get_set(self, client):
         """SET and GET on a scoped connection."""
@@ -245,7 +254,7 @@ class TestIsolatedScopeAcquireFailsFast:
         closer = threading.Timer(0.2, client.close)
         closer.start()
         started = time.monotonic()
-        with pytest.raises(ConnectionError):
+        with pytest.raises(ClosingError):
             client.scoped_connection(timeout=5.0)
         elapsed = time.monotonic() - started
         assert elapsed < 2.0, f"waited {elapsed:.2f}s past the close for a 5s deadline"

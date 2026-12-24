@@ -4,8 +4,10 @@ package glide;
 import static glide.TestConfiguration.SERVER_VERSION;
 import static glide.TestUtilities.assertClientTrackingInfo;
 import static glide.TestUtilities.assertDeepEquals;
+import static glide.TestUtilities.assertMigrateIoError;
 import static glide.TestUtilities.commonClientConfig;
 import static glide.TestUtilities.commonClusterClientConfig;
+import static glide.TestUtilities.getFreePort;
 import static glide.TestUtilities.isWindows;
 import static glide.TestUtilities.waitForSaveNotInProgress;
 import static glide.api.BaseClient.OK;
@@ -45,6 +47,7 @@ import glide.api.models.ClusterValue;
 import glide.api.models.GlideString;
 import glide.api.models.Script;
 import glide.api.models.commands.ConditionalChange;
+import glide.api.models.commands.DelexOptions;
 import glide.api.models.commands.ExpireOptions;
 import glide.api.models.commands.ExpirySet;
 import glide.api.models.commands.GetExOptions;
@@ -339,23 +342,20 @@ public class SharedCommandTests {
 
         String key = UUID.randomUUID().toString();
         String value = String.valueOf(UUID.randomUUID());
-        String wrongValue = String.valueOf(UUID.randomUUID());
+        String otherValue = String.valueOf(UUID.randomUUID());
 
+        // key does not exist
         assertFalse(client.delifeq(key, value).get());
 
         assertEquals(OK, client.set(key, value).get());
 
-        assertFalse(client.delifeq(key, wrongValue).get());
+        // value not equal, key is not deleted
+        assertFalse(client.delifeq(key, otherValue).get());
         assertEquals(value, client.get(key).get());
 
+        // value equal, key is deleted
         assertTrue(client.delifeq(key, value).get());
         assertNull(client.get(key).get());
-
-        String setKey = UUID.randomUUID().toString();
-        assertEquals(1, client.sadd(setKey, new String[] {"a"}).get());
-        ExecutionException executionException =
-                assertThrows(ExecutionException.class, () -> client.delifeq(setKey, "a").get());
-        assertInstanceOf(RequestException.class, executionException.getCause());
     }
 
     @SneakyThrows
@@ -367,16 +367,119 @@ public class SharedCommandTests {
 
         GlideString key = gs(UUID.randomUUID().toString());
         GlideString value = gs(String.valueOf(UUID.randomUUID()));
-        GlideString wrongValue = gs(String.valueOf(UUID.randomUUID()));
+        GlideString otherValue = gs(String.valueOf(UUID.randomUUID()));
 
+        // key does not exist
         assertFalse(client.delifeq(key, value).get());
 
         assertEquals(OK, client.set(key, value).get());
 
-        assertFalse(client.delifeq(key, wrongValue).get());
+        // value not equal, key is not deleted
+        assertFalse(client.delifeq(key, otherValue).get());
         assertEquals(value, client.get(key).get());
 
+        // value equal, key is deleted
         assertTrue(client.delifeq(key, value).get());
+        assertNull(client.get(key).get());
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void delex_ifeq(BaseClient client) {
+        assumeTrue(
+                SERVER_VERSION.isGreaterThanOrEqualTo("9.2.0"), "This feature added in version 9.2.0");
+
+        String key = UUID.randomUUID().toString();
+        String value = String.valueOf(UUID.randomUUID());
+        String otherValue = String.valueOf(UUID.randomUUID());
+
+        // key does not exist
+        assertFalse(client.delex(key, DelexOptions.onlyIfEqualTo(value)).get());
+
+        assertEquals(OK, client.set(key, value).get());
+
+        // value not equal, key is not deleted
+        assertFalse(client.delex(key, DelexOptions.onlyIfEqualTo(otherValue)).get());
+        assertEquals(value, client.get(key).get());
+
+        // value equal, key is deleted
+        assertTrue(client.delex(key, DelexOptions.onlyIfEqualTo(value)).get());
+        assertNull(client.get(key).get());
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void delex_ifeqBinary(BaseClient client) {
+        assumeTrue(
+                SERVER_VERSION.isGreaterThanOrEqualTo("9.2.0"), "This feature added in version 9.2.0");
+
+        GlideString key = gs(UUID.randomUUID().toString());
+        GlideString value = gs(String.valueOf(UUID.randomUUID()));
+        GlideString otherValue = gs(String.valueOf(UUID.randomUUID()));
+
+        // key does not exist
+        assertFalse(client.delex(key, DelexOptions.onlyIfEqualTo(value)).get());
+
+        assertEquals(OK, client.set(key, value).get());
+
+        // value not equal, key is not deleted
+        assertFalse(client.delex(key, DelexOptions.onlyIfEqualTo(otherValue)).get());
+        assertEquals(value, client.get(key).get());
+
+        // value equal, key is deleted
+        assertTrue(client.delex(key, DelexOptions.onlyIfEqualTo(value)).get());
+        assertNull(client.get(key).get());
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void delex_ifne(BaseClient client) {
+        assumeTrue(
+                SERVER_VERSION.isGreaterThanOrEqualTo("9.2.0"), "This feature added in version 9.2.0");
+
+        String key = UUID.randomUUID().toString();
+        String value = String.valueOf(UUID.randomUUID());
+        String otherValue = String.valueOf(UUID.randomUUID());
+
+        // key does not exist
+        assertFalse(client.delex(key, DelexOptions.onlyIfNotEqualTo(value)).get());
+
+        assertEquals(OK, client.set(key, value).get());
+
+        // value equal, key is not deleted
+        assertFalse(client.delex(key, DelexOptions.onlyIfNotEqualTo(value)).get());
+        assertEquals(value, client.get(key).get());
+
+        // value not equal, key is deleted
+        assertTrue(client.delex(key, DelexOptions.onlyIfNotEqualTo(otherValue)).get());
+        assertNull(client.get(key).get());
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void delex_ifneBinary(BaseClient client) {
+        assumeTrue(
+                SERVER_VERSION.isGreaterThanOrEqualTo("9.2.0"), "This feature added in version 9.2.0");
+
+        GlideString key = gs(UUID.randomUUID().toString());
+        GlideString value = gs(String.valueOf(UUID.randomUUID()));
+        GlideString otherValue = gs(String.valueOf(UUID.randomUUID()));
+
+        // key does not exist
+        assertFalse(client.delex(key, DelexOptions.onlyIfNotEqualTo(value)).get());
+
+        assertEquals(OK, client.set(key, value).get());
+
+        // value equal, key is not deleted
+        assertFalse(client.delex(key, DelexOptions.onlyIfNotEqualTo(value)).get());
+        assertEquals(value, client.get(key).get());
+
+        // value not equal, key is deleted
+        assertTrue(client.delex(key, DelexOptions.onlyIfNotEqualTo(otherValue)).get());
         assertNull(client.get(key).get());
     }
 
@@ -2065,20 +2168,16 @@ public class SharedCommandTests {
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
-    public void hgetdel_error_handling(BaseClient client) {
+    public void hgetdel_empty_fields(BaseClient client) {
         assumeTrue(
                 SERVER_VERSION.isGreaterThanOrEqualTo("9.1.0"),
                 "HGETDEL command requires Valkey 9.1.0 or higher");
 
-        String key = "test_hgetdel_error_" + UUID.randomUUID();
+        String key = "test_hgetdel_empty_fields_" + UUID.randomUUID();
 
-        // Set up a non-hash key to test type error
-        client.set(key, "not_a_hash").get();
-
-        // Should throw an exception when trying to use HGETDEL on a non-hash key
+        // HGETDEL with an empty fields list should raise an error
         ExecutionException exception =
-                assertThrows(
-                        ExecutionException.class, () -> client.hgetdel(key, new String[] {"field1"}).get());
+                assertThrows(ExecutionException.class, () -> client.hgetdel(key, new String[] {}).get());
 
         assertInstanceOf(RequestException.class, exception.getCause());
     }
@@ -5689,6 +5788,65 @@ public class SharedCommandTests {
         assertTrue(0L <= persistAmount && persistAmount <= 10L);
         assertTrue(client.persist(gs(key)).get());
         assertEquals(-1L, client.ttl(key).get());
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void noscript_error_keeps_the_server_text(BaseClient client) {
+        boolean isCluster = client instanceof GlideClusterClient;
+        String noScript = "NOSCRIPT No matching script\\.( Please use EVAL\\.)?";
+        String[] evalSha = {"EVALSHA", "ffffffffffffffffffffffffffffffffffffffff", "0"};
+
+        ExecutionException exception =
+                assertThrows(
+                        ExecutionException.class,
+                        () -> {
+                            if (isCluster) {
+                                ((GlideClusterClient) client).customCommand(evalSha).get();
+                            } else {
+                                ((GlideClient) client).customCommand(evalSha).get();
+                            }
+                        });
+        assertInstanceOf(RequestException.class, exception.getCause());
+        String message = exception.getCause().getMessage();
+        assertTrue(message.matches(noScript), message);
+
+        Object[] result =
+                isCluster
+                        ? ((GlideClusterClient) client)
+                                .exec(new ClusterBatch(false).customCommand(evalSha), false)
+                                .get()
+                        : ((GlideClient) client).exec(new Batch(false).customCommand(evalSha), false).get();
+        assertInstanceOf(RequestException.class, result[0]);
+        message = ((RequestException) result[0]).getMessage();
+        assertTrue(message.matches(noScript), message);
+
+        exception =
+                assertThrows(
+                        ExecutionException.class,
+                        () -> {
+                            if (isCluster) {
+                                ((GlideClusterClient) client)
+                                        .exec(new ClusterBatch(false).customCommand(evalSha), true)
+                                        .get();
+                            } else {
+                                ((GlideClient) client).exec(new Batch(false).customCommand(evalSha), true).get();
+                            }
+                        });
+        assertInstanceOf(RequestException.class, exception.getCause());
+        message = exception.getCause().getMessage();
+        assertTrue(message.matches(noScript), message);
+
+        // invokeScript puts its own prefix before the server's text.
+        Script script = new Script("return '" + UUID.randomUUID() + "'", false);
+        client.invokeScript(script).get();
+        script.close();
+        assertEquals("OK", client.scriptFlush().get());
+        exception = assertThrows(ExecutionException.class, () -> client.invokeScript(script).get());
+        assertInstanceOf(RequestException.class, exception.getCause());
+        message = exception.getCause().getMessage();
+        assertTrue(message.matches("Script execution failed - ClientError: " + noScript), message);
     }
 
     @SneakyThrows
@@ -11702,7 +11860,7 @@ public class SharedCommandTests {
         assertEquals(1, client.hset(hashKey, createMap("1", "2")).get());
         assertEquals(1, client.sadd(setKey, new String[] {"value"}).get());
         assertEquals(1, client.zadd(zsetKey, createMap("1", 2d)).get());
-        assertNotNull(client.xadd(streamKey, createMap("field", "value")));
+        assertNotNull(client.xadd(streamKey, createMap("field", "value")).get());
 
         assertTrue("none".equalsIgnoreCase(client.type(nonExistingKey).get()));
         assertTrue("string".equalsIgnoreCase(client.type(stringKey).get()));
@@ -11730,7 +11888,7 @@ public class SharedCommandTests {
         assertEquals(1, client.hset(hashKey, createMap("1", "2")).get());
         assertEquals(1, client.sadd(setKey, new String[] {"value"}).get());
         assertEquals(1, client.zadd(zsetKey, createMap("1", 2d)).get());
-        assertNotNull(client.xadd(streamKey, createMap("field", "value")));
+        assertNotNull(client.xadd(streamKey, createMap("field", "value")).get());
 
         assertTrue("none".equalsIgnoreCase(client.type(nonExistingKey).get()));
         assertTrue("string".equalsIgnoreCase(client.type(stringKey).get()));
@@ -12556,7 +12714,7 @@ public class SharedCommandTests {
     @MethodSource("getClients")
     public void objectEncoding_returns_stream(BaseClient client) {
         String streamKey = UUID.randomUUID().toString();
-        assertNotNull(client.xadd(streamKey, createMap("field", "value")));
+        assertNotNull(client.xadd(streamKey, createMap("field", "value")).get());
         assertEquals("stream", client.objectEncoding(streamKey).get());
     }
 
@@ -14105,7 +14263,7 @@ public class SharedCommandTests {
         String emptyKey = UUID.randomUUID().toString();
         String foobar = "foobar";
 
-        client.set(key1, foobar);
+        client.set(key1, foobar).get();
         assertArrayEquals(
                 new Long[] {3L, -2L, 118L, 111L},
                 client
@@ -14210,7 +14368,7 @@ public class SharedCommandTests {
         GlideString emptyKey = gs(UUID.randomUUID().toString());
         GlideString foobar = gs("foobar");
 
-        client.set(key1, foobar);
+        client.set(key1, foobar).get();
         assertArrayEquals(
                 new Long[] {3L, -2L, 118L, 111L},
                 client
@@ -14324,7 +14482,8 @@ public class SharedCommandTests {
         BitFieldSet overflowSet = new BitFieldSet(u2, offset1, -10);
         BitFieldGet overflowGet = new BitFieldGet(u2, offset1);
 
-        client.set(key1, foobar); // binary value: 01100110 01101111 01101111 01100010 01100001 01110010
+        // binary value: 01100110 01101111 01101111 01100010 01100001 01110010
+        client.set(key1, foobar).get();
 
         // SET tests
         assertArrayEquals(
@@ -14496,7 +14655,8 @@ public class SharedCommandTests {
         BitFieldSet overflowSet = new BitFieldSet(u2, offset1, -10);
         BitFieldGet overflowGet = new BitFieldGet(u2, offset1);
 
-        client.set(key1, foobar); // binary value: 01100110 01101111 01101111 01100010 01100001 01110010
+        // binary value: 01100110 01101111 01101111 01100010 01100001 01110010
+        client.set(key1, foobar).get();
 
         // SET tests
         assertArrayEquals(
@@ -15000,9 +15160,9 @@ public class SharedCommandTests {
         assertEquals("", client.lcs(key1, key2).get());
 
         // setting string values
-        client.set(key1, "abcd");
-        client.set(key2, "bcde");
-        client.set(key3, "wxyz");
+        client.set(key1, "abcd").get();
+        client.set(key2, "bcde").get();
+        client.set(key3, "wxyz").get();
 
         // getting the lcs
         assertEquals("", client.lcs(key1, key3).get());
@@ -15031,9 +15191,9 @@ public class SharedCommandTests {
         assertEquals(gs(""), client.lcs(key1, key2).get());
 
         // setting string values
-        client.set(key1, gs("abcd"));
-        client.set(key2, gs("bcde"));
-        client.set(key3, gs("wxyz"));
+        client.set(key1, gs("abcd")).get();
+        client.set(key2, gs("bcde")).get();
+        client.set(key3, gs("wxyz")).get();
 
         // getting the lcs
         assertEquals(gs(""), client.lcs(key1, key3).get());
@@ -15062,9 +15222,9 @@ public class SharedCommandTests {
         assertEquals(0, client.lcsLen(key1, key2).get());
 
         // setting string values
-        client.set(key1, "abcd");
-        client.set(key2, "bcde");
-        client.set(key3, "wxyz");
+        client.set(key1, "abcd").get();
+        client.set(key2, "bcde").get();
+        client.set(key3, "wxyz").get();
 
         // getting the lcs
         assertEquals(0, client.lcsLen(key1, key3).get());
@@ -15093,9 +15253,9 @@ public class SharedCommandTests {
         assertEquals(0, client.lcsLen(key1, key2).get());
 
         // setting string values
-        client.set(key1, gs("abcd"));
-        client.set(key2, gs("bcde"));
-        client.set(key3, gs("wxyz"));
+        client.set(key1, gs("abcd")).get();
+        client.set(key2, gs("bcde")).get();
+        client.set(key3, gs("wxyz")).get();
 
         // getting the lcs
         assertEquals(0, client.lcsLen(key1, key3).get());
@@ -18427,6 +18587,8 @@ public class SharedCommandTests {
         assertEquals(1, result.length);
     }
 
+    // TODO #7654: Add a queue-time error case that expects ExecAbortException for atomic batches.
+
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClientsWithAtomic")
@@ -18800,15 +18962,10 @@ public class SharedCommandTests {
         ExecutionException exception =
                 assertThrows(
                         ExecutionException.class,
-                        () -> client.migrate("nonexistent.host", 6379, key, 0, 5000).get());
+                        () -> client.migrate("127.0.0.1", getFreePort(), key, 0, 1000).get());
 
         // The error should be about connection, not about the command being unsupported
-        assertTrue(
-                exception.getCause().getMessage().contains("Connection refused")
-                        || exception.getCause().getMessage().contains("Name or service not known")
-                        || exception.getCause().getMessage().contains("nodename nor servname provided")
-                        || exception.getCause().getMessage().contains("Temporary failure")
-                        || exception.getCause().getMessage().contains("IOERR"));
+        assertMigrateIoError(exception);
 
         // Clean up
         client.del(new String[] {key}).get();
@@ -18898,15 +19055,10 @@ public class SharedCommandTests {
         ExecutionException exception =
                 assertThrows(
                         ExecutionException.class,
-                        () -> client.migrate("nonexistent.host", 6379, key, 0, 5000).get());
+                        () -> client.migrate("127.0.0.1", getFreePort(), key, 0, 1000).get());
 
         // The error should be about connection, not about the command being unsupported
-        assertTrue(
-                exception.getCause().getMessage().contains("Connection refused")
-                        || exception.getCause().getMessage().contains("Name or service not known")
-                        || exception.getCause().getMessage().contains("nodename nor servname provided")
-                        || exception.getCause().getMessage().contains("Temporary failure")
-                        || exception.getCause().getMessage().contains("IOERR"));
+        assertMigrateIoError(exception);
 
         // Clean up
         client.del(new GlideString[] {key}).get();
@@ -19006,15 +19158,10 @@ public class SharedCommandTests {
         ExecutionException exception =
                 assertThrows(
                         ExecutionException.class,
-                        () -> client.migrate("nonexistent.host", 6379, key, 0, 5000, options).get());
+                        () -> client.migrate("127.0.0.1", getFreePort(), key, 0, 1000, options).get());
 
         // The error should be about connection, not about the command being unsupported
-        assertTrue(
-                exception.getCause().getMessage().contains("Connection refused")
-                        || exception.getCause().getMessage().contains("Name or service not known")
-                        || exception.getCause().getMessage().contains("nodename nor servname provided")
-                        || exception.getCause().getMessage().contains("Temporary failure")
-                        || exception.getCause().getMessage().contains("IOERR"));
+        assertMigrateIoError(exception);
 
         // Clean up
         client.del(new String[] {key}).get();

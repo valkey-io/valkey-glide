@@ -6,11 +6,14 @@ on:
     pull_request:
         paths:
             - .github/actions/install-engine/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/json_matrices/**
             - .github/actions/build-python-wrapper/action.yml
             - .github/actions/create-test-matrices/action.yml
             - .github/workflows/pypi-cd.yml
+            - .github/scripts/changed-paths.sh
+            - .github/scripts/smoke-test-python-wheels.sh
             - .github/actions/start-self-hosted-runner/action.yml
     push:
         tags:
@@ -93,12 +96,18 @@ jobs:
         needs: [start-self-hosted-runner, load-platform-matrix]
         if: github.repository_owner == 'valkey-io'
         name: Publish packages to PyPi
-        runs-on: ${{ matrix.build.RUNNER }}
+        # x86_64-apple-darwin builds on its CD_RUNNER (macos-15, arm64), as in npm-cd, and is smoke tested
+        # on macos-15-intel in smoke-test-macos-x86_64. The matrix itself stays as build-matrix.json has it.
+        runs-on: ${{ matrix.build.TARGET == 'x86_64-apple-darwin' && matrix.build.CD_RUNNER || matrix.build.RUNNER }}
         timeout-minutes: 240
         strategy:
             fail-fast: false
             matrix:
                 build: ${{ fromJson(needs.load-platform-matrix.outputs.PLATFORM_MATRIX) }}
+        env:
+            # The arch the macOS wheels are built for (unused on Linux). x86_64-apple-darwin builds on an
+            # arm64 runner, so steps take it from here rather than from the runner.
+            MACOS_ARCH: ${{ matrix.build.TARGET == 'x86_64-apple-darwin' && 'x86_64' || 'arm64' }}
         outputs:
             release_version: ${{ steps.set_version.outputs.RELEASE_VERSION }}
         steps:
@@ -158,25 +167,24 @@ jobs:
                     cat "./$package/pyproject.toml"
                   done
 
-            - name: Install Python 3.14 on persistent self-hosted runner
+            - name: Install Python 3.15 on persistent self-hosted runner
               if: ${{ contains(matrix.build.RUNNER, 'self-hosted') && contains(matrix.build.RUNNER, 'persistent') }}
               run: |
                   # Note: We currently only have Linux persistent self-hosted runner. If persistent self-hosted macOS runners
                   # are added to the matrix for CD pipelines, update this step to conditionally use:
-                  #     brew install python@3.14 && brew link python@3.14
-                  if ! command -v python3.14 &> /dev/null; then
+                  #     brew install python@3.15 && brew link python@3.15
+                  # pip is bootstrapped later in the Install cibuildwheel step.
+                  if ! command -v python3.15 &> /dev/null; then
                       sudo apt update
-                      sudo apt install -y python3.14 python3.14-dev
-                      python3.14 -m ensurepip --upgrade
-                      python3.14 -m pip install --upgrade pip
+                      sudo apt install -y python3.15 python3.15-dev
                   fi
 
-            - name: Set up Python 3.14
+            - name: Set up Python 3.15
               if: ${{ !contains(matrix.build.RUNNER, 'self-hosted') }}
               id: setup_python
               uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
               with:
-                  python-version: "3.14"
+                  python-version: "3.15"
 
             - name: Update package version in config.toml for the async client
               uses: ./.github/actions/update-glide-version
@@ -287,24 +295,12 @@ jobs:
             - name: Setup PyPy for macOS
               if: startsWith(matrix.build.NAMED_OS, 'darwin')
               run: |
-                  # Install pypy
-                  ARCH=$(uname -m)
+                  # The target's PyPy; on the arm64 runner, the x86_64 one runs under Rosetta for maturin.
+                  PYPY_VERSION_3_11="pypy3.11-v7.3.19-macos_${MACOS_ARCH}"
 
-                  if [[ "$ARCH" == "arm64" ]]; then
-                    # Download PyPy for Apple Silicon
-                    PYPY_VERSION_3_11=pypy3.11-v7.3.19-macos_arm64
-
-                    echo "Downloading PyPy 3.11 for arm64"
-                    curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                    sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
-
-                  elif [[ "$ARCH" == "x86_64" ]]; then
-                    PYPY_VERSION_3_11=pypy3.11-v7.3.19-macos_x86_64
-
-                    echo "Downloading PyPy 3.11 for x86_64"
-                    curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                    sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
-                  fi
+                  echo "Downloading PyPy 3.11 for ${MACOS_ARCH}"
+                  curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                  sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                   echo "/opt/${PYPY_VERSION_3_11}/bin" >> "$GITHUB_PATH"
 
@@ -323,7 +319,7 @@ jobs:
               with:
                   working-directory: ./python/glide-async
                   target: ${{ matrix.build.TARGET }}
-                  args: --locked --release --strip --out wheels -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 pypy3.11' || 'python3.14' }}
+                  args: --locked --release --strip --out wheels -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
                   manylinux: auto
                   container: ${{ matrix.build.CONTAINER != '' && matrix.build.CONTAINER || '2014' }}
                   docker-options: --pull always --rm
@@ -333,7 +329,7 @@ jobs:
                       then
                         echo "installing unzip and curl"
                         apt-get update
-                        apt install unzip curl python3.14 pypy3 -y
+                        apt install unzip curl python3.15 pypy3 -y
                       fi
                       PB_REL="https://github.com/protocolbuffers/protobuf/releases"
                       ARCH=`uname -p`
@@ -356,8 +352,8 @@ jobs:
                         PYPY_VERSION_3_11=pypy3.11-v7.3.19-linux64
 
                         echo "Downloading PyPy 3.11 for x86_64"
-                        curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                        tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                        curl -Lo "/tmp/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                        tar -xf "/tmp/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                         export PATH="/opt/${PYPY_VERSION_3_11}/bin:$PATH"
 
@@ -365,8 +361,8 @@ jobs:
                         PYPY_VERSION_3_11=pypy3.11-v7.3.19-aarch64
 
                         echo "Downloading PyPy 3.11 for aarch64"
-                        curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                        tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                        curl -Lo "/tmp/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                        tar -xf "/tmp/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                         export PATH="/opt/${PYPY_VERSION_3_11}/bin:$PATH"
                       else
@@ -386,8 +382,8 @@ jobs:
                       # maturin-action will later build a separate async wheel per interpreter,
                       # and each wheel bundles all .so files from the include glob.
                       # Python will load the one matching its ABI at runtime.
-                      maturin build --locked --release --out /tmp/glide_shared_wheels -i python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 pypy3.11 2>/dev/null || \
-                      maturin build --locked --release --out /tmp/glide_shared_wheels -i python3.14
+                      maturin build --locked --release --out /tmp/glide_shared_wheels \
+                        -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
                       for WHEEL in /tmp/glide_shared_wheels/*.whl; do
                         unzip -jo "$WHEEL" "glide_shared/_fast_response*.so" -d ../glide-async/python/glide_shared/ 2>/dev/null || true
                       done
@@ -410,7 +406,7 @@ jobs:
                   cd python/glide-shared
                   pip install maturin
                   maturin build --locked --release --target ${{ matrix.build.TARGET }} --out /tmp/glide_shared_wheels \
-                    -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 pypy3.11' || 'python3.14' }}
+                    -i ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
                   for WHEEL in /tmp/glide_shared_wheels/*.whl; do
                     unzip -jo "$WHEEL" "glide_shared/_fast_response*.so" -d ../glide-async/python/glide_shared/ 2>/dev/null || true
                   done
@@ -419,23 +415,23 @@ jobs:
               if: startsWith(matrix.build.NAMED_OS, 'darwin')
               uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
               with:
-                  maturin-version: 0.14.17
+                  maturin-version: 1.14.1
                   working-directory: ./python/glide-async
                   target: ${{ matrix.build.TARGET }}
-                  args: --locked --release --strip --out wheels -i  ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 pypy3.11' || 'python3.14' }}
+                  args: --locked --release --strip --out wheels -i  ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
 
             ### SYNC CLIENT ###
 
-            - name: Determine Python 3.14 path
+            - name: Determine Python 3.15 path
               id: python_cmd
               run: |
-                  # Use absolute path so python3.14 is never the default interpreter
+                  # Use absolute path so python3.15 is never the default interpreter
                   if [[ -n "${{ steps.setup_python.outputs.python-path }}" ]]; then
                       echo "cmd=${{ steps.setup_python.outputs.python-path }}" >> "$GITHUB_OUTPUT"
-                  elif command -v python3.14 &> /dev/null; then
-                      echo "cmd=$(which python3.14)" >> "$GITHUB_OUTPUT"
+                  elif command -v python3.15 &> /dev/null; then
+                      echo "cmd=$(which python3.15)" >> "$GITHUB_OUTPUT"
                   else
-                      echo "::error::python3.14 not found — required to build and test cp314 wheels"
+                      echo "::error::python3.15 not found — required to build and test cp315 wheels"
                       exit 1
                   fi
 
@@ -453,9 +449,10 @@ jobs:
             - name: Determine cibuildwheel version and set enable flags
               id: cibw_config
               run: |
-                  ${{ steps.python_cmd.outputs.cmd }} -m pip install setuptools
+                  PY="${{ steps.python_cmd.outputs.cmd }}"
+                  $PY -m pip install setuptools
                   # PyPy builds are disabled by default from version 3
-                  CIBW_VERSION=$(python3.14 -c "from importlib.metadata import version; print(version('cibuildwheel'))")
+                  CIBW_VERSION=$($PY -c "from importlib.metadata import version; print(version('cibuildwheel'))")
                   echo "Detected cibuildwheel version: $CIBW_VERSION"
 
                   ENABLE_FLAGS=""
@@ -470,88 +467,191 @@ jobs:
                   # we call cibuildwheel from the root folder in order to copy the whole folder tree to the docker
                   ${{ steps.python_cmd.outputs.cmd }} -m cibuildwheel python/glide-sync --output-dir python/glide-sync/wheels
               env:
-                  CIBW_BUILD: ${{ github.event_name != 'pull_request' && 'cp39-* cp310-* cp311-* cp312-* cp313-* cp314-* pp311-*' || 'cp314-*' }}
+                  CIBW_BUILD: ${{ github.event_name != 'pull_request' && 'cp39-* cp310-* cp311-* cp312-* cp313-* cp314-* cp315-* pp311-*' || 'cp315-*' }}
                   CIBW_SKIP: "*-musl* *i686* *i386*"
                   CIBW_MANYLINUX_X86_64_IMAGE: manylinux2014
                   CIBW_MANYLINUX_AARCH64_IMAGE: manylinux2014
                   CIBW_ARCHS_LINUX: auto
-                  CIBW_ARCHS_MACOS: auto
+                  CIBW_ARCHS_MACOS: ${{ env.MACOS_ARCH }}
                   CIBW_ENABLE: ${{ steps.cibw_config.outputs.enable_flags }}
+                  # Replaces pyproject.toml's macOS before-build: keeps its Rust install, drops its unused
+                  # `brew install protobuf` ("Install protoc 3.20.0" already puts protoc first on PATH).
+                  CIBW_BEFORE_BUILD_MACOS: "curl https://sh.rustup.rs -sSf | sh -s -- -y"
                   MACOSX_DEPLOYMENT_TARGET: "10.12"
                   # Build RDMA into every published wheel. Users opt in per client,
                   # and libfabric is only loaded when they do.
                   # This replaces [tool.cibuildwheel.environment] in pyproject.toml
                   # rather than adding to it, so RELEASE_MODE must be repeated here.
-                  CIBW_ENVIRONMENT: RELEASE_MODE=1 GLIDE_SYNC_RDMA=1
+                  # One cargo target dir for all interpreters of this run (setup.py reads it too):
+                  # libglide_ffi does not use the Python C API, so it builds once and later wheels only
+                  # rebuild _fast_response. Cargo still rebuilds on changed inputs, such as macOS
+                  # x86_64's per-interpreter MACOSX_DEPLOYMENT_TARGET.
+                  # CARGO_BUILD_TARGET for x86_64 macOS: cibuildwheel only sets ARCHFLAGS, which cargo ignores.
+                  CIBW_ENVIRONMENT: RELEASE_MODE=1 GLIDE_SYNC_RDMA=1 CARGO_TARGET_DIR=/tmp/glide-sync-target${{ matrix.build.TARGET == 'x86_64-apple-darwin' && ' CARGO_BUILD_TARGET=x86_64-apple-darwin' || '' }}
+
+            - name: Check macOS wheel architectures
+              if: startsWith(matrix.build.NAMED_OS, 'darwin')
+              shell: bash
+              run: |
+                  # Every Mach-O file in every wheel must be built for the target, whatever the runner.
+                  set -euo pipefail
+                  rm -rf "$RUNNER_TEMP/wheel-arch" && mkdir -p "$RUNNER_TEMP/wheel-arch"
+                  bad=0
+                  for whl in python/glide-async/wheels/*.whl python/glide-sync/wheels/*.whl; do
+                    dir="$RUNNER_TEMP/wheel-arch/$(basename "$whl" .whl)"
+                    unzip -q "$whl" -d "$dir"
+                    found=0
+                    while IFS= read -r -d '' bin; do
+                      found=1
+                      archs=$(lipo -archs "$bin")
+                      echo "$archs  ${bin#"$dir"/}  ($(basename "$whl"))"
+                      [[ "$archs" == "$MACOS_ARCH" ]] || { echo "::error::$bin is $archs, expected $MACOS_ARCH"; bad=1; }
+                    done < <(find "$dir" -type f \( -name '*.so' -o -name '*.dylib' \) -print0)
+                    [[ "$found" == 1 ]] || { echo "::error::$(basename "$whl") has no native binary"; bad=1; }
+                  done
+                  exit "$bad"
 
             - name: Smoke test wheels
+              # The arm64 runner cannot install x86_64 wheels; smoke-test-macos-x86_64 tests those.
+              if: matrix.build.TARGET != 'x86_64-apple-darwin'
+              env:
+                  PYTHON: ${{ steps.python_cmd.outputs.cmd }}
               run: |
-                  # Use the same Python version used to build wheels (3.14) so pip selects
-                  # the local cp314 wheel instead of falling back to a PyPI-published version.
-                  # Create venvs with --without-pip since ensurepip is broken on the
-                  # self-hosted runner, then bootstrap pip via get-pip.py.
-                  PYTHON=${{ steps.python_cmd.outputs.cmd }}
-                  curl -sS https://bootstrap.pypa.io/get-pip.py -o /tmp/get-pip.py
+                  bash .github/scripts/smoke-test-python-wheels.sh "$PYTHON" "$RELEASE_VERSION" \
+                    python/glide-async/wheels python/glide-sync/wheels
 
-                  rm -rf /tmp/smoke-async /tmp/smoke-sync
-                  $PYTHON -m venv --without-pip /tmp/smoke-async
-                  /tmp/smoke-async/bin/python /tmp/get-pip.py
-                  /tmp/smoke-async/bin/pip install --find-links python/glide-async/wheels "valkey-glide==${RELEASE_VERSION}"
-                  /tmp/smoke-async/bin/python -c "from glide import GlideClient; print('Async smoke test passed')"
+            - name: Validate worktree changes from PyPI binary build
+              shell: bash
+              run: |
+                  set -euo pipefail
 
-                  $PYTHON -m venv --without-pip /tmp/smoke-sync
-                  /tmp/smoke-sync/bin/python /tmp/get-pip.py
-                  /tmp/smoke-sync/bin/pip install --find-links python/glide-sync/wheels "valkey-glide-sync==${RELEASE_VERSION}"
-                  /tmp/smoke-sync/bin/python -c "from glide_sync import GlideClient; print('Sync smoke test passed')"
+                  allowed_paths=(
+                    "ffi/.cargo/config.toml"
+                    "python/.gitignore"
+                    "python/glide-async/.cargo/config.toml"
+                    "python/glide-async/pyproject.toml"
+                    "python/glide-shared/pyproject.toml"
+                    "python/glide-sync/pyproject.toml"
+                    # Packaging exposes these generated files by editing python/.gitignore;
+                    # dev.py generates a pair for every glide-core/src/protobuf/*.proto.
+                    "python/glide-shared/glide_shared/protobuf/*_pb2.py"
+                    "python/glide-shared/glide_shared/protobuf/*_pb2.pyi"
+                    "python/glide-async/.gitignore"
+                    "python/glide-sync/.gitignore"
+                  )
+                  unexpected_paths=()
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
 
-                  /tmp/smoke-sync/bin/python - <<'PYEOF'
-                  from glide_sync import GlideClient
+                  while IFS= read -r -d '' path; do
+                    allowed=false
+                    for allowed_path in "${allowed_paths[@]}"; do
+                      # Unquoted so the protobuf entries match as patterns.
+                      # shellcheck disable=SC2053
+                      if [[ "$path" == $allowed_path ]]; then
+                        allowed=true
+                        break
+                      fi
+                    done
+                    if [[ "$allowed" == false ]]; then
+                      unexpected_paths+=("$path")
+                    fi
+                  done < "$changed_paths_file"
 
-                  assert GlideClient.rdma_available(), "wheel was built without RDMA support"
-                  print("RDMA usable:", GlideClient.rdma_usable())
-                  PYEOF
-
-                  # With both clients installed, the sync client loads the FFI library
-                  # from the async wheel, so that one needs RDMA too.
-                  rm -rf /tmp/smoke-both
-                  $PYTHON -m venv --without-pip /tmp/smoke-both
-                  /tmp/smoke-both/bin/python /tmp/get-pip.py
-                  /tmp/smoke-both/bin/pip install --find-links python/glide-async/wheels --find-links python/glide-sync/wheels \
-                    "valkey-glide==${RELEASE_VERSION}" "valkey-glide-sync==${RELEASE_VERSION}"
-                  /tmp/smoke-both/bin/python - <<'PYEOF'
-                  import glide  # noqa: F401 (both clients import side by side)
-                  from glide_shared._glide_ffi import LIB_FILE
-                  from glide_sync import GlideClient
-
-                  assert LIB_FILE.parent.name == "glide_shared", f"expected the async wheel's FFI library, loaded {LIB_FILE}"
-                  assert GlideClient.rdma_available(), "the FFI library loaded with both wheels installed has no RDMA support"
-                  print("Async and sync smoke test passed")
-                  PYEOF
+                  if (( ${#unexpected_paths[@]} > 0 )); then
+                    echo "::error::PyPI binary build changed paths outside its declared release scope"
+                    echo "::group::Worktree status (first 200 entries)"
+                    git status --short --untracked-files=all | sed -n '1,200p'
+                    echo "::endgroup::"
+                    echo "::group::Unexpected paths (first 200 entries)"
+                    printf 'Unexpected path: %q\n' "${unexpected_paths[@]}" | sed -n '1,200p'
+                    echo "::endgroup::"
+                    exit 1
+                  fi
 
             ### UPLOAD WHEELS ###
 
             - name: Upload Python Async client wheels
-              if: github.event_name != 'pull_request'
+              # Pull requests upload the x86_64 macOS wheels too, for smoke-test-macos-x86_64 (kept one day).
+              if: github.event_name != 'pull_request' || matrix.build.TARGET == 'x86_64-apple-darwin'
               uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: wheels-${{ matrix.build.TARGET }}-async
                   path: python/glide-async/wheels
                   if-no-files-found: error
+                  retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}
 
             - name: Upload Python Sync client wheels
-              if: github.event_name != 'pull_request'
+              if: github.event_name != 'pull_request' || matrix.build.TARGET == 'x86_64-apple-darwin'
               uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
               with:
                   name: wheels-${{ matrix.build.TARGET }}-sync
                   path: python/glide-sync/wheels
                   if-no-files-found: error
+                  retention-days: ${{ github.event_name == 'pull_request' && 1 || 0 }}
+
+    smoke-test-macos-x86_64:
+        # x86_64-apple-darwin builds on an arm64 runner (see publish-binaries): install and import
+        # every one of its wheels on Intel before anything is published.
+        needs: publish-binaries
+        name: Smoke test the x86_64 macOS wheels on Intel
+        runs-on: macos-15-intel
+        timeout-minutes: 45
+        permissions: {}
+        steps:
+            - name: Checkout
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            - name: Set up the Python versions the wheels are built for (pull requests build 3.15 only)
+              uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+              with:
+                  # PyPy first, so its python3.11 never shadows CPython's on PATH. PyPy 7.3.19 as in the
+                  # build (pp73 wheels): setup-python's plain pypy3.11 is PyPy 8, which cannot install them.
+                  python-version: |
+                      pypy3.11-v7.3.19
+                      3.9
+                      3.10
+                      3.11
+                      3.12
+                      3.13
+                      3.14
+                      3.15
+
+            - name: Download the x86_64 macOS wheels
+              uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+              with:
+                  pattern: wheels-x86_64-apple-darwin-*
+                  path: ${{ runner.temp }}/wheels
+
+            - name: Smoke test wheels
+              env:
+                  PYTHONS: ${{ github.event_name != 'pull_request' && 'python3.9 python3.10 python3.11 python3.12 python3.13 python3.14 python3.15 pypy3.11' || 'python3.15' }}
+                  RELEASE_VERSION: ${{ needs.publish-binaries.outputs.release_version }}
+                  WHEELS: ${{ runner.temp }}/wheels
+              run: |
+                  # Each interpreter installs its own local wheel or fails, so one wheel per interpreter
+                  # means every built wheel is installed below.
+                  for kind in async sync; do
+                    built=$(find "$WHEELS/wheels-x86_64-apple-darwin-$kind" -name '*.whl' | wc -l)
+                    [[ "$built" -eq "$(wc -w <<< "$PYTHONS")" ]] || {
+                      echo "::error::$built $kind wheels built, but the job tests $PYTHONS"
+                      exit 1
+                    }
+                  done
+                  for python in $PYTHONS; do
+                    echo "::group::$python"
+                    bash .github/scripts/smoke-test-python-wheels.sh "$(command -v "$python")" "$RELEASE_VERSION" \
+                      "$WHEELS/wheels-x86_64-apple-darwin-async" "$WHEELS/wheels-x86_64-apple-darwin-sync"
+                    echo "::endgroup::"
+                  done
 
     publish-async-to-pypi:
         if: ${{ github.event_name == 'push' || inputs.publish_async == true }}
         name: Publish the async PyPi package
         runs-on: ubuntu-24.04
         environment: AWS_ACTIONS
-        needs: publish-binaries
+        needs: [publish-binaries, smoke-test-macos-x86_64]
         steps:
             - name: Checkout
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -585,6 +685,10 @@ jobs:
             - name: Async client - Build source distributions
               uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1
               with:
+                  # sdist only: maturin 0.14.17 (the pyproject.toml pin, still used for wheels)
+                  # cannot package glide-rdma's optional path dependency (glide-libfabric-sys).
+                  # Remove once the pyproject.toml pin moves to maturin 1.x.
+                  maturin-version: 1.16.0
                   working-directory: ./python/glide-async
                   # `maturin sdist` has no --locked flag (only build/develop do);
                   # the sdist embeds Cargo.lock, and the wheel builds are locked.
@@ -603,6 +707,45 @@ jobs:
                   mkdir -p python/glide-async/dist
                   cp python/glide-async/wheels/*.whl python/glide-async/dist/
                   cp python/glide-async/sdist/*.tar.gz python/glide-async/dist/
+
+            - name: Validate worktree changes from async PyPI packaging
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  allowed_paths=(
+                    "python/glide-async/pyproject.toml"
+                    "python/glide-shared/pyproject.toml"
+                    "python/glide-sync/pyproject.toml"
+                  )
+                  unexpected_paths=()
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
+
+                  while IFS= read -r -d '' path; do
+                    allowed=false
+                    for allowed_path in "${allowed_paths[@]}"; do
+                      if [[ "$path" == "$allowed_path" ]]; then
+                        allowed=true
+                        break
+                      fi
+                    done
+                    if [[ "$allowed" == false ]]; then
+                      unexpected_paths+=("$path")
+                    fi
+                  done < "$changed_paths_file"
+
+                  if (( ${#unexpected_paths[@]} > 0 )); then
+                    echo "::error::Async PyPI packaging changed paths outside its declared release scope"
+                    echo "::group::Worktree status (first 200 entries)"
+                    git status --short --untracked-files=all | sed -n '1,200p'
+                    echo "::endgroup::"
+                    echo "::group::Unexpected paths (first 200 entries)"
+                    printf 'Unexpected path: %q\n' "${unexpected_paths[@]}" | sed -n '1,200p'
+                    echo "::endgroup::"
+                    exit 1
+                  fi
 
             - name: Async client - Publish binaries and source to PyPI
               # Trusted Publishing (OIDC) with PEP 740 attestations; requires the
@@ -626,7 +769,7 @@ jobs:
         name: Publish the sync PyPi package
         runs-on: ubuntu-24.04
         environment: AWS_ACTIONS
-        needs: publish-binaries
+        needs: [publish-binaries, smoke-test-macos-x86_64]
         steps:
             - name: Checkout
               uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5
@@ -681,6 +824,45 @@ jobs:
                   # add the wheels alongside it so a single directory is published.
                   cp python/glide-sync/wheels/*.whl python/glide-sync/dist/
 
+            - name: Validate worktree changes from sync PyPI packaging
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  allowed_paths=(
+                    "python/glide-async/pyproject.toml"
+                    "python/glide-shared/pyproject.toml"
+                    "python/glide-sync/pyproject.toml"
+                  )
+                  unexpected_paths=()
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
+
+                  while IFS= read -r -d '' path; do
+                    allowed=false
+                    for allowed_path in "${allowed_paths[@]}"; do
+                      if [[ "$path" == "$allowed_path" ]]; then
+                        allowed=true
+                        break
+                      fi
+                    done
+                    if [[ "$allowed" == false ]]; then
+                      unexpected_paths+=("$path")
+                    fi
+                  done < "$changed_paths_file"
+
+                  if (( ${#unexpected_paths[@]} > 0 )); then
+                    echo "::error::Sync PyPI packaging changed paths outside its declared release scope"
+                    echo "::group::Worktree status (first 200 entries)"
+                    git status --short --untracked-files=all | sed -n '1,200p'
+                    echo "::endgroup::"
+                    echo "::group::Unexpected paths (first 200 entries)"
+                    printf 'Unexpected path: %q\n' "${unexpected_paths[@]}" | sed -n '1,200p'
+                    echo "::endgroup::"
+                    exit 1
+                  fi
+
             - name: Sync client - Publish binaries and source to PyPI
               # Trusted Publishing (OIDC) with PEP 740 attestations; requires the
               # top-level `id-token: write` permission and a GitHub-hosted runner.
@@ -734,14 +916,14 @@ jobs:
                     if [[ "$ARCH" == "x86_64" ]]; then
                       PYPY_VERSION_3_11=pypy3.11-v7.3.19-linux64
                       echo "Downloading PyPy 3.11 for x86_64"
-                      curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                      sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                      curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                      sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                     elif [[ "$ARCH" == "aarch64" ]]; then
                       PYPY_VERSION_3_11=pypy3.11-v7.3.19-aarch64
                       echo "Downloading PyPy 3.11 for aarch64"
-                      curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                      sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                      curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                      sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
                     fi
 
                     sudo chmod -R a+rx "/opt/${PYPY_VERSION_3_11}/bin"
@@ -750,14 +932,14 @@ jobs:
                     if [[ "$ARCH" == "arm64" ]]; then
                       PYPY_VERSION_3_11=pypy3.11-v7.3.19-macos_arm64
                       echo "Downloading PyPy 3.11 for arm64"
-                      curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                      sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                      curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                      sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
 
                     else
                       PYPY_VERSION_3_11=pypy3.11-v7.3.19-macos_x86_64
                       echo "Downloading PyPy 3.11 for x86_64"
-                      curl -LO "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
-                      sudo tar -xf "${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
+                      curl -Lo "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" "https://downloads.python.org/pypy/${PYPY_VERSION_3_11}.tar.bz2"
+                      sudo tar -xf "${RUNNER_TEMP}/${PYPY_VERSION_3_11}.tar.bz2" --exclude="*/bin/python*" -C /opt
                     fi
 
                     sudo chmod -R a+rx "/opt/${PYPY_VERSION_3_11}/bin"
@@ -786,16 +968,51 @@ jobs:
                   if [[ "$RELEASE_VERSION" == *"rc"* ]]
                   then
                     echo "This is a release candidate"
-                    echo "PIP_PRE=true" >> "$GITHUB_ENV"
                   else
                     echo "This is a stable release"
-                    echo "PIP_PRE=false" >> "$GITHUB_ENV"
                   fi
 
                   # Format the version for PyPI (remove leading 'v' and convert '-rc' to 'rc')
                   PYPI_VERSION="${RELEASE_VERSION#v}"
                   PYPI_VERSION="${PYPI_VERSION//-rc/rc}"
                   echo "PYPI_VERSION=${PYPI_VERSION}" >> "$GITHUB_ENV"
+
+            - name: Wait for PyPI index propagation
+              shell: bash
+              env:
+                  IS_PUSH: ${{ github.event_name == 'push' }}
+                  PUBLISH_ASYNC: ${{ inputs.publish_async == true }}
+                  PUBLISH_SYNC: ${{ inputs.publish_sync == true }}
+              run: |
+                  wait_for_pypi() {
+                      local pkg="$1"
+                      local max_attempts=8
+                      local delay=15
+                      local probe_dir="$RUNNER_TEMP/pypi-probe"
+                      mkdir -p "$probe_dir"
+                      for attempt in $(seq 1 $max_attempts); do
+                          echo "Attempt $attempt to resolve $pkg==${PYPI_VERSION} on PyPI..."
+                          if python -m pip download --no-deps --only-binary=:all: -d "$probe_dir" "${pkg}==${PYPI_VERSION}"; then
+                              echo "Successfully resolved ${pkg}==${PYPI_VERSION}"
+                              return 0
+                          fi
+                          if [[ $attempt -lt $max_attempts ]]; then
+                              echo "Package not yet available on PyPI index, waiting ${delay}s..."
+                              sleep $delay
+                              delay=$((delay * 2))
+                              if [[ $delay -gt 60 ]]; then delay=60; fi
+                          fi
+                      done
+                      echo "::error::Failed to resolve $pkg==${PYPI_VERSION} after $max_attempts attempts."
+                      return 1
+                  }
+
+                  if [[ "$IS_PUSH" == "true" || "$PUBLISH_ASYNC" == "true" ]]; then
+                      wait_for_pypi "valkey-glide"
+                  fi
+                  if [[ "$IS_PUSH" == "true" || "$PUBLISH_SYNC" == "true" ]]; then
+                      wait_for_pypi "valkey-glide-sync"
+                  fi
 
             - name: Run the Async Client tests
               if: ${{ github.event_name == 'push' || inputs.publish_async == true }}
@@ -805,11 +1022,7 @@ jobs:
                   python -m venv venv
                   source venv/bin/activate
                   pip install -U pip
-                  if [[ "${{ env.PIP_PRE }}" == "true" ]]; then
-                    pip install "valkey-glide==${{ env.PYPI_VERSION }}"
-                  else
-                    pip install valkey-glide
-                  fi
+                  pip install "valkey-glide==${PYPI_VERSION}"
                   python async_rc_test.py
 
             - name: Run the Async Clients tests with PyPy
@@ -820,11 +1033,7 @@ jobs:
                   pypy3 -m venv pypy_venv
                   source pypy_venv/bin/activate
                   pip install -U pip
-                  if [[ "${{ env.PIP_PRE }}" == "true" ]]; then
-                    pip install "valkey-glide==${{ env.PYPI_VERSION }}"
-                  else
-                    pip install valkey-glide
-                  fi
+                  pip install "valkey-glide==${PYPI_VERSION}"
                   pypy3 async_rc_test.py
 
             - name: Run the Sync Client tests
@@ -835,11 +1044,7 @@ jobs:
                   python -m venv venv
                   source venv/bin/activate
                   pip install -U pip
-                  if [[ "${{ env.PIP_PRE }}" == "true" ]]; then
-                    pip install "valkey-glide-sync==${{ env.PYPI_VERSION }}"
-                  else
-                    pip install valkey-glide-sync
-                  fi
+                  pip install "valkey-glide-sync==${PYPI_VERSION}"
                   python sync_rc_test.py
 
             - name: Run the Sync Client tests with PyPy
@@ -850,11 +1055,7 @@ jobs:
                   pypy3 -m venv pypy_venv
                   source pypy_venv/bin/activate
                   pip install -U pip
-                  if [[ "${{ env.PIP_PRE }}" == "true" ]]; then
-                    pip install "valkey-glide-sync==${{ env.PYPI_VERSION }}"
-                  else
-                    pip install valkey-glide-sync
-                  fi
+                  pip install "valkey-glide-sync==${PYPI_VERSION}"
                   pypy3 sync_rc_test.py
 
             # Reset the repository to make sure we get the clean checkout of the action later in other actions.

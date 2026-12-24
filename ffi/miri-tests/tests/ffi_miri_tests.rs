@@ -1,5 +1,8 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+// The deprecated URI entry point stays covered until it is removed (#7157).
+#![allow(deprecated)]
+
 use glide_core::connection_request::{ConnectionRequest, NodeAddress, TlsMode};
 use glide_core::request_type::RequestType;
 use miri_tests::{
@@ -98,8 +101,14 @@ fn create_client_from_uri_test() {
     let client_type_ptr = Box::into_raw(client_type);
 
     unsafe {
-        let connection_response_ptr =
-            create_client_from_uri(uri.as_ptr(), ptr::null(), client_type_ptr, Some(pubsub_callback));
+        let connection_response_ptr = create_client_from_uri(
+            uri.as_ptr(),
+            ptr::null(),
+            client_type_ptr,
+            Some(pubsub_callback),
+            0,
+            None,
+        );
         let conn_ptr = (*connection_response_ptr).conn_ptr;
         close_client(conn_ptr);
         free_connection_response(connection_response_ptr as *mut ConnectionResponse);

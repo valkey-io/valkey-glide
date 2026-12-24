@@ -10,7 +10,6 @@ import * as fs from "fs";
 import {
     ClientPool,
     ClosingError,
-    ConnectionError,
     GlideClient,
     GlideClusterClient,
     IsolatedScope,
@@ -41,6 +40,13 @@ const SCOPE_POOL_MAX_TOTAL = 64;
 
 function makeKey(prefix: string): string {
     return `scope-test-${prefix}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/** A NOSCRIPT reply keeps the server's text. */
+async function expectNoScriptError(scope: IsolatedScope): Promise<void> {
+    await expect(
+        scope.executeCommand("EVALSHA", "f".repeat(40), "0"),
+    ).rejects.toThrow(/^NOSCRIPT No matching script\.( Please use EVAL\.)?$/);
 }
 
 describe("IsolatedScope", () => {
@@ -92,6 +98,20 @@ describe("IsolatedScope", () => {
             expect(scope.isReleased).toBe(false);
             scope.release();
             expect(scope.isReleased).toBe(true);
+        },
+        TIMEOUT,
+    );
+
+    it(
+        "NOSCRIPT error keeps the server's text",
+        async () => {
+            const scope = await IsolatedScope.acquire(client, connReqBytes);
+
+            try {
+                await expectNoScriptError(scope);
+            } finally {
+                scope.release();
+            }
         },
         TIMEOUT,
     );
@@ -732,9 +752,16 @@ describe("IsolatedScope", () => {
 
                 setTimeout(() => c.close(), 200);
                 const started = Date.now();
-                await expect(
-                    IsolatedScope.acquire(c, connReqBytes, undefined, 5000),
-                ).rejects.toThrow(ConnectionError);
+                const attempt = IsolatedScope.acquire(
+                    c,
+                    connReqBytes,
+                    undefined,
+                    5000,
+                );
+                await expect(attempt).rejects.toThrow(ClosingError);
+                await expect(attempt).rejects.toThrow(
+                    /^cannot acquire isolated scope: /,
+                );
                 expect(Date.now() - started).toBeLessThan(2000);
             },
             TIMEOUT,
@@ -818,6 +845,20 @@ describe("IsolatedScope (cluster)", () => {
     // shards, different nodes), so a scope routed to the wrong node fails
     // with MOVED.
     const routedKeys = ["{a}", "{b}", "{c}"].map((tag) => makeKey(tag));
+
+    it(
+        "NOSCRIPT error keeps the server's text on a cluster scope",
+        async () => {
+            const scope = await client.scopedConnection();
+
+            try {
+                await expectNoScriptError(scope);
+            } finally {
+                scope.release();
+            }
+        },
+        TIMEOUT,
+    );
 
     it(
         "scopedConnection(routingKey) routes on a cluster client",
