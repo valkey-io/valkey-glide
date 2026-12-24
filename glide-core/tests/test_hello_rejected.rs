@@ -198,7 +198,8 @@ mod hello_rejected_tests {
         // SAFETY: the other tests in this binary are serial with this one, and no
         // other thread reads the environment while the logger is redirected.
         unsafe { std::env::set_var("GLIDE_LOG_DIR", log_dir.path()) };
-        glide_logger::init(Some(glide_logger::Level::Warn), Some("hello_rejected.log"));
+        glide_logger::init(Some(glide_logger::Level::Warn), Some("hello_rejected.log"))
+            .expect("file logger should initialize");
         block_on_all(async move {
             let (server, _dir) = start_hello_less_server(false).await;
             create_client_error(&server, false).await;
