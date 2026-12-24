@@ -1313,9 +1313,9 @@ mod basic {
             .execute(&mut con);
 
         let _: () = con.set("object_key_freq", "object_value_freq").unwrap();
-        let _: () = con.get("object_key_freq").unwrap();
-        // A new key starts at the server's initial LFU counter (5); the GET adds one.
-        assert_eq!(con.object_freq::<_, i32>("object_key_freq").unwrap(), 6);
+        // A new key starts at the server's initial LFU counter of 5. No GET here: the
+        // server increments the counter with a random draw, which can skip.
+        assert_eq!(con.object_freq::<_, i32>("object_key_freq").unwrap(), 5);
     }
 
     #[test]
