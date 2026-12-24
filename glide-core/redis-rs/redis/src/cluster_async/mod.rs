@@ -8191,19 +8191,15 @@ pub(super) mod refresh_task_resolution_tests {
         ClusterConnInner::replace_all_connections(&core).await;
         // It returns without waiting for the refresh, which keeps the node out of the map.
         assert_eq!(user_connection_port(&core, addr).await, None);
-        let refreshed = match &core
+        let refreshed = core
             .conn_lock
             .read()
-            .refresh_conn_state
-            .refresh_address_in_progress
-            .get(addr)
+            .notifier_for_address(addr)
             .expect("a refresh that replaces the connections")
-            .status
-        {
-            RefreshTaskStatus::Reconnecting(notifier) => notifier.get_notifier().notified_owned(),
-            RefreshTaskStatus::ReconnectingTooLong => unreachable!("it hasn't run yet"),
-        };
-        refreshed.await;
+            .notified_owned();
+        tokio::time::timeout(Duration::from_secs(1), refreshed)
+            .await
+            .expect("the refresh connects");
         assert_eq!(user_connection_port(&core, addr).await, Some(6379));
     }
 
