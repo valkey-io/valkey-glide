@@ -238,6 +238,20 @@ public class AsyncRegistryTest {
         f.cancel(true);
     }
 
+    @Test
+    void completedRequests_leaveNoTimeoutTaskQueued() {
+        int queuedBefore = AsyncRegistry.timeoutQueueSize();
+        for (int i = 0; i < 1000; i++) {
+            long id = AsyncRegistry.register(new CompletableFuture<>(), 0, 1L, 60_000);
+            assertTrue(AsyncRegistry.completeCallback(id, "OK"));
+        }
+
+        assertEquals(0, AsyncRegistry.getPendingTimeoutCount());
+        // A completed request's timeout task leaves the scheduler's queue at once instead of
+        // waiting there until its deadline.
+        assertEquals(queuedBefore, AsyncRegistry.timeoutQueueSize());
+    }
+
     // ==================== Inflight Counter Key Tests ====================
 
     @Test
