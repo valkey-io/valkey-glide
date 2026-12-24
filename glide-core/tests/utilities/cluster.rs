@@ -749,38 +749,46 @@ pub async fn migrate_slot(
         }
     }
 
-    let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_secs(10) {
-        let mut views = Vec::with_capacity(all_node_addresses.len());
-        for (host, port) in all_node_addresses {
-            let view = ClusterTopology::try_from_node(connection, by_address(host, *port))
-                .await
-                .ok()
-                .map(|topology| {
-                    let owner = topology.find_slot_owner(slot).map(|n| n.node_id.clone());
-                    let mut epochs: Vec<_> = topology
-                        .primary_nodes
-                        .iter()
-                        .map(|n| (n.node_id.clone(), n.config_epoch))
-                        .collect();
-                    epochs.sort();
-                    (owner, epochs)
-                });
-            views.push(view);
+    // One deadline for the whole wait: the test connection has no response timeout, so a node
+    // that never answers CLUSTER NODES would otherwise hold the loop past it.
+    let mut views = Vec::new();
+    let waited = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let mut round = Vec::with_capacity(all_node_addresses.len());
+            for (host, port) in all_node_addresses {
+                let view = ClusterTopology::try_from_node(connection, by_address(host, *port))
+                    .await
+                    .ok()
+                    .map(|topology| {
+                        let owner = topology.find_slot_owner(slot).map(|n| n.node_id.clone());
+                        let mut epochs: Vec<_> = topology
+                            .primary_nodes
+                            .iter()
+                            .map(|n| (n.node_id.clone(), n.config_epoch))
+                            .collect();
+                        epochs.sort();
+                        (owner, epochs)
+                    });
+                round.push(view);
+            }
+            let agreed = round.iter().all(|view| {
+                view.as_ref()
+                    .is_some_and(|(owner, _)| owner.as_deref() == Some(to.node_id.as_str()))
+                    && *view == round[0]
+            });
+            views = round;
+            if agreed {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        let agreed = views.iter().all(|view| {
-            view.as_ref()
-                .is_some_and(|(owner, _)| owner.as_deref() == Some(to.node_id.as_str()))
-                && *view == views[0]
-        });
-        if agreed {
-            return;
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-    panic!(
-        "nodes did not agree that {} owns slot {slot} after the migration",
-        to.node_id
+    })
+    .await;
+    assert!(
+        waited.is_ok(),
+        "nodes did not agree that {} owns slot {slot} within 10 s; last (owner, epochs) per node: {:?}",
+        to.node_id,
+        all_node_addresses.iter().zip(&views).collect::<Vec<_>>()
     );
 }
 
