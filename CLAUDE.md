@@ -68,7 +68,7 @@ utils/          # Test utilities and cluster management scripts
 
 | Language     | Mechanism | Native Library              | Communication      |
 |--------------|-----------|-----------------------------|--------------------|
-| Python Async | PyO3      | valkey-glide (python/glide-async/) | Unix socket IPC    |
+| Python Async | CFFI      | glide-ffi (ffi/)            | FFI calls          |
 | Python Sync  | CFFI      | glide-ffi (ffi/)            | FFI calls          |
 | Java         | JNI       | glide-rs (java/)            | JNI calls          |
 | Go           | CGO       | glide-ffi (ffi/)            | FFI calls          |
@@ -81,11 +81,11 @@ FFI wrappers → `glide-core` → Valkey/Redis
 
 <context-sources>
   <language name="python-async">
-    <triggers>python async, PyO3, glide-async, socket IPC python</triggers>
-    <start-with>python/glide-async/src/lib.rs</start-with>
-    <depends-on>core</depends-on>
-    <entry>python/glide-async/Cargo.toml</entry>
-    <bindings>python/glide-async/src/lib.rs</bindings>
+    <triggers>python async, glide-async, async python</triggers>
+    <start-with>python/glide-async/python/glide/glide_client.py</start-with>
+    <depends-on>ffi</depends-on>
+    <entry>python/glide-async/pyproject.toml</entry>
+    <bindings>python/glide-shared/glide_shared/_glide_ffi.py</bindings>
     <client>python/glide-async/python/glide/glide_client.py</client>
     <commands>python/glide-shared/glide_shared/commands/</commands>
     <tests>python/tests/</tests>
