@@ -125,9 +125,123 @@ mod standalone_client_tests {
         });
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum CountOut {
+        NodeNeverConnected,
+        CreationCancelled,
+        DroppedWhileReconnecting,
+        Reconnected,
+    }
+
+    /// A connection leaves the telemetry count once, and only if it was counted:
+    /// a node that never connected, a creation cancelled after one node connected,
+    /// a client dropped after its reconnect counted the connection out, and a
+    /// connection that reconnected each end where they started.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_connection_leaves_the_telemetry_count_once(
+        #[values(
+            CountOut::NodeNeverConnected,
+            CountOut::CreationCancelled,
+            CountOut::DroppedWhileReconnecting,
+            CountOut::Reconnected
+        )]
+        case: CountOut,
+    ) {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+            let mut addresses = vec![server.get_client_addr()];
+            if matches!(
+                case,
+                CountOut::NodeNeverConnected | CountOut::CreationCancelled
+            ) {
+                // Accepts and never answers, so its node never connects and holds
+                // creation open until the connection timeout.
+                let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = silent.local_addr().unwrap().port();
+                addresses.push(redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port));
+                tokio::spawn(async move {
+                    let mut held = Vec::new();
+                    while let Ok((stream, _)) = silent.accept().await {
+                        held.push(stream);
+                    }
+                });
+            }
+            // Headroom: other tests leave the global count low, and a decrement
+            // past zero saturates, which would hide a double count-out.
+            glide_core::Telemetry::incr_total_connections(10);
+            let before = glide_core::Telemetry::total_connections();
+            let count_reaches = |n| {
+                retry_until_timeout(
+                    move || async move {
+                        (glide_core::Telemetry::total_connections() == n).then_some(())
+                    },
+                    std::time::Duration::from_secs(5),
+                )
+            };
+
+            let request = create_connection_request(&addresses, &Default::default());
+            let create = tokio::spawn(StandaloneClient::create_client(
+                request.into(),
+                None,
+                None,
+                None,
+            ));
+            match case {
+                CountOut::NodeNeverConnected => drop(create.await.unwrap().unwrap()),
+                CountOut::CreationCancelled => {
+                    count_reaches(before + 1).await;
+                    create.abort();
+                    let _ = create.await;
+                }
+                CountOut::DroppedWhileReconnecting => {
+                    let client = create.await.unwrap().unwrap();
+                    drop(server);
+                    // The reconnect counts the dropped connection out.
+                    count_reaches(before).await;
+                    drop(client);
+                }
+                CountOut::Reconnected => {
+                    let mut client = create.await.unwrap().unwrap();
+                    let mut client_id = redis::Cmd::new();
+                    client_id.arg("CLIENT").arg("ID");
+                    let first: i64 = redis::from_owned_redis_value(
+                        client.send_command(&client_id).await.unwrap(),
+                    )
+                    .unwrap();
+                    kill_connection_via_addr(&server.get_client_addr(), None).await;
+                    // A send on the killed connection fails and reconnects.
+                    retry_until_timeout(
+                        || {
+                            let mut client = client.clone();
+                            let client_id = client_id.clone();
+                            async move {
+                                let id = client.send_command(&client_id).await.ok()?;
+                                (redis::from_owned_redis_value::<i64>(id).ok()? != first)
+                                    .then_some(())
+                            }
+                        },
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await;
+                    // The reconnect counted the connection out and in again.
+                    count_reaches(before + 1).await;
+                    drop(client);
+                }
+            }
+
+            let after = glide_core::Telemetry::total_connections();
+            glide_core::Telemetry::decr_total_connections(10);
+            assert_eq!(after, before, "the count moved by the client's connections");
+        });
+    }
+
     /// A killed node doesn't reconnect, and its connection leaves the telemetry
-    /// count once across the kill, the failed send's reconnect and the client's drop.
-    /// A-B: drops by 2 without `reconnect`'s early return for a dropped node.
+    /// count once across the kill, a failed send and the client's drop.
+    /// A-B: drops by 2 only without both the `counted` flag and the `was_dropped`
+    /// check in `mark_as_dropped`.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
@@ -877,6 +991,142 @@ mod standalone_client_tests {
         );
     }
 
+    const CURSOR_CALLS: u16 = 4;
+    const SCAN_REPLY: &str = "*2\r\n$1\r\n0\r\n*0\r\n";
+    fn cursor_command(name: &str) -> redis::Cmd {
+        let mut command = redis::cmd(name);
+        match name {
+            "SCAN" => command.arg("0"),
+            "FT.AGGREGATE" => command.arg("index").arg("*").arg("WITHCURSOR"),
+            _ => command.arg("key").arg("0"),
+        };
+        command
+    }
+    /// Sends `CURSOR_CALLS` calls of `command` and returns how many each server received.
+    fn send_cursor_calls(
+        servers: &[ServerMock],
+        connection_request: glide_core::connection_request::ConnectionRequest,
+        command: &redis::Cmd,
+    ) -> Vec<u16> {
+        for server in servers {
+            for _ in 0..CURSOR_CALLS {
+                server.add_response(command, SCAN_REPLY.to_string());
+            }
+        }
+        block_on_all(async {
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            for _ in 0..CURSOR_CALLS {
+                client.send_command(command).await.unwrap();
+            }
+        });
+        servers
+            .iter()
+            .map(|server| server.get_number_of_received_commands())
+            .collect()
+    }
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_cursor_commands_use_primary_with_read_from_strategy(
+        #[values("SCAN", "HSCAN", "SSCAN", "ZSCAN", "FT.AGGREGATE")] name: &str,
+        #[values(ReadFrom::PreferReplica, ReadFrom::AllNodes)] read_from: ReadFrom,
+    ) {
+        let servers = create_primary_mock_with_replicas(2);
+        let mut connection_request =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default());
+        connection_request.read_from = read_from.into();
+        let received = send_cursor_calls(&servers, connection_request, &cursor_command(name));
+        assert_eq!(received, [CURSOR_CALLS, 0, 0]);
+    }
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_ft_aggregate_without_cursor_reads_from_replicas() {
+        let servers = create_primary_mock_with_replicas(2);
+        let mut connection_request =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default());
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+        let mut aggregate = redis::cmd("FT.AGGREGATE");
+        aggregate.arg("index").arg("*");
+        let received = send_cursor_calls(&servers, connection_request, &aggregate);
+        assert_eq!(received, [0, CURSOR_CALLS / 2, CURSOR_CALLS / 2]);
+    }
+    // There is no primary in read-only mode, so a scan stays on the first node instead.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_cursor_commands_stay_on_one_node_when_read_only() {
+        let servers: Vec<_> = (0..3).map(|_| create_replica_only_mock()).collect();
+        let mut connection_request =
+            create_connection_request(&get_mock_addresses(&servers), &Default::default());
+        connection_request.read_only = Some(true);
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+        let mut received =
+            send_cursor_calls(&servers, connection_request, &cursor_command("HSCAN"));
+        received.sort();
+        assert_eq!(received, [0, 0, CURSOR_CALLS]);
+    }
+    /// A closed port as a node address, with no retries so it fails at once.
+    fn unreachable_node_request(
+        server: &ServerMock,
+        unreachable_first: bool,
+    ) -> glide_core::connection_request::ConnectionRequest {
+        let port = get_listener_on_available_port()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut addresses = get_mock_addresses(std::slice::from_ref(server));
+        let unreachable = redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port);
+        if unreachable_first {
+            addresses.insert(0, unreachable);
+        } else {
+            addresses.push(unreachable);
+        }
+        let configuration = TestConfiguration {
+            connection_retry_strategy: Some(
+                glide_core::connection_request::ConnectionRetryStrategy {
+                    number_of_retries: 0,
+                    ..Default::default()
+                },
+            ),
+            ..Default::default()
+        };
+        create_connection_request(&addresses, &configuration)
+    }
+    // A node that is down at startup must not get the scans of a read-only client.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_only_cursor_commands_use_a_connected_node() {
+        let server = create_replica_only_mock();
+        let mut connection_request = unreachable_node_request(&server, true);
+        connection_request.read_only = Some(true);
+        connection_request.read_from = ReadFrom::PreferReplica.into();
+        let received = send_cursor_calls(
+            std::slice::from_ref(&server),
+            connection_request,
+            &cursor_command("HSCAN"),
+        );
+        assert_eq!(received, [CURSOR_CALLS]);
+    }
+    // Static mode treats the first address as the primary, even when a later one
+    // finishes connecting first (#8330).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_static_discovery_sends_writes_to_the_first_address() {
+        let server = create_replica_only_mock();
+        let mut connection_request = unreachable_node_request(&server, false);
+        connection_request.node_discovery_mode =
+            glide_core::connection_request::NodeDiscoveryMode::Static.into();
+        let mut set = redis::cmd("SET");
+        set.arg("key").arg("value");
+        let received = send_cursor_calls(std::slice::from_ref(&server), connection_request, &set);
+        assert_eq!(received, [CURSOR_CALLS]);
+    }
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]

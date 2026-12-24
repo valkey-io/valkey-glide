@@ -19,7 +19,7 @@ use futures_util::{
     future::{AbortHandle, Abortable, Future, FutureExt},
     ready,
     sink::Sink,
-    stream::{self, Stream, StreamExt, TryStreamExt as _},
+    stream::{self, Stream, StreamExt},
 };
 use glide_logger::log_error;
 use pin_project_lite::pin_project;
@@ -186,9 +186,9 @@ pin_project! {
 
 impl<R, W> Stream for SplitSinkStream<R, W>
 where
-    R: Stream<Item = RedisResult<Value>>,
+    R: Stream,
 {
-    type Item = RedisResult<Value>;
+    type Item = R::Item;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Option<Self::Item>> {
         self.project().read.poll_next(cx)
@@ -215,6 +215,29 @@ where
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Result<(), Self::Error>> {
         self.project().write.poll_close(cx)
+    }
+}
+
+/// An item of a connection's read stream, with the codec's two error layers
+/// kept apart: an outer `Err` is a read or codec error and ends the stream,
+/// while an inner `Err` is a reply the codec returns as an error (a reply
+/// nested too deeply), which fails only its request.
+type ReadItem = RedisResult<RedisResult<Value>>;
+
+/// The codec a multiplexed connection reads and writes `stream` through:
+/// replies decoded by [`ValueCodec`], commands written by [`VectoredSink`].
+/// Tests build their connections with it too, so they decode exactly as
+/// production does.
+fn codec_over<C>(
+    stream: C,
+) -> impl Sink<crate::cmd::SendBuf, Error = RedisError> + Stream<Item = ReadItem> + Send + 'static
+where
+    C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (read_half, write_half) = ::tokio::io::split(stream);
+    SplitSinkStream {
+        read: tokio_util::codec::FramedRead::new(read_half, ValueCodec::default()),
+        write: VectoredSink::new(write_half),
     }
 }
 
@@ -365,7 +388,7 @@ pin_project! {
 
 impl<T> PipelineSink<T>
 where
-    T: Stream<Item = RedisResult<Value>> + 'static,
+    T: Stream<Item = ReadItem> + 'static,
 {
     fn new<SinkItem>(
         sink_stream: T,
@@ -377,7 +400,7 @@ where
         progress: Arc<AtomicU64>,
     ) -> Self
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
     {
         PipelineSink {
             sink_stream,
@@ -416,12 +439,20 @@ where
                     return Poll::Ready(Err(()));
                 }
             };
-            // A read error is fatal to the stream (server errors arrive as
-            // `Value::ServerError`, not `Err`), and `FramedRead` yields `None` on
-            // the next poll. Store before the error reaches a caller, as at EOF.
-            if item.is_err() {
-                self.is_stream_closed.store(true, Ordering::Relaxed);
-            }
+            // A read error (the outer `Err`) is fatal to the stream (server
+            // errors arrive as `Value::ServerError`, not `Err`), and `FramedRead`
+            // yields `None` on the next poll. Store before the error reaches a
+            // caller, as at EOF. A reply the codec returns as an error (the inner
+            // `Err`, for a reply nested past the parser's limit) leaves the
+            // stream in sync: the connection stays open and only that reply's
+            // request fails.
+            let item = match item {
+                Ok(reply) => reply,
+                Err(read_error) => {
+                    self.is_stream_closed.store(true, Ordering::Relaxed);
+                    Err(read_error)
+                }
+            };
             // A response (or push) arrived from the server: record liveness so
             // producers blocked on a full channel can tell "slow" from "dead".
             self.progress.fetch_add(1, Ordering::Relaxed);
@@ -642,7 +673,7 @@ where
 
 impl<SinkItem, T> Sink<PipelineMessage<SinkItem>> for PipelineSink<T>
 where
-    T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+    T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
 {
     type Error = ();
 
@@ -829,7 +860,7 @@ where
         cache: Option<Arc<dyn GlideCache>>,
     ) -> (Self, impl Future<Output = ()>)
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         T: Send + 'static,
         T::Item: Send,
         T::Error: Send,
@@ -859,7 +890,7 @@ where
         buffer_size: usize,
     ) -> (Self, impl Future<Output = ()>)
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         T: Send + 'static,
         T::Item: Send,
         T::Error: Send,
@@ -1145,15 +1176,8 @@ impl MultiplexedConnection {
     where
         C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
     {
-        let (read_half, write_half) = ::tokio::io::split(stream);
-        let read_stream = tokio_util::codec::FramedRead::new(read_half, ValueCodec::default())
-            .and_then(|msg| async move { msg });
-        let codec = SplitSinkStream {
-            read: read_stream,
-            write: VectoredSink::new(write_half),
-        };
         let (mut pipeline, driver) = Pipeline::new(
-            codec,
+            codec_over(stream),
             glide_connection_options.disconnect_notifier,
             connection_info.redis.cache.clone(),
         );
@@ -1602,6 +1626,13 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
+    /// Turns an item a test stream's channel carries into a read-stream item:
+    /// a reply is `Ok(Ok(..))`, and an `Err` is a read error, which ends the
+    /// stream, as from the codec.
+    fn as_read(item: Option<RedisResult<Value>>) -> Option<ReadItem> {
+        item.map(|reply| reply.map(Ok))
+    }
+
     /// A Sink+Stream where poll_ready/poll_flush return Pending when stall flag is set,
     /// simulating a dead TCP connection where the send buffer is full.
     struct StallingSink {
@@ -1611,9 +1642,9 @@ mod tests {
     }
 
     impl Stream for StallingSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.inner_rx).poll_next(cx)
+            Pin::new(&mut self.inner_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -1667,10 +1698,10 @@ mod tests {
     }
 
     impl Stream for ResponseSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.response_rx).poll_next(cx)
+            Pin::new(&mut self.response_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -1793,6 +1824,177 @@ mod tests {
         (connection, command_rx, response_tx, driver)
     }
 
+    /// A connection that decodes the bytes written to the returned stream end
+    /// through production's codec ([`codec_over`]), without the connection
+    /// setup.
+    async fn connection_over_bytes() -> (
+        MultiplexedConnection,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let (pipeline, driver) = Pipeline::new(codec_over(client_end), None, None);
+        let driver = tokio::spawn(driver);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .with_response_timeout(Duration::from_secs(5))
+            .build()
+            .await
+            .unwrap();
+        (connection, server_end, driver)
+    }
+
+    /// Sends `GET key` on a clone of `connection`, fenced or not, and returns
+    /// once `server` has read it (and the fence's `PING`), so requests reach
+    /// the server in the order sent.
+    async fn send_get(
+        connection: &MultiplexedConnection,
+        server: &mut tokio::io::DuplexStream,
+        key: &str,
+        fenced: bool,
+    ) -> tokio::task::JoinHandle<RedisResult<Value>> {
+        use tokio::io::AsyncReadExt;
+        let mut command = crate::cmd("GET");
+        command.arg(key).set_fenced(fenced);
+        // The packed command includes a fenced command's `PING`.
+        let mut sent = vec![0; command.get_packed_command().len()];
+        let connection = connection.clone();
+        let request = tokio::spawn(async move { connection.send_packed_command(&command).await });
+        server.read_exact(&mut sent).await.unwrap();
+        request
+    }
+
+    /// A reply nested past the parser's depth limit fails only its own
+    /// request: the request after it gets its own reply, and the connection
+    /// stays open. A reply exactly at the limit decodes.
+    #[tokio::test]
+    async fn test_too_deep_reply_fails_only_its_own_request() {
+        use tokio::io::AsyncWriteExt;
+        let limit = crate::parser::MAX_RECURSE_DEPTH;
+        for agg in *b"*%~" {
+            let (connection, mut server, driver) = connection_over_bytes().await;
+            let deep = send_get(&connection, &mut server, "deep", false).await;
+            let next = send_get(&connection, &mut server, "next", false).await;
+            let at_limit = send_get(&connection, &mut server, "at_limit", false).await;
+
+            let mut replies = crate::parser::complete_nested(agg, limit + 1);
+            replies.extend_from_slice(b"+OK\r\n");
+            replies.extend_from_slice(&crate::parser::complete_nested(agg, limit));
+            server.write_all(&replies).await.unwrap();
+
+            let err = deep.await.unwrap().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                crate::ErrorKind::ResponseError,
+                "{:?}: {err:?}",
+                agg as char
+            );
+            assert_eq!(next.await.unwrap(), Ok(Value::Okay), "{:?}", agg as char);
+            assert!(at_limit.await.unwrap().is_ok(), "{:?}", agg as char);
+
+            let after = send_get(&connection, &mut server, "after", false).await;
+            server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+            assert_eq!(
+                after.await.unwrap(),
+                Ok(Value::BulkString(b"after".to_vec().into()))
+            );
+            assert!(!driver.is_finished(), "the connection must stay open");
+            assert!(
+                !connection.is_closed(),
+                "the connection must not read closed"
+            );
+        }
+    }
+
+    /// A fenced command whose reply is too deep gets the error once the
+    /// fence's `PONG` (which follows that reply) arrives, and the connection
+    /// stays in sync.
+    #[tokio::test]
+    async fn test_too_deep_reply_to_a_fenced_command_keeps_the_connection_in_sync() {
+        use tokio::io::AsyncWriteExt;
+        let (connection, mut server, driver) = connection_over_bytes().await;
+        let fenced = send_get(&connection, &mut server, "deep", true).await;
+        let mut replies =
+            crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        replies.extend_from_slice(b"+PONG\r\n");
+        server.write_all(&replies).await.unwrap();
+        let err = fenced.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError, "{err:?}");
+
+        let after = send_get(&connection, &mut server, "after", false).await;
+        server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+        assert_eq!(
+            after.await.unwrap(),
+            Ok(Value::BulkString(b"after".to_vec().into()))
+        );
+        assert!(!driver.is_finished(), "the connection must stay open");
+        assert!(
+            !connection.is_closed(),
+            "the connection must not read closed"
+        );
+    }
+
+    /// A too-deep reply anywhere in a batch fails the whole batch, once all of
+    /// its replies have arrived, and the next request gets its own reply: the
+    /// batch takes exactly its own frames. A transaction whose `EXEC` reply is
+    /// too deep fails the same way.
+    #[tokio::test]
+    async fn test_too_deep_reply_in_a_batch_fails_the_batch_and_keeps_the_connection_in_sync() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let deep = crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        let ok = b"+OK\r\n".to_vec();
+        let queued = b"+QUEUED\r\n".to_vec();
+        let mut pipeline = crate::pipe();
+        pipeline.get("a").get("b").get("c");
+        let mut transaction = crate::pipe();
+        transaction.atomic().get("a").get("b");
+        for (case, batch, offset, count, replies) in [
+            ("middle", &pipeline, 0, 3, [&ok, &deep, &ok].as_slice()),
+            ("last", &pipeline, 0, 3, &[&ok, &ok, &deep]),
+            (
+                "transaction",
+                &transaction,
+                3,
+                1,
+                &[&ok, &queued, &queued, &deep],
+            ),
+        ] {
+            let (connection, mut server, driver) = connection_over_bytes().await;
+            let mut sent = vec![0; batch.get_packed_pipeline().len()];
+            let mut sender = connection.clone();
+            let batch = batch.clone();
+            let request =
+                tokio::spawn(
+                    async move { sender.send_packed_commands(&batch, offset, count).await },
+                );
+            server.read_exact(&mut sent).await.unwrap();
+            for reply in replies {
+                server.write_all(reply).await.unwrap();
+            }
+            let err = request.await.unwrap().expect_err(case);
+            assert_eq!(
+                err.kind(),
+                crate::ErrorKind::ResponseError,
+                "{case}: {err:?}"
+            );
+
+            let after = send_get(&connection, &mut server, "after", false).await;
+            server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+            assert_eq!(
+                after.await.unwrap(),
+                Ok(Value::BulkString(b"after".to_vec().into())),
+                "{case}"
+            );
+            assert!(
+                !driver.is_finished(),
+                "{case}: the connection must stay open"
+            );
+            assert!(
+                !connection.is_closed(),
+                "{case}: the connection must not read closed"
+            );
+        }
+    }
+
     /// A connection whose driver exited on a protocol desync reads closed. The
     /// driver is spawned and awaited as a caller would, so this also covers the
     /// drop of the finished driver future.
@@ -1871,7 +2073,7 @@ mod tests {
     impl SentRequest {
         fn new<T, SinkItem>(sink_stream: T, input: SinkItem) -> (Pin<Box<PipelineSink<T>>>, Self)
         where
-            T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+            T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         {
             let is_stream_closed = Arc::new(AtomicBool::new(false));
             let mut sink = Box::pin(PipelineSink::new::<SinkItem>(
@@ -2799,9 +3001,9 @@ mod tests {
     }
 
     impl Stream for MockServerSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.get_mut().resp_rx.poll_recv(cx)
+            self.get_mut().resp_rx.poll_recv(cx).map(as_read)
         }
     }
 
@@ -2941,9 +3143,9 @@ mod tests {
     }
 
     impl Stream for DeadlockProneStream {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.inner_rx).poll_next(cx)
+            Pin::new(&mut self.inner_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -3533,9 +3735,9 @@ mod tests {
     }
 
     impl Stream for ReadProgressSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.resp_rx).poll_next(cx)
+            Pin::new(&mut self.resp_rx).poll_next(cx).map(as_read)
         }
     }
 
