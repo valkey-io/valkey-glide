@@ -685,10 +685,10 @@ where
     /// are up, so requests routed to it meanwhile, or to a random node, don't
     /// fail. A node that can't be dialed now, or that a refresh already took
     /// out of the map, gets a refresh that replaces its connections instead of
-    /// reusing them. Returns after one connection attempt per node, and after
-    /// a slot refresh that is rebuilding the connection map at that moment.
-    /// Requests already sent on the old
-    /// connections still get their replies.
+    /// reusing them, and stays out of the map until that refresh connects.
+    /// Returns after one connection attempt per node, and after a slot refresh
+    /// that is rebuilding the connection map at that moment. Requests already
+    /// sent on the old connections still get their replies.
     pub async fn replace_all_connections(&self) {
         ClusterConnInner::replace_all_connections(&self.inner_core).await
     }
@@ -3013,16 +3013,17 @@ where
                 .collect()
         };
         if !to_refresh.is_empty() {
-            let notifiers = Self::trigger_refresh_connection_tasks(
+            // These nodes stay out of the map until their refresh connects, so
+            // no request reaches their old connections meanwhile.
+            Self::trigger_refresh_connection_tasks(
                 inner.clone(),
                 to_refresh,
                 RefreshConnectionType::AllConnections,
                 ExistingConnection::Replace,
             )
             .await;
-            drop(rebuild_guard);
-            future::join_all(notifiers).await;
         }
+        drop(rebuild_guard);
     }
 
     // Creates refresh tasks and await on the tasks' notifier.
@@ -8188,6 +8189,21 @@ pub(super) mod refresh_task_resolution_tests {
         insert_in_progress_refresh(&core, addr, true);
 
         ClusterConnInner::replace_all_connections(&core).await;
+        // It returns without waiting for the refresh, which keeps the node out of the map.
+        assert_eq!(user_connection_port(&core, addr).await, None);
+        let refreshed = match &core
+            .conn_lock
+            .read()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .get(addr)
+            .expect("a refresh that replaces the connections")
+            .status
+        {
+            RefreshTaskStatus::Reconnecting(notifier) => notifier.get_notifier().notified_owned(),
+            RefreshTaskStatus::ReconnectingTooLong => unreachable!("it hasn't run yet"),
+        };
+        refreshed.await;
         assert_eq!(user_connection_port(&core, addr).await, Some(6379));
     }
 
