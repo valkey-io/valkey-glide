@@ -231,8 +231,8 @@ jobs:
         steps:
             - uses: actions/checkout@v4
 
-            # pyo3 0.24 builds against Python 3.13 at the latest, and newer
-            # runner images default to 3.14.
+            # The pinned flake8 5.0 (dev_requirements.txt) crashes on Python
+            # 3.14, which newer runner images default to.
             - name: Set up Python
               uses: actions/setup-python@v5
               with:
