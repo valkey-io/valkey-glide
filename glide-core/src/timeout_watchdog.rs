@@ -1232,8 +1232,10 @@ mod tests {
     fn retired_worker_cannot_overwrite_replacement_snapshot() {
         let (retired, rx, writer) = TimeoutWatchdog::prepare();
         let wake = retired.wake.clone();
-        let worker =
-            std::thread::spawn(move || TimeoutWatchdog::run(rx, writer, wake, CLEANUP_INTERVAL));
+        // No cleanup wake, so once asleep the worker wakes only when asked.
+        let worker = std::thread::spawn(move || {
+            TimeoutWatchdog::run(rx, writer, wake, Duration::from_secs(3600))
+        });
         // Establish that the old worker is running before creating its replacement.
         let first = retired.register(Duration::ZERO, Instant::now());
         wait_for_signal(first);
@@ -1245,11 +1247,13 @@ mod tests {
 
         // Force a publication by the retired worker AFTER the replacement's 2,
         // and leave it a pending registration of its own, which must not show
-        // in the replacement's count. Joining ensures its final publication has
-        // completed before asserting.
+        // in the replacement's count. With the worker asleep on that 60 s
+        // deadline, only the last handle's drop can wake it to exit, and
+        // joining ensures its final publication has completed before asserting.
         let wake = retired.register(Duration::ZERO, Instant::now());
         wait_for_signal(wake);
         let _stray = retired.register(Duration::from_secs(60), Instant::now());
+        wait_for_sleep(&retired);
         drop(retired);
         join_worker(worker);
         assert_eq!(replacement.pending.load(), 2);
