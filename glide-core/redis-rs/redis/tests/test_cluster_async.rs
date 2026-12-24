@@ -8616,6 +8616,30 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_route_a_script_with_no_keys_on_a_random_primary_route_to_a_connected_primary(
+    ) {
+        // 6380 refuses every command. The caller lets any primary run the script, so every call
+        // runs on 6379 or 6381, whichever slot the route would pick.
+        let name = "test_async_cluster_route_a_script_with_no_keys_on_a_random_primary_route";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, three_shards(), true, |_, _| Err(Ok(Value::Okay)));
+        let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary);
+        for command in ["EVALSHA", "FCALL"] {
+            let script = redis::cmd(command).arg("name").arg(0).clone();
+            for _ in 0..50 {
+                runtime
+                    .block_on(connection.route_command(&script, route.clone()))
+                    .unwrap_or_else(|err| panic!("{command}: {err:?}"));
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_dont_route_rdma_transfer_to_a_random_node() {
         // An RDMA transfer must reach the key's primary. A random node may be a
         // READONLY replica, which answers an RDMA read itself instead of replying

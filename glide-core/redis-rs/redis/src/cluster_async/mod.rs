@@ -1290,6 +1290,8 @@ impl<C> From<InternalSingleNodeRouting<C>> for InternalRoutingInfo<C> {
 pub(crate) enum InternalSingleNodeRouting<C> {
     #[default]
     Random,
+    /// Any connected primary.
+    RandomPrimary,
     SpecificNode(Route),
     ByAddress(String),
     Connection {
@@ -1326,9 +1328,7 @@ impl<C> From<SingleNodeRoutingInfo> for InternalSingleNodeRouting<C> {
             SingleNodeRoutingInfo::SpecificNode(route) => {
                 InternalSingleNodeRouting::SpecificNode(route)
             }
-            SingleNodeRoutingInfo::RandomPrimary => {
-                InternalSingleNodeRouting::SpecificNode(Route::new_random_primary())
-            }
+            SingleNodeRoutingInfo::RandomPrimary => InternalSingleNodeRouting::RandomPrimary,
             SingleNodeRoutingInfo::ByAddress { host, port } => {
                 InternalSingleNodeRouting::ByAddress(format!("{host}:{port}"))
             }
@@ -4627,6 +4627,20 @@ where
         core: Core<C>,
         cmd: Option<Arc<Cmd>>,
     ) -> RedisResult<(String, C)> {
+        let routing = match routing {
+            InternalSingleNodeRouting::RandomPrimary => {
+                let primary = core
+                    .conn_lock
+                    .read()
+                    .all_primary_connections()
+                    .choose(&mut rand::rng());
+                if let Some((address, conn)) = primary {
+                    return Ok((address, conn.await));
+                }
+                InternalSingleNodeRouting::SpecificNode(Route::new_random_primary())
+            }
+            routing => routing,
+        };
         let conn_check = match routing {
             InternalSingleNodeRouting::Redirect {
                 redirect: Redirect::Moved(moved_addr),
@@ -4748,7 +4762,9 @@ where
                     }
                 }
             }
-            InternalSingleNodeRouting::Random => ConnectionCheck::RandomConnection,
+            InternalSingleNodeRouting::Random | InternalSingleNodeRouting::RandomPrimary => {
+                ConnectionCheck::RandomConnection
+            }
             InternalSingleNodeRouting::Connection { address, conn } => {
                 return Ok((address, conn.await));
             }
