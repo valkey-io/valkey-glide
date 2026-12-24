@@ -91,8 +91,14 @@ public class BatchTestUtilities {
      */
     public static String generateKey(String keySlot, boolean isAtomic) {
         if (isAtomic && keySlot != null && !keySlot.isEmpty()) {
-            // Use keySlot to force the same hash slot with a random suffix.
-            return "{" + keySlot + "}-" + generateRandomNumericSuffix();
+            // Only the braced hash tag picks the slot, so the suffix can carry the UUID that
+            // keeps keys drawn for one batch distinct.
+            return "{"
+                    + keySlot
+                    + "}-"
+                    + UUID.randomUUID().toString().substring(0, 8)
+                    + "-"
+                    + generateRandomNumericSuffix();
         }
         // Generate a random key with UUID for better uniqueness to avoid flaky test collisions
         return keySlot
