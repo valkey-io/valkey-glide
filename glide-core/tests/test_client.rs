@@ -3237,7 +3237,7 @@ pub(crate) mod shared_client_tests {
                     .send("exec", &mut [])
                     .await
                     .expect_err("unconfirmed read-only rejection must prevent EXEC");
-                assert!(err.is_connection_dropped(), "got: {err}");
+                assert_eq!(err.kind(), redis::ErrorKind::ClientClosed, "got: {err}");
                 scope.release();
                 assert!(pool.lock().idle.is_empty());
                 assert_eq!(pool.lock().total_count.load(Ordering::Acquire), 0);
