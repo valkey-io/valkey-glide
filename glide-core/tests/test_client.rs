@@ -410,13 +410,15 @@ pub(crate) mod shared_client_tests {
     /// part of the batch, so the `SELECT` sent to every node gets an error
     /// reply instead. Either way the connections go back to the state the
     /// client recorded, which reconnects also use: database 3 and the
-    /// configured name.
+    /// configured name. A `SELECT` sent before the batch opens a raw `MULTI`
+    /// ran too, so the connection is replaced although the `MULTI` is open.
     #[rstest]
     #[case::reset_too_deep(&["RESET"], WholeBatchFailure::TooDeepReply, false, false)]
-    #[case::client_setname_timeout(&["CLIENT", "SETNAME", "changed"], WholeBatchFailure::Timeout, false, false)]
-    #[case::select_too_deep_transaction(&["SELECT", "5"], WholeBatchFailure::TooDeepReply, true, false)]
-    #[case::cluster_select_too_deep(&["SELECT", "5"], WholeBatchFailure::TooDeepReply, false, true)]
-    #[case::cluster_select_timeout(&["SELECT", "5"], WholeBatchFailure::Timeout, false, true)]
+    #[case::client_setname_timeout(&["CLIENT SETNAME changed"], WholeBatchFailure::Timeout, false, false)]
+    #[case::select_then_raw_multi_timeout(&["SELECT 5", "MULTI"], WholeBatchFailure::Timeout, false, false)]
+    #[case::select_too_deep_transaction(&["SELECT 5"], WholeBatchFailure::TooDeepReply, true, false)]
+    #[case::cluster_select_too_deep(&["SELECT 5"], WholeBatchFailure::TooDeepReply, false, true)]
+    #[case::cluster_select_timeout(&["SELECT 5"], WholeBatchFailure::Timeout, false, true)]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_batch_that_fails_as_a_whole_keeps_the_recorded_state(
@@ -459,9 +461,10 @@ pub(crate) mod shared_client_tests {
             if atomic {
                 pipeline.atomic();
             }
-            let mut change_cmd = cmd(change[0]);
-            change_cmd.arg(&change[1..]);
-            pipeline.add_command(change_cmd);
+            for command in change {
+                let args: Vec<&str> = command.split(' ').collect();
+                pipeline.add_command(cmd(args[0]).arg(&args[1..]).clone());
+            }
             let timeout = match failure {
                 WholeBatchFailure::TooDeepReply => {
                     // EXEC adds a level.

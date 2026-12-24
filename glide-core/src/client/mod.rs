@@ -1090,6 +1090,30 @@ fn needs_post_hook(upper_name: &[u8]) -> bool {
     )
 }
 
+/// Whether one of `pipeline`'s `needs_post_hook` commands ran on the server,
+/// rather than only being queued by a raw `MULTI`: one opened before the batch
+/// (`multi_open`) or by it. `EXEC` runs what was queued, and `RESET` runs at
+/// once even inside a `MULTI`.
+fn batch_state_change_ran(pipeline: &redis::Pipeline, multi_open: bool) -> bool {
+    let (mut in_multi, mut queued) = (multi_open, false);
+    for cmd in pipeline.cmd_iter() {
+        match name_bytes(&CmdName::of(cmd)) {
+            b"MULTI" => in_multi = true,
+            b"EXEC" if queued => return true,
+            b"EXEC" | b"DISCARD" => (in_multi, queued) = (false, false),
+            b"RESET" => return true,
+            name if needs_post_hook(name) => {
+                if !in_multi {
+                    return true;
+                }
+                queued = true;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 fn get_request_timeout(cmd: &Cmd, default_timeout: Duration) -> RedisResult<Option<Duration>> {
     let command = cmd.command().unwrap_or_default();
     get_request_timeout_named(cmd, &command, default_timeout)
@@ -2984,7 +3008,9 @@ impl Client {
                 }
                 Ok(None) => Ok(Value::Nil),
                 Err(error) => {
-                    self.reconnect_after_failed_batch(pipeline, &error).await;
+                    // Packing wraps the batch in its own MULTI and EXEC.
+                    self.reconnect_after_failed_batch(pipeline, &error, false)
+                        .await;
                     Err(error)
                 }
             };
@@ -3137,7 +3163,8 @@ impl Client {
                     )
                 }
                 Err(error) => {
-                    self.reconnect_after_failed_batch(pipeline, &error).await;
+                    self.reconnect_after_failed_batch(pipeline, &error, multi_open)
+                        .await;
                     Err(error)
                 }
             };
@@ -4997,13 +5024,16 @@ impl Client {
     /// record a `SELECT`, `RESET`, `AUTH`, `HELLO` or `CLIENT SETNAME` from
     /// (#8380), so the connections it ran on go back to the recorded state. Any
     /// other error means the batch didn't run (`EXECABORT`) or dropped the
-    /// connection, which reconnects with the recorded state anyway.
-    async fn reconnect_after_failed_batch(&self, pipeline: &redis::Pipeline, error: &RedisError) {
-        if outcome_unknown(error)
-            && pipeline
-                .cmd_iter()
-                .any(|cmd| needs_post_hook(name_bytes(&CmdName::of(cmd))))
-        {
+    /// connection, which reconnects with the recorded state anyway. Commands
+    /// a raw `MULTI` only queued didn't run, so the connections and the open
+    /// transaction stay (`multi_open`: a raw `MULTI` was open before the batch).
+    async fn reconnect_after_failed_batch(
+        &self,
+        pipeline: &redis::Pipeline,
+        error: &RedisError,
+        multi_open: bool,
+    ) {
+        if outcome_unknown(error) && batch_state_change_ran(pipeline, multi_open) {
             self.reconnect_to_recorded_state().await;
         }
     }
@@ -5012,21 +5042,18 @@ impl Client {
     /// run on with new ones, set up with the recorded database, credentials,
     /// protocol and client name: the primary of a standalone client, and every
     /// node of a cluster. State glide-core doesn't restore on reconnect, such
-    /// as a `WATCH`, is lost with the old connection. Requests already sent on
-    /// the old connections still get their replies. While a raw `MULTI` is
-    /// open, the commands were only queued, and a new connection would drop
-    /// the transaction, so the connections stay.
+    /// as a `WATCH` or an open raw `MULTI`, is lost with the old connection.
+    /// Requests already sent on the old connections still get their replies.
     async fn reconnect_to_recorded_state(&self) {
-        if self.multi_active.load(Ordering::Acquire) {
-            return;
-        }
         match self.get_or_initialize_client().await {
             Ok(ClientWrapper::Standalone(client)) => client.reconnect_primary(),
             Ok(ClientWrapper::Cluster { client, .. }) => client.replace_all_connections().await,
             // The batch initialized the client, so only a client its pool
             // discarded since then gets here, and it is never used again.
-            Ok(ClientWrapper::Lazy(_)) | Err(_) => {}
+            Ok(ClientWrapper::Lazy(_)) | Err(_) => return,
         }
+        // The new connections have no open transaction.
+        self.multi_active.store(false, Ordering::Release);
     }
 
     /// Apply each successful connection-state command from a batch in execution
@@ -7647,6 +7674,35 @@ mod tests {
         assert!(!Client::batch_hello_reply_applied(
             &redis::parse_redis_value(b"-ERR invalid protocol\r\n").unwrap()
         ));
+    }
+
+    /// A connection-state command ran unless a raw `MULTI` only queued it.
+    #[test]
+    fn batch_state_change_ran_skips_commands_a_raw_multi_queued() {
+        let pipe = |cmds: &[&str]| {
+            let mut pipeline = redis::pipe();
+            for name in cmds {
+                pipeline.add_command(redis::cmd(name));
+            }
+            pipeline
+        };
+        let cases: [(&[&str], bool, bool); 8] = [
+            (&["SET"], false, false),
+            (&["SELECT"], false, true),
+            (&["SELECT"], true, false),
+            (&["SELECT", "MULTI"], false, true),
+            (&["MULTI", "SELECT", "EXEC"], false, true),
+            (&["SELECT", "DISCARD", "EXEC"], true, false),
+            (&["DISCARD", "SELECT"], true, true),
+            (&["RESET"], true, true),
+        ];
+        for (cmds, multi_open, ran) in cases {
+            assert_eq!(
+                super::batch_state_change_ran(&pipe(cmds), multi_open),
+                ran,
+                "{cmds:?} with multi_open={multi_open}"
+            );
+        }
     }
 
     /// A batch SELECT that fails to dispatch must NOT move `current_database` --
