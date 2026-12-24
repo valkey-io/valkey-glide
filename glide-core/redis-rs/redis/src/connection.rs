@@ -970,8 +970,8 @@ fn tls_config_error(context: &'static str, error: impl std::fmt::Display) -> Red
 ///   not a reply to `AUTH`, and it clears once a client disconnects.
 /// - An error that is not a server reply, such as an I/O error or a response timeout,
 ///   is returned unchanged, so it keeps its kind.
-/// - Any other server reply means the server rejected the credentials, and gets
-///   [`ErrorKind::AuthenticationFailed`], which the connection retry treats as permanent.
+/// - Any other server reply, such as `WRONGPASS`, becomes
+///   [`ErrorKind::AuthenticationFailed`], which standalone client creation doesn't retry.
 pub(crate) fn auth_setup_error(err: RedisError) -> RedisError {
     let max_clients = err
         .detail()

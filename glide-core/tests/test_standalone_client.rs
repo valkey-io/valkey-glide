@@ -3465,16 +3465,24 @@ mod standalone_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_resp2_client_creation_retries_max_clients_reply_to_auth() {
+    fn test_resp2_client_creation_retries_max_clients_reply_to_auth(
+        // Whether the reply is to the fallback `AUTH`, sent after the first one is
+        // rejected with a wrong number of arguments.
+        #[values(false, true)] fallback_auth: bool,
+    ) {
+        let mut auth_replies = vec![
+            "-ERR max number of clients reached\r\n".to_string(),
+            "+OK\r\n".to_string(),
+        ];
+        if fallback_auth {
+            auth_replies.insert(
+                0,
+                "-ERR wrong number of arguments for 'auth' command\r\n".to_string(),
+            );
+        }
         let server = ServerMock::new_with_command_scripts_accepting_reconnects(
             create_primary_responses(),
-            HashMap::from([(
-                "AUTH".to_string(),
-                vec![
-                    "-ERR max number of clients reached\r\n".to_string(),
-                    "+OK\r\n".to_string(),
-                ],
-            )]),
+            HashMap::from([("AUTH".to_string(), auth_replies)]),
         );
         let request = create_connection_request(
             &server.get_addresses(),
