@@ -5744,6 +5744,25 @@ unsafe fn convert_double_pointer_to_vec<'a, T: Copy>(
     result
 }
 
+#[cfg(test)]
+mod tests_convert_double_pointer_to_vec {
+    use super::*;
+
+    /// The Go client sends a batch command with no arguments as null arrays.
+    #[test]
+    fn null_argument_list_is_empty() {
+        let args = unsafe {
+            convert_double_pointer_to_vec::<*const u8>(
+                std::ptr::null(),
+                0,
+                std::ptr::null(),
+                |arg| arg,
+            )
+        };
+        assert!(args.is_empty());
+    }
+}
+
 fn convert_vec_to_pointer<T>(vec: Vec<T>) -> (*mut T, i64) {
     // into_boxed_slice guarantees capacity == len (unlike shrink_to_fit which is a hint).
     // This is critical because from_raw_parts later uses len as capacity for dealloc.
