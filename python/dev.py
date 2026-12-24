@@ -318,7 +318,9 @@ def build_async_client_wheel(env: Dict[str, str], release: bool) -> None:
     if not wheel_files:
         raise FileNotFoundError(f"No wheel found in {wheel_dir}")
 
-    wheel_path = wheel_files[0]
+    # The directory can also hold older wheels (other versions or interpreters, or
+    # another checkout's through a shared CARGO_TARGET_DIR); maturin wrote the newest.
+    wheel_path = max(wheel_files, key=lambda wheel: wheel.stat().st_mtime)
     print(f"[INFO] Installing async client wheel: {wheel_path}")
     run_command(
         [
