@@ -315,6 +315,9 @@ pub(crate) struct Pipeline<SinkItem> {
     /// (`CLIENT TRACKING ON`). Shared with the `PipelineSink`, which flushes the cache
     /// when the connection closes.
     tracking_on: Arc<AtomicBool>,
+    /// Set before a request that can fill the cache is sent on this connection. Shared
+    /// with the `PipelineSink`: a closing connection flushes only if it is set.
+    filled: Arc<AtomicBool>,
 }
 
 impl<SinkItem> Debug for Pipeline<SinkItem>
@@ -326,20 +329,30 @@ where
     }
 }
 
-/// Flushes the server-assisted cache when a connection that turned on tracking closes.
-/// Invalidations for it stop when it closes, and the ones the server sends before the client
-/// reconnects are lost, so anything cached until now may already be stale. This runs for any
-/// closed tracking connection, including one glide replaces on purpose, and the cache may be
+/// Flushes the server-assisted cache when a connection that turned on tracking and filled the
+/// cache closes. Invalidations for it stop when it closes, and the ones the server sends before
+/// the client reconnects are lost, so anything it cached until now may already be stale. This
+/// runs for any such connection, including one glide replaces on purpose, and the cache may be
 /// shared with other clients. Skipping it while another tracking connection to the node is
 /// open isn't safe: that one only has the invalidations sent since it turned tracking on, and
 /// glide can connect a replacement before the old connection is dropped.
+///
+/// A connection that never sent a request that can fill the cache has nothing to flush: every
+/// entry was filled through some other connection, which tracks the key while it is open and
+/// flushes when it closes. Management connections, seed connections dropped after discovery
+/// and clients that never read leave the shared cache alone. Every fill site must call
+/// [`Pipeline::mark_fill`] before the request is sent.
 ///
 /// It clears the flag, so it flushes once per connection. The read loop calls it on EOF,
 /// before glide is told the connection is gone and reconnects, and the drop then leaves alone
 /// what the new connection has cached since. The drop covers a connection that closes without
 /// an EOF: killed, or its last handle dropped.
-fn flush_if_tracking(tracking_on: &AtomicBool, cache: Option<&dyn GlideCache>) {
-    if tracking_on.swap(false, Ordering::AcqRel) {
+fn flush_if_tracking(
+    tracking_on: &AtomicBool,
+    filled: &AtomicBool,
+    cache: Option<&dyn GlideCache>,
+) {
+    if tracking_on.swap(false, Ordering::AcqRel) && filled.load(Ordering::Acquire) {
         if let Some(cache) = cache {
             cache.flush_all_server_assisted();
         }
@@ -358,6 +371,7 @@ pin_project! {
         response_sync_lost: bool,
         cache: Option<Arc<dyn GlideCache>>,
         tracking_on: Arc<AtomicBool>,
+        filled: Arc<AtomicBool>,
         progress: Arc<AtomicU64>,
     }
 
@@ -371,7 +385,7 @@ pin_project! {
 
             // The read loop flushes on EOF. This covers a connection that closes without one:
             // killed, or its last handle dropped.
-            flush_if_tracking(this.tracking_on, this.cache.as_deref());
+            flush_if_tracking(this.tracking_on, this.filled, this.cache.as_deref());
 
             let push_manager = this.push_manager.load();
             let address = push_manager.get_address();
@@ -390,6 +404,7 @@ impl<T> PipelineSink<T>
 where
     T: Stream<Item = ReadItem> + 'static,
 {
+    #[allow(clippy::too_many_arguments)]
     fn new<SinkItem>(
         sink_stream: T,
         push_manager: Arc<ArcSwap<PushManager>>,
@@ -397,6 +412,7 @@ where
         is_stream_closed: Arc<AtomicBool>,
         cache: Option<Arc<dyn GlideCache>>,
         tracking_on: Arc<AtomicBool>,
+        filled: Arc<AtomicBool>,
         progress: Arc<AtomicU64>,
     ) -> Self
     where
@@ -412,6 +428,7 @@ where
             response_sync_lost: false,
             cache,
             tracking_on,
+            filled,
             progress,
         }
     }
@@ -426,7 +443,7 @@ where
                 None => {
                     // Flush before glide hears about the disconnect and reconnects.
                     let this = self.as_mut().project();
-                    flush_if_tracking(this.tracking_on, this.cache.as_deref());
+                    flush_if_tracking(this.tracking_on, this.filled, this.cache.as_deref());
                     // Before the notification and before `Err` is returned, which
                     // drops the in-flight senders: neither the notified checker nor a
                     // woken caller may read `false`.
@@ -902,6 +919,7 @@ where
         let is_stream_closed = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU64::new(0));
         let tracking_on = Arc::new(AtomicBool::new(false));
+        let filled = Arc::new(AtomicBool::new(false));
         let sink = PipelineSink::new::<SinkItem>(
             sink_stream,
             push_manager.clone(),
@@ -909,6 +927,7 @@ where
             is_stream_closed.clone(),
             cache,
             tracking_on.clone(),
+            filled.clone(),
             progress.clone(),
         );
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
@@ -924,6 +943,7 @@ where
                 progress,
                 abort_handle,
                 tracking_on,
+                filled,
             },
             f,
         )
@@ -1120,6 +1140,13 @@ where
     fn set_tracking_on(&self) {
         self.tracking_on.store(true, Ordering::Release);
     }
+
+    /// Records that a request that can fill the cache is sent on this connection. Called
+    /// before the request enters the channel, so the sink sees it before it can read the
+    /// response.
+    fn mark_fill(&self) {
+        self.filled.store(true, Ordering::Release);
+    }
 }
 
 /// A connection object which can be cloned, allowing requests to be be sent concurrently
@@ -1273,6 +1300,7 @@ impl MultiplexedConnection {
                     .set_is_blocking(cmd.is_blocking());
                 misses_cmd.set_response_timeout(cmd.response_timeout());
 
+                self.pipeline.mark_fill();
                 let response = self.send_packed_command_inner(&misses_cmd).await?;
                 return cache.complete_cached_mget(lookup, response);
             }
@@ -1285,6 +1313,9 @@ impl MultiplexedConnection {
             let (value, fill) = cache.get_cached_cmd_with_fill(cmd);
             if let Some(value) = value {
                 return Ok(value);
+            }
+            if fill.is_some() {
+                self.pipeline.mark_fill();
             }
             fill
         } else {
@@ -2083,6 +2114,7 @@ mod tests {
                 is_stream_closed.clone(),
                 None,
                 Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicU64::new(0)),
             ));
             assert!(matches!(
@@ -2710,8 +2742,13 @@ mod tests {
     }
 
     /// Closes a connection under a cache holding one entry, and returns how many entries
-    /// are left once the driver has stopped.
-    async fn entries_left_after_connection_closes(tracking_on: bool, close: Close) -> u64 {
+    /// are left once the driver has stopped. `filled` marks the connection as one that sent
+    /// a request that can fill the cache.
+    async fn entries_left_after_connection_closes(
+        tracking_on: bool,
+        filled: bool,
+        close: Close,
+    ) -> u64 {
         let cache = new_lru_cache(CacheConfig {
             max_memory_bytes: 10_000,
             ttl: None,
@@ -2732,6 +2769,9 @@ mod tests {
         if tracking_on {
             pipeline.set_tracking_on();
         }
+        if filled {
+            pipeline.mark_fill();
+        }
         let driver = tokio::spawn(driver);
 
         match close {
@@ -2746,7 +2786,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_flushed_when_tracking_connection_closes() {
         assert_eq!(
-            entries_left_after_connection_closes(true, Close::Server).await,
+            entries_left_after_connection_closes(true, true, Close::Server).await,
             0
         );
     }
@@ -2755,7 +2795,17 @@ mod tests {
     async fn test_cache_kept_when_connection_without_tracking_closes() {
         // A TTL-only cache, or a connection whose setup failed before tracking was on.
         assert_eq!(
-            entries_left_after_connection_closes(false, Close::Server).await,
+            entries_left_after_connection_closes(false, true, Close::Server).await,
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn test_cache_kept_when_tracking_connection_without_fills_closes() {
+        // A management connection, a dropped seed connection, or a client that never read:
+        // whatever is cached came through another connection, which still tracks it.
+        assert_eq!(
+            entries_left_after_connection_closes(true, false, Close::Server).await,
             1
         );
     }
@@ -2763,7 +2813,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_flushed_when_tracking_connection_is_killed() {
         assert_eq!(
-            entries_left_after_connection_closes(true, Close::Kill).await,
+            entries_left_after_connection_closes(true, true, Close::Kill).await,
             0
         );
     }
@@ -2771,7 +2821,7 @@ mod tests {
     #[tokio::test]
     async fn test_cache_flushed_when_last_handle_of_tracking_connection_is_dropped() {
         assert_eq!(
-            entries_left_after_connection_closes(true, Close::LastHandle).await,
+            entries_left_after_connection_closes(true, true, Close::LastHandle).await,
             0
         );
     }
@@ -2873,6 +2923,7 @@ mod tests {
         };
         let (pipeline, driver) = Pipeline::new(sink, Some(notifier), Some(cache.clone()));
         pipeline.set_tracking_on();
+        pipeline.mark_fill();
         let driver = tokio::spawn(driver);
 
         // The server closes the connection.
@@ -2886,8 +2937,13 @@ mod tests {
         assert_eq!(cache.entry_count(), 1);
     }
 
-    #[tokio::test]
-    async fn test_response_read_before_tracking_connection_closes_is_not_cached() {
+    /// Sends `command` on a tracking connection and has its reply and the close reach the
+    /// driver together. Whichever runs first, the fill or the flush, no entry may be left,
+    /// so the fill site `command` goes through must mark the connection.
+    async fn assert_response_read_before_tracking_connection_closes_is_not_cached(
+        command: Cmd,
+        reply: Value,
+    ) {
         let cache = new_lru_cache(CacheConfig {
             max_memory_bytes: 10_000,
             ttl: None,
@@ -2908,26 +2964,37 @@ mod tests {
             .await
             .unwrap();
 
-        let request = tokio::spawn(async move {
-            let mut command = crate::cmd("GET");
-            command.arg("key");
-            connection.send_packed_command(&command).await
-        });
+        let request = tokio::spawn(async move { connection.send_packed_command(&command).await });
         command_rx.recv().await.expect("command must be sent");
 
-        // The reply and the close reach the driver together. Whichever runs first, the
-        // fill or the flush, no entry may be left.
-        response_tx
-            .try_send(Ok(Value::BulkString(b"value".to_vec().into())))
-            .unwrap();
+        response_tx.try_send(Ok(reply.clone())).unwrap();
         drop(response_tx);
 
-        assert_eq!(
-            request.await.unwrap().unwrap(),
-            Value::BulkString(b"value".to_vec().into())
-        );
+        assert_eq!(request.await.unwrap().unwrap(), reply);
         driver.await.unwrap();
         assert_eq!(cache.entry_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn test_response_read_before_tracking_connection_closes_is_not_cached() {
+        let mut command = crate::cmd("GET");
+        command.arg("key");
+        assert_response_read_before_tracking_connection_closes_is_not_cached(
+            command,
+            Value::BulkString(b"value".to_vec().into()),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn test_mget_response_read_before_tracking_connection_closes_is_not_cached() {
+        let mut command = crate::cmd("MGET");
+        command.arg("key");
+        assert_response_read_before_tracking_connection_closes_is_not_cached(
+            command,
+            Value::Array(vec![Value::BulkString(b"value".to_vec().into())]),
+        )
+        .await;
     }
 
     /// A mock connection used to benchmark the pipeline buffer in isolation,

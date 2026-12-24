@@ -10,7 +10,9 @@ pub(crate) mod test_cache {
     use glide_core::connection_request::EvictionPolicy;
     use glide_core::connection_request::ProtocolVersion;
     use redis::cache::glide_cache::CachedKeyType;
-    use redis::cluster_routing::{Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr};
+    use redis::cluster_routing::{
+        MultipleNodeRoutingInfo, Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr,
+    };
     use redis::{Value, cluster_topology::get_slot};
     use rstest::rstest;
     use utilities::cluster::*;
@@ -1817,10 +1819,7 @@ pub(crate) mod test_cache {
             // and in BCAST mode any write to a tracked key (from any client) sends an
             // invalidation to every tracking client. Writing first means no invalidation
             // for the key can reach the tracked client. The cluster has no replicas, so
-            // no replica replays the write as a late invalidation. The tracked client is
-            // created directly because in standalone mode `setup_test_basics` also builds
-            // and drops an extra client on the same cache, and a dropped tracking
-            // connection flushes the cache.
+            // no replica replays the write as a late invalidation.
             let backing = if use_cluster {
                 BackingServer::Cluster(Some(RedisCluster::new(false, &None, Some(3), Some(0))))
             } else {
@@ -2094,6 +2093,102 @@ pub(crate) mod test_cache {
             })
             .await;
             assert_eq!(value, Value::BulkString(b"after".to_vec().into()));
+        });
+    }
+
+    /// Counts the connections that the servers list as tracking keys (`flags=t`).
+    async fn tracking_connections(
+        client: &mut glide_core::client::Client,
+        use_cluster: bool,
+    ) -> usize {
+        let route = use_cluster.then_some(RoutingInfo::MultiNode((
+            MultipleNodeRoutingInfo::AllNodes,
+            None,
+        )));
+        let lists = match client
+            .send_command(redis::cmd("CLIENT").arg("LIST"), route)
+            .await
+            .unwrap()
+        {
+            Value::Map(nodes) => nodes.into_iter().map(|(_, list)| list).collect(),
+            list => vec![list],
+        };
+        lists
+            .into_iter()
+            .map(|list| redis::from_owned_redis_value::<String>(list).unwrap())
+            .map(|list| {
+                list.lines()
+                    .filter(|line| {
+                        line.split(' ').any(|field| {
+                            field
+                                .strip_prefix("flags=")
+                                .is_some_and(|flags| flags.contains('t'))
+                        })
+                    })
+                    .count()
+            })
+            .sum()
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_server_assisted_cache_kept_when_client_that_never_read_closes(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async move {
+            // Dedicated servers, so only this test's connections are listed.
+            let cached_configuration = TestConfiguration {
+                shared_server: false,
+                protocol: ProtocolVersion::RESP3,
+                client_side_cache: Some(ClientSideCache {
+                    cache_id: format!("server_assisted_kept_on_idle_close_{use_cluster}").into(),
+                    max_cache_kb: 1024,
+                    entry_ttl_ms: 0,
+                    eviction_policy: None,
+                    enable_metrics: true,
+                    server_assisted: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let backing = if use_cluster {
+                BackingServer::Cluster(Some(RedisCluster::new(false, &None, Some(3), Some(0))))
+            } else {
+                BackingServer::Standalone(Some(RedisServer::new(standalone_server_type(false))))
+            };
+            let mut writer = create_client(&backing, TestConfiguration::default()).await;
+            // Written before the cached client exists, so no invalidation for it arrives.
+            let key = generate_random_string(10);
+            writer
+                .send_command(redis::cmd("SET").arg(&key).arg("value"), None)
+                .await
+                .unwrap();
+
+            let mut cached_client = create_client(&backing, cached_configuration.clone()).await;
+            cached_client
+                .send_command(redis::cmd("GET").arg(&key), None)
+                .await
+                .unwrap();
+            assert_eq!(cached_client.cache_entry_count().unwrap(), Value::Int(1));
+            let tracking = tracking_connections(&mut writer, use_cluster).await;
+
+            // A second client on the same cache connects with tracking on and closes
+            // without reading.
+            let idle_client = create_client(&backing, cached_configuration).await;
+            assert!(tracking_connections(&mut writer, use_cluster).await > tracking);
+            drop(idle_client);
+            // A flush runs before the connection's socket closes, so it has happened
+            // once the servers no longer list the idle client's connections.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while tracking_connections(&mut writer, use_cluster).await != tracking {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the idle client's connections must close");
+
+            assert_eq!(cached_client.cache_entry_count().unwrap(), Value::Int(1));
         });
     }
 
