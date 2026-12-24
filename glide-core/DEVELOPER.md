@@ -153,14 +153,14 @@ Timeout: cmd=GET node=10.0.0.1:6379 cause=ServerUnresponsive phase=Sent
 
 | Cause | Meaning | Typical Action |
 |-------|---------|----------------|
-| `ServerUnresponsive` | Command was sent but the server didn't respond. For a multi-slot command it also covers a part that is waiting to retry, since only the command as a whole is tracked | Check server health, network, slow queries; for a multi-slot command, also look for a failing node or slot migration |
+| `ServerUnresponsive` | Command was sent but the server didn't respond. Only the command as a whole is tracked, so for a multi-slot command it also covers a part that is waiting to retry, and for a standalone command sent to every node (such as `SCRIPT LOAD`) a node whose connection is reconnecting | Check server health, network, slow queries; for a multi-slot or all-nodes command, also look for a failing or reconnecting node or a slot migration |
 | `ClientBackpressure` | Command never left the client (phase=Queued, no retries) | Tokio runtime is starved, connection pool is exhausted, or the connection to the node is reconnecting (check that the node is up) |
 | `WaitingToRetry` | An attempt failed and the command timed out before its retry was sent (phase=Queued, `retries` > 0), for example while sleeping before a cluster retry | Look for the failure the client is retrying (node down, failover, topology change) |
 | `SystemOverload` | >100 commands pending across many nodes | Local resource exhaustion (CPU, memory, FDs) |
 
 ### Inflight Trend
 
-The `inflight=X→Y` field shows the number of in-flight requests at command submission vs. at timeout fire. A move of at most a tenth of the larger count, and never less than 10 (the noise band), is treated as noise:
+The `inflight=X→Y` field shows the number of in-flight requests at command submission vs. at timeout fire. The noise band is a tenth of the larger count, or 10 when that is more, and a move within it is treated as noise:
 
 - **SATURATED** (`Y` at 95% or more of `inflight_requests_limit`): The client is at or near its inflight limit. New requests are rejected once it is full, and the count only jitters as requests finish or time out. Checked first, whichever way the count moved.
 - **BUILDING** (`Y` above `X` by more than the noise band): Backpressure is increasing. The system is falling behind, and new commands arrive faster than they complete.
