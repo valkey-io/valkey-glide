@@ -9813,6 +9813,10 @@ pub(crate) mod shared_client_tests {
                 }
                 let reply = test_basics.client.send_command(&mut exec, None).await;
                 assert!(
+                    !exec.keeps_nested_errors(),
+                    "the flag is cleared after the send"
+                );
+                assert!(
                     reply.as_ref().is_err_and(|e| e.to_string().contains(error)),
                     "expected EXEC to fail with {error}, got {reply:?}"
                 );

@@ -4401,11 +4401,12 @@ pub(crate) mod scope_pool_tests {
         // Confirm the connection really drifted to db 3 once the pause ended.
         // Each try times out while the server is still paused.
         let info_before = loop {
-            if let Ok(info) = client
+            match client
                 .send_command(redis::cmd("CLIENT").arg("INFO"), None)
                 .await
             {
-                break info;
+                Err(e) if e.is_timeout() => continue,
+                other => break other.expect("CLIENT INFO after the pause"),
             }
         };
         let info_before = String::from_redis_value(&info_before).unwrap_or_default();
