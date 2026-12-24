@@ -567,6 +567,33 @@ macro_rules! impl_async_command {
 impl_async_command!(GlideClient);
 impl_async_command!(GlideClusterClient);
 
+// ---- Graph dispatch ---------------------------------------------------------
+
+macro_rules! impl_graph_dispatch {
+    ($ty:ty) => {
+        #[::sealed::sealed]
+        impl crate::commands::graph::GraphDispatch for $ty {
+            fn glide_graph_command<'a>(
+                &'a self,
+                request: crate::commands::graph::GraphRequest,
+            ) -> ValkeyFuture<'a, crate::commands::graph::GraphResult> {
+                let mut client = self.inner.clone();
+                let query = request.into_query();
+                Box::pin(async move {
+                    let reply = client
+                        .send_graph_command(&query, None)
+                        .await
+                        .map_err(GlideError::from_redis_error)?;
+                    crate::commands::graph::GraphResult::from_core(reply)
+                })
+            }
+        }
+    };
+}
+
+impl_graph_dispatch!(GlideClient);
+impl_graph_dispatch!(GlideClusterClient);
+
 // ---- Script dispatch --------------------------------------------------------
 
 macro_rules! impl_script_invoke {
