@@ -408,9 +408,9 @@ pub async fn execute_scope_command(
     // A timeout, IO error, dropped connection, or protocol desync can leave a
     // server-side waiter armed on the connection (or the connection itself in an
     // unknown state after a failover/CLIENT KILL/restart); a clean protocol error
-    // (WRONGTYPE, MOVED/ASK, NOAUTH, or a client-side rejected timeout arg) never
-    // reached that state, so the connection stays reusable. Keep the flag set only
-    // for the poisoning cases — and never clear a poison a prior command left behind.
+    // (WRONGTYPE, MOVED/ASK, NOAUTH) never reached that state, so the connection
+    // stays reusable. Keep the flag set only for the poisoning cases, and never
+    // clear a poison a prior command left behind.
     if is_blocking {
         // `is_timeout()` is a strict subset of `is_io_error()` in redis-rs (it only
         // checks for IO errors of kind TimedOut/WouldBlock), so it adds no coverage
