@@ -2370,10 +2370,7 @@ impl ClientAdapter {
                                 arena: _arena_ptr,
                             }));
                         }
-                        Err(err) => {
-                            eprintln!("Error converting value to CommandResponse: {err:?}");
-                            return create_error_result_with_redis_error(err);
-                        }
+                        Err(err) => return create_error_result_with_redis_error(err),
                     }
                 }
             }
@@ -2381,7 +2378,6 @@ impl ClientAdapter {
                 if let Some(failure_callback) = failure_callback {
                     unsafe { Self::send_async_redis_error(failure_callback, err, request_id) };
                 } else {
-                    eprintln!("Error executing command: {err:?}");
                     return create_error_result_with_redis_error(err);
                 }
             }

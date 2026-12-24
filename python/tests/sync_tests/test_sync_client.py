@@ -1138,6 +1138,26 @@ class TestCommands:
             glide_sync_client.custom_command(["HSET", key, "1", "bar"])
         assert "WRONGTYPE" in str(e)
 
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "fail",
+        [
+            lambda client, key: client.custom_command(["HSET", key, "1", "bar"]),
+            lambda client, key: client.get(key, buffer=memoryview(bytearray(8))),
+        ],
+        ids=["server_error", "conversion_error"],
+    )
+    def test_sync_failed_command_writes_nothing_to_stderr(
+        self, glide_sync_client: TGlideClient, capfd, fail
+    ):
+        key = get_random_string(10)
+        glide_sync_client.set(key, get_random_string(64))
+        capfd.readouterr()
+        with pytest.raises(RequestError):
+            fail(glide_sync_client, key)
+        assert capfd.readouterr().err == ""
+
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_info_server_replication(self, glide_sync_client: TGlideClient):
