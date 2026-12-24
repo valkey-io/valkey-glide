@@ -82,8 +82,9 @@ type ClientSideCache struct {
 	// and the server sends invalidation messages when tracked keys are modified.
 	// Requires RESP3 protocol.
 	//
-	// Clients sharing the cache share its flushes: when a client closes, or one of its
-	// connections drops, the whole cache is emptied if entries were cached through that connection.
+	// Clients sharing the cache share its flushes: when a client closes, or one of
+	// its connections drops, the whole cache is emptied if entries were cached
+	// through that connection.
 	ServerAssisted bool
 }
 
