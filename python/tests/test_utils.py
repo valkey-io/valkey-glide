@@ -260,6 +260,18 @@ class TestGetStandaloneAddress:
         assert (address.host, address.port) == ("::1", 7100)
         assert address.unix_socket_path == "/tmp/p.sock"
 
+    def test_use_tls_returns_first_tls_standalone_node(self, monkeypatch):
+        for name, port in (
+            ("standalone_cluster", 7100),
+            ("standalone_tls_cluster", 7200),
+        ):
+            node = SimpleNamespace(host="::1", port=port, unix_socket_path=None)
+            monkeypatch.setattr(
+                pytest, name, SimpleNamespace(nodes_addr=[node]), raising=False
+            )
+
+        assert get_standalone_address(use_tls=True).port == 7200
+
     def test_skips_when_only_cluster_is_set(self, monkeypatch):
         monkeypatch.delattr(pytest, "standalone_cluster", raising=False)
         monkeypatch.setattr(pytest, "valkey_cluster", object(), raising=False)
