@@ -294,7 +294,10 @@ class AsyncClientPool:
                         # pass the wake on so that connection is not left unclaimed.
                         if not woken:
                             self._wake_one()
-            backoff = min(backoff * 2, 0.05)  # Cap at 50ms
+            # A wake that found nothing (a reset still running, or another
+            # acquire was first) did not wait out the interval, so keep it.
+            if not woken:
+                backoff = min(backoff * 2, 0.05)  # Cap at 50ms
 
     def _try_acquire(self) -> int:
         client_id = self._lib.glide_pool_try_acquire(self._pool_id)
