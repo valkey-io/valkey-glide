@@ -160,7 +160,7 @@ func NewClientPool(clientConfig *config.ClientConfiguration, poolConfig PoolConf
 	}
 
 	// Serialize connection request protobuf
-	request, err := clientConfig.ToProtobuf()
+	request, err := connectionRequest(clientConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -410,7 +410,7 @@ func NewClusterClientPool(clientConfig *config.ClusterClientConfiguration, poolC
 	}
 
 	// Serialize connection request protobuf
-	request, err := clientConfig.ToProtobuf()
+	request, err := connectionRequest(clientConfig)
 	if err != nil {
 		return nil, err
 	}

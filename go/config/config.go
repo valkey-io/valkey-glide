@@ -24,13 +24,21 @@ const (
 // Reused by validators that need to bound a value to the uint32 wire range.
 const MaxUint32 = math.MaxUint32
 
-// NodeAddress represents the host address and port of a node in the cluster.
+// NodeAddress represents the address of a node: a host and port, or a Unix domain socket.
 type NodeAddress struct {
-	Host string // If not supplied, api.DefaultHost will be used.
-	Port int    // If not supplied, api.DefaultPort will be used.
+	Host string // If not supplied, [DefaultHost] is used.
+	Port int    // If not supplied, [DefaultPort] is used.
+	// UnixSocketPath is the absolute path of the server's Unix domain socket; when set, Host and Port
+	// are ignored. Standalone clients only; not supported with TLS, [NodeDiscoveryModeDiscoverAll],
+	// or mixed with TCP addresses. Leave it empty to connect over TCP to Host and Port.
+	UnixSocketPath string
 }
 
 func (addr *NodeAddress) toProtobuf() *protobuf.NodeAddress {
+	if addr.UnixSocketPath != "" {
+		return &protobuf.NodeAddress{UnixSocketPath: proto.String(addr.UnixSocketPath)}
+	}
+
 	if addr.Host == "" {
 		addr.Host = DefaultHost
 	}
@@ -274,6 +282,7 @@ const (
 // When provided to a client configuration, this callback is invoked for each configured address
 // during connection establishment and during cluster topology refreshes. The callback receives
 // the configured host and port, and should return the actual host and port to use for the connection.
+// It is not called for an address with [NodeAddress.UnixSocketPath] set.
 //
 // Use cases:
 //   - Custom DNS resolution for service discovery
