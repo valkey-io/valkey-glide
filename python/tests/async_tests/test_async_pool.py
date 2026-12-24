@@ -282,26 +282,29 @@ class TestAsyncClientPool:
             pool.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_waiting_acquire_takes_a_release_at_once(self, cluster_mode):
-        """A release wakes an acquire waiting on an exhausted pool; it does not
-        wait out a polling back-off."""
+    async def test_cancelled_waiter_passes_its_wake_on(self, cluster_mode):
+        """A waiter cancelled after a release picked it hands the wake to the
+        next waiter, so the released connection is not left for the back-off."""
         config = _get_pool_client_config(cluster_mode)
         pool = await AsyncClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
         await _wait_for_pool_ready(pool, 1)
         try:
             held = await pool.acquire()
-            waiting = asyncio.create_task(pool.acquire(timeout=10))
+            first = asyncio.create_task(pool.acquire(timeout=10))
             await asyncio.sleep(0)  # runs the acquire until it waits
-            assert not waiting.done()
+            second = asyncio.create_task(pool.acquire(timeout=10))
+            await asyncio.sleep(0)
+            assert len(pool._waiters) == 2
 
-            pool.release(held)
+            pool.release(held)  # wakes the first waiter
+            first.cancel()
             # A few loop turns, far less than the back-off's 5 ms first wait.
             for _ in range(10):
-                if waiting.done():
+                if second.done():
                     break
                 await asyncio.sleep(0)
-            assert waiting.done(), "the waiting acquire did not wake on the release"
-            pool.release(waiting.result())
+            assert second.done(), "the cancelled waiter did not pass its wake on"
+            pool.release(second.result())
         finally:
             pool.close()
 
