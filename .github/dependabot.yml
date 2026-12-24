@@ -187,7 +187,8 @@ updates:
           - "/rust"
           - "/ffi"
           # glide-shared's lockfile pins the crates `Value` embeds to ffi's versions, and the
-          # sync client only takes replies as values when the two match, so both move together.
+          # sync client only takes replies as values when the two match. Grouped bumps move both
+          # in one PR, but security updates are not grouped and arrive one PR per directory.
           - "/python/glide-shared"
           - "/benchmarks/rust"
       schedule:
