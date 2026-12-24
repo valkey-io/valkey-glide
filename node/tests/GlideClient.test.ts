@@ -2903,6 +2903,9 @@ describe("GlideClient", () => {
                 const [pendingCount] = await observer.xpending(key, group);
                 expect(pendingCount).toEqual(0);
             } finally {
+                // A failure before the close above must not leave the blocked
+                // command pending on the server.
+                blocked.close();
                 await observer.del([key]);
                 observer.close();
             }
