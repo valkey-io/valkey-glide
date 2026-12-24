@@ -162,7 +162,7 @@ async fn connect_tcp(addr: &SocketAddr, tcp_nodelay: bool) -> io::Result<TcpStre
         let std_socket = socket.into_std()?;
         let socket2: socket2::Socket = std_socket.into();
         // Plain SO_KEEPALIVE keeps the OS default probe timing. An empty
-        // `TcpKeepalive` sends 0 ms for both on Windows.
+        // `TcpKeepalive` sends 0 ms as the idle time and probe interval on Windows.
         socket2.set_keepalive(true)?;
         // TCP_USER_TIMEOUT configuration isn't supported across all operation systems
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]

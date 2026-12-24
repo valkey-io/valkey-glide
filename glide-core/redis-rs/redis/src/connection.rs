@@ -44,7 +44,7 @@ fn connect_tcp(addr: (&str, u16)) -> io::Result<TcpStream> {
         //these are useless error that not going to happen
         let socket2: socket2::Socket = socket.into();
         // Plain SO_KEEPALIVE keeps the OS default probe timing. An empty
-        // `TcpKeepalive` sends 0 ms for both on Windows.
+        // `TcpKeepalive` sends 0 ms as the idle time and probe interval on Windows.
         socket2.set_keepalive(true)?;
         Ok(socket2.into())
     }
@@ -62,7 +62,7 @@ fn connect_tcp_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpSt
         //these are useless error that not going to happen
         let socket2: socket2::Socket = socket.into();
         // Plain SO_KEEPALIVE keeps the OS default probe timing. An empty
-        // `TcpKeepalive` sends 0 ms for both on Windows.
+        // `TcpKeepalive` sends 0 ms as the idle time and probe interval on Windows.
         socket2.set_keepalive(true)?;
         Ok(socket2.into())
     }
