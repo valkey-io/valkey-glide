@@ -186,6 +186,9 @@ updates:
           - "/glide-core"
           - "/rust"
           - "/ffi"
+          # glide-shared's lockfile pins the crates `Value` embeds to ffi's versions, and the
+          # sync client only takes replies as values when the two match, so both move together.
+          - "/python/glide-shared"
           - "/benchmarks/rust"
       schedule:
           interval: "weekly"
@@ -230,7 +233,6 @@ updates:
     - package-ecosystem: "cargo"
       directories:
           - "/python/glide-async"
-          - "/python/glide-shared"
       schedule:
           interval: "weekly"
           day: "monday"
