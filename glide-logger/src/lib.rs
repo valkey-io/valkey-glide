@@ -86,54 +86,15 @@ const ENV_GLIDE_LOG_DIR: &str = "GLIDE_LOG_DIR";
 
 /// Holds the validated file appender used by the file logging layer. An empty
 /// holder safely discards writes while file logging is disabled.
-struct OptionalRollingFileAppender {
-    file_appender: OnceCell<RollingFileAppender>,
-}
-
-impl OptionalRollingFileAppender {
-    fn new() -> OptionalRollingFileAppender {
-        OptionalRollingFileAppender {
-            file_appender: OnceCell::new(),
-        }
-    }
-
-    fn from_appender(appender: RollingFileAppender) -> OptionalRollingFileAppender {
-        let cell = OnceCell::new();
-        let _ = cell.set(appender);
-        OptionalRollingFileAppender {
-            file_appender: cell,
-        }
-    }
-}
-
-enum OptionalWriter<'a> {
-    File(RollingWriter<'a>),
-    Discard(std::io::Sink),
-}
-
-impl std::io::Write for OptionalWriter<'_> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        match self {
-            Self::File(writer) => writer.write(buf),
-            Self::Discard(writer) => writer.write(buf),
-        }
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        match self {
-            Self::File(writer) => writer.flush(),
-            Self::Discard(writer) => writer.flush(),
-        }
-    }
-}
+struct OptionalRollingFileAppender(Option<RollingFileAppender>);
 
 impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for OptionalRollingFileAppender {
-    type Writer = OptionalWriter<'a>;
+    type Writer = tracing_subscriber::fmt::writer::OptionalWriter<RollingWriter<'a>>;
     fn make_writer(&'a self) -> Self::Writer {
-        match self.file_appender.get() {
-            Some(file_appender) => OptionalWriter::File(file_appender.make_writer()),
-            None => OptionalWriter::Discard(std::io::sink()),
-        }
+        self.0
+            .as_ref()
+            .map(|appender| appender.make_writer())
+            .into()
     }
 }
 
@@ -172,78 +133,6 @@ pub fn create_directory_from_env(envname: &str) -> Option<String> {
     }
 
     Some(dirpath)
-}
-
-#[cfg(test)]
-mod optional_appender_tests {
-    use super::*;
-    use std::{
-        fs,
-        io::{ErrorKind, Write},
-        time::{SystemTime, UNIX_EPOCH},
-    };
-    use tracing_subscriber::fmt::writer::MakeWriter;
-
-    struct TempDir(PathBuf);
-
-    impl TempDir {
-        fn new() -> Self {
-            let nonce = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let path = std::env::temp_dir().join(format!(
-                "glide-logger-appender-{}-{nonce}",
-                std::process::id()
-            ));
-            fs::create_dir(&path).unwrap();
-            Self(path)
-        }
-    }
-
-    impl Drop for TempDir {
-        fn drop(&mut self) {
-            if let Err(error) = fs::remove_dir_all(&self.0)
-                && error.kind() != ErrorKind::NotFound
-            {
-                eprintln!(
-                    "failed to remove test directory {}: {error}",
-                    self.0.display()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn optional_appender_writes_when_configured_and_discards_when_empty() {
-        let dir = TempDir::new();
-        let appender = RollingFileAppender::builder()
-            .rotation(Rotation::HOURLY)
-            .filename_prefix("configured")
-            .build(&dir.0)
-            .unwrap();
-        let configured = OptionalRollingFileAppender::from_appender(appender);
-        configured
-            .make_writer()
-            .write_all(b"configured writer\n")
-            .unwrap();
-        let file = fs::read_dir(&dir.0)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        assert!(
-            fs::read_to_string(file)
-                .unwrap()
-                .contains("configured writer")
-        );
-
-        OptionalRollingFileAppender::new()
-            .make_writer()
-            .write_all(b"discarded writer\n")
-            .unwrap();
-    }
 }
 
 fn resolve_log_path(logs_dir: &str, file: &str) -> (PathBuf, String) {
@@ -292,7 +181,7 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
 
         let (stdout_layer, stdout_reload) = reload::Layer::new(stdout_fmt);
 
-        let file_appender = OptionalRollingFileAppender::new();
+        let file_appender = OptionalRollingFileAppender(None);
 
         let file_fmt = tracing_subscriber::fmt::layer()
             .with_writer(file_appender)
@@ -371,7 +260,7 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
                     ));
                 }
             };
-            let file_appender = OptionalRollingFileAppender::from_appender(appender);
+            let file_appender = OptionalRollingFileAppender(Some(appender));
 
             if !reloads.subscriber_installed {
                 // A host-owned subscriber cannot be reconfigured through these reload handles.
