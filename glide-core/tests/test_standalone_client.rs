@@ -2312,56 +2312,6 @@ mod standalone_client_tests {
         });
     }
 
-    #[rstest]
-    #[serial_test::serial]
-    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_tls_connection_fails_with_wrong_root_cert() {
-        block_on_all(async move {
-            // Create a TLS server with one set of certificates
-            let server_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
-            let server_tls_paths = build_tls_file_paths(&server_tempdir);
-
-            // Create different CA certificate for client
-            let client_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
-            let client_tls_paths = build_tls_file_paths(&client_tempdir);
-            let wrong_ca_cert_bytes = client_tls_paths.read_ca_cert_as_bytes();
-
-            let server = RedisServer::new_with_tls(true, Some(server_tls_paths));
-
-            let server_addr = server.get_client_addr();
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-
-            // Try to connect with wrong root certificate
-            let mut connection_request = create_connection_request(
-                &[server_addr],
-                &TestConfiguration {
-                    use_tls: true,
-                    shared_server: false,
-                    ..Default::default()
-                },
-            );
-            connection_request.tls_mode = glide_core::connection_request::TlsMode::SecureTls.into();
-            connection_request.root_certs = vec![wrong_ca_cert_bytes.into()];
-            // Use minimal retries to fail fast
-            connection_request.connection_retry_strategy =
-                Some(glide_core::connection_request::ConnectionRetryStrategy {
-                    number_of_retries: 1,
-                    factor: 1,
-                    exponent_base: 1,
-                    ..Default::default()
-                })
-                .into();
-
-            // Connection should fail due to certificate mismatch
-            let client_result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
-            assert!(
-                client_result.is_err(),
-                "Expected connection to fail with wrong root certificate"
-            );
-        });
-    }
-
     /// A server certificate the client doesn't trust fails client creation at once with
     /// the certificate error, instead of retrying until `connection_timeout` runs out.
     /// Covers custom root certificates from another CA and the platform's root
