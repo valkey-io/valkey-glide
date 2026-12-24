@@ -120,9 +120,8 @@ def vendor_dependencies():
     """Copy vendored dependencies into local package structure."""
     print("[INFO] Vendoring Rust and Python shared dependencies")
 
-    # Native files here are local build outputs, such as the FFI library dev.py copies
-    # into glide_shared, maybe built with other features (mock-pubsub). build_ext builds
-    # this package's own, and the client loads one in glide_shared before its own.
+    # Skip local native builds (e.g. the FFI library copied in by dev.py);
+    # build_ext builds its own and the client loads glide_shared's copy first.
     ignore = shutil.ignore_patterns(
         "target", "tests", "*.so", "*.dylib", "*.dll", "*.pyd"
     )
