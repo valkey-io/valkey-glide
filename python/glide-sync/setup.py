@@ -120,14 +120,18 @@ def vendor_dependencies():
     """Copy vendored dependencies into local package structure."""
     print("[INFO] Vendoring Rust and Python shared dependencies")
 
-    def ignore_dirs(_, names):
-        return [n for n in names if n in {"target", "tests"}]
+    # Native files here are local build outputs, such as the FFI library dev.py copies
+    # into glide_shared, maybe built with other features (mock-pubsub). build_ext builds
+    # this package's own, and the client loads one in glide_shared before its own.
+    ignore = shutil.ignore_patterns(
+        "target", "tests", "*.so", "*.dylib", "*.dll", "*.pyd"
+    )
 
     for _name, folder in VENDORED_DEPENDENCIES.items():
         if folder.dist.exists():
             remove_existing(folder.dist)
         print(f"[INFO] Copying {folder.source} -> {folder.dist}")
-        shutil.copytree(folder.source, folder.dist, ignore=ignore_dirs)
+        shutil.copytree(folder.source, folder.dist, ignore=ignore)
 
     # Vendor only the Rust build files for glide-shared (Cargo.toml, Cargo.lock
     # + src/); --locked needs the lockfile present in the vendored copy.
