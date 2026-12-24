@@ -6205,11 +6205,12 @@ pub(crate) mod shared_client_tests {
         }
     }
 
-    /// Send CLIENT INFO and return as String (handles both standalone and cluster responses).
-    async fn reset_test_get_client_info(client: &mut Client) -> String {
+    /// Send CLIENT INFO to every node: a map of node address to its line in
+    /// cluster mode, the line itself in standalone mode.
+    async fn client_info_on_all_nodes(client: &mut Client) -> redis::RedisResult<Value> {
         let mut cmd = redis::Cmd::new();
         cmd.arg("CLIENT").arg("INFO");
-        let val = client
+        client
             .send_command(
                 &mut cmd,
                 Some(RoutingInfo::MultiNode((
@@ -6218,8 +6219,11 @@ pub(crate) mod shared_client_tests {
                 ))),
             )
             .await
-            .unwrap();
-        parse_client_info_value(val)
+    }
+
+    /// Send CLIENT INFO and return as String (handles both standalone and cluster responses).
+    async fn reset_test_get_client_info(client: &mut Client) -> String {
+        parse_client_info_value(client_info_on_all_nodes(client).await.unwrap())
     }
 
     /// Kill connection and retry CLIENT INFO until reconnect succeeds.
@@ -6227,18 +6231,7 @@ pub(crate) mod shared_client_tests {
         kill_connection(client).await;
         retry(|| async {
             let mut c = client.clone();
-            let mut cmd = redis::Cmd::new();
-            cmd.arg("CLIENT").arg("INFO");
-            let val = c
-                .send_command(
-                    &mut cmd,
-                    Some(RoutingInfo::MultiNode((
-                        MultipleNodeRoutingInfo::AllNodes,
-                        None,
-                    ))),
-                )
-                .await
-                .ok()?;
+            let val = client_info_on_all_nodes(&mut c).await.ok()?;
             Some(parse_client_info_value(val))
         })
         .await
@@ -9499,6 +9492,78 @@ pub(crate) mod shared_client_tests {
                 3,
                 "the successful SELECT must be recorded before the later error is raised"
             );
+        });
+    }
+
+    /// A cluster transaction runs on one primary, and so does a `SELECT` in a batch
+    /// routed to one node, so the `SELECT` changes only that node's connection.
+    /// Before the batch returns, every node must be on the new database, as after
+    /// `select()`, also when a later command in the batch fails.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cluster_batch_select_moves_every_node(
+        #[values("transaction", "batch_route", "select_route")] sent: &str,
+    ) {
+        block_on_all(async move {
+            let mut test_basics = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if !version_greater_or_equal(&mut test_basics.client, "9.0.0").await {
+                return;
+            }
+            let key = format!("{{{}}}k", generate_random_string(8));
+            let route = route_to_key(key.as_bytes());
+            let mut select = cmd("SELECT");
+            select.arg(1);
+            let mut batch = redis::Pipeline::new();
+            if sent == "select_route" {
+                batch.add_command_with_route(select, route.clone());
+            } else {
+                batch.add_command(select);
+            }
+            batch.cmd("SET").arg(&key).arg("value");
+            batch.cmd("LPUSH").arg(&key).arg("value");
+            let client = &mut test_basics.client;
+            let result = if sent == "transaction" {
+                client
+                    .send_transaction(batch.atomic(), None, None, true)
+                    .await
+            } else {
+                let routing = (sent == "batch_route").then_some(RoutingInfo::SingleNode(route));
+                client
+                    .send_pipeline(
+                        &batch,
+                        routing,
+                        true,
+                        None,
+                        PipelineRetryStrategy::default(),
+                    )
+                    .await
+            };
+            let error = result.expect_err("LPUSH on a string must fail");
+            assert!(
+                error.to_string().contains("WRONGTYPE"),
+                "expected a WRONGTYPE error, got: {error}"
+            );
+
+            let reply = client_info_on_all_nodes(client)
+                .await
+                .expect("CLIENT INFO on every node");
+            let infos: HashMap<String, String> =
+                redis::from_owned_redis_value(reply).expect("one CLIENT INFO per node");
+            assert!(infos.len() > 1, "expected several nodes: {infos:?}");
+            for (node, info) in infos {
+                assert!(
+                    info.split_whitespace().any(|field| field == "db=1"),
+                    "{sent}: {node} is not on database 1 after the batch: {info}"
+                );
+            }
         });
     }
 
