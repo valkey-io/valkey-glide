@@ -126,8 +126,7 @@ function sendResponse(
 function getConnectionAndSocket(
     checkRequest?: (request: connection_request.ConnectionRequest) => boolean,
     connectionOptions?:
-        | GlideClusterClientConfiguration
-        | GlideClientConfiguration,
+        GlideClusterClientConfiguration | GlideClientConfiguration,
     isCluster?: boolean,
 ): Promise<{
     socket: net.Socket;
