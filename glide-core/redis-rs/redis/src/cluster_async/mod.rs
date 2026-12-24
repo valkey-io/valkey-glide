@@ -2982,9 +2982,9 @@ where
             }
         }))
         .await;
-        // A slot refresh builds the new connection map from the nodes it read
-        // when it started, so a swap before it ends would be undone.
-        let topology_guard = inner.topology_refresh_lock.lock().await;
+        // A slot refresh builds the new connection map from the nodes it read,
+        // so a swap between that read and the new map would be undone.
+        let rebuild_guard = inner.slot_refresh_state.connections_rebuild.lock().await;
         let to_refresh: HashSet<ClusterAddress> = {
             let connections = inner.conn_lock.read();
             // A refresh in progress may keep a node's old connections.
@@ -2992,7 +2992,9 @@ where
             let mut to_refresh: Vec<String> = refreshing.keys().cloned().collect();
             for (address, node) in dialed {
                 // A node that left the topology stays out.
-                if refreshing.contains_key(&address)
+                // A killed client gets no new connections.
+                if connections.closed
+                    || refreshing.contains_key(&address)
                     || connections.node_for_address(&address).is_none()
                 {
                     continue;
@@ -3017,7 +3019,7 @@ where
                 ExistingConnection::Replace,
             )
             .await;
-            drop(topology_guard);
+            drop(rebuild_guard);
             future::join_all(notifiers).await;
         }
     }
@@ -3739,6 +3741,7 @@ where
             in_progress,
             last_run,
             rate_limiter,
+            ..
         } = &inner.slot_refresh_state;
         // Ensure only a single slot refresh operation occurs at a time
         // Time the acquisition attempt for diagnostic visibility
@@ -4054,6 +4057,8 @@ where
         let cluster_params = inner.get_cluster_param(|params| params.clone());
         let glide_connection_options = &inner.glide_connection_options;
 
+        // Until the new map is installed, see `SlotRefreshState::connections_rebuild`.
+        let _rebuild_guard = inner.slot_refresh_state.connections_rebuild.lock().await;
         // Find existing connections (by address or DNS resolution) or create new ones
         let connection_futures = nodes.into_iter().map(|addr| {
             Self::refresh_node_connections(
@@ -8121,7 +8126,7 @@ pub(super) mod refresh_task_resolution_tests {
         for port in [6379, FAILING_COMMANDS_PORT] {
             let addr = format!("127.0.0.1:{port}");
             let core = core_with_single_node(port, user_only_node(1234));
-            let slot_refresh = core.topology_refresh_lock.lock().await;
+            let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
             let replace = ClusterConnInner::replace_all_connections(&core);
             tokio::pin!(replace);
             // A slot refresh builds its map from the nodes it read when it started.
@@ -8147,6 +8152,30 @@ pub(super) mod refresh_task_resolution_tests {
                 "{port}"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_does_not_wait_for_a_topology_query() {
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        // A topology check holds it while its `CLUSTER SLOTS` waits for a reply.
+        let _topology_check = core.topology_refresh_lock.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            ClusterConnInner::replace_all_connections(&core),
+        )
+        .await
+        .expect("the swap doesn't wait for the topology check");
+        assert_eq!(user_connection_port(&core, addr).await, Some(6379));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_installs_nothing_in_a_killed_client() {
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        core.conn_lock.write().kill();
+        ClusterConnInner::replace_all_connections(&core).await;
+        assert_eq!(user_connection_port(&core, addr).await, Some(1234));
     }
 
     #[tokio::test(start_paused = true)]
@@ -10433,6 +10462,31 @@ pub(super) mod refresh_task_resolution_tests {
                 .is_none(),
             "the container is unchanged"
         );
+    }
+
+    /// A slot refresh holds `connections_rebuild` from reading the nodes'
+    /// connections until it installs the new map, so a connection that
+    /// `replace_all_connections` swaps in meanwhile isn't dropped.
+    #[tokio::test(start_paused = true)]
+    async fn slot_refresh_installs_its_map_under_connections_rebuild() {
+        let core = core_with_node("127.0.0.1:7000", TopologyConnection, Vec::new());
+        let swap = core.slot_refresh_state.connections_rebuild.lock().await;
+        let refresh = ClusterConnInner::refresh_slots_inner(
+            core.clone(),
+            0,
+            SlotRefreshTrigger::RuntimeRefresh,
+        );
+        tokio::pin!(refresh);
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut refresh)
+            .await
+            .is_err());
+        drop(swap);
+        refresh.await.expect("the refresh succeeds");
+        assert!(core
+            .conn_lock
+            .read()
+            .connection_for_address("127.0.0.1:7001")
+            .is_some());
     }
 
     /// The kill reaches a node a health-check refresh took out of the map. A-B:

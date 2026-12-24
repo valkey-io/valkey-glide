@@ -47,6 +47,10 @@ pub(crate) struct SlotRefreshState {
     /// The last slot refresh run timestamp
     pub(crate) last_run: Arc<RwLock<Option<SystemTime>>>,
     pub(crate) rate_limiter: SlotsRefreshRateLimit,
+    /// Held by a slot refresh from reading the nodes' connections until it
+    /// installs the new connection map, which would drop a connection
+    /// `replace_all_connections` swapped in between.
+    pub(crate) connections_rebuild: tokio::sync::Mutex<()>,
 }
 
 #[cfg(feature = "cluster-async")]
@@ -56,6 +60,7 @@ impl SlotRefreshState {
             in_progress: AtomicBool::new(false),
             last_run: Arc::new(RwLock::new(None)),
             rate_limiter,
+            connections_rebuild: tokio::sync::Mutex::new(()),
         }
     }
 }
