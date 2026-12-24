@@ -28,7 +28,8 @@ public abstract class BaseClientConfiguration {
      * list can be partial, as the client will attempt to map out the cluster and find all nodes. If
      * the server is in standalone mode, only nodes whose addresses were provided will be used by the
      * client. For example: <code>[ {address:sample-address-0001.use1.cache.amazonaws.com, port:6379},
-     * {address: sample-address-0002.use2.cache.amazonaws.com, port:6379} ]</code>.
+     * {address: sample-address-0002.use2.cache.amazonaws.com, port:6379} ]</code>. A standalone
+     * client can give the server's Unix domain socket instead; see {@link NodeAddress}.
      */
     @Getter(AccessLevel.NONE)
     @Singular
@@ -175,9 +176,10 @@ public abstract class BaseClientConfiguration {
     /**
      * Optional callback for resolving server addresses before connection.
      *
-     * <p>If provided, this callback will be invoked for each configured address during connection
-     * establishment. The callback receives the configured host and port, and should return the actual
-     * host and port to use for the connection.
+     * <p>If provided, this callback will be invoked for each configured host and port during
+     * connection establishment. It is not called for a Unix domain socket address. The callback
+     * receives the configured host and port, and should return the actual host and port to use for
+     * the connection.
      *
      * <p>This is useful for:
      *
