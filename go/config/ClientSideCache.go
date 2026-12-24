@@ -42,10 +42,9 @@ func (e EvictionPolicy) String() string {
 // removed after a specified duration.
 //
 // Important:
-//   - Glide currently supports TTL-based caching only. Invalidation-based
-//     client-side caching (where the server notifies clients of key changes) is not
-//     currently supported. This means cached values may become stale if updated on
-//     the server before the TTL expires.
+//   - By default, entries expire by TTL only, so cached values may become stale if
+//     updated on the server before the TTL expires. To have the server invalidate
+//     entries when keys change, enable ServerAssisted (see WithServerAssisted).
 //   - Currently, Glide's client-side cache supports lazy eviction only. Expired entries
 //     are removed only when accessed after their TTL has expired. There is no proactive
 //     background cleanup of expired entries.
@@ -81,6 +80,12 @@ type ClientSideCache struct {
 	// When enabled, GLIDE sends CLIENT TRACKING ON BCAST during connection setup
 	// and the server sends invalidation messages when tracked keys are modified.
 	// Requires RESP3 protocol.
+	//
+	// ElastiCache Serverless does not support CLIENT TRACKING, so client creation fails
+	// if this is enabled there. Without invalidation, a cached value can be stale for
+	// up to EntryTtlMs after the key changes on the server, so choose a TTL no longer
+	// than the staleness you can accept. With an EntryTtlMs of 0, entries are never
+	// refreshed until evicted.
 	ServerAssisted bool
 }
 
@@ -92,10 +97,9 @@ type ClientSideCache struct {
 // removed after a specified duration.
 //
 // Important:
-//   - Glide currently supports TTL-based caching only. Invalidation-based
-//     client-side caching (where the server notifies clients of key changes) is not
-//     currently supported. This means cached values may become stale if updated on
-//     the server before the TTL expires.
+//   - By default, entries expire by TTL only, so cached values may become stale if
+//     updated on the server before the TTL expires. To have the server invalidate
+//     entries when keys change, enable ServerAssisted (see WithServerAssisted).
 //   - Currently, Glide's client-side cache supports lazy eviction only. Expired entries
 //     are removed only when accessed after their TTL has expired. There is no proactive
 //     background cleanup of expired entries.
