@@ -55,6 +55,7 @@ EXCLUDED_TESTS = {
         "test_many_waiters_time_out_together",
         "test_cancelled_waiter_passes_its_wake_on",
         "test_release_wakes_a_waiter_on_another_loop",
+        "test_wake_that_finds_nothing_keeps_the_back_off",
         "test_connection_timeout_on_unavailable_host",
         "test_invalid_tls_config_fails_fast",
         "test_aclose_alias",

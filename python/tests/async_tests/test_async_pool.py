@@ -99,6 +99,22 @@ async def _wait_for_pool_ready(pool, min_idle=1, timeout_s=30):
     )
 
 
+class _NoBackOff:
+    """anyio, but the acquire back-off never fires within a test. Records each wait."""
+
+    def __init__(self):
+        self.waits = []
+
+    def __getattr__(self, name):
+        if name == "move_on_after":
+            return self._move_on_after
+        return getattr(anyio, name)
+
+    def _move_on_after(self, delay):
+        self.waits.append(delay)
+        return anyio.move_on_after(60)
+
+
 def _pooled_id(pool, lease_id: int) -> int:
     """The pooled client a current borrow uses; its lease id changes per borrow."""
     out = pool._ffi.new("uint64_t *")
@@ -286,15 +302,6 @@ class TestAsyncClientPool:
         self, cluster_mode, monkeypatch
     ):
         """A release wakes an acquire waiting on another thread's event loop."""
-
-        class _NoBackOff:
-            """anyio, but the back-off re-check never fires within the test."""
-
-            move_on_after = staticmethod(lambda _delay: anyio.move_on_after(60))
-
-            def __getattr__(self, name):
-                return getattr(anyio, name)
-
         monkeypatch.setattr(client_pool_module, "anyio", _NoBackOff())
         config = _get_pool_client_config(cluster_mode)
         pool = await AsyncClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
@@ -316,6 +323,30 @@ class TestAsyncClientPool:
             await asyncio.get_running_loop().run_in_executor(None, other_loop.join, 10)
             assert leases, "the waiter on the other loop did not wake on the release"
             pool.release(leases[0])
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    async def test_wake_that_finds_nothing_keeps_the_back_off(
+        self, cluster_mode, monkeypatch
+    ):
+        """A waiter woken after another acquire took the connection waits the
+        same back-off again; only a wait that timed out doubles it."""
+        no_back_off = _NoBackOff()
+        monkeypatch.setattr(client_pool_module, "anyio", no_back_off)
+        config = _get_pool_client_config(cluster_mode)
+        pool = await AsyncClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
+        await _wait_for_pool_ready(pool, 1)
+        try:
+            held = await pool.acquire()
+            waiting = asyncio.create_task(pool.acquire(timeout=60))
+            await asyncio.sleep(0)  # runs the acquire until it waits
+            pool.release(held)  # wakes it
+            held = await pool.acquire()  # takes the connection before it runs
+            await asyncio.sleep(0)  # it finds nothing and waits again
+            assert no_back_off.waits == [0.005, 0.005]
+            pool.release(held)
+            pool.release(await waiting)
         finally:
             pool.close()
 
