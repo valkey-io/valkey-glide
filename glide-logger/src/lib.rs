@@ -284,7 +284,7 @@ fn restore_console_after_first_init_failure(reloads: &Reloads, initialized_subsc
     if let Ok(handle) = reloads.console_reload.write() {
         let _ = handle.modify(|layer| *layer.filter_mut() = LevelFilter::WARN);
     }
-    CURRENT_MAX_VERBOSITY.store(2, Ordering::Relaxed);
+    set_current_max_verbosity(&Level::Warn);
 }
 
 macro_rules! create_log {
