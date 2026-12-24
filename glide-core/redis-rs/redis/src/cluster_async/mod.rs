@@ -4681,15 +4681,17 @@ where
     ) -> RedisResult<(String, C)> {
         let routing = match routing {
             InternalSingleNodeRouting::RandomPrimary => {
-                let primary = core
-                    .conn_lock
-                    .read()
-                    .all_primary_connections()
-                    .choose(&mut rand::rng());
+                let route = Route::new_random_primary();
+                let primary = {
+                    let container = core.conn_lock.read();
+                    container
+                        .connection_for_route(&route)
+                        .or_else(|| container.all_primary_connections().choose(&mut rand::rng()))
+                };
                 if let Some((address, conn)) = primary {
                     return Ok((address, conn.await));
                 }
-                InternalSingleNodeRouting::SpecificNode(Route::new_random_primary())
+                InternalSingleNodeRouting::SpecificNode(route)
             }
             routing => routing,
         };
