@@ -8,7 +8,7 @@
 //! The watchdog is a pure timer — it just signals "timeout fired" with `()`.
 //! All diagnostic event construction moves to the consumer side (`client/mod.rs`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ptr;
 use std::sync::atomic::{AtomicPtr, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc;
@@ -961,14 +961,15 @@ impl TimeoutWatchdog {
         let _ = wake.thread.set(std::thread::current());
         let mut deadlines: BTreeMap<Instant, Vec<DeadlineEntry>> = BTreeMap::new();
         // Registrations whose command had completed before the thread took them
-        // from the channel, by deadline. They still count, as they would have if
-        // the thread had taken them at once, until the thread's first wake after
-        // that deadline or the next cleanup. Nothing wakes it at their deadline,
-        // so a read between wakes can count more than main did. Every timeout
-        // that fires is a wake, so its diagnostic reads what main's would, apart
-        // from completed registrations still in the channel whose deadline
-        // passed while the thread was waking.
-        let mut completed: BTreeMap<Instant, usize> = BTreeMap::new();
+        // from the channel, by deadline and then the order taken. They still
+        // count, as they would have if the thread had taken them at once, until
+        // the thread's first wake after that deadline or the next cleanup.
+        // Nothing wakes it at their deadline, so a read between wakes can count
+        // more than main did. Every timeout that fires is a wake, so its
+        // diagnostic reads what main's would, apart from completed registrations
+        // still in the channel whose deadline passed while the thread was waking.
+        let mut completed: BTreeSet<(Instant, u64)> = BTreeSet::new();
+        let mut taken: u64 = 0;
         let mut last_cleanup = Instant::now();
         // Registrations no longer counted: fired, cleaned up, or completed and
         // past their deadline.
@@ -978,11 +979,11 @@ impl TimeoutWatchdog {
             wake.next_wake.store(AWAKE, Ordering::SeqCst);
             let now = Instant::now();
 
-            while let Some(e) = completed.first_entry()
-                && *e.key() <= now
-            {
-                retired += e.remove();
-            }
+            // The due ones in one split, not one by one, so that a timeout's
+            // signal never waits on them. `taken` never reaches `u64::MAX`.
+            let later = completed.split_off(&(now, u64::MAX));
+            let due = std::mem::replace(&mut completed, later);
+            retired += due.len();
             // Before any timeout fires, so its diagnostic reads the count as of now.
             pending.publish(retired);
 
@@ -1000,6 +1001,7 @@ impl TimeoutWatchdog {
                     let _ = e.sender.send(());
                 }
             }
+            drop(due);
 
             // Drain new registrations (bounded to prevent starvation of deadline firing)
             const MAX_DRAIN_BATCH: usize = 256;
@@ -1008,7 +1010,8 @@ impl TimeoutWatchdog {
                 match rx.try_recv() {
                     Ok(entry) => {
                         if entry.sender.is_closed() {
-                            *completed.entry(entry.deadline).or_default() += 1;
+                            completed.insert((entry.deadline, taken));
+                            taken += 1;
                         } else {
                             deadlines.entry(entry.deadline).or_default().push(entry);
                         }
@@ -1035,7 +1038,7 @@ impl TimeoutWatchdog {
                     retired += before - entries.len();
                     !entries.is_empty()
                 });
-                retired += completed.values().sum::<usize>();
+                retired += completed.len();
                 completed.clear();
                 last_cleanup = now;
             }
@@ -1064,7 +1067,8 @@ impl TimeoutWatchdog {
             match rx.try_recv() {
                 Ok(entry) => {
                     if entry.sender.is_closed() {
-                        *completed.entry(entry.deadline).or_default() += 1;
+                        completed.insert((entry.deadline, taken));
+                        taken += 1;
                     } else {
                         deadlines.entry(entry.deadline).or_default().push(entry);
                     }
