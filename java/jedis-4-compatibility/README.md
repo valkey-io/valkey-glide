@@ -4,7 +4,7 @@ This sub-module provides a Jedis 4.x-compatible API layer for Valkey GLIDE, allo
 
 ## Why a Separate Jedis 4.x Layer?
 
-This artifact exists because **upstream Jedis 5** changed several public types (notably `JedisPooled` pool generics and optional RESP3 / `RedisProtocol` APIs). Applications that still compile against **Jedis 4.x** signatures need this module; they are not choosing between “Jedis 4” and “Jedis 5” in one classpath—they pick **one** GLIDE compatibility artifact that matches their existing API.
+This artifact exists because **upstream Jedis 5** changed several public types (notably optional RESP3 / `RedisProtocol` APIs). Applications that still compile against **Jedis 4.x** signatures need this module; they are not choosing between “Jedis 4” and “Jedis 5” in one classpath—they pick **one** GLIDE compatibility artifact that matches their existing API.
 
 | Topic | Jedis 4.x–style apps | Notes for this module |
 |-------|----------------------|------------------------|
@@ -45,11 +45,11 @@ The Jedis 4.x compatibility layer is implemented as a separate Gradle sub-module
 ## Choosing a compatibility artifact
 
 ### Use `jedis-4-compatibility` when:
-- The application was built against **Jedis 4.x** (e.g. 4.0.x–4.4.x), especially `JedisPooled` with `GenericObjectPoolConfig<Connection>`.
+- The application was built against **Jedis 4.x** (e.g. 4.0.x–4.4.x).
 - You do not need RESP3; protocol selection via `.protocol()` / `getRedisProtocol()` compiles for source compatibility but is forced to RESP2 when connecting.
 
 ### Use `jedis-compatibility` (5.x-oriented) when:
-- The codebase already targets **Jedis 5.x** types and APIs (`GenericObjectPoolConfig<Object>` on `JedisPooled`, RESP3 options, etc.).
+- The codebase already targets **Jedis 5.x** types and APIs (RESP3 options, etc.).
 
 ### Either module may fit when:
 - You only use `JedisPool`, `UnifiedJedis`, `JedisCluster`, or standalone `Jedis` with simple constructors—pick the artifact that matches your **existing** dependency’s major API shape.
@@ -136,7 +136,6 @@ try (UnifiedJedis jedis = new UnifiedJedis("localhost", 6379)) {
 
 | Feature | jedis-4-compatibility | jedis-compatibility (5.x) |
 |---------|----------------------|--------------------------|
-| JedisPooled generic type | `GenericObjectPoolConfig<Connection>` | `GenericObjectPoolConfig<Object>` |
 | RedisProtocol / `getRedisProtocol()` | Present for source compatibility; **ignored** (always RESP2) | Honored in `jedis-compatibility` |
 | Default protocol | RESP2 only | RESP2 (default) or RESP3 |
 | Protocol configuration | `.protocol()` accepted but ignored at GLIDE mapping | Configurable via `DefaultJedisClientConfig.builder().protocol()` |
@@ -189,18 +188,6 @@ jedis-4-compatibility
 - [GLIDE Documentation](../../README.md) - Main GLIDE documentation
 
 ## Troubleshooting
-
-### Compilation Error: Cannot find symbol GenericObjectPoolConfig<Connection>
-
-**Solution**: You're using the Jedis 5.x layer. Switch to `jedis-4-compatibility`:
-
-```gradle
-// Change from:
-implementation 'io.valkey:valkey-glide-jedis-compatibility:2.1.0:osx-aarch_64'
-
-// To:
-implementation 'io.valkey:valkey-glide-jedis-4-compatibility:2.1.0:osx-aarch_64'
-```
 
 ### Compilation Error: Cannot find symbol getRedisProtocol()
 

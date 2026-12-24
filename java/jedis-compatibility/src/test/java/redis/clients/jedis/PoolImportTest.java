@@ -3,6 +3,7 @@ package redis.clients.jedis;
 
 import static org.junit.jupiter.api.Assertions.*;
 
+import java.lang.reflect.Type;
 import org.apache.commons.pool2.PooledObjectFactory;
 import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.junit.jupiter.api.Test;
@@ -43,6 +44,24 @@ public class PoolImportTest {
                     Class<JedisPooled> pooledClass = JedisPooled.class;
                     pooledClass.getConstructor(GenericObjectPoolConfig.class);
                 });
+    }
+
+    @Test
+    public void testJedisPooledFactoryConstructorsKeepObjectTypes() throws Exception {
+        // These constructors ignore their arguments and connect to localhost:6379, so a wider type
+        // here would let code built for another server compile and use the wrong one.
+        Type[] single =
+                JedisPooled.class.getConstructor(PooledObjectFactory.class).getGenericParameterTypes();
+        Type[] withConfig =
+                JedisPooled.class
+                        .getConstructor(PooledObjectFactory.class, GenericObjectPoolConfig.class)
+                        .getGenericParameterTypes();
+        String expected = "org.apache.commons.pool2.PooledObjectFactory<java.lang.Object>";
+        assertEquals(expected, single[0].getTypeName());
+        assertEquals(expected, withConfig[0].getTypeName());
+        assertEquals(
+                "org.apache.commons.pool2.impl.GenericObjectPoolConfig<java.lang.Object>",
+                withConfig[1].getTypeName());
     }
 
     @Test
