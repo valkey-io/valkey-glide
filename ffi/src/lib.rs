@@ -5783,9 +5783,11 @@ fn is_aggregate(value: &Value) -> bool {
 }
 
 impl ResponseArena {
-    fn from_pool(value: &Value) -> Self {
-        let nc = Self::count_nodes(value);
-        ARENA_POOL.with(|p| {
+    /// An arena with room for `value`, and whether `value` nests past
+    /// [`BUILD_RECURSION`] (see [`Self::count_nodes`]).
+    fn from_pool(value: &Value) -> (Self, bool) {
+        let (nc, deep) = Self::count_nodes(value);
+        let arena = ARENA_POOL.with(|p| {
             let mut p = p.borrow_mut();
             if let Some(mut a) = p.pop() {
                 a.nodes.clear();
@@ -5799,7 +5801,8 @@ impl ResponseArena {
                     queued: Vec::new(),
                 }
             }
-        })
+        });
+        (arena, deep)
     }
     fn return_to_pool(mut self) {
         // Drop the string buffers NOW, not when this pool slot is next
@@ -5824,14 +5827,16 @@ impl ResponseArena {
     /// Count total CommandResponse nodes needed for a Value tree.
     /// Maps use wrapper nodes: 1 wrapper per entry + key nodes + value nodes.
     ///
-    /// Recurses at most [`BUILD_RECURSION`] levels, as [`Self::build`] does.
-    fn count_nodes(value: &Value) -> usize {
+    /// Recurses at most [`BUILD_RECURSION`] levels, as [`Self::build`] does,
+    /// and also returns whether anything nests past them.
+    fn count_nodes(value: &Value) -> (usize, bool) {
         let mut queued = Vec::new();
         let mut count = Self::count_into(value, 0, &mut queued);
+        let deep = !queued.is_empty();
         while let Some(value) = queued.pop() {
             count += Self::count_into(value, 0, &mut queued);
         }
-        count
+        (count, deep)
     }
 
     /// Counts `value`, `depth` levels below where counting started, queueing
@@ -5890,14 +5895,19 @@ impl ResponseArena {
 
     /// Build the response tree into the arena. Returns index of the root node.
     ///
-    /// Recurses at most [`BUILD_RECURSION`] levels: deeper aggregates are
-    /// queued and built here, in turn, so the stack it uses does not grow with
-    /// the nesting.
-    fn build(&mut self, value: Value, bufs: &[(*mut u8, usize)]) -> RedisResult<usize> {
+    /// For a `deep` value (see [`Self::count_nodes`]), recurses at most
+    /// [`BUILD_RECURSION`] levels: deeper aggregates are queued and built here,
+    /// in turn, so the stack it uses does not grow with the nesting. Any other
+    /// value is shallow enough to build by plain recursion, without the depth
+    /// checks.
+    fn build(&mut self, value: Value, bufs: &[(*mut u8, usize)], deep: bool) -> RedisResult<usize> {
         let idx = self.alloc_node();
-        let built = self.build_into(idx, value, bufs, 0).and_then(|()| {
+        if !deep {
+            return self.build_into::<false>(idx, value, bufs, 0).map(|()| idx);
+        }
+        let built = self.build_into::<true>(idx, value, bufs, 0).and_then(|()| {
             while let Some((idx, value, buf)) = self.queued.pop() {
-                self.build_into(idx, value, buf.as_slice(), 0)?;
+                self.build_into::<true>(idx, value, buf.as_slice(), 0)?;
             }
             Ok(())
         });
@@ -5909,17 +5919,17 @@ impl ResponseArena {
     }
 
     /// Build a child of a value `depth` levels below where building started:
-    /// in place, or queued for [`Self::build`] if it is an aggregate past
-    /// [`BUILD_RECURSION`] levels.
-    fn build_child(
+    /// in place, or, when `BOUNDED`, queued for [`Self::build`] if it is an
+    /// aggregate past [`BUILD_RECURSION`] levels.
+    fn build_child<const BOUNDED: bool>(
         &mut self,
         idx: usize,
         value: Value,
         bufs: &[(*mut u8, usize)],
         depth: usize,
     ) -> RedisResult<()> {
-        if depth < BUILD_RECURSION || !is_aggregate(&value) {
-            self.build_into(idx, value, bufs, depth + 1)
+        if !BOUNDED || depth < BUILD_RECURSION || !is_aggregate(&value) {
+            self.build_into::<BOUNDED>(idx, value, bufs, depth + 1)
         } else {
             self.queued.push((idx, value, bufs.first().copied()));
             Ok(())
@@ -5933,7 +5943,7 @@ impl ResponseArena {
     /// scalar value uses `bufs[0]`; an `Array` distributes `bufs[i]` to child
     /// `i`, enabling zero-copy multi-key reads (e.g. MGET-into-buffers). An
     /// empty slice means "no caller buffer" (normal heap-allocated response).
-    fn build_into(
+    fn build_into<const BOUNDED: bool>(
         &mut self,
         idx: usize,
         value: Value,
@@ -6013,7 +6023,7 @@ impl ResponseArena {
                 for (i, item) in arr.into_iter().enumerate() {
                     let ci = child_start + i;
                     let child_bufs = bufs.get(i).map(core::slice::from_ref).unwrap_or(&[]);
-                    self.build_child(ci, item, child_bufs, depth)?;
+                    self.build_child::<BOUNDED>(ci, item, child_bufs, depth)?;
                 }
                 self.nodes[idx].response_type = ResponseType::Array;
                 self.nodes[idx].array_value_len = child_count as i64;
@@ -6029,9 +6039,9 @@ impl ResponseArena {
                 }
                 for (i, (k, v)) in map.into_iter().enumerate() {
                     let ki = self.alloc_node();
-                    self.build_child(ki, k, &[], depth)?;
+                    self.build_child::<BOUNDED>(ki, k, &[], depth)?;
                     let vi = self.alloc_node();
-                    self.build_child(vi, v, &[], depth)?;
+                    self.build_child::<BOUNDED>(vi, v, &[], depth)?;
                     // Pointers fixed up in finalize() along with array_value
                     self.nodes[wrapper_start + i].map_key = ki as *mut CommandResponse;
                     self.nodes[wrapper_start + i].map_value = vi as *mut CommandResponse;
@@ -6048,7 +6058,7 @@ impl ResponseArena {
                 }
                 for (i, item) in arr.into_iter().enumerate() {
                     let ci = child_start + i;
-                    self.build_child(ci, item, &[], depth)?;
+                    self.build_child::<BOUNDED>(ci, item, &[], depth)?;
                 }
                 self.nodes[idx].response_type = ResponseType::Sets;
                 self.nodes[idx].sets_value_len = child_count as i64;
@@ -6101,7 +6111,7 @@ impl ResponseArena {
                 self.nodes[vk].string_value_len = len;
                 // values value (array)
                 let vv = self.alloc_node();
-                self.build_child(vv, Value::Array(data), &[], depth)?;
+                self.build_child::<BOUNDED>(vv, Value::Array(data), &[], depth)?;
                 self.nodes[w1].map_key = vk as *mut CommandResponse;
                 self.nodes[w1].map_value = vv as *mut CommandResponse;
 
@@ -6156,8 +6166,8 @@ fn valkey_value_to_arena_response(
     value: Value,
     bufs: &[(*mut u8, usize)],
 ) -> RedisResult<(*mut CommandResponse, *mut ResponseArena)> {
-    let mut arena = ResponseArena::from_pool(&value);
-    arena.build(value, bufs)?;
+    let (mut arena, deep) = ResponseArena::from_pool(&value);
+    arena.build(value, bufs, deep)?;
     Ok(arena.finalize())
 }
 
