@@ -11,8 +11,16 @@ import {
     it,
     jest,
 } from "@jest/globals";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import {
+    existsSync,
+    mkdtempSync,
+    readFileSync,
+    readdirSync,
+    rmSync,
+    writeFileSync,
+} from "node:fs";
 import { AddressInfo, createServer } from "node:net";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
@@ -307,16 +315,11 @@ describe("GlideClient", () => {
         TIMEOUT,
     );
 
-    it("setLoggerConfig_throws_on_unwritable_path", async () => {
-        const fs = await import("fs");
-        const path = await import("path");
-        const os = await import("os");
-        const tmpDir = fs.mkdtempSync(
-            path.join(os.tmpdir(), "glide-logger-test-"),
-        );
-        const blockedFile = path.join(tmpDir, "regular_file");
-        fs.writeFileSync(blockedFile, "content");
-        const invalidPath = path.join(blockedFile, "app.log");
+    it("setLoggerConfig_throws_on_unwritable_path", () => {
+        const tmpDir = mkdtempSync(join(tmpdir(), "glide-logger-test-"));
+        const blockedFile = join(tmpDir, "regular_file");
+        writeFileSync(blockedFile, "content");
+        const invalidPath = join(blockedFile, "app.log");
 
         try {
             expect(() => {
@@ -325,13 +328,9 @@ describe("GlideClient", () => {
             // Subsequent log calls must still succeed without crashing
             Logger.log("error", "test", "should survive unwritable path error");
         } finally {
+            // Restore the logger configured in tests/setup.ts.
             Logger.setLoggerConfig("error", "log.log");
-
-            try {
-                fs.rmSync(tmpDir, { recursive: true, force: true });
-            } catch {
-                // Ignore cleanup error in test
-            }
+            rmSync(tmpDir, { recursive: true, force: true });
         }
     });
 
