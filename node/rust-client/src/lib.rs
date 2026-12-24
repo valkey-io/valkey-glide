@@ -4100,17 +4100,16 @@ mod tests {
     }
 
     #[test]
-    fn worker_pool_guard_releases_on_normal_drop() {
+    fn worker_pool_task_frees_the_pool_when_it_returns() {
         let _serial = WORKER_POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (baseline, _) = worker_pool_counts();
-        {
-            let _pool = acquire_worker_pool();
-            let _guard = ReleaseWorkerPoolOnDrop;
-            assert_eq!(worker_pool_counts().0, baseline + 1);
-        }
-        assert_eq!(worker_pool_counts().0, baseline);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("test runtime");
+        rt.block_on(spawn_on_worker_pool(|| async {}))
+            .expect("the pinned task must return");
+        assert_eq!(worker_pool_counts(), (0, false));
     }
 
     #[test]
