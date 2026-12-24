@@ -868,7 +868,7 @@ impl StandaloneClient {
 
     /// Round-robins through replicas in normal mode and all nodes in read-only mode,
     /// returning the first connected node that is on the current database.
-    /// Falls back to the primary connection (node at index 0 in read-only mode)
+    /// Falls back to the primary connection (the first node that connected, in read-only mode)
     /// if no suitable node is found.
     fn round_robin_read_from_replica(
         &self,
