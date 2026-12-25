@@ -11,7 +11,6 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
-	"time"
 	"unsafe"
 
 	"github.com/valkey-io/valkey-glide/go/v2/internal"
@@ -1564,6 +1563,8 @@ func handleStringIntMapResponse(response *C.struct_CommandResponse) (map[string]
 }
 
 func handleFunctionStatsResponse(response *C.struct_CommandResponse) (map[string]models.FunctionStatsResult, error) {
+	defer C.free_command_response(response)
+
 	if err := checkResponseType(response, C.Map, false); err != nil {
 		return nil, err
 	}
@@ -1573,47 +1574,21 @@ func handleFunctionStatsResponse(response *C.struct_CommandResponse) (map[string
 		return nil, err
 	}
 
-	result := make(map[string]models.FunctionStatsResult)
-
-	// Process all nodes in the response
-	for nodeAddr, nodeData := range data.(map[string]any) {
+	nodes, ok := data.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for FUNCTION STATS response: %T, expected map[string]any", data)
+	}
+	result := make(map[string]models.FunctionStatsResult, len(nodes))
+	for nodeAddr, nodeData := range nodes {
 		nodeMap, ok := nodeData.(map[string]any)
 		if !ok {
-			continue // Skip if nodeData is not a map, e.g. when there isn't a running script
+			continue // A single-node route can return a nil running_script here.
 		}
-
-		// Process engines
-		engines := make(map[string]models.Engine)
-		if enginesMap, ok := nodeMap["engines"].(map[string]any); ok {
-			for engineName, engineData := range enginesMap {
-				if engineMap, ok := engineData.(map[string]any); ok {
-					engine := models.Engine{
-						Language:      engineName,
-						FunctionCount: engineMap["functions_count"].(int64),
-						LibraryCount:  engineMap["libraries_count"].(int64),
-					}
-					engines[engineName] = engine
-				}
-			}
+		stats, err := internal.ConvertFunctionStatsResponse(nodeMap)
+		if err != nil {
+			return nil, fmt.Errorf("node %q: %w", nodeAddr, err)
 		}
-
-		// Process running script
-		var runningScript models.RunningScript
-		if scriptData := nodeMap["running_script"]; scriptData != nil {
-			if scriptMap, ok := scriptData.(map[string]any); ok {
-				runningScript = models.RunningScript{
-					Name:     scriptMap["name"].(string),
-					Cmd:      scriptMap["command"].(string),
-					Args:     scriptMap["arguments"].([]string),
-					Duration: time.Duration(scriptMap["duration_ms"].(int64)) * time.Millisecond,
-				}
-			}
-		}
-
-		result[nodeAddr] = models.FunctionStatsResult{
-			Engines:       engines,
-			RunningScript: runningScript,
-		}
+		result[nodeAddr] = stats.(models.FunctionStatsResult)
 	}
 
 	return result, nil
