@@ -6668,10 +6668,20 @@ mod tests {
         use tokio::sync::RwLock;
 
         // A port nothing listens on, so connecting always fails (6379 may be taken).
-        let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map(|addr| addr.port())
-            .expect("bind a free port");
+        // The socket is bound but never listens, and is leaked so the port stays reserved:
+        // a dropped port could be reused by a test server running in parallel, and connecting
+        // to a bound, non-listening port is refused.
+        let reserved = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
+            .expect("create a socket");
+        let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
+        reserved.bind(&bind_addr.into()).expect("bind a free port");
+        let dead_port = reserved
+            .local_addr()
+            .expect("read the bound address")
+            .as_socket()
+            .expect("an IP socket address")
+            .port();
+        std::mem::forget(reserved);
         let config = ConnectionRequest {
             database_id: 0,
             cluster_mode_enabled: false,
