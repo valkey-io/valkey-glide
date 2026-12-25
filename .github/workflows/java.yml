@@ -544,7 +544,9 @@ jobs:
                       echo "JAVA_HOME=/usr/lib/jvm/java-11-amazon-corretto" >> "$GITHUB_ENV"
                       echo "/usr/lib/jvm/java-11-amazon-corretto/bin" >> "$GITHUB_PATH"
                     else
-                      yum install -y git tar java-${{ matrix.java }}-amazon-corretto-devel
+                      # Also install Corretto 11, Gradle's compile and test toolchain (java/build.gradle).
+                      # Without it, Gradle downloads a Temurin 11 through foojay.
+                      yum install -y git tar java-${{ matrix.java }}-amazon-corretto-devel java-11-amazon-corretto-devel
                       export JAVA_HOME=/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto
                       echo "JAVA_HOME=/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto" >> "$GITHUB_ENV"
                       echo "/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto/bin" >> "$GITHUB_PATH"
