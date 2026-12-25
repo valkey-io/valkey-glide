@@ -1,6 +1,7 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
 import gc
+import time
 import warnings
 import weakref
 from typing import List, Optional
@@ -176,10 +177,19 @@ class TestMonitorAsync:
 
         def _collect_while_dropped_lives(msg: MonitorMsg) -> None:
             trigger_lines.append(msg)
-            # Another callback can hold the dropped client for a moment, so
-            # collect again on each line until it is gone.
-            if dropped is not None and dropped() is not None:
+            # On trio, the dropped monitor's _enqueue_message has queued a
+            # _safe_send closure on the event loop with run_sync_soon. The
+            # closure captures the monitor, so it stays alive until the loop
+            # drains it. This collection can run while that closure is still
+            # queued, so retry on this thread (the loop keeps draining while
+            # the test awaits) until the client is gone.
+            if dropped is None:
+                return
+            for _ in range(100):
                 gc.collect()
+                if dropped() is None:
+                    return
+                time.sleep(0.01)
 
         async def _trigger_got_a_new_line(seen: int) -> bool:
             await observer.ping()
