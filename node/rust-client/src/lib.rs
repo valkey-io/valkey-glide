@@ -32,6 +32,7 @@ use std::collections::HashMap;
 use std::ptr::from_mut;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::runtime::{Builder, Runtime};
 #[napi]
 pub enum Level {
@@ -582,6 +583,8 @@ pub fn drop_otel_span(span_ptr: BigInt) {
 /// A wrapper for a script object. As long as this object is alive, the script's code is saved in memory, and can be resent to the server.
 struct Script {
     hash: String,
+    // Set once the reference is given back, so `release()` followed by `Drop` decrements once.
+    released: AtomicBool,
 }
 
 #[napi]
@@ -594,7 +597,10 @@ impl Script {
             Either::A(code_str) => glide_core::scripts_container::add_script(code_str.as_bytes()),
             Either::B(code_bytes) => glide_core::scripts_container::add_script(&code_bytes),
         };
-        Self { hash }
+        Self {
+            hash,
+            released: AtomicBool::new(false),
+        }
     }
 
     /// Returns the hash of the script.
@@ -606,7 +612,9 @@ impl Script {
 
     /// Internal release logic used both by Drop and napi-exposed `release()`.
     fn release_internal(&self) {
-        glide_core::scripts_container::remove_script(&self.hash);
+        if !self.released.swap(true, Ordering::AcqRel) {
+            glide_core::scripts_container::remove_script(&self.hash);
+        }
     }
 
     /// Decrements the script's reference count in the local container.  
