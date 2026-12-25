@@ -715,6 +715,11 @@ impl ReconnectingConnection {
                 // write into it, and so can `update_connection_password` while the loop runs.
                 let client = conn.backend.get_backend_client().clone();
 
+                // The probe gets its own full `connection_timeout`, so a slow
+                // dial cannot leave the PING without time to answer.
+                let probe_timeout = connection_options
+                    .connection_timeout
+                    .unwrap_or(DEFAULT_CONNECTION_TIMEOUT);
                 if let Ok(connection) =
                     get_multiplexed_connection(&client, &connection_options).await
                 {
@@ -732,12 +737,12 @@ impl ReconnectingConnection {
                     let probe = tokio::select! {
                         biased;
                         _ = &mut killed => None,
-                        result = connection.send_packed_command(&ping) => Some(result),
+                        result = tokio::time::timeout(probe_timeout, connection.send_packed_command(&ping)) => Some(result),
                     };
                     match probe {
-                        Some(Err(_)) => connection.kill(),
+                        Some(Err(_)) | Some(Ok(Err(_))) => connection.kill(),
                         // `None` is killed mid-probe: the dropped check below closes it.
-                        None | Some(Ok(_)) => {
+                        None | Some(Ok(Ok(_))) => {
                             {
                                 let mut guard = conn.state.lock().unwrap();
                                 // Under the lock `kill` takes after setting the flag, so a
@@ -991,5 +996,147 @@ mod reconnect_ownership_tests {
             redials, 0,
             "the reconnect loop kept redialling after its last owner dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod reconnect_probe_tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio::sync::Notify;
+
+    const PROBE_TIMEOUT: Duration = Duration::from_millis(300);
+    const BACKOFF_MS: u32 = 50;
+
+    fn first_command_name(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+        fn line(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
+            let end = at + bytes.get(at..)?.windows(2).position(|w| w == b"\r\n")?;
+            Some((&bytes[at..end], end + 2))
+        }
+        fn number(text: &[u8]) -> usize {
+            std::str::from_utf8(text).unwrap().parse().unwrap()
+        }
+        let (header, mut at) = line(bytes, 0)?;
+        let mut name = None;
+        for _ in 0..number(&header[1..]) {
+            let (length, start) = line(bytes, at)?;
+            let end = start + number(&length[1..]);
+            if bytes.len() < end + 2 {
+                return None;
+            }
+            name.get_or_insert_with(|| bytes[start..end].to_vec());
+            at = end + 2;
+        }
+        Some((name?, at))
+    }
+
+    async fn serve(listener: TcpListener, accepted: Arc<AtomicUsize>, probe_seen: Arc<Notify>) {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let id = accepted.fetch_add(1, Ordering::SeqCst) + 1;
+            let probe_seen = probe_seen.clone();
+            tokio::spawn(async move {
+                let mut pending = Vec::new();
+                let mut chunk = [0u8; 1024];
+                let mut held_probe = false;
+                loop {
+                    let Ok(n @ 1..) = stream.read(&mut chunk).await else {
+                        return;
+                    };
+                    pending.extend_from_slice(&chunk[..n]);
+                    while let Some((name, used)) = first_command_name(&pending) {
+                        pending.drain(..used);
+                        let upper = name.to_ascii_uppercase();
+                        if upper == b"PING" && id == 2 && !held_probe {
+                            held_probe = true;
+                            probe_seen.notify_one();
+                            continue;
+                        }
+                        let reply: &[u8] = match upper.as_slice() {
+                            b"PING" => b"+PONG\r\n",
+                            b"INFO" => b"$13\r\nrole:master\r\n\r\n",
+                            _ => b"+OK\r\n",
+                        };
+                        let _ = stream.write_all(reply).await;
+                    }
+                }
+            });
+        }
+    }
+
+    /// The reconnect's post-connect PING is held by the server. The attempt must fail
+    /// when the connection timeout expires and a later attempt must succeed.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn reconnect_probe_times_out_and_retries() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let probe_seen = Arc::new(Notify::new());
+        let server = tokio::spawn(serve(listener, accepted.clone(), probe_seen.clone()));
+
+        let address = NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port,
+            unix_socket_path: None,
+        };
+        let Ok(connection) = ReconnectingConnection::new(
+            &address,
+            RetryStrategy::new(1, BACKOFF_MS, 1, Some(0)),
+            RedisConnectionInfo::default(),
+            TlsMode::NoTls,
+            None,
+            false,
+            PROBE_TIMEOUT,
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("initial connection should succeed");
+        };
+        let initial = connection.try_get_live().expect("initial connection");
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, &initial);
+        tokio::time::timeout(Duration::from_secs(2), probe_seen.notified())
+            .await
+            .expect("reconnect should send its PING probe");
+        assert_eq!(
+            accepted.load(Ordering::SeqCst),
+            2,
+            "the probe connection is the second connection"
+        );
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while accepted.load(Ordering::SeqCst) < 3 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the PING probe should time out and the reconnect should try again");
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Some(live) = connection.try_get_live()
+                    && !Arc::ptr_eq(&live, &initial)
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the retry should install a new live connection");
+        assert_eq!(accepted.load(Ordering::SeqCst), 3);
+        server.abort();
     }
 }
