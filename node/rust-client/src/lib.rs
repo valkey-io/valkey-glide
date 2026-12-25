@@ -6,7 +6,7 @@ use glide_core::client::{MonitorClient, MonitorLine, MonitorLineCallback, NodeAd
 use glide_core::cluster_scan_container::get_cluster_scan_cursor;
 use glide_core::compression::process_command_args_for_compression;
 use glide_core::connection_request;
-use glide_core::errors::{RequestErrorType, error_message, error_type};
+use glide_core::errors::{error_message, error_type};
 use glide_core::otel_db_semantics::{set_db_attributes, set_db_batch_attributes};
 use glide_core::worker_pool::socket_listener_pool_size;
 use glide_core::{
@@ -2779,14 +2779,11 @@ fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Re
         }
         Value::ServerError(error) => {
             let error = error.into();
-            let name = match error_type(&error) {
-                RequestErrorType::Timeout => "TimeoutError",
-                RequestErrorType::Disconnect => "ConnectionError",
-                _ => "RequestError",
-            };
             let err = Error::new(Status::Ok, error_message(&error));
             let mut js_error = js_env.create_error(err)?;
-            js_error.set_named_property("name", name)?;
+            // `restoreErrorPrototype` picks the class from the code, with the table
+            // top-level errors use.
+            js_error.set_named_property("errorType", error_type(&error) as i32)?;
             js_error.into_unknown(js_env)
         }
     }

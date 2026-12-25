@@ -193,10 +193,12 @@ pub unsafe extern "C" fn free_drop_script_error(error: *mut c_char) {
 pub struct CommandResponse {
     pub response_type: ResponseType,
     /// The integer of an `Int` response. For an `Error` response (an error
-    /// nested in a reply, such as a failed node in a partial-results map),
-    /// [`RequestErrorType::Timeout`] for a node that did not answer in time,
+    /// nested in a reply, such as a failed batch command or a failed node in a
+    /// partial-results map), the error's [`RequestErrorType`], the code a
+    /// top-level error with the same cause gets: for example
+    /// [`RequestErrorType::Timeout`] for a node that did not answer in time and
     /// [`RequestErrorType::Disconnect`] for a node the client lost or could not
-    /// connect to, else 0.
+    /// connect to.
     pub int_value: i64,
     pub float_value: c_double,
     pub bool_value: bool,
@@ -5981,16 +5983,9 @@ impl ResponseArena {
                 let error = server_error.into();
                 let msg = error_message(&error).into_bytes();
                 let (ptr, len) = self.store_string(msg);
-                // Only a node that did not answer in time or that the client has
-                // no connection to is marked, so a nested error without partial
-                // results keeps `int_value` 0.
-                let error_type = errors::error_type(&error);
-                if matches!(
-                    error_type,
-                    RequestErrorType::Timeout | RequestErrorType::Disconnect
-                ) {
-                    self.nodes[idx].int_value = error_type as i64;
-                }
+                // The wrapper picks the class from this code with the table it uses
+                // for top-level errors.
+                self.nodes[idx].int_value = errors::error_type(&error) as i64;
                 self.nodes[idx].response_type = ResponseType::Error;
                 self.nodes[idx].string_value = ptr;
                 self.nodes[idx].string_value_len = len;
@@ -6124,10 +6119,9 @@ mod tests_response_arena {
             valkey_value_to_arena_response(value, &[]).expect("arena build failed");
         unsafe {
             let root = &*root;
-            // Only a client timeout or connection error is marked; other
-            // nested errors keep 0.
+            // Every nested error carries its code, as a top-level error does.
             let expected = [
-                RequestErrorType::Unspecified,
+                RequestErrorType::ExecAbort,
                 RequestErrorType::Unspecified,
                 RequestErrorType::Unspecified,
                 RequestErrorType::Timeout,
@@ -6341,9 +6335,10 @@ pub unsafe extern "C-unwind" fn command(
 /// Same as [`command`], but a command sent to all nodes or all primaries whose
 /// reply is a map keyed by node address (such as `INFO`) returns an entry for
 /// every target node instead of failing on the first node error. A failed
-/// node's entry is an `Error` response whose `int_value` is `Timeout` if the
-/// node did not answer in time, `Disconnect` if the client lost its connection
-/// to the node or could not connect to it, and `Unspecified` otherwise. A node
+/// node's entry is an `Error` response whose `int_value` is its
+/// [`RequestErrorType`]: `Timeout` if the node did not answer in time,
+/// `Disconnect` if the client lost its connection to the node or could not
+/// connect to it, and so on. A node
 /// has not answered in time when it has not answered by the request timeout
 /// minus a margin of a tenth of it, kept between 2 ms and 100 ms (a quarter of
 /// it under 8 ms), and the call itself fails with a timeout if it has not
