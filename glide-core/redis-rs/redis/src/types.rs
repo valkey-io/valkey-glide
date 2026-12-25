@@ -218,6 +218,10 @@ pub enum ErrorKind {
     AllConnectionsUnavailable,
     /// Used when a connection is not found for the specified route.
     ConnectionNotFoundForRoute,
+    /// The cluster client is recovering its connections and failed the request without
+    /// sending it: it is reconnecting to the initial nodes, or its recovery queue is full.
+    /// The client stays usable, so the request can be retried after a backoff.
+    ConnectionInRecovery,
 
     /// Redis Servers prior to v6.0.0 doesn't support RESP3.
     /// Try disabling resp3 option
@@ -440,13 +444,14 @@ const CLIENT_ERROR_CODE_PREFIX: &str = "Client ";
 
 /// The client-side errors whose kind a [`ServerError`] keeps: those that say
 /// the connection to the node failed.
-const KEPT_CLIENT_ERROR_KINDS: [ErrorKind; 6] = [
+const KEPT_CLIENT_ERROR_KINDS: [ErrorKind; 7] = [
     ErrorKind::IoError,
     ErrorKind::FatalSendError,
     ErrorKind::FatalReceiveError,
     ErrorKind::ProtocolDesync,
     ErrorKind::ParseError,
     ErrorKind::ConnectionNotFoundForRoute,
+    ErrorKind::ConnectionInRecovery,
 ];
 
 /// Description of a connection error restored from a [`ServerError`].
@@ -1292,6 +1297,7 @@ impl RedisError {
             ErrorKind::NotBusy => "not busy",
             ErrorKind::AllConnectionsUnavailable => "no valid connections remain in the cluster",
             ErrorKind::ConnectionNotFoundForRoute => "No connection found for the requested route",
+            ErrorKind::ConnectionInRecovery => "connection in recovery",
             ErrorKind::RESP3NotSupported => "resp3 is not supported by server",
             ErrorKind::ParseError => "parse error",
             ErrorKind::NotAllSlotsCovered => "not all slots are covered",
@@ -1464,6 +1470,7 @@ impl RedisError {
             | ErrorKind::AuthenticationFailed
             | ErrorKind::AllConnectionsUnavailable
             | ErrorKind::ConnectionNotFoundForRoute
+            | ErrorKind::ConnectionInRecovery
             | ErrorKind::FatalSendError
             | ErrorKind::FatalReceiveError => ErrorCategory::Connection,
 
@@ -1540,6 +1547,9 @@ impl RedisError {
             ErrorKind::AuthenticationFailed => RetryMethod::Reconnect,
             ErrorKind::AllConnectionsUnavailable => RetryMethod::Reconnect,
             ErrorKind::ConnectionNotFoundForRoute => RetryMethod::Reconnect,
+            // The recovery fails the request and hands it to the caller; reconnecting would only
+            // start that recovery again.
+            ErrorKind::ConnectionInRecovery => RetryMethod::NoRetry,
 
             ErrorKind::IoError => match &self.repr {
                 ErrorRepr::IoError(err) => match err.kind() {

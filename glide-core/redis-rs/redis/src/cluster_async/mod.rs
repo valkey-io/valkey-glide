@@ -2407,6 +2407,11 @@ enum ConnectionCheck<C> {
     RandomConnection,
 }
 
+/// The message a recovery fails a request with instead of sending it, with
+/// [`ErrorKind::ConnectionInRecovery`]: while it reconnects to the initial nodes, when it
+/// escalates to that, and when its queue is full.
+const CONNECTION_IN_RECOVERY: &str = "Connection in recovery";
+
 /// Drain a recovery queue, failing every buffered request with an error of `kind`
 /// carrying `message`, and return the number failed.
 ///
@@ -4951,8 +4956,8 @@ where
             } else {
                 // Fail inline to avoid accumulating an unbounded overflow Vec.
                 let _ = request.sender.send(Err(RedisError::from((
-                    ErrorKind::ClientError,
-                    "Connection in recovery",
+                    ErrorKind::ConnectionInRecovery,
+                    CONNECTION_IN_RECOVERY,
                 ))));
                 overflow_count += 1;
             }
@@ -5018,13 +5023,13 @@ where
             );
             fail_queued_senders(
                 &mut self.recovery_queue,
-                ErrorKind::ClientError,
-                "Connection in recovery",
+                ErrorKind::ConnectionInRecovery,
+                CONNECTION_IN_RECOVERY,
             );
         }
     }
 
-    /// Fail all pending requests immediately with ClientError.
+    /// Fail all pending requests immediately with [`ErrorKind::ConnectionInRecovery`].
     /// Called when entering recovery to prevent requests from waiting for slow
     /// reconnection cycles (e.g., ReconnectToInitialNodes). Requests during
     /// `RefreshingSlots` are buffered into the recovery queue instead, so this
@@ -5052,8 +5057,8 @@ where
         }
         for request in requests {
             let _ = request.sender.send(Err(RedisError::from((
-                ErrorKind::ClientError,
-                "Connection in recovery",
+                ErrorKind::ConnectionInRecovery,
+                CONNECTION_IN_RECOVERY,
             ))));
         }
     }

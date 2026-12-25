@@ -5191,7 +5191,9 @@ impl Client {
             .send_immediate_auth(Some(current_token), ResponsePolicy::Special)
             .await
             .map_err(|e| match e.kind() {
-                ErrorKind::CircuitBreakerOpen | ErrorKind::ClientError => e,
+                ErrorKind::CircuitBreakerOpen
+                | ErrorKind::ClientError
+                | ErrorKind::ConnectionInRecovery => e,
                 _ => RedisError::from((
                     ErrorKind::AuthenticationFailed,
                     "IAM borrow re-authentication failed",

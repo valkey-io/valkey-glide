@@ -36,11 +36,11 @@ MESSAGE_DELIVERY_TIMEOUT = 3.0
 DELIVERY_POLL_INTERVAL = 0.01
 
 # Substring identifying the cluster recovery rejection. While a cluster client
-# is refreshing slots or reconnecting to its initial nodes, redis-rs fails
-# pending requests with ErrorKind::ClientError / "Connection in recovery"
-# (cluster_async/mod.rs). glide-core maps ClientError to
-# RequestErrorType::Unspecified, so it reaches Python as a plain RequestError
-# rather than TimeoutError or ConnectionError, and has to be matched by message.
+# reconnects to its initial nodes, or with its recovery queue full, redis-rs
+# fails requests with ErrorKind::ConnectionInRecovery / "Connection in recovery"
+# (cluster_async/mod.rs), which reaches Python as a ConnectionError. Inside a
+# cluster batch the kind is lost and it arrives as a plain RequestError, so it
+# is also matched by message.
 _RECONNECT_REJECTION_MARKER = "connection in recovery"
 
 
@@ -55,9 +55,9 @@ def is_reconnect_in_progress_error(error: BaseException) -> bool:
       within the request timeout (250 ms by default).
     * ``ConnectionError``: the socket was already gone when the command was
       dispatched.
-    * ``RequestError`` carrying "Connection in recovery": the cluster client
-      rejected the command outright while refreshing slots or reconnecting to
-      its initial nodes.
+    * "Connection in recovery": the cluster client rejected the command
+      outright while reconnecting to its initial nodes or with its recovery
+      queue full (a ``ConnectionError``, or a ``RequestError`` inside a batch).
 
     Everything else returns False so the caller re-raises it. That keeps a real
     failure (NOPERM, CROSSSLOT, a closed client) loud instead of letting a retry

@@ -631,7 +631,7 @@ mod cluster_client_tests {
                         err.is_connection_dropped()
                             || err.is_timeout()
                             || err.kind() == redis::ErrorKind::AllConnectionsUnavailable
-                            || err.kind() == redis::ErrorKind::ClientError,
+                            || err.kind() == redis::ErrorKind::ConnectionInRecovery,
                         "Expected connection dropped, timeout, unavailable, or recovery error, got: {err:?}",
                     );
                     let client_info = retry(|| async {
