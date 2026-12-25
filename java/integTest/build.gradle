@@ -395,12 +395,18 @@ if (project.hasProperty('testJava8') && project.testJava8 == 'true') {
     tasks.named('test', Test).configure {
         javaLauncher = javaToolchains.launcherFor {
             languageVersion = JavaLanguageVersion.of(8)
+            if (System.getenv("GITHUB_ACTIONS") == "true" && !System.getenv("GLIDE_CONTAINER_BUILD")) {
+                vendor = JvmVendorSpec.AMAZON // the Corretto 8 setup-java installs
+            }
         }
     }
     
     tasks.named('pubsubTest', Test).configure {
         javaLauncher = javaToolchains.launcherFor {
             languageVersion = JavaLanguageVersion.of(8)
+            if (System.getenv("GITHUB_ACTIONS") == "true" && !System.getenv("GLIDE_CONTAINER_BUILD")) {
+                vendor = JvmVendorSpec.AMAZON // the Corretto 8 setup-java installs
+            }
         }
     }
 }
