@@ -1205,6 +1205,44 @@ pub(crate) mod shared_client_tests {
     }
 
     #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_protocol_desync_is_a_connection_error_and_replaces_the_connection(
+        #[values(false, true)] use_cluster: bool,
+    ) {
+        block_on_all(async {
+            let mut test_basics =
+                setup_test_basics(use_cluster, TestConfiguration::default()).await;
+            let client = &mut test_basics.client;
+            let route = || {
+                Some(RoutingInfo::SingleNode(
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(0, SlotAddr::Master)),
+                ))
+            };
+            let before = client
+                .send_command(cmd("CLIENT").arg("ID"), route())
+                .await
+                .unwrap();
+            // A fenced command is followed by a PING. Inside MULTI the server answers
+            // that PING with QUEUED instead of PONG, so the reader loses sync.
+            let mut multi = cmd("MULTI");
+            multi.set_fenced(true);
+            let err = client.send_command(&mut multi, route()).await.unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ProtocolDesync, "{err}");
+            assert_eq!(
+                glide_core::errors::error_type(&err),
+                glide_core::errors::RequestErrorType::Disconnect,
+                "{err}"
+            );
+            let after = client
+                .send_command(cmd("CLIENT").arg("ID"), route())
+                .await
+                .expect("the next command runs on a new connection");
+            assert_ne!(before, after);
+        });
+    }
+
+    #[rstest]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_update_connection_password_timeout_is_a_timeout_error() {
         block_on_all(async {
