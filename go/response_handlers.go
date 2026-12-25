@@ -466,13 +466,7 @@ func handle2DFloat64OrNullArrayResponse(response *C.struct_CommandResponse) ([][
 	if err != nil {
 		return nil, err
 	}
-	converted, err := arrayConverter[[]float64]{
-		arrayConverter[float64]{
-			nil,
-			false,
-		},
-		false,
-	}.convert(array)
+	converted, err := internal.Convert2DArrayOfFloat(array)
 	if err != nil {
 		return nil, err
 	}
