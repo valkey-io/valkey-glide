@@ -40,6 +40,19 @@ pub(crate) const MAX_RECURSE_DEPTH: usize = 100;
 /// doubled) against a hostile server.
 const MAX_SKIPPED_DEPTH: usize = 64 * 1024;
 
+/// Drops the arguments that an "unknown command" reply repeats after the
+/// command name, because they can hold credentials, such as the password of an
+/// `AUTH` sent to a server where `AUTH` is renamed. Redis before 7.0 quotes them
+/// with backticks; Redis 7.0+ and Valkey use single quotes.
+fn without_echoed_args(detail: &str) -> &str {
+    if detail.starts_with("unknown command ") {
+        if let Some(end) = detail.find(", with args beginning with:") {
+            return &detail[..end];
+        }
+    }
+    detail
+}
+
 fn err_parser(line: &str) -> ServerError {
     let mut pieces = line.splitn(2, ' ');
     let kind = match pieces.next().unwrap() {
@@ -68,11 +81,11 @@ fn err_parser(line: &str) -> ServerError {
         code => {
             return ServerError::ExtensionError {
                 code: code.to_string(),
-                detail: pieces.next().map(|str| str.to_string()),
+                detail: pieces.next().map(|s| without_echoed_args(s).to_string()),
             }
         }
     };
-    let detail = pieces.next().map(|str| str.to_string());
+    let detail = pieces.next().map(|s| without_echoed_args(s).to_string());
     ServerError::KnownError { kind, detail }
 }
 
@@ -1760,6 +1773,29 @@ mod tests {
         assert!(!local.is_server_reply());
         let io = RedisError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
         assert!(!io.is_server_reply());
+    }
+
+    #[test]
+    fn unknown_command_error_drops_the_echoed_args() {
+        for (reply, detail) in [
+            // Redis 7.0+ and Valkey
+            (
+                &b"-ERR unknown command 'AUTH', with args beginning with: 's3cretPW' \r\n"[..],
+                "unknown command 'AUTH'",
+            ),
+            // Redis before 7.0
+            (
+                &b"-ERR unknown command `AUTH`, with args beginning with: `s3cretPW`, \r\n"[..],
+                "unknown command `AUTH`",
+            ),
+        ] {
+            let error = parse_redis_value(reply)
+                .unwrap()
+                .extract_error()
+                .expect_err("an error reply");
+            assert_eq!(error.kind(), ErrorKind::ResponseError);
+            assert_eq!(error.detail(), Some(detail), "{error:?}");
+        }
     }
 
     #[test]
