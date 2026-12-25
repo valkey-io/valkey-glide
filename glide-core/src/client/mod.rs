@@ -8432,13 +8432,13 @@ mod tests {
         );
     }
 
-    /// A background-connecting request to a port nothing listens on.
+    /// A background-connecting request to a port nothing listens on (port 1, see
+    /// `create_test_client`).
     fn refused_background_request() -> ConnectionRequest {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         ConnectionRequest {
             addresses: vec![NodeAddress {
                 host: "127.0.0.1".to_string(),
-                port: listener.local_addr().unwrap().port(),
+                port: 1,
                 unix_socket_path: None,
             }],
             connect_in_background: true,
