@@ -569,9 +569,9 @@ mod cluster_client_tests {
     /// 1. Creates a client connected to database 4
     /// 2. Verifies the initial connection is to the correct database
     /// 3. Simulates a connection drop by killing the connection
-    /// 4. Sends another command which either:
-    ///    - Fails due to the dropped connection, then retries and verifies reconnection to db=4
-    ///    - Succeeds with a new client ID (indicating reconnection) and verifies still on db=4
+    /// 4. Sends another command to the same node, which either fails due to the dropped connection
+    ///    and is retried there until the client reconnects, or succeeds on a new connection
+    /// 5. Verifies the reply came from a new connection (new client ID) that is still on db=4
     /// This ensures that database selection persists across reconnections.
     fn test_set_database_id_after_reconnection() {
         let mut client_info_cmd = redis::cmd("CLIENT");
@@ -618,13 +618,27 @@ mod cluster_client_tests {
             let initial_client_id =
                 extract_client_id(&client_info_str).expect("Failed to extract initial client ID");
 
-            kill_connection(&mut test_basics.client).await;
+            // Kill only this client's connection. `kill_connection` would kill every client on the
+            // shared cluster, including the connections of the tests running beside this one.
+            let mut kill_cmd = redis::cmd("CLIENT");
+            kill_cmd
+                .arg("KILL")
+                .arg("ID")
+                .arg(&initial_client_id)
+                .arg("SKIPME")
+                .arg("NO");
+            let killed = test_basics
+                .client
+                .send_command(&mut kill_cmd, client_info_route.clone())
+                .await
+                .unwrap();
+            assert_eq!(killed, Value::Int(1));
 
             let res = test_basics
                 .client
-                .send_command(&mut client_info_cmd, client_info_route)
+                .send_command(&mut client_info_cmd, client_info_route.clone())
                 .await;
-            match res {
+            let new_client_info = match res {
                 Err(err) => {
                     // Connection was dropped as expected
                     assert!(
@@ -634,10 +648,14 @@ mod cluster_client_tests {
                             || err.kind() == redis::ErrorKind::ClientError,
                         "Expected connection dropped, timeout, unavailable, or recovery error, got: {err:?}",
                     );
-                    let client_info = retry(|| async {
+                    // Retry on the same node: the other nodes' connections were never killed.
+                    retry(|| async {
                         let mut client = test_basics.client.clone();
                         let mut cmd = client_info_cmd.clone();
-                        let response = client.send_command(&mut cmd, None).await.ok()?;
+                        let response = client
+                            .send_command(&mut cmd, client_info_route.clone())
+                            .await
+                            .ok()?;
                         match response {
                             redis::Value::BulkString(bytes) => {
                                 Some(String::from_utf8_lossy(&bytes).to_string())
@@ -646,28 +664,22 @@ mod cluster_client_tests {
                             _ => None,
                         }
                     })
-                    .await;
-                    assert!(client_info.contains("db=4"));
+                    .await
                 }
-                Ok(response) => {
-                    // Command succeeded, extract new client ID and compare
-                    let new_client_info = match response {
-                        redis::Value::BulkString(bytes) => {
-                            String::from_utf8_lossy(&bytes).to_string()
-                        }
-                        redis::Value::VerbatimString { text, .. } => text,
-                        _ => panic!("Unexpected CLIENT INFO response type: {:?}", response),
-                    };
-                    let new_client_id = extract_client_id(&new_client_info)
-                        .expect("Failed to extract new client ID");
-                    assert_ne!(
-                        initial_client_id, new_client_id,
-                        "Client ID should change after reconnection if command succeeds"
-                    );
-                    // Check that the database ID is still 4
-                    assert!(new_client_info.contains("db=4"));
-                }
-            }
+                Ok(response) => match response {
+                    redis::Value::BulkString(bytes) => String::from_utf8_lossy(&bytes).to_string(),
+                    redis::Value::VerbatimString { text, .. } => text,
+                    _ => panic!("Unexpected CLIENT INFO response type: {:?}", response),
+                },
+            };
+            let new_client_id =
+                extract_client_id(&new_client_info).expect("Failed to extract new client ID");
+            assert_ne!(
+                initial_client_id, new_client_id,
+                "Client ID should change after reconnection"
+            );
+            // Check that the database ID is still 4
+            assert!(new_client_info.contains("db=4"));
         });
     }
 
