@@ -2043,6 +2043,15 @@ mod pool_credential_provider_tests {
     }
 
     fn create(bytes: &[u8], min_idle: u32, provider_id: usize) -> i64 {
+        create_with(bytes, min_idle, Some(recording_provider), provider_id)
+    }
+
+    fn create_with(
+        bytes: &[u8],
+        min_idle: u32,
+        provider: CredentialProviderCallback,
+        provider_id: usize,
+    ) -> i64 {
         let client_type = ClientType::SyncClient;
         unsafe {
             glide_pool_create_with_credential_provider(
@@ -2054,7 +2063,7 @@ mod pool_credential_provider_tests {
                 bytes.as_ptr(),
                 bytes.len(),
                 &client_type,
-                Some(recording_provider),
+                provider,
                 provider_id,
             )
         }
@@ -2203,21 +2212,7 @@ mod pool_credential_provider_tests {
         // Each create then gives up on the provider after about 600 ms.
         request.connection_timeout = 100;
         let bytes = request.write_to_bytes().unwrap();
-        let client_type = ClientType::SyncClient;
-        let pool_id = unsafe {
-            glide_pool_create_with_credential_provider(
-                2,
-                0,
-                300_000,
-                5_000,
-                0,
-                bytes.as_ptr(),
-                bytes.len(),
-                &client_type,
-                Some(stalled_provider),
-                PROVIDER_ID + 5,
-            )
-        };
+        let pool_id = create_with(&bytes, 0, Some(stalled_provider), PROVIDER_ID + 5);
         assert!(pool_id > 0, "create returned {pool_id}");
 
         assert!(glide_pool_acquire_blocking(pool_id as u64, 3_000) < 0);
