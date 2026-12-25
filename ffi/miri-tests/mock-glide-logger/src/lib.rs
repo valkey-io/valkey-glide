@@ -29,8 +29,8 @@ pub fn log_info(_module: &str, _message: impl std::fmt::Display) {
     // No-op for miri tests
 }
 
-pub fn init(_minimal_level: Option<Level>, _file_name: Option<&str>) -> Level {
-    Level::Warn
+pub fn init(_minimal_level: Option<Level>, _file_name: Option<&str>) -> Result<Level, String> {
+    Ok(Level::Warn)
 }
 
 pub fn log<Message: AsRef<str>, Identifier: AsRef<str>>(
