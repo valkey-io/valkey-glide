@@ -174,9 +174,11 @@ where
                 ))?;
 
                 if !err_msg.contains("wrong number of arguments for 'auth' command") {
+                    // Keep the server's reason, such as WRONGPASS.
                     fail!((
                         ErrorKind::AuthenticationFailed,
                         "Password authentication failed",
+                        err_msg.to_string(),
                     ));
                 }
 
