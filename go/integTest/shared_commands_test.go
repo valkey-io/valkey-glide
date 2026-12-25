@@ -12132,6 +12132,73 @@ func (suite *GlideTestSuite) TestZMPopWithOptions() {
 	})
 }
 
+func (suite *GlideTestSuite) TestLongTimeoutFunctionStatsWhileRunning() {
+	if !*longTimeoutTests {
+		suite.T().Skip("Timeout tests are disabled")
+	}
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
+
+	// Valkey answers FUNCTION STATS only after busy-reply-threshold (5 s by default).
+	const timeout = 10 * time.Second
+	run := func(
+		caller interfaces.BaseClientCommands,
+		getStats func(context.Context) (map[string]models.FunctionStatsResult, error),
+	) {
+		t := suite.T()
+		ctx := context.Background()
+		const name, key, arg = "running", "key", "arg"
+		_, err := caller.FunctionFlushSync(ctx)
+		require.NoError(t, err)
+		code := createLuaLibWithLongRunningFunction("stats", name, 6, true)
+		_, err = caller.FunctionLoad(ctx, code, true)
+		require.NoError(t, err)
+		defer caller.FunctionFlushSync(ctx)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := caller.FCallWithKeysAndArgs(ctx, name, []string{key}, []string{arg})
+			done <- err
+		}()
+		defer func() { assert.NoError(t, <-done) }()
+
+		// A stats request can reach the server before FCALL starts.
+		for deadline := time.Now().Add(timeout); time.Now().Before(deadline); {
+			stats, err := getStats(ctx)
+			require.NoError(t, err)
+			for _, node := range stats {
+				script := node.RunningScript
+				if script.Name == "" {
+					continue
+				}
+				assert.Equal(t, name, script.Name)
+				assert.Equal(t, "FCALL", script.Cmd)
+				assert.Equal(t, []string{name, "1", key, arg}, script.Args)
+				assert.Positive(t, script.Duration)
+				return
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		t.Fatal("FUNCTION STATS did not report the running function")
+	}
+
+	suite.Run("standalone", func() {
+		cfg := suite.defaultClientConfig().WithRequestTimeout(timeout)
+		caller, err := suite.client(cfg)
+		suite.Require().NoError(err)
+		observer, err := suite.client(cfg)
+		suite.Require().NoError(err)
+		run(caller, observer.FunctionStats)
+	})
+	suite.Run("cluster", func() {
+		cfg := suite.defaultClusterClientConfig().WithRequestTimeout(timeout)
+		caller, err := suite.clusterClient(cfg)
+		suite.Require().NoError(err)
+		observer, err := suite.clusterClient(cfg)
+		suite.Require().NoError(err)
+		run(caller, observer.FunctionStats)
+	})
+}
+
 func (suite *GlideTestSuite) TestInvokeScriptWithoutRoute() {
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
 		key1 := uuid.NewString()

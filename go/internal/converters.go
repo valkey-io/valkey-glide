@@ -451,33 +451,56 @@ func MakeConvertStreamEntryArray(reverse bool) func(data any) (any, error) {
 }
 
 func ConvertFunctionStatsResponse(data any) (any, error) {
-	nodeMap := data.(map[string]any)
-	// Process engines
+	nodeMap, ok := data.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for FUNCTION STATS response: %T, expected map[string]any", data)
+	}
+
 	engines := make(map[string]models.Engine)
 	if enginesMap, ok := nodeMap["engines"].(map[string]any); ok {
 		for engineName, engineData := range enginesMap {
-			if engineMap, ok := engineData.(map[string]any); ok {
-				engine := models.Engine{
-					Language:      engineName,
-					FunctionCount: engineMap["functions_count"].(int64),
-					LibraryCount:  engineMap["libraries_count"].(int64),
-				}
-				engines[engineName] = engine
+			engineMap, ok := engineData.(map[string]any)
+			if !ok {
+				continue
 			}
+			engine := models.Engine{Language: engineName}
+			if err := ReadRequiredValue(engineMap, "functions_count", &engine.FunctionCount); err != nil {
+				return nil, err
+			}
+			if err := ReadRequiredValue(engineMap, "libraries_count", &engine.LibraryCount); err != nil {
+				return nil, err
+			}
+			engines[engineName] = engine
 		}
 	}
 
-	// Process running script
 	var runningScript models.RunningScript
 	if scriptData := nodeMap["running_script"]; scriptData != nil {
-		if scriptMap, ok := scriptData.(map[string]any); ok {
-			runningScript = models.RunningScript{
-				Name:     scriptMap["name"].(string),
-				Cmd:      scriptMap["command"].(string),
-				Args:     scriptMap["arguments"].([]string),
-				Duration: time.Duration(scriptMap["duration_ms"].(int64)) * time.Millisecond,
-			}
+		scriptMap, ok := scriptData.(map[string]any)
+		if !ok {
+			return nil, fmt.Errorf("unexpected type for running_script: %T, expected map[string]any", scriptData)
 		}
+		if err := ReadRequiredValue(scriptMap, "name", &runningScript.Name); err != nil {
+			return nil, err
+		}
+		var command []any
+		if err := ReadRequiredValue(scriptMap, "command", &command); err != nil {
+			return nil, err
+		}
+		if len(command) == 0 {
+			return nil, errors.New("running_script command is empty")
+		}
+		argv, err := convertArrayToStringSlice(command)
+		if err != nil {
+			return nil, fmt.Errorf("running_script command: %w", err)
+		}
+		var durationMs int64
+		if err := ReadRequiredValue(scriptMap, "duration_ms", &durationMs); err != nil {
+			return nil, err
+		}
+		runningScript.Cmd = argv[0]
+		runningScript.Args = argv[1:]
+		runningScript.Duration = time.Duration(durationMs) * time.Millisecond
 	}
 
 	return models.FunctionStatsResult{
