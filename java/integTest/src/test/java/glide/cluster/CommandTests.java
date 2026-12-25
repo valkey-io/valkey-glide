@@ -3607,14 +3607,25 @@ public class CommandTests {
       client.customCommand(delSlotsCommand.toArray(new String[0]), ALL_NODES).get();
 
       ExecutionException exception =
-          assertThrows(
-              ExecutionException.class,
-              () ->
-                  client
-                      .scan(
-                          ClusterScanCursor.initialCursor(),
-                          ScanOptions.builder().allowNonCoveredSlots(false).build())
-                      .get());
+            assertThrows(
+                ExecutionException.class,
+                () -> {
+                    ClusterScanCursor strictCursor = ClusterScanCursor.initialCursor();
+                    try {
+                        while (!strictCursor.isFinished()) {
+                            Object[] strictResponse =
+                                client
+                                    .scan(
+                                        strictCursor,
+                                        ScanOptions.builder().allowNonCoveredSlots(false).build())
+                                    .get();
+                            strictCursor.releaseCursorHandle();
+                            strictCursor = (ClusterScanCursor) strictResponse[0];
+                        }
+                    } finally {
+                        strictCursor.releaseCursorHandle();
+                    }
+                });
       assertInstanceOf(RequestException.class, exception.getCause());
       assertTrue(exception.getCause().getMessage().contains("non-covered slots"));
 
