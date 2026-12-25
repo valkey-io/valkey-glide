@@ -962,6 +962,30 @@ fn tls_config_error(context: &'static str, error: impl std::fmt::Display) -> Red
     RedisError::from((ErrorKind::InvalidClientConfig, context, error.to_string()))
 }
 
+/// Maps an error returned by the `AUTH` command sent while a connection is set up.
+///
+/// - `ERR max number of clients reached` (or, with cluster mode enabled,
+///   `ERR max number of clients + cluster connections reached`) is returned unchanged.
+///   A full server sends it to a new connection before reading any command, so it is
+///   not a reply to `AUTH`, and it clears once a client disconnects.
+/// - An error that is not a server reply, such as an I/O error or a response timeout,
+///   is returned unchanged, so it keeps its kind.
+/// - Any other server reply, such as `WRONGPASS`, becomes
+///   [`ErrorKind::AuthenticationFailed`], which standalone client creation doesn't retry.
+pub(crate) fn auth_setup_error(err: RedisError) -> RedisError {
+    let max_clients = err
+        .detail()
+        .is_some_and(|detail| detail.starts_with("max number of clients"));
+    if !err.is_server_reply() || max_clients {
+        return err;
+    }
+    (
+        ErrorKind::AuthenticationFailed,
+        "Password authentication failed",
+    )
+        .into()
+}
+
 fn connect_auth(con: &mut Connection, connection_info: &RedisConnectionInfo) -> RedisResult<()> {
     let mut command = cmd("AUTH");
     if let Some(username) = &connection_info.username {
@@ -978,21 +1002,18 @@ fn connect_auth(con: &mut Connection, connection_info: &RedisConnectionInfo) -> 
         }
         Err(e) => e,
     };
-    let err_msg = err.detail().ok_or((
-        ErrorKind::AuthenticationFailed,
-        "Password authentication failed",
-    ))?;
-    if !err_msg.contains("wrong number of arguments for 'auth' command") {
-        fail!((
-            ErrorKind::AuthenticationFailed,
-            "Password authentication failed",
-        ));
+    if !err
+        .detail()
+        .is_some_and(|msg| msg.contains("wrong number of arguments for 'auth' command"))
+    {
+        return Err(auth_setup_error(err));
     }
 
     // fallback to AUTH version <= 5
     let mut command = cmd("AUTH");
     match command.arg(password).query::<Value>(con) {
         Ok(Value::Okay) => Ok(()),
+        Err(e) => Err(auth_setup_error(e)),
         _ => fail!((
             ErrorKind::AuthenticationFailed,
             "Password authentication failed",
@@ -2199,6 +2220,88 @@ mod tests {
                 res.redis.password, expected.redis.password,
                 "password of {url} is not expected",
             );
+        }
+    }
+
+    #[test]
+    fn auth_setup_error_rejected_credentials_fail_authentication() {
+        for reply in [
+            &b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"[..],
+            b"-ERR invalid password\r\n",
+        ] {
+            let err = auth_setup_error(server_error(reply));
+            assert_eq!(err.kind(), ErrorKind::AuthenticationFailed);
+        }
+    }
+
+    #[test]
+    fn auth_setup_error_keeps_max_clients_replies() {
+        for reply in [
+            &b"-ERR max number of clients reached\r\n"[..],
+            b"-ERR max number of clients + cluster connections reached\r\n",
+        ] {
+            let err = auth_setup_error(server_error(reply));
+            assert_eq!(err.kind(), ErrorKind::ResponseError);
+            assert!(err
+                .detail()
+                .is_some_and(|detail| detail.starts_with("max number of clients")));
+        }
+    }
+
+    #[test]
+    fn auth_setup_error_keeps_errors_that_are_not_server_replies() {
+        let err = auth_setup_error(
+            std::io::Error::new(std::io::ErrorKind::ConnectionReset, "connection reset").into(),
+        );
+        assert!(err.is_io_error());
+        assert!(err.is_connection_dropped());
+
+        let err = auth_setup_error(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        assert!(err.is_timeout());
+    }
+
+    /// The synchronous setup returns the max-clients reply to the first or the fallback
+    /// `AUTH` as the server's error, not as `AuthenticationFailed`.
+    #[test]
+    fn connect_keeps_max_clients_reply_to_auth() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        const MAX_CLIENTS: &str = "-ERR max number of clients reached\r\n";
+        const WRONG_ARITY: &str = "-ERR wrong number of arguments for 'auth' command\r\n";
+
+        for replies in [vec![MAX_CLIENTS], vec![WRONG_ARITY, MAX_CLIENTS]] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                for reply in replies {
+                    // Reading AUTH first keeps the close from resetting the connection.
+                    assert_eq!(
+                        Parser::new().parse_value(&mut peer).unwrap(),
+                        Value::Array(vec![
+                            Value::BulkString(b"AUTH".to_vec().into()),
+                            Value::BulkString(b"secret".to_vec().into()),
+                        ])
+                    );
+                    peer.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+
+            let connection_info = ConnectionInfo {
+                addr: ConnectionAddr::Tcp(addr.ip().to_string(), addr.port()),
+                redis: RedisConnectionInfo {
+                    password: Some("secret".to_string()),
+                    protocol: ProtocolVersion::RESP2,
+                    ..Default::default()
+                },
+            };
+            let Err(err) = connect(&connection_info, Some(Duration::from_secs(5))) else {
+                panic!("the server refused the connection, connect must fail");
+            };
+            assert_eq!(err.kind(), ErrorKind::ResponseError, "{err}");
+            assert_eq!(err.detail(), Some("max number of clients reached"), "{err}");
+            peer.join().unwrap();
         }
     }
 }

@@ -3455,4 +3455,63 @@ mod standalone_client_tests {
             );
         });
     }
+
+    /// A full server answers a new connection with `ERR max number of clients reached`
+    /// before it reads any command, so a RESP2 client reads it as the reply to `AUTH`.
+    /// Client creation retries it instead of failing at once with an authentication error.
+    ///
+    /// Uses a mock because a real server closes the socket right after that reply, so
+    /// `AUTH` often fails with a connection error before the reply is read.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_resp2_client_creation_retries_max_clients_reply_to_auth(
+        // Whether the reply is to the fallback `AUTH`, sent after the first one is
+        // rejected with a wrong number of arguments.
+        #[values(false, true)] fallback_auth: bool,
+    ) {
+        let mut auth_replies = vec![
+            "-ERR max number of clients reached\r\n".to_string(),
+            "+OK\r\n".to_string(),
+        ];
+        if fallback_auth {
+            auth_replies.insert(
+                0,
+                "-ERR wrong number of arguments for 'auth' command\r\n".to_string(),
+            );
+        }
+        let server = ServerMock::new_with_command_scripts_accepting_reconnects(
+            create_primary_responses(),
+            HashMap::from([("AUTH".to_string(), auth_replies)]),
+        );
+        let request = create_connection_request(
+            &server.get_addresses(),
+            &TestConfiguration {
+                protocol: ProtocolVersion::RESP2,
+                connection_info: Some(redis::RedisConnectionInfo {
+                    password: Some("secret".to_string()),
+                    ..Default::default()
+                }),
+                connection_retry_strategy: Some(
+                    glide_core::connection_request::ConnectionRetryStrategy {
+                        number_of_retries: 3,
+                        factor: 10,
+                        exponent_base: 1,
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            },
+        );
+
+        block_on_all(async {
+            if let Err(err) =
+                StandaloneClient::create_client(request.into(), None, None, None).await
+            {
+                panic!("client creation failed: {err:?}");
+            }
+        });
+        // The refused attempt and the one that connected.
+        assert_eq!(server.get_number_of_accepted_connections(), 2);
+    }
 }
