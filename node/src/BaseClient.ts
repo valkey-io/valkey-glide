@@ -1616,21 +1616,18 @@ type WritePromiseOptions =
 /**
  * @internal
  * Errors inside a reply come from the native layer as plain `Error` objects
- * whose `name` is the GLIDE error class. Gives such an error that class's
- * prototype, so `instanceof` checks work. Other values are left as they are.
+ * carrying the core's `RequestErrorType` as `errorType`. Gives such an error the
+ * prototype of the class {@link getRequestErrorClass} picks for that code, so
+ * `instanceof` checks work. Other values are left as they are.
  */
 export function restoreErrorPrototype(value: unknown): void {
     // Compare by name: the native `Error` can come from another realm (e.g. jest's VM).
-    const error = value as Error | undefined;
-    if (error?.constructor?.name !== "Error") return;
+    const error = value as (Error & { errorType?: unknown }) | undefined;
+    if (error?.constructor?.name !== "Error" || !("errorType" in error)) return;
 
-    if (error.name === "TimeoutError") {
-        Object.setPrototypeOf(error, TimeoutError.prototype);
-    } else if (error.name === "ConnectionError") {
-        Object.setPrototypeOf(error, ConnectionError.prototype);
-    } else if (error.name === "RequestError") {
-        Object.setPrototypeOf(error, RequestError.prototype);
-    }
+    const ErrorClass = getRequestErrorClass(Number(error.errorType));
+    delete error.errorType;
+    Object.setPrototypeOf(error, ErrorClass.prototype);
 }
 
 /**
