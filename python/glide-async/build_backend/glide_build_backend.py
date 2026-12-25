@@ -65,11 +65,20 @@ def build_sdist(
         return maturin.build_sdist(sdist_directory, config_settings)
     shared_source = REPO / "python" / "glide-shared" / "glide_shared"
     _check_protobuf_modules(shared_source)
-    shared_existed = SHARED_DIR.exists()
+    # A development build leaves its own glide_shared here (dev.py's holds
+    # _fast_response). Set it aside, so the sdist gets exactly the shared sources
+    # and the copy below does not stay behind to shadow glide-shared's.
+    dev_build = ROOT / "target" / "glide_shared.dev-build"
+    shutil.rmtree(dev_build, ignore_errors=True)
+    if SHARED_DIR.exists():
+        dev_build.parent.mkdir(parents=True, exist_ok=True)
+        SHARED_DIR.rename(dev_build)
     try:
         # Sources only: a development build leaves native libraries in glide_shared.
-        binaries = shutil.ignore_patterns("*.so", "*.dylib", "*.dll", "*.pyd")
-        shutil.copytree(shared_source, SHARED_DIR, ignore=binaries, dirs_exist_ok=True)
+        ignore_built = shutil.ignore_patterns(
+            "*.so", "*.dylib", "*.dll", "*.pyd", "__pycache__"
+        )
+        shutil.copytree(shared_source, SHARED_DIR, ignore=ignore_built)
         shutil.rmtree(FFI_SRC, ignore_errors=True)
         # What glide-sync's setup.py and MANIFEST.in leave out of its sdist.
         ignore = shutil.ignore_patterns(
@@ -83,8 +92,9 @@ def build_sdist(
         return maturin.build_sdist(sdist_directory, config_settings)
     finally:
         shutil.rmtree(FFI_SRC, ignore_errors=True)
-        if not shared_existed:
-            shutil.rmtree(SHARED_DIR, ignore_errors=True)
+        shutil.rmtree(SHARED_DIR, ignore_errors=True)
+        if dev_build.exists():
+            dev_build.rename(SHARED_DIR)
 
 
 def build_wheel(

@@ -81,6 +81,25 @@ def test_build_sdist_stages_glide_shared_and_the_ffi_sources(
     assert not backend.SHARED_DIR.exists() and not backend.FFI_SRC.exists()
 
 
+def test_build_sdist_sets_a_development_build_aside(backend, tmp_path):
+    for name in ["__init__.py"] + [f"protobuf/{p}_pb2.py" for p in PROTOS]:
+        touch(tmp_path / "python" / "glide-shared" / "glide_shared" / name)
+    for crate in backend.FFI_CRATES:
+        touch(tmp_path / crate / "Cargo.toml")
+    dev_build = {"_fast_response.abi3.so", "removed_module.py"}
+    for name in dev_build:
+        touch(backend.SHARED_DIR / name)
+    staged = {}
+    backend.maturin.build_sdist.side_effect = lambda *_: staged.update(
+        shared=files_under(backend.SHARED_DIR)
+    )
+
+    backend.build_sdist("dist")
+
+    assert staged["shared"].isdisjoint(dev_build)
+    assert files_under(backend.SHARED_DIR) == dev_build
+
+
 def test_build_sdist_refuses_without_the_generated_protobuf_modules(backend, tmp_path):
     touch(tmp_path / "python/glide-shared/glide_shared/protobuf/response_pb2.py")
 
