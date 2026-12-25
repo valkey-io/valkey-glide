@@ -1539,6 +1539,22 @@ func (suite *GlideTestSuite) TestScopeAcquireEndsWhenClientClosesMidWait() {
 	assert.Less(t, elapsed, 2*time.Second, "waited %v past the close for a 5s deadline", elapsed)
 }
 
+func (suite *GlideTestSuite) TestScopeAcquireOnClosedClientIsClosingError() {
+	t := suite.T()
+	for _, tc := range scopeModes() {
+		t.Run(tc.name, func(t *testing.T) {
+			suite.skipMode(t, tc.cluster)
+			client := suite.newScopeClient(t, tc.cluster)
+			client.Close()
+
+			_, err := client.ScopedConnection(context.Background(), time.Second, "")
+
+			var closing *glide.ClosingError
+			require.ErrorAs(t, err, &closing)
+		})
+	}
+}
+
 func (suite *GlideTestSuite) TestScopeAcquireLazyMtlsParentFailsWithoutWaiting() {
 	t := suite.T()
 	// A lazily connected client with TLS material never dials, so there is

@@ -18,7 +18,7 @@ import {
     type GlideString,
     getRequestErrorClass,
 } from "./BaseClient";
-import { RequestError } from "./Errors";
+import { ClosingError, RequestError } from "./Errors";
 import { acquireScope } from "./ScopeInternal.js";
 
 // ─── Wire Format Serialization ───────────────────────────────────────────────
@@ -105,16 +105,16 @@ function slotForKey(key: Buffer): number {
 // ─── Acquire Errors ──────────────────────────────────────────────────────────
 
 /**
- * The native `scopeAcquire` rejection carries the core's numeric
- * `RequestErrorType` as a `<code>: ` prefix on the message (the napi promise
- * path pins the error's `code` to a napi status, so it cannot carry ours).
- * Strip it and pick the error class every other command path uses for it.
+ * The native `scopeAcquire` and `scopeExecute` rejections carry the core's
+ * numeric `RequestErrorType` as a `<code>: ` prefix on the message (the napi
+ * promise path pins the error's `code` to a napi status, so it cannot carry
+ * ours). Strip it and pick the error class every other command path uses for it.
  *
  * Reads `.message` by shape rather than `instanceof Error`: the rejection is
  * created in the addon's realm, so `instanceof` can be false under test runners
  * that isolate realms.
  */
-function toAcquireError(e: unknown): Error {
+function toScopeError(e: unknown): Error {
     const message =
         typeof e === "object" && e !== null && "message" in e
             ? String((e as { message: unknown }).message)
@@ -183,7 +183,7 @@ export class IsolatedScope {
      * @param timeoutMs - Maximum time to wait for a scope, in milliseconds. Default: 5000.
      * @returns A new IsolatedScope.
      * @throws {TimeoutError} if no scope became available within `timeoutMs`.
-     * @throws {ClosingError} if the client was closed while waiting.
+     * @throws {ClosingError} if the client is closed, or was closed while waiting.
      * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
      */
     static async acquire(
@@ -200,7 +200,7 @@ export class IsolatedScope {
      * @param timeoutMs - Maximum time to wait for a scope, in milliseconds. Default: 5000.
      * @returns A new IsolatedScope.
      * @throws {TimeoutError} if no scope became available within `timeoutMs`.
-     * @throws {ClosingError} if the client was closed while waiting.
+     * @throws {ClosingError} if the client is closed, or was closed while waiting.
      * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
      */
     static async acquire(
@@ -238,7 +238,7 @@ export class IsolatedScope {
         const clientId = client.getClientId();
 
         if (clientId < 0) {
-            throw new Error(
+            throw new ClosingError(
                 "Client does not have a valid handle. Ensure it was created via createClient() or borrowed from a ClientPool, and is still open.",
             );
         }
@@ -267,7 +267,7 @@ export class IsolatedScope {
                 explicitBytes,
             );
         } catch (e) {
-            throw toAcquireError(e);
+            throw toScopeError(e);
         }
 
         return new IsolatedScope(scopeId, clientId);
@@ -284,6 +284,8 @@ export class IsolatedScope {
      * @param command - Command name (e.g., "GET", "SET", "WATCH").
      * @param args - Command arguments.
      * @returns Result as string, or null for nil.
+     * @throws The error class the client raises for the same failure: {@link RequestError}
+     * for an error reply, and {@link ClosingError} once the scope's connection is gone.
      */
     async executeCommand(
         command: string,
@@ -294,7 +296,12 @@ export class IsolatedScope {
         }
 
         const cmdBytes = serializeCommand(command, args);
-        return scopeExecute(this.scopeId, this.clientId, cmdBytes);
+
+        try {
+            return await scopeExecute(this.scopeId, this.clientId, cmdBytes);
+        } catch (e) {
+            throw toScopeError(e);
+        }
     }
 
     // ─── WATCH/MULTI/EXEC ────────────────────────────────────────────────────
