@@ -3918,8 +3918,10 @@ describe("GlideClusterClient", () => {
             });
 
             try {
-                // But command execution should fail with appropriate error
-                await expect(lazyClient.ping()).rejects.toThrow(
+                // But command execution should fail with a connection error
+                const ping = lazyClient.ping();
+                await expect(ping).rejects.toThrow(ConnectionError);
+                await expect(ping).rejects.toThrow(
                     /connect|connection|resolve|network|host/i,
                 );
             } finally {
