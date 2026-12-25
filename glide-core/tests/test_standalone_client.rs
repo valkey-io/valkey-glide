@@ -3563,6 +3563,54 @@ mod standalone_client_tests {
         });
     }
 
+    /// A reply to `SELECT` or `CLIENT SETNAME` for a state that clears is retried: creation
+    /// succeeds on the second connection.
+    #[rstest]
+    #[serial_test::parallel]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_client_creation_retries_transient_setup_replies(
+        #[values("SELECT", "CLIENT")] command: &str,
+        #[values(
+            "LOADING Valkey is loading the dataset in memory",
+            "ERR max number of clients reached"
+        )]
+        reply: &str,
+    ) {
+        let server = ServerMock::new_with_command_scripts_accepting_reconnects(
+            create_primary_responses(),
+            HashMap::from([(
+                command.to_string(),
+                vec![format!("-{reply}\r\n"), "+OK\r\n".to_string()],
+            )]),
+        );
+        let request = create_connection_request(
+            &server.get_addresses(),
+            &TestConfiguration {
+                database_id: if command == "SELECT" { 1 } else { 0 },
+                client_name: (command == "CLIENT").then(|| "myname".to_string()),
+                connection_retry_strategy: Some(
+                    glide_core::connection_request::ConnectionRetryStrategy {
+                        number_of_retries: 3,
+                        factor: 10,
+                        exponent_base: 1,
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            },
+        );
+
+        block_on_all(async {
+            if let Err(err) =
+                StandaloneClient::create_client(request.into(), None, None, None).await
+            {
+                panic!("client creation failed: {err:?}");
+            }
+        });
+        // The rejected attempt and the one that connected.
+        assert_eq!(server.get_number_of_accepted_connections(), 2);
+    }
+
     /// When every connection attempt fails until `connection_timeout` runs out, the
     /// timeout error carries the last attempt's error.
     #[rstest]

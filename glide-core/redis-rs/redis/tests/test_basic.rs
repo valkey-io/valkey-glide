@@ -1499,6 +1499,31 @@ mod basic {
     }
 
     #[test]
+    fn test_rejected_client_setname_keeps_server_reply() {
+        let ctx = TestContext::new();
+        let mut con = ctx.connection();
+        redis::cmd("ACL")
+            .arg(&["SETUSER", "noclient", "on", ">pw", "+@all", "-client"])
+            .query::<()>(&mut con)
+            .unwrap();
+        let mut connection_info = ctx.server.connection_info();
+        connection_info.redis.username = Some("noclient".to_string());
+        connection_info.redis.password = Some("pw".to_string());
+        connection_info.redis.client_name = Some("myname".to_string());
+        let client = redis::Client::open(connection_info).unwrap();
+
+        let Err(err) = client.get_connection(None) else {
+            panic!("the user may not run CLIENT SETNAME, connecting must fail");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig, "{err}");
+        assert!(
+            err.detail()
+                .is_some_and(|detail| detail.starts_with("NOPERM")),
+            "{err}"
+        );
+    }
+
+    #[test]
     fn test_push_manager() {
         let ctx = TestContext::new();
         if ctx.protocol == ProtocolVersion::RESP2 {

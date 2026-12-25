@@ -1885,6 +1885,7 @@ pub(crate) const SETNAME_REFUSED: &str = "Redis server refused to set client nam
 ///   new connection before reading any command, and it clears.
 /// - Any other server reply gets `transient_kind`. These include replies for states that
 ///   clear, which have their own codes, such as `LOADING`, `BUSY` or `TRYAGAIN`.
+///   `NOAUTH` gets it too, but the connection retry treats that text as permanent.
 /// - Either way, the detail keeps the server's error code and message.
 /// - An error that is not a server reply, such as an I/O error or a response timeout,
 ///   is returned unchanged, so it keeps its kind and the checks that depend on it.
