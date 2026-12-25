@@ -572,11 +572,11 @@ public class CommandManager {
             return coreClient
                     .executeClusterScanAsync(
                             cursorId,
-                        matchPattern,
-                        count != null ? count : 0L,
-                        objectType,
-                        Boolean.TRUE.equals(options.getAllowNonCoveredSlots()),
-                        expectUtf8Response)
+                            matchPattern,
+                            count != null ? count : 0L,
+                            objectType,
+                            Boolean.TRUE.equals(options.getAllowNonCoveredSlots()),
+                            expectUtf8Response)
                     .thenApply(
                             result -> {
                                 // Create a minimal Response for compatibility with the handler
