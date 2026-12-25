@@ -136,13 +136,20 @@ def sdist_build(backend, monkeypatch):
     ("rdma", "features"), [(None, ["--features", "rdma"]), ("0", [])]
 )
 @pytest.mark.parametrize("build_target", [None, "x86_64-apple-darwin"])
+@pytest.mark.parametrize("target_override", [None, "relative", "absolute"])
 def test_build_wheel_from_sdist_builds_the_ffi_library_first(
-    sdist_build, monkeypatch, rdma, features, build_target
+    sdist_build, monkeypatch, tmp_path, rdma, features, build_target, target_override
 ):
     monkeypatch.setattr(sdist_build, "RDMA_BY_DEFAULT", True)
     if rdma is not None:
         monkeypatch.setenv("GLIDE_ASYNC_RDMA", rdma)
     target = sdist_build.FFI_SRC / "ffi" / "target"
+    if target_override == "relative":
+        monkeypatch.setenv("CARGO_TARGET_DIR", "shared-target")
+        target = sdist_build.FFI_SRC / "ffi" / "shared-target"
+    elif target_override == "absolute":
+        target = tmp_path / "shared-target"
+        monkeypatch.setenv("CARGO_TARGET_DIR", str(target))
     if build_target is not None:
         monkeypatch.setenv("CARGO_BUILD_TARGET", build_target)
         target /= build_target
