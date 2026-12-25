@@ -8,7 +8,9 @@ use crate::cmd::Cmd;
 use crate::parser::ValueCodec;
 use crate::pipeline::PipelineRetryStrategy;
 use crate::push_manager::PushManager;
-use crate::types::{RedisError, RedisFuture, RedisResult, Value};
+use crate::types::{
+    ErrorKind, RedisError, RedisFuture, RedisResult, RetryMethod, Value, SERVER_ERROR_DESCRIPTION,
+};
 use crate::{cmd, ConnectionInfo, ProtocolVersion, PushKind};
 use ::tokio::{
     io::{AsyncRead, AsyncWrite},
@@ -279,6 +281,30 @@ struct InFlight {
     asking: bool,
 }
 
+/// The error for a transaction whose `EXEC` answered `exec_abort` because the server rejected
+/// `queued` while queueing it: `EXECABORT`, with the error the server rejected the command with.
+/// An error the cluster client redirects or retries on is returned as it is, so the transaction
+/// is still redirected or retried.
+fn queue_time_abort(queued: RedisError, exec_abort: &RedisError) -> RedisError {
+    if queued.retry_method() != RetryMethod::NoRetry {
+        return queued;
+    }
+    let rejection = match (queued.code(), queued.detail()) {
+        (Some(code), Some(detail)) => format!("{code} {detail}"),
+        _ => queued.to_string(),
+    };
+    RedisError::from((
+        ErrorKind::ExecAbortError,
+        SERVER_ERROR_DESCRIPTION,
+        format!(
+            "{} The server rejected a queued command with: {rejection}",
+            exec_abort
+                .detail()
+                .unwrap_or("Transaction discarded because of previous errors.")
+        ),
+    ))
+}
+
 // A single message sent through the pipeline
 struct PipelineMessage<S> {
     input: S,
@@ -545,10 +571,16 @@ where
                         // After `EXEC`, the response is always a single array of results, so any error at this stage must have happened before `EXEC` was sent.
                         // As a result, the entire transaction will be discarded (and can be retried).
 
-                        // TODO #7654: Return an `ExecAbortError` with this error in its message.
-                        if first_err.is_none() {
-                            *first_err = Some(err.into());
-                        }
+                        let err = RedisError::from(err);
+                        *first_err = Some(match first_err.take() {
+                            // `EXEC` itself answers `EXECABORT` when the server rejected a
+                            // command while queueing, so none of the commands ran.
+                            Some(queued) if err.kind() == ErrorKind::ExecAbortError => {
+                                queue_time_abort(queued, &err)
+                            }
+                            Some(first) => first,
+                            None => err,
+                        });
                     }
                     Ok(item) => {
                         buffer.push(item);
@@ -2478,9 +2510,9 @@ mod tests {
         );
     }
 
-    /// With the reply to `ASKING` discarded, an error between `MULTI` and `EXEC` (including
-    /// a `-ASK` or `-MOVED` redirect, which the cluster client acts on), or `EXECABORT`,
-    /// still reaches the caller, rather than the `ASKING` reply, and the next request on the
+    /// With the reply to `ASKING` discarded, an error between `MULTI` and `EXEC` (reported as
+    /// `EXECABORT`, or as itself for a `-ASK` or `-MOVED` redirect, which the cluster client
+    /// acts on), or `EXECABORT`, still reaches the caller, rather than the `ASKING` reply, and the next request on the
     /// connection gets its own reply.
     #[cfg(feature = "cluster-async")]
     #[tokio::test]
@@ -2511,17 +2543,18 @@ mod tests {
             Option<(&'static str, u16)>,
         );
         let cases: [ErrorCase; 4] = [
-            // An error between `MULTI` and `EXEC`: the first error is returned.
+            // An error between `MULTI` and `EXEC`: the transaction was aborted, with the
+            // server's reason.
             (
                 queued_error(server_error(
                     ServerErrorKind::ResponseError,
                     "unknown command",
                 )),
-                crate::ErrorKind::ResponseError,
-                "unknown command",
+                crate::ErrorKind::ExecAbortError,
+                "Transaction discarded because of previous errors. The server rejected a queued command with: ERR unknown command",
                 None,
             ),
-            // A redirect between `MULTI` and `EXEC`.
+            // A redirect between `MULTI` and `EXEC` is kept, so the cluster client follows it.
             (
                 queued_error(server_error(ServerErrorKind::Ask, "3999 127.0.0.1:6381")),
                 crate::ErrorKind::Ask,
