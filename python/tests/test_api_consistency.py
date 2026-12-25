@@ -174,6 +174,10 @@ EXCLUDED_TESTS = {
         # Pool blocking test nested helper functions (sync-only threading pattern)
         "blocking_worker",
         "fast_worker",
+        # Only the sync client receives replies as the parsed Value.
+        "test_pool_borrow_uses_value_path",
+        # The fake library's token in the sync pool finalizer test.
+        "value_abi_token",
         # Module-scoped fixture overrides declared in test_sync_auth.py; the
         # async twins live in the shared async conftest.py, which the scanner
         # skips via filename_prefix="test".
@@ -198,6 +202,8 @@ EXCLUDED_TESTS_FILENAMES = {
         "test_sync_rdma.py",
         "test_sync_client_side_cache.py",
         "test_sync_freethreading.py",
+        # Only the sync client receives replies as the parsed Value.
+        "test_sync_value_parsing.py",
     ],
 }
 

@@ -81,7 +81,7 @@ def test_vendor_dependencies_leaves_out_local_native_builds(
         path.touch()
     shared_rs = tmp_path / "glide-shared"
     (shared_rs / "src").mkdir(parents=True)
-    for build_file in ("Cargo.toml", "Cargo.lock"):
+    for build_file in ("Cargo.toml", "Cargo.lock", "build.rs"):
         (shared_rs / build_file).touch()
     dist = tmp_path / "vendored"
     monkeypatch.setattr(
@@ -90,7 +90,9 @@ def test_vendor_dependencies_leaves_out_local_native_builds(
         {"glide_shared": setup_module.VendorFolder(source=source, dist=dist)},
     )
     monkeypatch.setattr(setup_module, "GLIDE_SHARED_RS_SOURCE", shared_rs)
-    monkeypatch.setattr(setup_module, "GLIDE_SHARED_RS_DIST", tmp_path / "rs-dist")
+    monkeypatch.setattr(
+        setup_module, "GLIDE_SHARED_RS_DIST", tmp_path / "rs-dist" / "glide-shared"
+    )
 
     setup_module.vendor_dependencies()
 
