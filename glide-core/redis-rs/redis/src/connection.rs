@@ -1875,7 +1875,7 @@ pub(crate) const SELECT_REFUSED: &str = "Redis server refused to switch database
 pub(crate) const SETNAME_REFUSED: &str = "Redis server refused to set client name";
 
 /// Wraps an error returned by a command sent while a connection is set up, such as
-/// `SELECT` or `CLIENT SETNAME`, under `description`.
+/// `SELECT`, `CLIENT SETNAME` or `INFO`, under `description`.
 ///
 /// - An `ERR` or `NOPERM` reply from the server, such as `ERR DB index is out of range`,
 ///   won't change on retry. It gets [`ErrorKind::InvalidClientConfig`], which the
@@ -1956,86 +1956,66 @@ mod tests {
         }
     }
 
-    fn select_error(err: RedisError) -> RedisError {
-        setup_command_error(err, SELECT_REFUSED, ErrorKind::ResponseError)
-    }
-
-    #[test]
-    fn setup_command_error_err_reply_is_permanent_and_keeps_reply() {
-        let err = select_error(server_error(b"-ERR DB index is out of range\r\n"));
-        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
-        assert_eq!(err.detail(), Some("ERR DB index is out of range"));
-        assert!(err.to_string().contains(SELECT_REFUSED));
-    }
-
-    #[test]
-    fn setup_command_error_noperm_is_permanent() {
-        let reply =
-            b"-NOPERM User noclient has no permissions to run the 'client|setname' command\r\n";
+    /// Wraps `reply` with [`ErrorKind::ClientError`] as the transient kind, checks that the
+    /// error keeps the reply and the description, and returns its kind.
+    fn setup_command_error_kind(reply: &str) -> ErrorKind {
         let err = setup_command_error(
-            server_error(reply),
-            SETNAME_REFUSED,
-            ErrorKind::ResponseError,
+            server_error(format!("-{reply}\r\n").as_bytes()),
+            SELECT_REFUSED,
+            ErrorKind::ClientError,
         );
-        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig);
-        assert_eq!(
-            err.detail(),
-            Some("NOPERM User noclient has no permissions to run the 'client|setname' command")
-        );
+        assert_eq!(err.detail(), Some(reply));
+        assert!(err.to_string().contains(SELECT_REFUSED), "{err}");
+        err.kind()
+    }
+
+    #[test]
+    fn setup_command_error_err_and_noperm_are_permanent() {
+        for reply in [
+            "ERR DB index is out of range",
+            "NOPERM User noclient has no permissions to run the 'client|setname' command",
+        ] {
+            assert_eq!(
+                setup_command_error_kind(reply),
+                ErrorKind::InvalidClientConfig,
+                "{reply}"
+            );
+        }
     }
 
     #[test]
     fn setup_command_error_max_clients_is_transient() {
-        let err = select_error(server_error(b"-ERR max number of clients reached\r\n"));
-        assert_eq!(err.kind(), ErrorKind::ResponseError);
-        assert_eq!(err.detail(), Some("ERR max number of clients reached"));
+        for reply in [
+            "ERR max number of clients reached",
+            "ERR max number of clients + cluster connections reached",
+        ] {
+            assert_eq!(
+                setup_command_error_kind(reply),
+                ErrorKind::ClientError,
+                "{reply}"
+            );
+        }
     }
 
     #[test]
-    fn setup_command_error_cluster_max_clients_is_transient() {
-        let err = select_error(server_error(
-            b"-ERR max number of clients + cluster connections reached\r\n",
-        ));
-        assert_eq!(err.kind(), ErrorKind::ResponseError);
-        assert_eq!(
-            err.detail(),
-            Some("ERR max number of clients + cluster connections reached")
-        );
-    }
-
-    #[test]
-    fn setup_command_error_loading_is_transient() {
-        let err = select_error(server_error(
-            b"-LOADING Valkey is loading the dataset in memory\r\n",
-        ));
-        assert_eq!(err.kind(), ErrorKind::ResponseError);
-        assert_eq!(
-            err.detail(),
-            Some("LOADING Valkey is loading the dataset in memory")
-        );
-    }
-
-    #[test]
-    fn setup_command_error_busy_gets_the_transient_kind() {
-        let err = setup_command_error(
-            server_error(b"-BUSY Valkey is busy running a script.\r\n"),
-            SETNAME_REFUSED,
-            ErrorKind::ClientError,
-        );
-        assert_eq!(err.kind(), ErrorKind::ClientError);
-        assert_eq!(err.detail(), Some("BUSY Valkey is busy running a script."));
-    }
-
-    #[test]
-    fn setup_command_error_noauth_keeps_reply() {
-        // The connection retry treats a "NOAUTH" error text as permanent.
-        let err = select_error(server_error(b"-NOAUTH Authentication required.\r\n"));
-        assert_eq!(err.kind(), ErrorKind::ResponseError);
-        assert_eq!(err.detail(), Some("NOAUTH Authentication required."));
+    fn setup_command_error_other_replies_get_the_transient_kind() {
+        for reply in [
+            "LOADING Valkey is loading the dataset in memory",
+            "BUSY Valkey is busy running a script.",
+            // The connection retry treats a "NOAUTH" error text as permanent.
+            "NOAUTH Authentication required.",
+        ] {
+            assert_eq!(
+                setup_command_error_kind(reply),
+                ErrorKind::ClientError,
+                "{reply}"
+            );
+        }
     }
 
     #[test]
     fn setup_command_error_keeps_errors_that_are_not_server_replies() {
+        let select_error = |err| setup_command_error(err, SELECT_REFUSED, ErrorKind::ClientError);
         let err = select_error(RedisError::from((
             ErrorKind::ResponseError,
             "raised by the client",

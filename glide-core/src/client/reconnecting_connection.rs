@@ -344,7 +344,7 @@ async fn create_connection(
 
     // The error of the last attempt that failed before the timeout, so a timeout can report it
     // instead of only `timed out`. An attempt that itself timed out adds nothing, so it isn't kept.
-    let last_error: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    let last_error: Mutex<Option<String>> = Mutex::new(None);
     // Wrap retry loop in timeout so total time respects connection_timeout
     let action = || async {
         client

@@ -3383,6 +3383,38 @@ mod standalone_client_tests {
         }
     }
 
+    /// Connects to `addr` as the default user, once the server accepts connections.
+    async fn admin_connection(addr: &redis::ConnectionAddr) -> redis::aio::MultiplexedConnection {
+        let client = redis::Client::open(redis::ConnectionInfo {
+            addr: addr.clone(),
+            redis: redis::RedisConnectionInfo::default(),
+        })
+        .unwrap();
+        retry(|| async {
+            client
+                .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+                .await
+                .ok()
+        })
+        .await
+    }
+
+    /// Creates a user with password `pw` that may run everything except what `denied`
+    /// (such as `-client`) takes away.
+    async fn create_restricted_user(addr: &redis::ConnectionAddr, name: &str, denied: &str) {
+        let mut acl = redis::cmd("ACL");
+        acl.arg("SETUSER")
+            .arg(name)
+            .arg("on")
+            .arg(">pw")
+            .arg("~*")
+            .arg("&*")
+            .arg("+@all")
+            .arg(denied);
+        let admin = admin_connection(addr).await;
+        admin.send_packed_command(&acl).await.unwrap();
+    }
+
     /// A database index the server rejects fails client creation at once with the
     /// server's reply, instead of retrying until `connection_timeout` runs out.
     #[rstest]
@@ -3427,29 +3459,7 @@ mod standalone_client_tests {
         block_on_all(async move {
             let server = RedisServer::new(ServerType::Tcp { tls: false });
             let addr = server.get_client_addr();
-            let admin_client = redis::Client::open(redis::ConnectionInfo {
-                addr: addr.clone(),
-                redis: redis::RedisConnectionInfo::default(),
-            })
-            .unwrap();
-            let admin = retry(|| async {
-                admin_client
-                    .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
-                    .await
-                    .ok()
-            })
-            .await;
-            // A user that may run everything except CLIENT commands.
-            let mut acl = redis::cmd("ACL");
-            acl.arg("SETUSER")
-                .arg("noclient")
-                .arg("on")
-                .arg(">pw")
-                .arg("~*")
-                .arg("&*")
-                .arg("+@all")
-                .arg("-client");
-            admin.send_packed_command(&acl).await.unwrap();
+            create_restricted_user(&addr, "noclient", "-client").await;
 
             let configuration = |client_name: Option<String>| TestConfiguration {
                 connection_info: Some(redis::RedisConnectionInfo {
@@ -3480,6 +3490,44 @@ mod standalone_client_tests {
         });
     }
 
+    /// With AZ affinity the client sends `INFO` during setup. A rejected `INFO`, here for an
+    /// ACL user without `+info`, fails client creation at once with the server's reply.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_rejected_az_info_fails_client_creation_at_once() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            create_restricted_user(&addr, "noinfo", "-info").await;
+
+            let (err, elapsed) = failed_creation(
+                &addr,
+                &TestConfiguration {
+                    connection_info: Some(redis::RedisConnectionInfo {
+                        username: Some("noinfo".to_string()),
+                        password: Some("pw".to_string()),
+                        ..Default::default()
+                    }),
+                    read_from: Some(ReadFrom::AZAffinity),
+                    client_az: Some("us-east-1a".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(
+                message.contains("Failed to execute INFO command"),
+                "{message}"
+            );
+            assert!(message.contains("NOPERM"), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
+        });
+    }
+
     /// A `NOAUTH` reply to `SELECT`, from a server that requires a password the client
     /// doesn't send, fails client creation at once with the server's reply. With RESP2
     /// and no password, `SELECT` is the first command the client sends.
@@ -3489,18 +3537,7 @@ mod standalone_client_tests {
         block_on_all(async move {
             let server = RedisServer::new(ServerType::Tcp { tls: false });
             let addr = server.get_client_addr();
-            let admin_client = redis::Client::open(redis::ConnectionInfo {
-                addr: addr.clone(),
-                redis: redis::RedisConnectionInfo::default(),
-            })
-            .unwrap();
-            let admin = retry(|| async {
-                admin_client
-                    .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
-                    .await
-                    .ok()
-            })
-            .await;
+            let admin = admin_connection(&addr).await;
             let mut config_set = redis::cmd("CONFIG");
             config_set.arg("SET").arg("requirepass").arg("pw");
             admin.send_packed_command(&config_set).await.unwrap();
@@ -3522,29 +3559,6 @@ mod standalone_client_tests {
             assert!(message.contains("refused to switch database"), "{message}");
             assert!(message.contains("NOAUTH"), "{message}");
         });
-    }
-
-    /// The synchronous connection setup keeps the server's reply to a rejected `SELECT`.
-    #[rstest]
-    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_sync_connection_rejected_select_keeps_server_reply() {
-        let server = RedisServer::new(ServerType::Tcp { tls: false });
-        let addr = server.get_client_addr();
-        block_on_all(wait_for_server_to_become_ready(&addr));
-        let client = redis::Client::open(redis::ConnectionInfo {
-            addr,
-            redis: redis::RedisConnectionInfo {
-                db: 99,
-                ..Default::default()
-            },
-        })
-        .unwrap();
-        let err = match client.get_connection(None) {
-            Ok(_) => panic!("the server has 16 databases, SELECT 99 must fail"),
-            Err(err) => err,
-        };
-        assert_eq!(err.kind(), redis::ErrorKind::InvalidClientConfig, "{err}");
-        assert_eq!(err.detail(), Some("ERR DB index is out of range"), "{err}");
     }
 
     /// When every connection attempt fails until `connection_timeout` runs out, the

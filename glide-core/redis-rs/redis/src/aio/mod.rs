@@ -135,14 +135,11 @@ where
             }
             Ok(())
         }
-        Err(e) => {
-            // Handle the error case for the INFO command
-            Err(RedisError::from((
-                ErrorKind::ResponseError,
-                "Failed to execute INFO command. ",
-                format!("{e:?}"),
-            )))
-        }
+        Err(e) => Err(setup_command_error(
+            e,
+            "Failed to execute INFO command",
+            ErrorKind::ResponseError,
+        )),
     }
 }
 
@@ -278,35 +275,15 @@ where
 
 /// Wraps a failed `CLIENT TRACKING ON BCAST`.
 ///
-/// A `NOPERM` or `ERR` reply from the server gets
-/// [`ErrorKind::InvalidClientConfig`], so client creation fails at once.
-/// A generic `ERR` is safe to treat as permanent because the server reports
-/// states that clear with their own codes, such as `LOADING`, `BUSY` or
-/// `TRYAGAIN`. Those, and failures that are not server replies, keep
-/// [`ErrorKind::ClientError`] and are retried. The detail keeps the server's
-/// error code and message.
+/// A server reply goes through [`setup_command_error`], so an `ERR` or `NOPERM` reply
+/// fails client creation at once. Other server replies, and failures that are not server
+/// replies, get [`ErrorKind::ClientError`] and are retried.
 fn tracking_error(e: RedisError) -> RedisError {
-    let server_reply = e.is_server_reply();
-    let permanent = server_reply
-        && matches!(
-            e.kind(),
-            ErrorKind::PermissionDenied | ErrorKind::ResponseError
-        );
-    let kind = if permanent {
-        ErrorKind::InvalidClientConfig
-    } else {
-        ErrorKind::ClientError
-    };
-    let detail = match (server_reply, e.code(), e.detail()) {
-        (true, Some(code), Some(detail)) => format!("{code} {detail}"),
-        (true, Some(code), None) => code.to_string(),
-        _ => e.to_string(),
-    };
-    RedisError::from((
-        kind,
-        "Failed to enable server-assisted client tracking",
-        detail,
-    ))
+    const TRACKING_FAILED: &str = "Failed to enable server-assisted client tracking";
+    if e.is_server_reply() {
+        return setup_command_error(e, TRACKING_FAILED, ErrorKind::ClientError);
+    }
+    RedisError::from((ErrorKind::ClientError, TRACKING_FAILED, e.to_string()))
 }
 
 mod connection;

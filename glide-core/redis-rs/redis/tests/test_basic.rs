@@ -1484,6 +1484,21 @@ mod basic {
     }
 
     #[test]
+    fn test_rejected_select_keeps_server_reply() {
+        let ctx = TestContext::new();
+        let mut connection_info = ctx.server.connection_info();
+        // The server has 16 databases by default.
+        connection_info.redis.db = 99;
+        let client = redis::Client::open(connection_info).unwrap();
+
+        let Err(err) = client.get_connection(None) else {
+            panic!("the server has 16 databases, SELECT 99 must fail");
+        };
+        assert_eq!(err.kind(), ErrorKind::InvalidClientConfig, "{err}");
+        assert_eq!(err.detail(), Some("ERR DB index is out of range"), "{err}");
+    }
+
+    #[test]
     fn test_push_manager() {
         let ctx = TestContext::new();
         if ctx.protocol == ProtocolVersion::RESP2 {
