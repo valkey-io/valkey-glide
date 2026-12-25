@@ -3230,8 +3230,8 @@ pub(crate) mod shared_client_tests {
     /// A scope whose last command failed because its re-AUTH was answered QUEUED,
     /// in a transaction the scope doesn't know is open.
     ///
-    /// The scope clears its transaction flag on `DISCARD extra` before sending it,
-    /// and the server rejects it, so the transaction stays open. The re-AUTH is then
+    /// No known command loses track of an open MULTI, so the test clears the
+    /// scope's flag itself to stand in for one. The re-AUTH is then
     /// queued instead of run. Counting it as applied would send the command into
     /// the transaction and leave the connection on the old credential.
     #[cfg(feature = "proto")]
@@ -3264,10 +3264,7 @@ pub(crate) mod shared_client_tests {
             scope.send(name, &mut args).await.unwrap();
         }
         assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
-        scope
-            .send("DISCARD", &mut [b"extra".to_vec()])
-            .await
-            .expect_err("the server rejects DISCARD with an argument");
+        forget_scope_multi(scope.scope_id).await;
         // An immediate AUTH advances the generation; a store-only update doesn't.
         let mut parent = scope.client.clone();
         parent
@@ -3286,6 +3283,43 @@ pub(crate) mod shared_client_tests {
             "got: {err}"
         );
         (scope, bytes, test_basics)
+    }
+
+    /// Clear a scope's record of its open MULTI, leaving the server's transaction open.
+    #[cfg(feature = "proto")]
+    async fn forget_scope_multi(scope_id: u64) {
+        let conn = glide_core::pool::get_scope_registry()
+            .get(&scope_id)
+            .expect("scope entry present")
+            .connection
+            .clone();
+        conn.lock().await.state.multi_active = false;
+    }
+
+    /// Unregisters a scope test's client on drop, even if an assertion fails.
+    #[cfg(feature = "proto")]
+    struct Unregister(u64);
+
+    #[cfg(feature = "proto")]
+    impl Drop for Unregister {
+        fn drop(&mut self) {
+            glide_core::scope::unregister_client(self.0);
+        }
+    }
+
+    /// Release `scope` without unregistering its client, so its pool can lend the
+    /// connection again, wait until the connection is idle, and borrow it again.
+    #[cfg(feature = "proto")]
+    async fn release_and_reborrow(scope: &ScopeHandle, bytes: &[u8]) -> (u64, Unregister) {
+        let unregister = Unregister(scope.client_id);
+        let runtime = tokio::runtime::Handle::current();
+        glide_core::scope::release_scope(scope.scope_id, scope.client_id, &runtime);
+        scope.released.set(true);
+        retry(|| async { (scope.pool.lock().idle.len() == 1).then_some(()) }).await;
+        let next = acquire_scope_within(scope.client_id, bytes, std::time::Duration::from_secs(5))
+            .await
+            .expect("the released connection is lent again");
+        (next, unregister)
     }
 
     /// After a queued re-AUTH, the scope knows the transaction is open: DISCARD
@@ -3329,23 +3363,7 @@ pub(crate) mod shared_client_tests {
         block_on_all(async move {
             let (scope, bytes, _test_basics) = scope_with_a_queued_reauth().await;
             let runtime = tokio::runtime::Handle::current();
-            // Released without unregistering the client, so its pool can lend the
-            // connection again; the guard unregisters it even if an assertion fails.
-            struct Unregister(u64);
-            impl Drop for Unregister {
-                fn drop(&mut self) {
-                    glide_core::scope::unregister_client(self.0);
-                }
-            }
-            let _unregister = Unregister(scope.client_id);
-            glide_core::scope::release_scope(scope.scope_id, scope.client_id, &runtime);
-            scope.released.set(true);
-            retry(|| async { (scope.pool.lock().idle.len() == 1).then_some(()) }).await;
-
-            let next =
-                acquire_scope_within(scope.client_id, &bytes, std::time::Duration::from_secs(5))
-                    .await
-                    .expect("the released connection is lent again");
+            let (next, _unregister) = release_and_reborrow(&scope, &bytes).await;
             assert_eq!(
                 glide_core::scope::send_scope_command(next, "PING", &mut [], &scope.client).await,
                 Ok(Value::SimpleString("PONG".to_string())),
@@ -3382,12 +3400,6 @@ pub(crate) mod shared_client_tests {
                 .expect("system clock after epoch")
                 .as_nanos() as u64;
             glide_core::scope::register_client(client_id, client.clone());
-            struct Unregister(u64);
-            impl Drop for Unregister {
-                fn drop(&mut self) {
-                    glide_core::scope::unregister_client(self.0);
-                }
-            }
             let _unregister = Unregister(client_id);
             // No routing slot: the scope isn't tied to a slot until its first
             // keyed command.
@@ -3440,9 +3452,7 @@ pub(crate) mod shared_client_tests {
                 .expect("a second slot on the scope's node");
 
             assert_eq!(send("MULTI", vec![]).await, Ok(Value::Okay));
-            send("DISCARD", vec![b"extra".to_vec()])
-                .await
-                .expect_err("the server rejects DISCARD with an argument");
+            forget_scope_multi(scope_id).await;
             let mut parent = client.clone();
             parent
                 .update_connection_password(Some(password), true)
@@ -3499,21 +3509,7 @@ pub(crate) mod shared_client_tests {
             }
             assert_eq!(scope.send("DISCARD", &mut []).await, Ok(Value::Okay));
             let runtime = tokio::runtime::Handle::current();
-            struct Unregister(u64);
-            impl Drop for Unregister {
-                fn drop(&mut self) {
-                    glide_core::scope::unregister_client(self.0);
-                }
-            }
-            let _unregister = Unregister(scope.client_id);
-            glide_core::scope::release_scope(scope.scope_id, scope.client_id, &runtime);
-            scope.released.set(true);
-            retry(|| async { (scope.pool.lock().idle.len() == 1).then_some(()) }).await;
-
-            let next =
-                acquire_scope_within(scope.client_id, &bytes, std::time::Duration::from_secs(5))
-                    .await
-                    .expect("the released connection is lent again");
+            let (next, _unregister) = release_and_reborrow(&scope, &bytes).await;
             let info = glide_core::scope::send_scope_command(
                 next,
                 "CLIENT",
@@ -3532,6 +3528,113 @@ pub(crate) mod shared_client_tests {
                 "release restored database 0: {info}"
             );
             glide_core::scope::release_scope(next, scope.client_id, &runtime);
+        });
+    }
+
+    /// A scope on its own standalone server.
+    #[cfg(feature = "proto")]
+    async fn standalone_scope() -> (ScopeHandle, Vec<u8>, TestBasics) {
+        let config = TestConfiguration {
+            shared_server: false,
+            ..Default::default()
+        };
+        let test_basics = setup_test_basics(false, config.clone()).await;
+        let bytes = scope_request_bytes(&test_basics.server, &config);
+        let scope = ScopeHandle::setup(test_basics.client.clone(), bytes.clone(), 0).await;
+        (scope, bytes, test_basics)
+    }
+
+    /// Release `scope`, borrow its connection again, and check that the new borrow is
+    /// outside any transaction and watches nothing: a write to `k` doesn't abort its
+    /// EXEC.
+    #[cfg(feature = "proto")]
+    async fn assert_released_connection_is_clean(scope: &ScopeHandle, bytes: &[u8]) {
+        let (next, _unregister) = release_and_reborrow(scope, bytes).await;
+        assert_eq!(
+            glide_core::scope::send_scope_command(next, "PING", &mut [], &scope.client).await,
+            Ok(Value::SimpleString("PONG".to_string())),
+            "the next borrow is outside the transaction"
+        );
+        assert_eq!(
+            glide_core::scope::send_scope_command(next, "MULTI", &mut [], &scope.client).await,
+            Ok(Value::Okay)
+        );
+        let mut parent = scope.client.clone();
+        parent
+            .send_command(redis::cmd("SET").arg("k").arg("v"), None)
+            .await
+            .unwrap();
+        assert_eq!(
+            glide_core::scope::send_scope_command(next, "EXEC", &mut [], &scope.client).await,
+            Ok(Value::Array(vec![])),
+            "the next borrow watches nothing"
+        );
+        glide_core::scope::release_scope(next, scope.client_id, &tokio::runtime::Handle::current());
+    }
+
+    /// A DISCARD, EXEC or UNWATCH the server refuses ends nothing: `DISCARD extra`
+    /// leaves the MULTI open, and with no MULTI open (also after a refused MULTI) a
+    /// refused DISCARD, EXEC or UNWATCH leaves the WATCH armed. Release cleans up
+    /// whatever is left. The last two cases end with an EXEC error inside a MULTI,
+    /// which still ends the transaction, so release re-idles the connection with
+    /// nothing to clean.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[case::discard_with_an_argument("MULTI", &["DISCARD extra"])]
+    #[case::discard_without_multi("WATCH k", &["DISCARD"])]
+    #[case::exec_without_multi("WATCH k", &["EXEC"])]
+    #[case::exec_after_a_refused_multi("WATCH k", &["MULTI extra", "EXEC"])]
+    #[case::unwatch_with_an_argument("WATCH k", &["UNWATCH extra"])]
+    #[case::exec_with_an_argument("MULTI", &["EXEC extra"])]
+    #[case::exec_with_a_failed_queued_command("MULTI", &["SET k v", "LPUSH k x", "EXEC"])]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_released_after_a_refused_transaction_command_is_clean(
+        #[case] opened: &str,
+        #[case] then: &[&str],
+    ) {
+        block_on_all(async move {
+            let (scope, bytes, _test_basics) = standalone_scope().await;
+            let words = |line: &str| -> (String, Vec<Vec<u8>>) {
+                let mut words = line.split(' ');
+                let name = words.next().unwrap().to_string();
+                (name, words.map(|w| w.as_bytes().to_vec()).collect())
+            };
+            let (name, mut args) = words(opened);
+            assert_eq!(scope.send(&name, &mut args).await, Ok(Value::Okay));
+            let (last, queued) = then.split_last().unwrap();
+            for line in queued {
+                let (name, mut args) = words(line);
+                let _ = scope.send(&name, &mut args).await;
+            }
+            let (name, mut args) = words(last);
+            scope
+                .send(&name, &mut args)
+                .await
+                .expect_err("the server answers it with an error");
+            assert_released_connection_is_clean(&scope, &bytes).await;
+        });
+    }
+
+    /// An EXEC dropped before it reaches the server (a timeout or cancellation while
+    /// it waits to be written) ends nothing, so release still sends DISCARD.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_scope_released_after_a_dropped_exec_is_clean() {
+        block_on_all(async move {
+            let (scope, bytes, _test_basics) = standalone_scope().await;
+            assert_eq!(scope.send("MULTI", &mut []).await, Ok(Value::Okay));
+            // One poll queues EXEC for the connection's writer task. This runtime has
+            // one thread, so the writer runs only after the test yields, and by then
+            // it skips the dropped request instead of writing it.
+            let exec = futures::FutureExt::now_or_never(scope.send("EXEC", &mut []));
+            assert!(
+                exec.is_none(),
+                "EXEC was answered on its first poll: {exec:?}"
+            );
+            assert_released_connection_is_clean(&scope, &bytes).await;
         });
     }
 

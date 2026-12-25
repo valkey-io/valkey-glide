@@ -1083,13 +1083,13 @@ pub enum ScopeSubscription {
 #[allow(clippy::collapsible_if)]
 pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[&[u8]]) {
     match cmd.to_uppercase().as_str() {
+        // Recorded before the command is sent, so release cleans up after one the
+        // server refused too: UNWATCH after a WATCH is harmless, but DISCARD after a
+        // MULTI fails with "DISCARD without MULTI", so the connection is discarded.
+        // What ends a WATCH or MULTI (UNWATCH, DISCARD, EXEC) is settled from the
+        // reply (`update_state_for_reply`).
         "WATCH" => state.watch_active = true,
-        "UNWATCH" => state.watch_active = false,
         "MULTI" => state.multi_active = true,
-        "EXEC" | "DISCARD" => {
-            state.watch_active = false;
-            state.multi_active = false;
-        }
         "SELECT" => {
             if let Some(b) = args.first() {
                 if let Ok(s) = std::str::from_utf8(b) {
@@ -1117,6 +1117,52 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
                 };
                 state.subscriptions.push(s);
             }
+        }
+        _ => {}
+    }
+}
+
+/// Update ConnectionState from the reply to a command already passed to
+/// [`update_state_for_command`], recording only what the server ended:
+/// - UNWATCH answered `+OK` ends the WATCH.
+/// - DISCARD answered `+OK` ends the MULTI and the WATCH.
+/// - DISCARD or EXEC answered "without MULTI" shows no MULTI is open; the WATCH
+///   stays.
+/// - EXEC with any other answer from the server ends both: inside a MULTI the
+///   server ends the transaction on every EXEC it receives. That covers a reply
+///   (also one holding a queued command's error), EXECABORT and a cluster redirect.
+///   The exception is an EXEC the server does not know (renamed or disabled): it
+///   answers "unknown command" and leaves the MULTI open.
+///
+/// Any other refusal of UNWATCH or DISCARD (an argument, an ACL denial), or no
+/// reply at all (a timeout, or a command dropped before it was sent), keeps the
+/// state recorded, so release still sends DISCARD or UNWATCH.
+pub fn update_state_for_reply(
+    state: &mut ConnectionState,
+    cmd: &str,
+    reply: &redis::RedisResult<redis::Value>,
+) {
+    let is = |name: &str| cmd.eq_ignore_ascii_case(name);
+    match reply {
+        Ok(redis::Value::Okay) if is("UNWATCH") => state.watch_active = false,
+        Ok(redis::Value::Okay) if is("DISCARD") => {
+            state.watch_active = false;
+            state.multi_active = false;
+        }
+        Err(e) if (is("EXEC") || is("DISCARD")) && crate::client::Client::is_without_multi(e) => {
+            state.multi_active = false;
+        }
+        Ok(_) if is("EXEC") => {
+            state.watch_active = false;
+            state.multi_active = false;
+        }
+        Err(e)
+            if is("EXEC")
+                && e.is_server_reply()
+                && !e.detail().is_some_and(|d| d.starts_with("unknown command")) =>
+        {
+            state.watch_active = false;
+            state.multi_active = false;
         }
         _ => {}
     }
@@ -2150,6 +2196,105 @@ mod connection_state_tests {
             selected.selected_db, 300,
             "SELECT tracking must not truncate"
         );
+    }
+
+    /// The transaction flags end only where the server ended the transaction or
+    /// WATCH, as its reply to UNWATCH, DISCARD or EXEC shows.
+    #[test]
+    fn transaction_flags_follow_what_the_server_accepted() {
+        let reply = |wire: &str| {
+            redis::parse_redis_value(wire.as_bytes()).and_then(redis::Value::extract_error)
+        };
+        let timed_out = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        let arity = |cmd: &str| {
+            reply(&format!(
+                "-ERR wrong number of arguments for '{cmd}' command\r\n"
+            ))
+        };
+        // (command, reply, (watch, multi) before, (watch, multi) after)
+        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 20] = [
+            ("UNWATCH", reply("+OK\r\n"), (true, false), (false, false)),
+            ("UNWATCH", arity("unwatch"), (true, false), (true, false)),
+            ("UNWATCH", timed_out(), (true, false), (true, false)),
+            ("DISCARD", reply("+OK\r\n"), (true, true), (false, false)),
+            ("discard", reply("+OK\r\n"), (true, true), (false, false)),
+            ("DISCARD", arity("discard"), (true, true), (true, true)),
+            (
+                "DISCARD",
+                reply("-NOPERM User u has no permissions to run the 'discard' command\r\n"),
+                (false, true),
+                (false, true),
+            ),
+            (
+                "DISCARD",
+                reply("-ERR DISCARD without MULTI\r\n"),
+                (true, true),
+                (true, false),
+            ),
+            ("DISCARD", timed_out(), (true, true), (true, true)),
+            ("EXEC", reply("*1\r\n+OK\r\n"), (true, true), (false, false)),
+            ("exec", reply("*-1\r\n"), (true, true), (false, false)),
+            (
+                "EXEC",
+                reply("-EXECABORT Transaction discarded because of previous errors.\r\n"),
+                (true, true),
+                (false, false),
+            ),
+            (
+                "EXEC",
+                reply("-ERR EXEC without MULTI\r\n"),
+                (true, true),
+                (true, false),
+            ),
+            (
+                "EXEC",
+                reply("-ERR EXEC without MULTI\r\n"),
+                (true, false),
+                (true, false),
+            ),
+            (
+                "EXEC",
+                reply(
+                    "*2\r\n+OK\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+                ),
+                (true, true),
+                (false, false),
+            ),
+            (
+                "EXEC",
+                reply("-CROSSSLOT Keys in request don't hash to the same slot\r\n"),
+                (true, true),
+                (false, false),
+            ),
+            (
+                "EXEC",
+                reply("-ERR unknown command 'EXEC', with args beginning with: \r\n"),
+                (true, true),
+                (true, true),
+            ),
+            ("EXEC", timed_out(), (true, true), (true, true)),
+            (
+                "EXEC",
+                Err((redis::ErrorKind::ResponseError, "refused locally").into()),
+                (true, true),
+                (true, true),
+            ),
+            ("PING", reply("+OK\r\n"), (true, true), (true, true)),
+        ];
+        for (cmd, result, (watch, multi), after) in cases {
+            let mut state = ConnectionState {
+                watch_active: watch,
+                multi_active: multi,
+                ..Default::default()
+            };
+            super::update_state_for_command(&mut state, cmd, &[]);
+            super::update_state_for_reply(&mut state, cmd, &result);
+            assert_eq!(
+                (state.watch_active, state.multi_active),
+                after,
+                "{cmd} answered {result:?}"
+            );
+        }
     }
 }
 
