@@ -3451,6 +3451,8 @@ mod standalone_client_tests {
     /// A `CLIENT SETNAME` the server rejects, here for an ACL user without `+client`,
     /// fails client creation at once with the server's reply.
     #[rstest]
+    // The control client changes the global connection count that serial tests check.
+    #[serial_test::parallel]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_rejected_client_setname_fails_client_creation_at_once(
         // RESP2 sends AUTH before CLIENT SETNAME, RESP3 sends HELLO with AUTH.
