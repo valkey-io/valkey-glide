@@ -29,4 +29,4 @@ runs:
           with:
               name: ort_results-${{ steps.ort.outputs.LOCAL_PATH }}
               path: |
-                  ${{ steps.ort.outputs.LOCAL_PATH }}/ort_results/**
+                  ${{ inputs.folder_path }}/ort_results/**

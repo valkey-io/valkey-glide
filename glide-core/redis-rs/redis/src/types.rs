@@ -1169,6 +1169,14 @@ pub(crate) enum RetryMethod {
     RefreshSlotsAndRetry,
 }
 
+/// Check if an I/O error is a TLS certificate verification failure.
+/// Uses typed downcasting to avoid fragile string matching.
+pub(crate) fn is_tls_cert_error(err: &io::Error) -> bool {
+    err.get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+        .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)))
+}
+
 /// Indicates a general failure in the library.
 impl RedisError {
     /// Returns the kind of the error.
@@ -1333,6 +1341,13 @@ impl RedisError {
             ),
             _ => false,
         }
+    }
+
+    /// Returns true if the server's TLS certificate failed verification, for example
+    /// because it was issued by an untrusted CA, has expired, or is not valid for the
+    /// host name.
+    pub fn is_tls_certificate_error(&self) -> bool {
+        self.as_io_error().is_some_and(is_tls_cert_error)
     }
 
     /// Returns true if error was caused by a dropped connection.
@@ -2742,4 +2757,24 @@ pub enum ProtocolVersion {
 pub trait AddressResolver: Send + Sync + std::fmt::Debug {
     /// Resolve the given host and port to the actual connection address.
     fn resolve(&self, host: &str, port: u16) -> (String, u16);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn is_tls_certificate_error_checks_the_wrapped_io_error() {
+        let cert_err = io::Error::new(
+            io::ErrorKind::InvalidData,
+            rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer),
+        );
+        assert!(RedisError::from(cert_err).is_tls_certificate_error());
+
+        let refused = io::Error::from(io::ErrorKind::ConnectionRefused);
+        assert!(!RedisError::from(refused).is_tls_certificate_error());
+
+        let response = RedisError::from((ErrorKind::ResponseError, "invalid peer certificate"));
+        assert!(!response.is_tls_certificate_error());
+    }
 }

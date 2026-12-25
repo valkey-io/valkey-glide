@@ -2400,8 +2400,9 @@ mod standalone_client_tests {
             let server = RedisServer::new_with_tls(true, Some(tls_paths));
 
             let server_addr = server.get_client_addr();
-            // Skip wait_for_server_to_become_ready since it uses default OS verifier
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await; // Give server time to start
+            // The address skips certificate verification (`insecure: true`), so the
+            // readiness check doesn't need the custom root certificate.
+            wait_for_server_to_become_ready(&server_addr).await;
 
             // Create connection request with custom root certificate
             let mut connection_request = create_connection_request(
@@ -2425,27 +2426,27 @@ mod standalone_client_tests {
         });
     }
 
+    /// A server certificate the client doesn't trust fails client creation at once with
+    /// the certificate error, instead of retrying until `connection_timeout` runs out.
+    /// Covers custom root certificates from another CA and the platform's root
+    /// certificates, which don't include the test CA.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_tls_connection_fails_with_wrong_root_cert() {
+    fn test_untrusted_server_certificate_fails_client_creation_at_once(
+        #[values(true, false)] custom_root_certs: bool,
+    ) {
         block_on_all(async move {
-            // Create a TLS server with one set of certificates
             let server_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
-            let server_tls_paths = build_tls_file_paths(&server_tempdir);
-
-            // Create different CA certificate for client
-            let client_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
-            let client_tls_paths = build_tls_file_paths(&client_tempdir);
-            let wrong_ca_cert_bytes = client_tls_paths.read_ca_cert_as_bytes();
-
-            let server = RedisServer::new_with_tls(true, Some(server_tls_paths));
-
+            let server =
+                RedisServer::new_with_tls(true, Some(build_tls_file_paths(&server_tempdir)));
             let server_addr = server.get_client_addr();
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Listening, so the time bound below measures only the failed creation and not
+            // retries of a refused connection. The address skips certificate verification
+            // (`insecure: true`), so the readiness check doesn't need the test CA.
+            wait_for_server_to_become_ready(&server_addr).await;
 
-            // Try to connect with wrong root certificate
-            let mut connection_request = create_connection_request(
+            let mut request = create_connection_request(
                 &[server_addr],
                 &TestConfiguration {
                     use_tls: true,
@@ -2453,24 +2454,28 @@ mod standalone_client_tests {
                     ..Default::default()
                 },
             );
-            connection_request.tls_mode = glide_core::connection_request::TlsMode::SecureTls.into();
-            connection_request.root_certs = vec![wrong_ca_cert_bytes.into()];
-            // Use minimal retries to fail fast
-            connection_request.connection_retry_strategy =
-                Some(glide_core::connection_request::ConnectionRetryStrategy {
-                    number_of_retries: 1,
-                    factor: 1,
-                    exponent_base: 1,
-                    ..Default::default()
-                })
-                .into();
+            request.tls_mode = glide_core::connection_request::TlsMode::SecureTls.into();
+            // Kept until the end of the test, so the certificate files stay on disk.
+            let client_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
+            if custom_root_certs {
+                let other_ca = build_tls_file_paths(&client_tempdir).read_ca_cert_as_bytes();
+                request.root_certs = vec![other_ca.into()];
+            }
+            request.connection_timeout = 5_000;
 
-            // Connection should fail due to certificate mismatch
-            let client_result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let start = std::time::Instant::now();
+            let err = match GlideClient::new(request.into(), None).await {
+                Ok(_) => panic!("client creation should fail"),
+                Err(err) => err,
+            };
+            let elapsed = start.elapsed();
             assert!(
-                client_result.is_err(),
-                "Expected connection to fail with wrong root certificate"
+                elapsed < std::time::Duration::from_secs(2),
+                "creation should fail at once, took {elapsed:?}: {err}"
+            );
+            assert!(
+                err.to_string().contains("certificate"),
+                "the error should name the certificate failure, got: {err}"
             );
         });
     }
@@ -2623,7 +2628,8 @@ mod standalone_client_tests {
             );
 
             let server_addr = server.get_client_addr();
-            // Skip wait_for_server_to_become_ready since it uses default OS verifier
+            // Skip wait_for_server_to_become_ready: the server requires a client
+            // certificate (`tls_auth_clients`), which the readiness check doesn't send.
             tokio::time::sleep(std::time::Duration::from_millis(200)).await; // Give server time to start
 
             // Create connection request with custom root certificate
