@@ -121,7 +121,7 @@ class ClientPool:
         try:
             probe = GlideClient.create(client_config)
             probe.close()
-        except Exception:
+        except BaseException:
             pool.close()
             raise
         return pool

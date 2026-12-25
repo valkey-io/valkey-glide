@@ -105,7 +105,7 @@ class AsyncClientPool:
             ClientClass = GlideClusterClient if pool._is_cluster else GlideClient
             probe = await ClientClass.create(client_config)
             await probe.close()
-        except Exception:
+        except BaseException:
             pool.close()
             raise
         return pool
