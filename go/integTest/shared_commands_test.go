@@ -11796,6 +11796,32 @@ func (suite *GlideTestSuite) TestGeoSearch() {
 	})
 }
 
+func (suite *GlideTestSuite) TestGeoSearchWithEmptyInfoOptions() {
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		ctx := context.Background()
+		key := uuid.NewString()
+		_, err := client.GeoAdd(ctx, key, map[string]options.GeospatialData{
+			"Palermo": {Longitude: 13.361389, Latitude: 38.115556},
+			"Catania": {Longitude: 15.087269, Latitude: 37.502669},
+		})
+		if !suite.NoError(err) {
+			return
+		}
+
+		locations, err := client.GeoSearchWithFullOptions(
+			ctx,
+			key,
+			&options.GeoMemberOrigin{Member: "Catania"},
+			*options.NewCircleSearchShape(200, constants.GeoUnitKilometers),
+			*options.NewGeoSearchResultOptions().SetSortOrder(options.ASC),
+			*options.NewGeoSearchInfoOptions(),
+		)
+		if suite.NoError(err) {
+			suite.Equal([]options.Location{{Name: "Catania"}, {Name: "Palermo"}}, locations)
+		}
+	})
+}
+
 func (suite *GlideTestSuite) TestGeoSearchStore() {
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
 		sourceKey := "{key}-1-" + uuid.New().String()

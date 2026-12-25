@@ -457,6 +457,29 @@ func (suite *GlideTestSuite) TestBatchGeoSpatial() {
 	})
 }
 
+func (suite *GlideTestSuite) TestBatchGeoSearchWithEmptyInfoOptions() {
+	suite.runBatchTest(func(client interfaces.BaseClientCommands, isAtomic bool, t *testing.T) {
+		key := uuid.NewString()
+		batch := pipeline.NewClusterBatch(isAtomic)
+		batch.GeoAdd(key, map[string]options.GeospatialData{
+			"Palermo": {Longitude: 13.361389, Latitude: 38.115556},
+			"Catania": {Longitude: 15.087269, Latitude: 37.502669},
+		})
+		batch.GeoSearchWithFullOptions(
+			key,
+			&options.GeoMemberOrigin{Member: "Catania"},
+			*options.NewCircleSearchShape(200, constants.GeoUnitKilometers),
+			*options.NewGeoSearchResultOptions().SetSortOrder(options.ASC),
+			*options.NewGeoSearchInfoOptions(),
+		)
+
+		res, err := runBatchOnClient(client, batch, true, nil)
+		require.NoError(t, err)
+		require.Len(t, res, 2)
+		require.Equal(t, []options.Location{{Name: "Catania"}, {Name: "Palermo"}}, res[1])
+	})
+}
+
 func (suite *GlideTestSuite) TestBatchStandaloneAndClusterPubSub() {
 	// Just test that the execution works
 	suite.runBatchTest(func(client interfaces.BaseClientCommands, isAtomic bool, t *testing.T) {
