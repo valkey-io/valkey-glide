@@ -1095,10 +1095,14 @@ fn setup_connection(
             .query::<Value>(&mut rv)
         {
             Ok(Value::Okay) => {}
-            _ => fail!((
-                ErrorKind::ResponseError,
-                "Redis server refused to switch database"
-            )),
+            Err(e) => {
+                return Err(setup_command_error(
+                    e,
+                    SELECT_REFUSED,
+                    ErrorKind::ResponseError,
+                ))
+            }
+            _ => fail!((ErrorKind::ResponseError, SELECT_REFUSED)),
         }
     }
 
@@ -1109,10 +1113,14 @@ fn setup_connection(
             .query::<Value>(&mut rv)
         {
             Ok(Value::Okay) => {}
-            _ => fail!((
-                ErrorKind::ResponseError,
-                "Redis server refused to set client name"
-            )),
+            Err(e) => {
+                return Err(setup_command_error(
+                    e,
+                    SETNAME_REFUSED,
+                    ErrorKind::ResponseError,
+                ))
+            }
+            _ => fail!((ErrorKind::ResponseError, SETNAME_REFUSED)),
         }
     }
 
@@ -1863,6 +1871,51 @@ pub fn get_resp3_hello_command_error(err: RedisError) -> RedisError {
     err
 }
 
+pub(crate) const SELECT_REFUSED: &str = "Redis server refused to switch database";
+pub(crate) const SETNAME_REFUSED: &str = "Redis server refused to set client name";
+
+/// Wraps an error returned by a command sent while a connection is set up, such as
+/// `SELECT`, `CLIENT SETNAME` or `INFO`, under `description`.
+///
+/// - An `ERR` or `NOPERM` reply from the server, such as `ERR DB index is out of range`,
+///   won't change on retry. It gets [`ErrorKind::InvalidClientConfig`], which the
+///   connection retry treats as permanent, so client creation fails at once. The one
+///   exception is `ERR max number of clients reached` (or, with cluster mode enabled,
+///   `ERR max number of clients + cluster connections reached`): the server sends it to a
+///   new connection before reading any command, and it clears.
+/// - Any other server reply gets `transient_kind`. These include replies for states that
+///   clear, which have their own codes, such as `LOADING`, `BUSY` or `TRYAGAIN`.
+///   `NOAUTH` gets it too, but the connection retry treats that text as permanent.
+/// - Either way, the detail keeps the server's error code and message.
+/// - An error that is not a server reply, such as an I/O error or a response timeout,
+///   is returned unchanged, so it keeps its kind and the checks that depend on it.
+pub(crate) fn setup_command_error(
+    err: RedisError,
+    description: &'static str,
+    transient_kind: ErrorKind,
+) -> RedisError {
+    if !err.is_server_reply() {
+        return err;
+    }
+    let permanent = matches!(
+        err.kind(),
+        ErrorKind::ResponseError | ErrorKind::PermissionDenied
+    ) && !err
+        .detail()
+        .is_some_and(|detail| detail.starts_with("max number of clients"));
+    let kind = if permanent {
+        ErrorKind::InvalidClientConfig
+    } else {
+        transient_kind
+    };
+    let detail = match (err.code(), err.detail()) {
+        (Some(code), Some(detail)) => format!("{code} {detail}"),
+        (Some(code), None) => code.to_string(),
+        _ => err.to_string(),
+    };
+    RedisError::from((kind, description, detail))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1902,6 +1955,83 @@ mod tests {
             assert_eq!(err.kind(), kind);
             assert_eq!(err.to_string(), text);
         }
+    }
+
+    /// Wraps `reply` with [`ErrorKind::ClientError`] as the transient kind, checks that the
+    /// error keeps the reply and the description, and returns its kind.
+    fn setup_command_error_kind(reply: &str) -> ErrorKind {
+        let err = setup_command_error(
+            server_error(format!("-{reply}\r\n").as_bytes()),
+            SELECT_REFUSED,
+            ErrorKind::ClientError,
+        );
+        assert_eq!(err.detail(), Some(reply));
+        assert!(err.to_string().contains(SELECT_REFUSED), "{err}");
+        err.kind()
+    }
+
+    #[test]
+    fn setup_command_error_err_and_noperm_are_permanent() {
+        for reply in [
+            "ERR DB index is out of range",
+            "NOPERM User noclient has no permissions to run the 'client|setname' command",
+        ] {
+            assert_eq!(
+                setup_command_error_kind(reply),
+                ErrorKind::InvalidClientConfig,
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_command_error_max_clients_is_transient() {
+        for reply in [
+            "ERR max number of clients reached",
+            "ERR max number of clients + cluster connections reached",
+        ] {
+            assert_eq!(
+                setup_command_error_kind(reply),
+                ErrorKind::ClientError,
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_command_error_other_replies_get_the_transient_kind() {
+        for reply in [
+            "LOADING Valkey is loading the dataset in memory",
+            "BUSY Valkey is busy running a script.",
+            // The connection retry treats a "NOAUTH" error text as permanent.
+            "NOAUTH Authentication required.",
+        ] {
+            assert_eq!(
+                setup_command_error_kind(reply),
+                ErrorKind::ClientError,
+                "{reply}"
+            );
+        }
+    }
+
+    #[test]
+    fn setup_command_error_keeps_errors_that_are_not_server_replies() {
+        let select_error = |err| setup_command_error(err, SELECT_REFUSED, ErrorKind::ClientError);
+        let err = select_error(RedisError::from((
+            ErrorKind::ResponseError,
+            "raised by the client",
+        )));
+        assert_eq!(err.kind(), ErrorKind::ResponseError);
+        assert_eq!(err.to_string(), "raised by the client- ResponseError");
+
+        let err = select_error(
+            std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection closed").into(),
+        );
+        assert!(err.is_io_error());
+        assert!(err.is_connection_dropped());
+
+        let err = select_error(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        assert!(err.is_timeout());
     }
 
     #[test]

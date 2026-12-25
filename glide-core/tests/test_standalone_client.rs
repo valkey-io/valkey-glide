@@ -3368,6 +3368,274 @@ mod standalone_client_tests {
         });
     }
 
+    /// Creates a standalone client with a 5s `connection_timeout` and returns the creation
+    /// error and how long creation took.
+    async fn failed_creation(
+        addr: &redis::ConnectionAddr,
+        configuration: &TestConfiguration,
+    ) -> (ConnectionError, std::time::Duration) {
+        let mut request = create_connection_request(std::slice::from_ref(addr), configuration);
+        request.connection_timeout = 5_000;
+        let start = std::time::Instant::now();
+        match GlideClient::new(request.into(), None).await {
+            Ok(_) => panic!("client creation should fail"),
+            Err(err) => (err, start.elapsed()),
+        }
+    }
+
+    /// Connects to `addr` as the default user, once the server accepts connections.
+    async fn admin_connection(addr: &redis::ConnectionAddr) -> redis::aio::MultiplexedConnection {
+        let client = redis::Client::open(redis::ConnectionInfo {
+            addr: addr.clone(),
+            redis: redis::RedisConnectionInfo::default(),
+        })
+        .unwrap();
+        retry(|| async {
+            client
+                .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+                .await
+                .ok()
+        })
+        .await
+    }
+
+    /// Creates a user with password `pw` that may run everything except what `denied`
+    /// (such as `-client`) takes away.
+    async fn create_restricted_user(addr: &redis::ConnectionAddr, name: &str, denied: &str) {
+        let mut acl = redis::cmd("ACL");
+        acl.arg("SETUSER")
+            .arg(name)
+            .arg("on")
+            .arg(">pw")
+            .arg("~*")
+            .arg("&*")
+            .arg("+@all")
+            .arg(denied);
+        let admin = admin_connection(addr).await;
+        admin.send_packed_command(&acl).await.unwrap();
+    }
+
+    /// A database index the server rejects fails client creation at once with the
+    /// server's reply, instead of retrying until `connection_timeout` runs out.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_rejected_select_fails_client_creation_at_once(
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            // Started, so the time bound below measures only the failed creation.
+            wait_for_server_to_become_ready(&addr).await;
+            let (err, elapsed) = failed_creation(
+                &addr,
+                &TestConfiguration {
+                    // The server has 16 databases by default.
+                    database_id: 99,
+                    protocol,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(message.contains("refused to switch database"), "{message}");
+            assert!(message.contains("DB index is out of range"), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
+        });
+    }
+
+    /// A `CLIENT SETNAME` the server rejects, here for an ACL user without `+client`,
+    /// fails client creation at once with the server's reply.
+    #[rstest]
+    // The control client changes the global connection count that serial tests check.
+    #[serial_test::parallel]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_rejected_client_setname_fails_client_creation_at_once(
+        // RESP2 sends AUTH before CLIENT SETNAME, RESP3 sends HELLO with AUTH.
+        #[values(ProtocolVersion::RESP2, ProtocolVersion::RESP3)] protocol: ProtocolVersion,
+    ) {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            create_restricted_user(&addr, "noclient", "-client").await;
+
+            let configuration = |client_name: Option<String>| TestConfiguration {
+                connection_info: Some(redis::RedisConnectionInfo {
+                    username: Some("noclient".to_string()),
+                    password: Some("pw".to_string()),
+                    ..Default::default()
+                }),
+                client_name,
+                protocol,
+                ..Default::default()
+            };
+
+            // Control: the same user connects when no client name is set.
+            let request =
+                create_connection_request(std::slice::from_ref(&addr), &configuration(None));
+            assert!(GlideClient::new(request.into(), None).await.is_ok());
+
+            let (err, elapsed) =
+                failed_creation(&addr, &configuration(Some("myname".to_string()))).await;
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(message.contains("refused to set client name"), "{message}");
+            assert!(message.contains("NOPERM"), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
+        });
+    }
+
+    /// With AZ affinity the client sends `INFO` during setup. A rejected `INFO`, here for an
+    /// ACL user without `+info`, fails client creation at once with the server's reply.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_rejected_az_info_fails_client_creation_at_once() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            create_restricted_user(&addr, "noinfo", "-info").await;
+
+            let (err, elapsed) = failed_creation(
+                &addr,
+                &TestConfiguration {
+                    connection_info: Some(redis::RedisConnectionInfo {
+                        username: Some("noinfo".to_string()),
+                        password: Some("pw".to_string()),
+                        ..Default::default()
+                    }),
+                    read_from: Some(ReadFrom::AZAffinity),
+                    client_az: Some("us-east-1a".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(
+                message.contains("Failed to execute INFO command"),
+                "{message}"
+            );
+            assert!(message.contains("NOPERM"), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
+        });
+    }
+
+    /// A `NOAUTH` reply to `SELECT`, from a server that requires a password the client
+    /// doesn't send, fails client creation at once with the server's reply. With RESP2
+    /// and no password, `SELECT` is the first command the client sends.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_select_without_required_password_fails_client_creation_at_once() {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            let addr = server.get_client_addr();
+            let admin = admin_connection(&addr).await;
+            let mut config_set = redis::cmd("CONFIG");
+            config_set.arg("SET").arg("requirepass").arg("pw");
+            admin.send_packed_command(&config_set).await.unwrap();
+
+            let (err, elapsed) = failed_creation(
+                &addr,
+                &TestConfiguration {
+                    database_id: 1,
+                    protocol: ProtocolVersion::RESP2,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(message.contains("refused to switch database"), "{message}");
+            assert!(message.contains("NOAUTH"), "{message}");
+        });
+    }
+
+    /// A reply to `SELECT` or `CLIENT SETNAME` for a state that clears is retried: creation
+    /// succeeds on the second connection.
+    #[rstest]
+    #[serial_test::parallel]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_client_creation_retries_transient_setup_replies(
+        #[values("SELECT", "CLIENT")] command: &str,
+        #[values(
+            "LOADING Valkey is loading the dataset in memory",
+            "ERR max number of clients reached"
+        )]
+        reply: &str,
+    ) {
+        let server = ServerMock::new_with_command_scripts_accepting_reconnects(
+            create_primary_responses(),
+            HashMap::from([(
+                command.to_string(),
+                vec![format!("-{reply}\r\n"), "+OK\r\n".to_string()],
+            )]),
+        );
+        let request = create_connection_request(
+            &server.get_addresses(),
+            &TestConfiguration {
+                database_id: if command == "SELECT" { 1 } else { 0 },
+                client_name: (command == "CLIENT").then(|| "myname".to_string()),
+                connection_retry_strategy: Some(
+                    glide_core::connection_request::ConnectionRetryStrategy {
+                        number_of_retries: 3,
+                        factor: 10,
+                        exponent_base: 1,
+                        ..Default::default()
+                    },
+                ),
+                ..Default::default()
+            },
+        );
+
+        block_on_all(async {
+            if let Err(err) =
+                StandaloneClient::create_client(request.into(), None, None, None).await
+            {
+                panic!("client creation failed: {err:?}");
+            }
+        });
+        // The rejected attempt and the one that connected.
+        assert_eq!(server.get_number_of_accepted_connections(), 2);
+    }
+
+    /// When every connection attempt fails until `connection_timeout` runs out, the
+    /// timeout error carries the last attempt's error.
+    #[rstest]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_connection_timeout_reports_the_last_error() {
+        block_on_all(async move {
+            // Nothing listens on this port, so every attempt is refused.
+            let port = get_available_port();
+            let mut request = create_connection_request(
+                &[redis::ConnectionAddr::Tcp(IP_ADDRESS_V4.to_string(), port)],
+                &TestConfiguration::default(),
+            );
+            request.connection_timeout = 500;
+            let message = match GlideClient::new(request.into(), None).await {
+                Ok(_) => panic!("client creation should fail with nothing listening"),
+                Err(err) => err.to_string(),
+            };
+            assert!(
+                message.contains("timed out, last error before the timeout:"),
+                "{message}"
+            );
+            assert!(message.contains("refused"), "{message}");
+        });
+    }
+
     /// A failed `GlideClient::new` must not leave an orphaned connect task
     /// redialling in the background (#7809). The accept loop runs inside the same
     /// `block_on_all` future, so the runtime stays alive while an orphaned task
