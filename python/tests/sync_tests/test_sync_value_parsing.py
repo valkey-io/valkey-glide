@@ -58,8 +58,7 @@ class TestValueParsing:
         """The arena path answered RESP3 big numbers and attributes with ``todo!()``.
 
         Here a big number becomes a Python int and an attribute a
-        ``{"value", "attributes"}`` dict, the shapes ``resp_value_to_py`` gives
-        them.
+        ``{"value", "attributes"}`` dict.
         """
         if protocol == ProtocolVersion.RESP2:
             pytest.skip("RESP2 servers send neither type")
