@@ -40,7 +40,7 @@ use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::{
     ffi::{CString, c_void},
     os::raw::{c_char, c_double, c_ulong},
@@ -707,9 +707,15 @@ const MAX_INLINE_PUBSUB: usize = 1 << 16; // 64 KiB
 struct SharedPipeWriter {
     buffer: std::sync::Mutex<Vec<u8>>,
     condvar: Condvar,
-    /// Kept for potential future use (e.g. graceful shutdown via close(pipe_fd)).
-    #[allow(dead_code)]
+    /// The pipe's write end. The flush thread writes queued frames to it, and
+    /// [`Self::push_frame`] writes a reply to it directly when nothing is ahead of it.
     pipe_fd: i32,
+    /// Set by the flush thread, under `buffer`'s lock, when it takes frames to write, and
+    /// cleared once they are in the pipe. While it is set, a new frame queues behind them.
+    flushing: AtomicBool,
+    /// Requests spawned to answer through this pipe and not answered yet. It only decides
+    /// whether a reply is written directly, so it needs no ordering with other memory.
+    requests_in_flight: AtomicUsize,
 }
 /// The process-wide async pipe state. Uses an atomic pointer so the read path
 /// is lock-free and cannot be inherited in a locked state after fork().
@@ -730,15 +736,81 @@ fn get_async_pipe() -> Option<&'static SharedPipeWriter> {
         Some(unsafe { &*p })
     }
 }
+/// Counts one request in flight on a pipe until dropped: once the request has its result and
+/// before its reply is pushed, or with its task if the runtime drops it unanswered.
+struct PipeRequestInFlight<'a>(&'a SharedPipeWriter);
+impl Drop for PipeRequestInFlight<'_> {
+    fn drop(&mut self) {
+        self.0.requests_in_flight.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// A reply is written to the pipe directly only while fewer than this many other requests are in
+/// flight on it. With fewer, a reply rarely has another one close enough behind it to share a
+/// flush, so writing it saves a wake of the flush thread. With more, replies come in bursts that
+/// the flush thread writes with one write and one wake of the reader, which costs less than a
+/// write each.
+const DIRECT_WRITE_IN_FLIGHT_LIMIT: usize = 16;
+
+/// Writes `frame` to the pipe if the pipe holds no unread bytes, and says whether it did. An
+/// empty pipe has room for a frame, so the write never blocks even though the write end is a
+/// blocking fd. Linux only; elsewhere it writes nothing, and every frame goes through the flush
+/// thread.
+#[cfg(target_os = "linux")]
+fn write_frame_to_empty_pipe(fd: i32, frame: &[u8; FRAME_SIZE]) -> bool {
+    let mut unread: libc::c_int = 0;
+    // SAFETY: FIONREAD writes one c_int to `unread`; `frame` is FRAME_SIZE readable bytes.
+    fd >= 0
+        && unsafe { libc::ioctl(fd, libc::FIONREAD, &mut unread) } == 0
+        && unread == 0
+        && unsafe { libc::write(fd, frame.as_ptr().cast(), FRAME_SIZE) } == FRAME_SIZE as isize
+}
+#[cfg(not(target_os = "linux"))]
+fn write_frame_to_empty_pipe(_fd: i32, _frame: &[u8; FRAME_SIZE]) -> bool {
+    false
+}
+
 impl SharedPipeWriter {
-    fn push_success(&self, cid: u64, rid: usize, rp: usize, ap: usize) {
+    fn new(pipe_fd: i32) -> Self {
+        SharedPipeWriter {
+            buffer: std::sync::Mutex::new(Vec::with_capacity(FRAME_SIZE * 64)),
+            condvar: Condvar::new(),
+            pipe_fd,
+            flushing: AtomicBool::new(false),
+            requests_in_flight: AtomicUsize::new(0),
+        }
+    }
+    /// Counts a request whose reply this pipe will carry, until the returned guard drops.
+    fn request_in_flight(&self) -> PipeRequestInFlight<'_> {
+        self.requests_in_flight.fetch_add(1, Ordering::Relaxed);
+        PipeRequestInFlight(self)
+    }
+    /// Delivers one 32-byte reply frame. When few other requests are in flight
+    /// ([`DIRECT_WRITE_IN_FLIGHT_LIMIT`]), nothing is queued or being written, and the pipe is
+    /// empty, the calling thread writes the frame itself, so the reader wakes straight from this
+    /// thread instead of after a wake of the flush thread. The write cannot block, because the
+    /// pipe is empty, and nothing is ahead of the frame, so frames stay in order. Otherwise the
+    /// frame queues for the flush thread.
+    fn push_frame(&self, frame: [u8; FRAME_SIZE]) {
         let mut b = self.buffer.lock().unwrap();
-        b.extend_from_slice(&cid.to_ne_bytes());
-        b.extend_from_slice(&(rid as u64).to_ne_bytes());
-        b.extend_from_slice(&(rp as u64).to_ne_bytes());
-        b.extend_from_slice(&(ap as u64).to_ne_bytes());
+        if self.requests_in_flight.load(Ordering::Relaxed) < DIRECT_WRITE_IN_FLIGHT_LIMIT
+            && b.is_empty()
+            && !self.flushing.load(Ordering::Acquire)
+            && write_frame_to_empty_pipe(self.pipe_fd, &frame)
+        {
+            return;
+        }
+        b.extend_from_slice(&frame);
         drop(b);
         self.condvar.notify_one();
+    }
+    fn push_success(&self, cid: u64, rid: usize, rp: usize, ap: usize) {
+        let mut f = [0u8; FRAME_SIZE];
+        f[0..8].copy_from_slice(&cid.to_ne_bytes());
+        f[8..16].copy_from_slice(&(rid as u64).to_ne_bytes());
+        f[16..24].copy_from_slice(&(rp as u64).to_ne_bytes());
+        f[24..32].copy_from_slice(&(ap as u64).to_ne_bytes());
+        self.push_frame(f);
     }
     fn push_error(&self, cid: u64, rid: usize, et: RequestErrorType, em: String) {
         let cs = CString::new(em).unwrap_or_else(|_| CString::new("unknown error").unwrap());
@@ -746,13 +818,11 @@ impl SharedPipeWriter {
         // Pack error_type in top byte, pointer in low 56 bits.
         // On standard x86_64/aarch64 userspace, pointers use at most 48 bits.
         let pk = ((et as u64) << 56) | (p & 0x00FFFFFFFFFFFFFF);
-        let mut b = self.buffer.lock().unwrap();
-        b.extend_from_slice(&cid.to_ne_bytes());
-        b.extend_from_slice(&(rid as u64).to_ne_bytes());
-        b.extend_from_slice(&0u64.to_ne_bytes());
-        b.extend_from_slice(&pk.to_ne_bytes());
-        drop(b);
-        self.condvar.notify_one();
+        let mut f = [0u8; FRAME_SIZE];
+        f[0..8].copy_from_slice(&cid.to_ne_bytes());
+        f[8..16].copy_from_slice(&(rid as u64).to_ne_bytes());
+        f[24..32].copy_from_slice(&pk.to_ne_bytes());
+        self.push_frame(f);
     }
     /// Push a pubsub message with inline data (no heap pointer transfer).
     /// Format: cid(8) sentinel(8) total_len(8) unused(8) + kind(4) msg_len(4) msg(...) ch_len(4) ch(...) pat_len(4) pat(...)
@@ -936,6 +1006,94 @@ mod pipe_write_tests {
             pipe_write_len(libc::c_uint::MAX as usize + 1),
             libc::c_uint::MAX as usize + 1
         );
+    }
+
+    /// What stands ahead of a reply when it is pushed.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    enum Ahead {
+        Nothing,
+        UnreadBytes,
+        QueuedFrame,
+        Flush,
+        OtherRequests(usize),
+    }
+
+    /// A reply is written to the pipe by the pushing thread only when the pipe is empty, no frame
+    /// is queued or being written, and fewer other requests than the limit are in flight;
+    /// otherwise it queues, last, for the flush thread.
+    #[cfg(all(target_os = "linux", not(miri)))]
+    #[rstest::rstest]
+    #[case::nothing(Ahead::Nothing, true)]
+    #[case::unread_bytes_in_the_pipe(Ahead::UnreadBytes, false)]
+    #[case::a_queued_frame(Ahead::QueuedFrame, false)]
+    #[case::a_flush_in_progress(Ahead::Flush, false)]
+    #[case::fewer_other_requests_than_the_limit(
+        Ahead::OtherRequests(crate::DIRECT_WRITE_IN_FLIGHT_LIMIT - 1),
+        true
+    )]
+    #[case::as_many_other_requests_as_the_limit(
+        Ahead::OtherRequests(crate::DIRECT_WRITE_IN_FLIGHT_LIMIT),
+        false
+    )]
+    fn reply_skips_the_flush_thread_only_when_nothing_is_ahead(
+        #[case] ahead: Ahead,
+        #[case] written_directly: bool,
+    ) {
+        use super::*;
+        let mut fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pipe = SharedPipeWriter::new(fds[1]);
+        let unread = || {
+            let mut n: libc::c_int = 0;
+            assert_eq!(unsafe { libc::ioctl(fds[0], libc::FIONREAD, &mut n) }, 0);
+            n as usize
+        };
+        let _other_requests: Vec<_> = match ahead {
+            Ahead::Nothing => vec![],
+            Ahead::UnreadBytes => {
+                let bytes = [0u8; FRAME_SIZE];
+                assert_eq!(
+                    unsafe { libc::write(fds[1], bytes.as_ptr().cast(), FRAME_SIZE) },
+                    FRAME_SIZE as isize
+                );
+                vec![]
+            }
+            Ahead::QueuedFrame => {
+                pipe.buffer
+                    .lock()
+                    .unwrap()
+                    .extend_from_slice(&[0u8; FRAME_SIZE]);
+                vec![]
+            }
+            Ahead::Flush => {
+                pipe.flushing.store(true, Ordering::Relaxed);
+                vec![]
+            }
+            Ahead::OtherRequests(n) => (0..n).map(|_| pipe.request_in_flight()).collect(),
+        };
+        let (unread_before, queued_before) = (unread(), pipe.buffer.lock().unwrap().len());
+
+        pipe.push_success(7, 42, 0, 0);
+
+        let mut reply = [0u8; FRAME_SIZE];
+        reply[0..8].copy_from_slice(&7u64.to_ne_bytes());
+        reply[8..16].copy_from_slice(&42u64.to_ne_bytes());
+        let queued = pipe.buffer.lock().unwrap().clone();
+        if written_directly {
+            assert_eq!(unread(), unread_before + FRAME_SIZE);
+            assert_eq!(queued.len(), queued_before);
+            let mut read_back = [0u8; FRAME_SIZE];
+            let n = unsafe { libc::read(fds[0], read_back.as_mut_ptr().cast(), FRAME_SIZE) };
+            assert_eq!((n, read_back), (FRAME_SIZE as isize, reply));
+        } else {
+            assert_eq!(unread(), unread_before);
+            assert_eq!(queued.len(), queued_before + FRAME_SIZE);
+            assert_eq!(queued[queued_before..], reply);
+        }
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
     }
 }
 
@@ -1990,11 +2148,7 @@ mod tests_ffi_credentials_provider {
 }
 
 fn create_pipe_writer(pipe_write_fd: i32) -> &'static SharedPipeWriter {
-    let w = Box::new(SharedPipeWriter {
-        buffer: std::sync::Mutex::new(Vec::with_capacity(FRAME_SIZE * 64)),
-        condvar: Condvar::new(),
-        pipe_fd: pipe_write_fd,
-    });
+    let w = Box::new(SharedPipeWriter::new(pipe_write_fd));
     // Leak to get 'static lifetime — the pipe writer lives for the process lifetime.
     let w_ref: &'static SharedPipeWriter = Box::leak(w);
     let fd = pipe_write_fd;
@@ -2019,6 +2173,7 @@ fn create_pipe_writer(pipe_write_fd: i32) -> &'static SharedPipeWriter {
                     if fc <= flush_threshold {
                         let mut d = Vec::with_capacity(FRAME_SIZE * 4);
                         std::mem::swap(&mut *buf, &mut d);
+                        sw.flushing.store(true, Ordering::Relaxed);
                         d
                     } else {
                         drop(buf);
@@ -2026,10 +2181,12 @@ fn create_pipe_writer(pipe_write_fd: i32) -> &'static SharedPipeWriter {
                         let mut buf = sw.buffer.lock().unwrap();
                         let mut d = Vec::with_capacity(FRAME_SIZE * 64);
                         std::mem::swap(&mut *buf, &mut d);
+                        sw.flushing.store(true, Ordering::Relaxed);
                         d
                     }
                 };
                 if data.is_empty() {
+                    sw.flushing.store(false, Ordering::Release);
                     continue;
                 }
                 let mut off = 0;
@@ -2051,6 +2208,7 @@ fn create_pipe_writer(pipe_write_fd: i32) -> &'static SharedPipeWriter {
                         return;
                     }
                 }
+                sw.flushing.store(false, Ordering::Release);
             }
         })
         .expect("flush thread");
@@ -2158,9 +2316,14 @@ impl ClientAdapter {
                 let cid = self
                     .pipe_client_id
                     .load(std::sync::atomic::Ordering::Relaxed);
-                if cid != 0 && get_async_pipe().is_some() {
+                if cid != 0
+                    && let Some(pipe) = get_async_pipe()
+                {
+                    let in_flight = pipe.request_in_flight();
                     self.runtime.spawn(async move {
-                        match request_future.await {
+                        let result = request_future.await;
+                        drop(in_flight);
+                        match result {
                             Ok(value) => {
                                 let buf: &[(*mut u8, usize)] =
                                     response_buf.as_ref().map(|rb| rb.as_slice()).unwrap_or(&[]);
@@ -9728,11 +9891,7 @@ mod tests_push_notification_safety {
             std::sync::RwLock::new(Some(counting_callback as NonNullPubSubCallback));
         let provider_resolver_id = usize::MAX / 2 + 302;
         let adapter_id = usize::MAX / 2 + 303;
-        let pipe = SharedPipeWriter {
-            buffer: std::sync::Mutex::new(Vec::new()),
-            condvar: Condvar::new(),
-            pipe_fd: -1,
-        };
+        let pipe = SharedPipeWriter::new(-1);
         let delivery = async_push_delivery_mode(
             Some(counting_callback as NonNullPubSubCallback),
             provider_resolver_id as u64,
@@ -9766,11 +9925,7 @@ mod tests_push_notification_safety {
         reset_callback_count();
         let callback_store =
             std::sync::RwLock::new(Some(counting_callback as NonNullPubSubCallback));
-        let pipe = SharedPipeWriter {
-            buffer: std::sync::Mutex::new(Vec::new()),
-            condvar: Condvar::new(),
-            pipe_fd: -1,
-        };
+        let pipe = SharedPipeWriter::new(-1);
         let push = redis::PushInfo {
             kind: redis::PushKind::Disconnection,
             data: vec![],
@@ -9808,11 +9963,7 @@ mod tests_push_notification_safety {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset_callback_count();
         let callback_store = std::sync::RwLock::new(None);
-        let pipe = SharedPipeWriter {
-            buffer: std::sync::Mutex::new(Vec::new()),
-            condvar: Condvar::new(),
-            pipe_fd: -1,
-        };
+        let pipe = SharedPipeWriter::new(-1);
         let delivery = async_push_delivery_mode(None, 555);
         let push = message_push();
 
@@ -9845,11 +9996,7 @@ mod tests_push_notification_safety {
         reset_callback_count();
         let callback_store = std::sync::RwLock::new(None);
         let adapter_id = 557;
-        let pipe = SharedPipeWriter {
-            buffer: std::sync::Mutex::new(Vec::new()),
-            condvar: Condvar::new(),
-            pipe_fd: -1,
-        };
+        let pipe = SharedPipeWriter::new(-1);
         let delivery = async_push_delivery_mode(None, 556);
 
         *callback_store.write().unwrap() = Some(counting_callback as NonNullPubSubCallback);
@@ -9891,11 +10038,7 @@ mod tests_push_notification_safety {
         reset_callback_count();
         let callback_store = std::sync::RwLock::new(None);
         let adapter_id = 558;
-        let pipe = SharedPipeWriter {
-            buffer: std::sync::Mutex::new(Vec::new()),
-            condvar: Condvar::new(),
-            pipe_fd: -1,
-        };
+        let pipe = SharedPipeWriter::new(-1);
         let delivery = async_push_delivery_mode(None, 0);
 
         *callback_store.write().unwrap() = Some(counting_callback as NonNullPubSubCallback);

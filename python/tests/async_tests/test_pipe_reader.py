@@ -20,6 +20,8 @@ from glide import glide_client as pipe
 from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.config import GlideClientConfiguration, NodeAddress
 
+from tests.async_tests.conftest import create_client
+
 
 def test_direct_client_finalizer_can_run_while_cffi_is_locked(monkeypatch):
     glide_ffi = _GlideFFI()
@@ -774,3 +776,42 @@ async def test_scope_grant_wakes_owning_loop(scope_client, anyio_backend, failed
             await tasks.start(complete)
     assert client._pending_futures == {}
     client._lib.glide_scope_release.assert_not_called()
+
+
+def _pipe_flush_thread_wakes() -> int:
+    """Wakes of this process's pipe flush threads, counted as voluntary context switches."""
+    wakes = None
+    for tid in os.listdir("/proc/self/task"):
+        try:
+            with open(f"/proc/self/task/{tid}/comm") as comm:
+                # "glide-async-pipe-flush", cut to the kernel's 15-byte thread name
+                if comm.read().strip() != "glide-async-pip":
+                    continue
+            with open(f"/proc/self/task/{tid}/status") as status:
+                for line in status:
+                    if line.startswith("voluntary_ctxt_switches:"):
+                        wakes = (wakes or 0) + int(line.split()[1])
+        except FileNotFoundError:
+            continue
+    assert wakes is not None, "no pipe flush thread in this process"
+    return wakes
+
+
+@pytest.mark.anyio
+@pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="only Linux writes a reply directly"
+)
+@pytest.mark.parametrize("cluster_mode", [True, False])
+async def test_sequential_replies_skip_the_flush_thread(
+    request, cluster_mode, anyio_backend
+):
+    client = await create_client(request, cluster_mode)
+    try:
+        await client.set("pipe-direct-write", "x")
+        before = _pipe_flush_thread_wakes()
+        for _ in range(100):
+            assert await client.get("pipe-direct-write") == b"x"
+        # Each reply woke the flush thread before the fix: about 100 wakes here.
+        assert _pipe_flush_thread_wakes() - before < 10
+    finally:
+        await client.close()
