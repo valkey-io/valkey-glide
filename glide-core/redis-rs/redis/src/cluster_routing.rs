@@ -652,16 +652,50 @@ impl ResponsePolicy {
 
             b"WAITAOF" => Some(ResponsePolicy::AggregateArray(ArrayAggregateOp::Min)),
 
-            b"ACL SETUSER" | b"ACL DELUSER" | b"ACL SAVE" | b"AUTH" | b"CLIENT PAUSE"
-            | b"CLIENT REPLY" | b"CLIENT SETNAME" | b"CLIENT SETINFO" | b"CLIENT UNPAUSE"
-            | b"CONFIG SET" | b"CONFIG RESETSTAT" | b"CONFIG REWRITE" | b"FLUSHALL"
-            | b"FLUSHDB" | b"FUNCTION DELETE" | b"FUNCTION FLUSH" | b"FUNCTION LOAD"
-            | b"FUNCTION RESTORE" | b"GRAPH.CONFIG SET" | b"GRAPH.UDF DELETE"
-            | b"GRAPH.UDF FLUSH" | b"GRAPH.UDF LOAD" | b"MEMORY PURGE" | b"MSET" | b"JSON.MSET"
-            | b"PING" | b"SCRIPT FLUSH" | b"SCRIPT LOAD" | b"SELECT" | b"SLOWLOG RESET"
-            | b"UNWATCH" | b"WATCH" | b"RESET" | b"SAVE" => Some(ResponsePolicy::AllSucceeded),
+            b"ACL SETUSER"
+            | b"ACL DELUSER"
+            | b"ACL LOAD"
+            | b"ACL SAVE"
+            | b"AUTH"
+            | b"CLIENT CACHING"
+            | b"CLIENT CAPA"
+            | b"CLIENT IMPORT-SOURCE"
+            | b"CLIENT NO-EVICT"
+            | b"CLIENT NO-TOUCH"
+            | b"CLIENT PAUSE"
+            | b"CLIENT REPLY"
+            | b"CLIENT SETNAME"
+            | b"CLIENT SETINFO"
+            | b"CLIENT TRACKING"
+            | b"CLIENT UNPAUSE"
+            | b"CONFIG SET"
+            | b"CONFIG RESETSTAT"
+            | b"CONFIG REWRITE"
+            | b"FLUSHALL"
+            | b"FLUSHDB"
+            | b"FUNCTION DELETE"
+            | b"FUNCTION FLUSH"
+            | b"FUNCTION LOAD"
+            | b"FUNCTION RESTORE"
+            | b"GRAPH.CONFIG SET"
+            | b"GRAPH.UDF DELETE"
+            | b"GRAPH.UDF FLUSH"
+            | b"GRAPH.UDF LOAD"
+            | b"MEMORY PURGE"
+            | b"MSET"
+            | b"JSON.MSET"
+            | b"PING"
+            | b"SCRIPT FLUSH"
+            | b"SCRIPT LOAD"
+            | b"SELECT"
+            | b"SLOWLOG RESET"
+            | b"UNWATCH"
+            | b"WATCH"
+            | b"RESET"
+            | b"SAVE" => Some(ResponsePolicy::AllSucceeded),
 
-            b"KEYS"
+            b"CLUSTER SLOT-STATS"
+            | b"KEYS"
             | b"FT._ALIASLIST"
             | b"FT._LIST"
             | b"GRAPH.LIST"
@@ -744,12 +778,19 @@ enum RouteBy {
 fn base_routing(cmd: &[u8]) -> RouteBy {
     match cmd {
         b"ACL DELUSER"
+        | b"ACL LOAD"
         | b"ACL SAVE"
         | b"ACL SETUSER"
         | b"AUTH"
+        | b"CLIENT CACHING"
+        | b"CLIENT CAPA"
+        | b"CLIENT IMPORT-SOURCE"
         | b"CLIENT KILL"
+        | b"CLIENT NO-EVICT"
+        | b"CLIENT NO-TOUCH"
         | b"CLIENT SETINFO"
         | b"CLIENT SETNAME"
+        | b"CLIENT TRACKING"
         | b"CONFIG RESETSTAT"
         | b"CONFIG REWRITE"
         | b"CONFIG SET"
@@ -775,6 +816,7 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"BGSAVE"
         | b"CLIENT PAUSE"
         | b"CLIENT UNPAUSE"
+        | b"CLUSTER SLOT-STATS"
         | b"DBSIZE"
         | b"DEBUG"
         | b"FLUSHALL"
@@ -929,9 +971,13 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"CLUSTER COUNTKEYSINSLOT"
         | b"CLUSTER DELSLOTS"
         | b"CLUSTER DELSLOTSRANGE"
+        | b"CLUSTER FLUSHSLOT"
         | b"CLUSTER GETKEYSINSLOT"
         | b"CLUSTER SETSLOT" => RouteBy::SecondArgSlot,
 
+        // Routable::command joins a container and its subcommand with a space.
+        // Argument 1 is the subcommand name, so never hash it as a key.
+        _ if cmd.contains(&b' ') => RouteBy::Random,
         _ => RouteBy::FirstKey,
     }
 }
@@ -2803,6 +2849,54 @@ mod tests_routing {
             Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
             "CLIENT LIST should be routed to a random node"
         );
+    }
+
+    #[test]
+    fn test_keyless_subcommand_routing() {
+        let random = RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+        let all_nodes = RoutingInfo::MultiNode((
+            MultipleNodeRoutingInfo::AllNodes,
+            Some(ResponsePolicy::AllSucceeded),
+        ));
+        let all_primaries = RoutingInfo::MultiNode((
+            MultipleNodeRoutingInfo::AllMasters,
+            Some(ResponsePolicy::CombineArrays),
+        ));
+        let slot_owner = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+            42,
+            SlotAddr::Master,
+        )));
+
+        for (command, expected) in [
+            (cmd("CLUSTER").arg("MYID"), &random),
+            (cmd("CLUSTER").arg("ADDSLOTSRANGE").arg(0).arg(42), &random),
+            (cmd("CLUSTER").arg("NEWSUBCOMMAND"), &random),
+            (cmd("FUNCTION").arg("DUMP"), &random),
+            (cmd("XGROUP").arg("HELP"), &random),
+            (cmd("ACL").arg("LOAD"), &all_nodes),
+            (cmd("CLIENT").arg("CACHING").arg("YES"), &all_nodes),
+            (cmd("CLIENT").arg("CAPA").arg("redirect"), &all_nodes),
+            (cmd("CLIENT").arg("IMPORT-SOURCE").arg("ON"), &all_nodes),
+            (cmd("CLIENT").arg("NO-EVICT").arg("ON"), &all_nodes),
+            (cmd("CLIENT").arg("NO-TOUCH").arg("ON"), &all_nodes),
+            (cmd("CLIENT").arg("TRACKING").arg("ON"), &all_nodes),
+            (
+                cmd("CLUSTER")
+                    .arg("SLOT-STATS")
+                    .arg("SLOTSRANGE")
+                    .arg(0)
+                    .arg(42),
+                &all_primaries,
+            ),
+            (cmd("CLUSTER").arg("FLUSHSLOT").arg(42), &slot_owner),
+        ] {
+            assert_eq!(
+                RoutingInfo::for_routable(command).as_ref(),
+                Some(expected),
+                "{command:?}"
+            );
+            assert_eq!(RoutingInfo::key_for_command(command), None, "{command:?}");
+        }
     }
 
     /// Builds a command from space-separated words, e.g. `graph("GRAPH.UDF LOAD lib code")`.

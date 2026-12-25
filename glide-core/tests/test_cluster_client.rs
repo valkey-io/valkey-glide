@@ -79,6 +79,45 @@ mod cluster_client_tests {
         });
     }
 
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_transaction_with_cluster_myid_uses_the_key_slot() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics_internal(TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                shared_server: true,
+                ..Default::default()
+            })
+            .await;
+            let client = &mut test_basics.client;
+
+            // {foo} fixes the slot at 12182, distinct from the hash of MYID (10321).
+            let key = format!("{{foo}}{}", generate_random_string(10));
+            let primary = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(key.as_bytes()),
+                SlotAddr::Master,
+            )));
+            let expected_id = client
+                .send_command(redis::cmd("CLUSTER").arg("MYID"), Some(primary))
+                .await
+                .unwrap();
+
+            let mut transaction = redis::pipe();
+            transaction.atomic().cmd("CLUSTER").arg("MYID");
+            transaction
+                .cmd("SET")
+                .arg(key)
+                .arg("value")
+                .arg("EX")
+                .arg(60);
+            let result = client
+                .send_transaction(&transaction, None, None, true)
+                .await
+                .unwrap();
+            assert_eq!(result, Value::Array(vec![expected_id, Value::Okay]));
+        });
+    }
+
     /// A pooled IAM client's re-AUTH goes to every node, but a transaction is
     /// open on one: that node's QUEUED must fail the borrow instead of hiding
     /// behind the other nodes' OK. The transaction is opened on each node in
