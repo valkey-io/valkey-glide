@@ -80,13 +80,12 @@ public class CommandManagerTest {
                         });
         return core;
     }
-    
+
     @Test
     void submitClusterScan_passesAllowNonCoveredSlots() {
         GlideCoreClient core = mock(GlideCoreClient.class);
         when(core.isConnected()).thenReturn(true);
-        when(core.executeClusterScanAsync(
-                        any(), any(), anyLong(), any(), eq(true), anyBoolean()))
+        when(core.executeClusterScanAsync(any(), any(), anyLong(), any(), eq(true), anyBoolean()))
                 .thenReturn(CompletableFuture.completedFuture(null));
         CommandManager manager = new CommandManager(core);
 
@@ -95,9 +94,7 @@ public class CommandManagerTest {
                 ScanOptions.builder().allowNonCoveredSlots(true).build(),
                 response -> response);
 
-        verify(core)
-                .executeClusterScanAsync(
-                        any(), any(), anyLong(), any(), eq(true), anyBoolean());
+        verify(core).executeClusterScanAsync(any(), any(), anyLong(), any(), eq(true), anyBoolean());
     }
 
     private static void submit(CommandManager manager, String spanName) {
