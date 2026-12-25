@@ -102,6 +102,7 @@ import glide.api.models.commands.geospatial.GeoUnit;
 import glide.api.models.commands.scan.ClusterScanCursor;
 import glide.api.models.commands.scan.ScanOptions;
 import glide.api.models.configuration.AdvancedGlideClusterClientConfiguration;
+import glide.api.models.configuration.GlideClusterClientConfiguration;
 import glide.api.models.configuration.ProtocolVersion;
 import glide.api.models.configuration.RequestRoutingConfiguration;
 import glide.api.models.configuration.RequestRoutingConfiguration.ByAddressRoute;
@@ -3580,10 +3581,63 @@ public class CommandTests {
         assertTrue(exception.getCause().getMessage().contains("Invalid scan_state_cursor id"));
     }
 
-    @ParameterizedTest(autoCloseArguments = false)
-    @MethodSource("getClients")
-    @SneakyThrows
-    public void test_cluster_scan_all_strings(GlideClusterClient clusterClient) {
+      @Timeout(60)
+  @Test
+  @SneakyThrows
+  public void test_cluster_scan_allow_non_covered_slots() {
+    // Use a dedicated cluster so removing slot coverage does not affect the shared cluster.
+    try (ValkeyCluster cluster = new ValkeyCluster(false, true, 3, 0, null, null);
+        GlideClusterClient client =
+            GlideClusterClient.createClient(
+                    GlideClusterClientConfiguration.builder()
+                        .addresses(cluster.getNodesAddr())
+                        .requestTimeout(7000)
+                        .build())
+                .get()) {
+      Map<String, String> expectedData = new LinkedHashMap<>();
+      for (int i = 0; i < 50; i++) {
+        expectedData.put("key:" + i, "value:" + i);
+      }
+      assertEquals(OK, client.mset(expectedData).get());
+
+      List<String> delSlotsCommand = new ArrayList<>(Arrays.asList("CLUSTER", "DELSLOTS"));
+      for (int slot = 1; slot <= 100; slot++) {
+        delSlotsCommand.add(String.valueOf(slot));
+      }
+      client.customCommand(delSlotsCommand.toArray(new String[0]), ALL_NODES).get();
+
+      ExecutionException exception =
+          assertThrows(
+              ExecutionException.class,
+              () ->
+                  client
+                      .scan(
+                          ClusterScanCursor.initialCursor(),
+                          ScanOptions.builder().allowNonCoveredSlots(false).build())
+                      .get());
+      assertInstanceOf(RequestException.class, exception.getCause());
+      assertTrue(exception.getCause().getMessage().contains("non-covered slots"));
+
+      Set<String> result = new LinkedHashSet<>();
+      ClusterScanCursor cursor = ClusterScanCursor.initialCursor();
+      while (!cursor.isFinished()) {
+        Object[] response =
+            client.scan(cursor, ScanOptions.builder().allowNonCoveredSlots(true).build()).get();
+        cursor.releaseCursorHandle();
+        cursor = (ClusterScanCursor) response[0];
+        for (Object datum : (Object[]) response[1]) {
+          result.add(datum.toString());
+        }
+      }
+      cursor.releaseCursorHandle();
+      assertEquals(expectedData.keySet(), result);
+    }
+  }
+
+  @ParameterizedTest(autoCloseArguments = false)
+  @MethodSource("getClients")
+  @SneakyThrows
+  public void test_cluster_scan_all_strings(GlideClusterClient clusterClient) {
         assertEquals(OK, clusterClient.flushall().get());
 
         String key = "key:" + UUID.randomUUID();
