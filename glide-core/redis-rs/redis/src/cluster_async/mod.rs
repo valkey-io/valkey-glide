@@ -579,8 +579,9 @@ impl<C> From<InternalSingleNodeRouting<C>> for InternalRoutingInfo<C> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub(crate) enum InternalSingleNodeRouting<C> {
+    #[default]
     Random,
     SpecificNode(Route),
     ByAddress(String),
@@ -592,12 +593,6 @@ pub(crate) enum InternalSingleNodeRouting<C> {
         redirect: Redirect,
         previous_routing: Box<InternalSingleNodeRouting<C>>,
     },
-}
-
-impl<C> Default for InternalSingleNodeRouting<C> {
-    fn default() -> Self {
-        Self::Random
-    }
 }
 
 impl<C> From<SingleNodeRoutingInfo> for InternalSingleNodeRouting<C> {
@@ -1624,7 +1619,12 @@ where
 
         // Converts a Result<RedisResult<Response>, _> into RedisResult<Value>
         let convert_result = |res: Result<RedisResult<Response>, _>| {
-            res.map_err(|_| RedisError::from((ErrorKind::ResponseError, "Internal failure: receiver was dropped before delivering a response"))) // this happens only if the result sender is dropped before usage.
+            res.map_err(|_| {
+                RedisError::from((
+                    ErrorKind::ResponseError,
+                    "Internal failure: receiver was dropped before delivering a response",
+                ))
+            }) // this happens only if the result sender is dropped before usage.
             .and_then(|res| res.map(extract_result))
         };
 
@@ -3808,8 +3808,10 @@ mod pipeline_routing_tests {
         pipeline
             .get("foo") // route to replica of slot 12182
             .add_command(cmd("FLUSHALL")) // route to all masters
-            .add_command(cmd("EVAL"))// route randomly
-            .cmd("CONFIG").arg("GET").arg("timeout") // unkeyed command
+            .add_command(cmd("EVAL")) // route randomly
+            .cmd("CONFIG")
+            .arg("GET")
+            .arg("timeout") // unkeyed command
             .set("foo", "bar"); // route to primary of slot 12182
 
         assert_eq!(
@@ -3839,10 +3841,15 @@ mod pipeline_routing_tests {
         pipeline.atomic();
         pipeline
             .set("{foo}bar", "baz") // route to primary of slot 12182
-            .cmd("CONFIG").arg("GET").arg("timeout") // unkeyed command
+            .cmd("CONFIG")
+            .arg("GET")
+            .arg("timeout") // unkeyed command
             .set("foo", "bar") // route to primary of slot 12182
-            .cmd("DEBUG").arg("PAUSE").arg("100") // unkeyed command
-            .cmd("ECHO").arg("hello world"); // unkeyed command
+            .cmd("DEBUG")
+            .arg("PAUSE")
+            .arg("100") // unkeyed command
+            .cmd("ECHO")
+            .arg("hello world"); // unkeyed command
 
         assert_eq!(
             route_for_pipeline(&pipeline),

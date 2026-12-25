@@ -68,7 +68,8 @@ function runNodeBenchmark(){
 function runCSharpBenchmark(){
   cd ${BENCH_FOLDER}/csharp
   dotnet clean
-  dotnet build --configuration Release /warnaserror
+  # NETSDK1138: net6.0 is out of support. Keep it a warning so the net6.0 target still builds.
+  dotnet build --configuration Release /warnaserror /warnnotaserror:NETSDK1138
   dotnet run --framework $dotnetFramework --configuration Release --resultsFile=../$1 --dataSize $2 --concurrentTasks $concurrentTasks --clients $chosenClients --host $host --clientCount $clientCount $tlsFlag $portFlag $minimalFlag
 }
 

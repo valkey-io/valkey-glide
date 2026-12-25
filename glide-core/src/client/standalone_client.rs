@@ -149,7 +149,7 @@ impl StandaloneClient {
             DEFAULT_CONNECTION_TIMEOUT,
         );
 
-        let mut stream = stream::iter(connection_request.addresses.into_iter())
+        let mut stream = stream::iter(connection_request.addresses)
             .map(move |address| {
                 let info = if address.host != pubsub_addr.host || address.port != pubsub_addr.port {
                     redis_connection_info.clone()
@@ -303,19 +303,18 @@ impl StandaloneClient {
             let replica = &self.inner.nodes[index];
 
             // Attempt to get a connection and retrieve the replica's AZ.
-            if let Ok(connection) = replica.get_connection().await {
-                if let Some(replica_az) = connection.get_az().as_deref() {
-                    if replica_az == client_az {
-                        // Update `latest_used_replica` with the index of this replica.
-                        let _ = latest_read_replica_index.compare_exchange_weak(
-                            initial_index,
-                            index,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        );
-                        return replica;
-                    }
-                }
+            if let Ok(connection) = replica.get_connection().await
+                && let Some(replica_az) = connection.get_az().as_deref()
+                && replica_az == client_az
+            {
+                // Update `latest_used_replica` with the index of this replica.
+                let _ = latest_read_replica_index.compare_exchange_weak(
+                    initial_index,
+                    index,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                return replica;
             }
         }
     }
@@ -341,30 +340,28 @@ impl StandaloneClient {
             let replica = &self.inner.nodes[index];
 
             // Attempt to get a connection and retrieve the replica's AZ.
-            if let Ok(connection) = replica.get_connection().await {
-                if let Some(replica_az) = connection.get_az().as_deref() {
-                    if replica_az == client_az {
-                        // Update `latest_used_replica` with the index of this replica.
-                        let _ = latest_read_replica_index.compare_exchange_weak(
-                            initial_index,
-                            index,
-                            Ordering::Relaxed,
-                            Ordering::Relaxed,
-                        );
-                        return replica;
-                    }
-                }
+            if let Ok(connection) = replica.get_connection().await
+                && let Some(replica_az) = connection.get_az().as_deref()
+                && replica_az == client_az
+            {
+                // Update `latest_used_replica` with the index of this replica.
+                let _ = latest_read_replica_index.compare_exchange_weak(
+                    initial_index,
+                    index,
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                );
+                return replica;
             }
         }
 
         // Step 2: Check if primary is in the same AZ
         let primary = self.get_primary_connection();
-        if let Ok(connection) = primary.get_connection().await {
-            if let Some(primary_az) = connection.get_az().as_deref() {
-                if primary_az == client_az {
-                    return primary;
-                }
-            }
+        if let Ok(connection) = primary.get_connection().await
+            && let Some(primary_az) = connection.get_az().as_deref()
+            && primary_az == client_az
+        {
+            return primary;
         }
 
         // Step 3: Fall back to any available replica using round-robin
@@ -633,6 +630,10 @@ impl StandaloneClient {
     }
 }
 
+// Passes through the large Err from ReconnectingConnection::new. Boxing it would change
+// the error type at every call site.
+// TODO: Box the Err payload and drop this allow - https://github.com/valkey-io/valkey-glide/issues/6819
+#[allow(clippy::result_large_err)]
 async fn get_connection_and_replication_info(
     address: &NodeAddress,
     retry_strategy: &RetryStrategy,
