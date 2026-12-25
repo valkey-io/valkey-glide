@@ -303,28 +303,19 @@ pub(crate) fn convert_to_expected_type(
                 .into()),
         },
         ExpectedReturnType::Lolwut => {
-            match value {
-                // RESP 2 response
-                Value::BulkString(bytes) => {
-                    let text = std::str::from_utf8(&bytes).unwrap();
-                    let res = convert_lolwut_string(text);
-                    Ok(Value::BulkString(Vec::from(res).into()))
-                }
-                // RESP 3 response
-                Value::VerbatimString {
-                    format: _,
-                    ref text,
-                } => {
-                    let res = convert_lolwut_string(text);
-                    Ok(Value::BulkString(Vec::from(res).into()))
-                }
-                _ => Err((
+            let text = match &value {
+                Value::BulkString(bytes) => std::str::from_utf8(bytes).ok(),
+                Value::VerbatimString { text, .. } => Some(text.as_str()),
+                _ => None,
+            };
+            let Some(text) = text else {
+                return Err((
                     ErrorKind::TypeError,
                     "LOLWUT response couldn't be converted to a user-friendly format",
                     format!("(response was {:?})", get_value_type(&value)),
-                )
-                    .into()),
-            }
+                ).into());
+            };
+            Ok(Value::BulkString(convert_lolwut_string(text).into()))
         }
         // Used by HRANDFIELD when the WITHVALUES arg is passed.
         // The server response can be an empty array, a flat array of key-value pairs, or a two-dimensional array of key-value pairs.
@@ -3213,6 +3204,10 @@ mod tests {
             conversion_type,
         );
         assert!(converted_4.is_err());
+
+        let invalid_utf8 = Value::BulkString(b"\xff\xfe".to_vec().into());
+        let err = convert_to_expected_type(invalid_utf8, conversion_type).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::TypeError);
     }
 
     #[test]
