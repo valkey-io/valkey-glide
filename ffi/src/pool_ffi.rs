@@ -151,9 +151,14 @@ fn get_pool_client_types() -> &'static dashmap::DashMap<u64, ClientType> {
     POOL_CLIENT_TYPES.get_or_init(dashmap::DashMap::new)
 }
 
-/// The credential provider shared by every client of a pool: the callback and
-/// the id it receives as `client_id`.
-type PoolCredentialProvider = (NonNullCredentialProviderCallback, usize);
+/// The credential provider shared by every client of a pool: the callback, the
+/// id it receives as `client_id`, and its calls that have not returned, capped
+/// at the pool's `max_size`.
+type PoolCredentialProvider = (
+    NonNullCredentialProviderCallback,
+    usize,
+    SharedProviderCalls,
+);
 
 /// Maps pool_id → credential provider, for pools created with
 /// [`glide_pool_create_with_credential_provider`]. Removed by [`glide_pool_destroy`].
@@ -167,7 +172,7 @@ fn get_pool_credential_providers() -> &'static dashmap::DashMap<u64, PoolCredent
 fn pool_credential_provider(pool_id: u64) -> Option<PoolCredentialProvider> {
     get_pool_credential_providers()
         .get(&pool_id)
-        .map(|e| *e.value())
+        .map(|e| e.value().clone())
 }
 
 /// Create a GlideClient + ClientAdapter for the pool.
@@ -185,7 +190,9 @@ fn create_pool_client(
 ) -> Result<(usize, glide_core::client::Client), String> {
     // Pooled clients share the pool's provider id; each keeps its own pipe id.
     let (credential_provider, callback_id) = match provider {
-        Some((callback, provider_id)) => (Some(callback), provider_id),
+        Some((callback, provider_id, shared_calls)) => {
+            (Some((callback, Some(shared_calls))), provider_id)
+        }
         None => (None, client_id),
     };
     let adapter_ptr = create_client_internal(
@@ -265,8 +272,11 @@ pub unsafe extern "C" fn glide_pool_create(
 /// `credential_provider_id`. Every pooled client calls `credential_provider`
 /// with `credential_provider_id` as its `client_id` argument (see
 /// [`CredentialProviderCallback`]), so one provider serves the whole pool and
-/// must be safe to call from several threads at once. A NULL
-/// `credential_provider` behaves exactly like [`glide_pool_create`].
+/// must be safe to call from several threads at once. At most `max_size`
+/// calls of it run at a time: a call that timed out still counts until it
+/// returns, so a provider that never returns holds at most `max_size` blocked
+/// threads, and further fetches fail at once. A NULL `credential_provider`
+/// behaves exactly like [`glide_pool_create`].
 ///
 /// The connection request must contain IAM credentials. A request with a
 /// `credential_provider_key`, or a provider without IAM credentials, is
@@ -305,7 +315,13 @@ pub unsafe extern "C" fn glide_pool_create_with_credential_provider(
             connection_request_ptr,
             connection_request_len,
             client_type,
-            credential_provider.map(|callback| (callback, credential_provider_id)),
+            credential_provider.map(|callback| {
+                (
+                    callback,
+                    credential_provider_id,
+                    SharedProviderCalls::new(max_size as usize),
+                )
+            }),
         )
     }
 }
@@ -432,8 +448,8 @@ unsafe fn pool_create_impl(
 
     // Store the ClientType for background creation
     get_pool_client_types().insert(pool_id, ct.clone());
-    if let Some(provider) = credential_provider {
-        get_pool_credential_providers().insert(pool_id, provider);
+    if let Some(provider) = &credential_provider {
+        get_pool_credential_providers().insert(pool_id, provider.clone());
     }
 
     // Reserve the warmup slots up front so should_create() reads the pool as full
@@ -445,9 +461,10 @@ unsafe fn pool_create_impl(
             let pool_clone = pool_arc.clone();
             let bytes = connection_request.clone();
             let ct_clone = ct.clone();
+            let provider = credential_provider.clone();
             std::thread::spawn(move || {
                 let pre_cid = glide_core::pool::allocate_client_id() as usize;
-                match create_pool_client(&bytes, ct_clone, pre_cid, credential_provider) {
+                match create_pool_client(&bytes, ct_clone, pre_cid, provider) {
                     Ok((adapter_ptr, client)) => {
                         let mut pool = pool_clone.lock();
                         if pool.state != PoolState::Running {
@@ -2047,7 +2064,7 @@ mod pool_credential_provider_tests {
     fn provider_is_stored_for_the_pool_and_removed_on_destroy() {
         let pool_id = create(&request(true, false, true), 0, PROVIDER_ID);
         assert!(pool_id > 0, "create returned {pool_id}");
-        let (_, id) = pool_credential_provider(pool_id as u64).expect("provider stored");
+        let (_, id, _) = pool_credential_provider(pool_id as u64).expect("provider stored");
         assert_eq!(id, PROVIDER_ID);
         assert_eq!(glide_pool_destroy(pool_id as u64), 0);
         assert!(pool_credential_provider(pool_id as u64).is_none());
@@ -2148,5 +2165,67 @@ mod pool_credential_provider_tests {
         // Creates start at about 0, 100, 300 and 700 ms; with no backoff the
         // waiting acquire called the provider over a thousand times.
         assert!((1..=5).contains(&calls), "provider called {calls} times");
+    }
+
+    static STALLED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static STALLED_RELEASED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Does not return until the test releases it, like a provider whose
+    /// network call hangs.
+    unsafe extern "C-unwind" fn stalled_provider(
+        _client_id: usize,
+        _access_key_id_buf: *mut u8,
+        _access_key_id_buf_len: usize,
+        _access_key_id_len: *mut usize,
+        _secret_access_key_buf: *mut u8,
+        _secret_access_key_buf_len: usize,
+        _secret_access_key_len: *mut usize,
+        _session_token_buf: *mut u8,
+        _session_token_buf_len: usize,
+        _session_token_len: *mut usize,
+        _expires_at_epoch_millis: *mut i64,
+    ) -> u8 {
+        STALLED_CALLS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        while !STALLED_RELEASED.load(std::sync::atomic::Ordering::Acquire) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        0
+    }
+
+    /// Creates that time out on a provider that never returns leave at most
+    /// `max_size` of its calls running, however many creates the pool retries.
+    #[test]
+    fn a_stalled_provider_holds_at_most_max_size_calls() {
+        let mut request =
+            connection_request::ConnectionRequest::parse_from_bytes(&request(true, false, false))
+                .unwrap();
+        // Each create then gives up on the provider after about 600 ms.
+        request.connection_timeout = 100;
+        let bytes = request.write_to_bytes().unwrap();
+        let client_type = ClientType::SyncClient;
+        let pool_id = unsafe {
+            glide_pool_create_with_credential_provider(
+                2,
+                0,
+                300_000,
+                5_000,
+                0,
+                bytes.as_ptr(),
+                bytes.len(),
+                &client_type,
+                Some(stalled_provider),
+                PROVIDER_ID + 5,
+            )
+        };
+        assert!(pool_id > 0, "create returned {pool_id}");
+
+        assert!(glide_pool_acquire_blocking(pool_id as u64, 3_000) < 0);
+        let calls = STALLED_CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        glide_pool_destroy(pool_id as u64);
+        STALLED_RELEASED.store(true, std::sync::atomic::Ordering::Release);
+
+        // Without the cap, each create after a backoff calls it again.
+        assert!((1..=2).contains(&calls), "{calls} stalled calls");
     }
 }

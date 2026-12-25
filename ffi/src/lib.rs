@@ -40,7 +40,7 @@ use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::{
     ffi::{CString, c_void},
     os::raw::{c_char, c_double, c_ulong},
@@ -981,6 +981,8 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 /// blocking worker after the request fails or the client closes. While that invocation is still
 /// running, this provider rejects new logical fetches immediately instead of invoking or queueing
 /// another callback; callback admission resumes only after the timed-out invocation returns.
+/// A pool also counts the calls of its provider across all its clients: while `max_size` of them
+/// have not returned, every client of the pool rejects new fetches the same way.
 /// Providers must return promptly or cooperate with their own cancellation mechanism. Client close
 /// does not wait for such workers, and they no longer remain owned by the closed client's runtime.
 ///
@@ -1059,14 +1061,69 @@ struct CredentialCallbackResult {
     expires_at_millis: i64,
 }
 
+/// Calls of one pool's credential provider that have not returned, counted across every client
+/// of the pool. A timed-out call keeps its count until it returns, so a provider that never
+/// returns holds at most `limit` blocked workers for the pool.
+#[derive(Clone)]
+pub(crate) struct SharedProviderCalls {
+    running: Arc<AtomicUsize>,
+    limit: usize,
+}
+
+impl SharedProviderCalls {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            running: Arc::new(AtomicUsize::new(0)),
+            limit,
+        }
+    }
+
+    /// Counts one call, unless `limit` calls are already running.
+    fn enter(&self) -> Option<SharedProviderCallGuard> {
+        let mut running = self.running.load(Ordering::Acquire);
+        loop {
+            if running >= self.limit {
+                return None;
+            }
+            match self.running.compare_exchange_weak(
+                running,
+                running + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return Some(SharedProviderCallGuard(Arc::clone(&self.running))),
+                Err(now) => running = now,
+            }
+        }
+    }
+}
+
+/// Ends one counted call when the callback returns or unwinds; see
+/// [`CredentialProviderInvocationGuard`].
+struct SharedProviderCallGuard(Arc<AtomicUsize>);
+
+impl Drop for SharedProviderCallGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Release);
+    }
+}
+
+/// A client's custom credential provider: the callback and, for a pooled client, the calls the
+/// pool's clients share.
+pub(crate) type ClientCredentialProvider = (
+    NonNullCredentialProviderCallback,
+    Option<SharedProviderCalls>,
+);
+
 /// Wraps a C `CredentialProviderCallback` function pointer as a `glide_core::iam::CredentialsProvider`.
 struct FFICredentialsProvider {
     callback: NonNullCredentialProviderCallback,
     client_id: usize,
     invocation_in_progress: Arc<AtomicBool>,
+    shared_calls: Option<SharedProviderCalls>,
 }
 // SAFETY: The callback is a C function pointer safe to share across threads. The only mutable
-// provider state is synchronized through `invocation_in_progress`.
+// provider state is synchronized through `invocation_in_progress` and `shared_calls`.
 unsafe impl Send for FFICredentialsProvider {}
 unsafe impl Sync for FFICredentialsProvider {}
 
@@ -1289,6 +1346,14 @@ impl FFICredentialsProvider {
         // invoke the foreign callback a second time without interacting with this gate.
         let _invocation_guard =
             CredentialProviderInvocationGuard(Arc::clone(&self.invocation_in_progress));
+        let _shared_call_guard = match &self.shared_calls {
+            Some(shared_calls) => Some(shared_calls.enter().ok_or_else(|| {
+                Self::credentials_error(
+                    "Too many calls of the pool's credential provider are still running",
+                )
+            })?),
+            None => None,
+        };
 
         let mut access_key_id_buf =
             Self::allocate_buffer(INITIAL_CREDENTIAL_BUFFER_SIZE, "access_key_id")?;
@@ -1555,6 +1620,7 @@ mod tests_ffi_credentials_provider {
             callback,
             client_id: 42,
             invocation_in_progress: Arc::new(AtomicBool::new(false)),
+            shared_calls: None,
         }
     }
 
@@ -3152,7 +3218,7 @@ fn create_client_internal(
     client_type: ClientType,
     pubsub_callback: PubSubCallback,
     address_resolver: AddressResolverCallback,
-    credential_provider: Option<NonNullCredentialProviderCallback>,
+    credential_provider: Option<ClientCredentialProvider>,
     client_id: usize,
     pipe_client_id: u64,
 ) -> Result<*const ClientAdapter, CreateClientError> {
@@ -3250,11 +3316,12 @@ fn create_client_internal(
             }));
         }
 
-        if let Some(callback) = credential_provider {
+        if let Some((callback, shared_calls)) = credential_provider {
             let provider = FFICredentialsProvider {
                 callback,
                 client_id,
                 invocation_in_progress: Arc::new(AtomicBool::new(false)),
+                shared_calls,
             };
             connection_request
                 .authentication_info
@@ -3385,7 +3452,7 @@ unsafe fn create_client_response(
         client_type.clone(),
         pubsub_callback,
         address_resolver,
-        credential_provider,
+        credential_provider.map(|callback| (callback, None)),
         client_id,
         client_id as u64,
     ))
@@ -4171,7 +4238,7 @@ pub unsafe extern "C-unwind" fn create_client_from_uri(
                 client_type.clone(),
                 pubsub_callback,
                 None,
-                credential_provider,
+                credential_provider.map(|callback| (callback, None)),
                 client_id,
                 0, // URI clients never use the async pipe.
             )
