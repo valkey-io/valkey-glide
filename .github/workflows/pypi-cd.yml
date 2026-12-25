@@ -714,8 +714,8 @@ jobs:
 
             # The sdist carries the FFI library's sources; version them as the wheel builds do.
             # Like the wheel jobs' step, this changes nothing until #8366 is fixed, because
-            # ffi/.cargo/config.toml has no "unknown" to replace; keeping both in step means
-            # that fix covers the sdist too.
+            # ffi/.cargo/config.toml has no "unknown" to replace. A build from the sdist takes its
+            # version from that file alone, so the #8366 fix covers the sdist only if it changes that file.
             - name: Update package version in config.toml for the FFI library
               uses: ./.github/actions/update-glide-version
               with:
