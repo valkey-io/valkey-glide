@@ -2223,21 +2223,13 @@ mod tests {
         }
     }
 
-    /// Parses a RESP error reply the way it arrives from the server.
-    fn auth_reply_error(reply: &[u8]) -> RedisError {
-        match crate::parse_redis_value(reply) {
-            Ok(Value::ServerError(e)) => e.into(),
-            other => panic!("expected a server error, got {other:?}"),
-        }
-    }
-
     #[test]
     fn auth_setup_error_rejected_credentials_fail_authentication() {
         for reply in [
             &b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"[..],
             b"-ERR invalid password\r\n",
         ] {
-            let err = auth_setup_error(auth_reply_error(reply));
+            let err = auth_setup_error(server_error(reply));
             assert_eq!(err.kind(), ErrorKind::AuthenticationFailed);
         }
     }
@@ -2248,7 +2240,7 @@ mod tests {
             &b"-ERR max number of clients reached\r\n"[..],
             b"-ERR max number of clients + cluster connections reached\r\n",
         ] {
-            let err = auth_setup_error(auth_reply_error(reply));
+            let err = auth_setup_error(server_error(reply));
             assert_eq!(err.kind(), ErrorKind::ResponseError);
             assert!(err
                 .detail()
@@ -2266,5 +2258,50 @@ mod tests {
 
         let err = auth_setup_error(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
         assert!(err.is_timeout());
+    }
+
+    /// The synchronous setup returns the max-clients reply to the first or the fallback
+    /// `AUTH` as the server's error, not as `AuthenticationFailed`.
+    #[test]
+    fn connect_keeps_max_clients_reply_to_auth() {
+        use std::io::Write;
+        use std::net::TcpListener;
+
+        const MAX_CLIENTS: &str = "-ERR max number of clients reached\r\n";
+        const WRONG_ARITY: &str = "-ERR wrong number of arguments for 'auth' command\r\n";
+
+        for replies in [vec![MAX_CLIENTS], vec![WRONG_ARITY, MAX_CLIENTS]] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let peer = std::thread::spawn(move || {
+                let (mut peer, _) = listener.accept().unwrap();
+                for reply in replies {
+                    // Reading AUTH first keeps the close from resetting the connection.
+                    assert_eq!(
+                        Parser::new().parse_value(&mut peer).unwrap(),
+                        Value::Array(vec![
+                            Value::BulkString(b"AUTH".to_vec().into()),
+                            Value::BulkString(b"secret".to_vec().into()),
+                        ])
+                    );
+                    peer.write_all(reply.as_bytes()).unwrap();
+                }
+            });
+
+            let connection_info = ConnectionInfo {
+                addr: ConnectionAddr::Tcp(addr.ip().to_string(), addr.port()),
+                redis: RedisConnectionInfo {
+                    password: Some("secret".to_string()),
+                    protocol: ProtocolVersion::RESP2,
+                    ..Default::default()
+                },
+            };
+            let Err(err) = connect(&connection_info, Some(Duration::from_secs(5))) else {
+                panic!("the server refused the connection, connect must fail");
+            };
+            assert_eq!(err.kind(), ErrorKind::ResponseError, "{err}");
+            assert_eq!(err.detail(), Some("max number of clients reached"), "{err}");
+            peer.join().unwrap();
+        }
     }
 }

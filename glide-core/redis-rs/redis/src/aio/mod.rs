@@ -1,6 +1,6 @@
 //! Adds async IO support to redis.
 use crate::cmd::{cmd, Cmd};
-use crate::connection::{get_resp3_hello_command_error, RedisConnectionInfo};
+use crate::connection::{auth_setup_error, get_resp3_hello_command_error, RedisConnectionInfo};
 use crate::pipeline::PipelineRetryStrategy;
 use crate::types::{
     ErrorKind, FromRedisValue, InfoDict, ProtocolVersion, RedisError, RedisFuture, RedisResult,
@@ -172,13 +172,13 @@ where
                     .detail()
                     .is_some_and(|msg| msg.contains("wrong number of arguments for 'auth' command"))
                 {
-                    return Err(crate::connection::auth_setup_error(e));
+                    return Err(auth_setup_error(e));
                 }
 
                 let mut command = cmd("AUTH");
                 match command.arg(password).query_async(con).await {
                     Ok(Value::Okay) => (),
-                    Err(e) => return Err(crate::connection::auth_setup_error(e)),
+                    Err(e) => return Err(auth_setup_error(e)),
                     _ => {
                         fail!((
                             ErrorKind::AuthenticationFailed,
