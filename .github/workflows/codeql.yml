@@ -122,6 +122,13 @@ jobs:
                   go build ./... || echo "Go build failed due to missing Rust dependencies, but source code is available for CodeQL analysis"
 
             # Java/Kotlin Build
+            - name: Set up JDK 11 for Java/Kotlin
+              if: matrix.language == 'java-kotlin'
+              uses: actions/setup-java@v4
+              with:
+                  distribution: "corretto"
+                  java-version: 11
+
             - name: Build Java/Kotlin components
               if: matrix.language == 'java-kotlin'
               shell: bash
