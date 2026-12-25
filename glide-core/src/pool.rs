@@ -1083,9 +1083,11 @@ pub enum ScopeSubscription {
 #[allow(clippy::collapsible_if)]
 pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[&[u8]]) {
     match cmd.to_uppercase().as_str() {
-        // Recorded before the command is sent: one the server refuses costs only a
-        // cleanup command on release. What ends a WATCH or MULTI (UNWATCH, DISCARD,
-        // EXEC) is settled from the reply (`update_state_for_reply`).
+        // Recorded before the command is sent, so release cleans up after one the
+        // server refused too: UNWATCH after a WATCH is harmless, but DISCARD after a
+        // MULTI fails with "DISCARD without MULTI", so the connection is discarded.
+        // What ends a WATCH or MULTI (UNWATCH, DISCARD, EXEC) is settled from the
+        // reply (`update_state_for_reply`).
         "WATCH" => state.watch_active = true,
         "MULTI" => state.multi_active = true,
         "SELECT" => {
