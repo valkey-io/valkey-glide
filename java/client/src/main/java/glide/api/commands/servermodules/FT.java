@@ -82,13 +82,13 @@ public class FT {
      * ).get();
      *
      * // Create a text search index with all 1.2 options:
-     * // TextField: noStem=true, weight=2.0, withSuffixTrie=true, noSuffixTrie=false, sortable=true
+     * // TextField: noStem=true, weight=1.0, withSuffixTrie=true, noSuffixTrie=false, sortable=true
      * // NumericField and TagField: sortable=true
      * // Note: noStopWords and stopWords are mutually exclusive; withOffsets and noOffsets are
      * // mutually exclusive; withSuffixTrie and noSuffixTrie are mutually exclusive.
      * FT.create(client, "text_idx",
      *     new FieldInfo[] {
-     *         new FieldInfo("title", new TextField(true, 2.0, true, false, true)),
+     *         new FieldInfo("title", new TextField(true, 1.0, true, false, true)),
      *         new FieldInfo("price", new NumericField(true)),
      *         new FieldInfo("category", new TagField(',', false, true)),
      *     },

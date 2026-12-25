@@ -12,13 +12,6 @@ interface BaseField {
     alias?: GlideString;
     /** If set, the field value can be used for sorting. Applies to TEXT, TAG, and NUMERIC fields. */
     sortable?: boolean;
-    /**
-     * If set, keeps the sorted value in its original (un-normalized) form, e.g. preserving case
-     * for TEXT/TAG fields that would otherwise be lowercased for sorting (valkey-search 1.3.0).
-     * Requires `sortable` to also be set; emitted directly after `SORTABLE`, the only position
-     * valkey-search recognises `UNF` in. Needs `search.emulate-release` >= 1.3.0.
-     */
-    unf?: boolean;
 }
 
 /**
@@ -202,12 +195,6 @@ export interface FtCreateOptions {
      * literal string "1" regardless of this option. The scoring behaviour itself is unaffected.
      */
     scoreField?: GlideString;
-    /**
-     * Emits `NOHL`. valkey-search does not support highlighting at all, so this is a genuine
-     * no-op on this engine; the token is accepted but not even stored for FT.INFO to report.
-     * Implemented for wire compatibility with RediSearch clients.
-     */
-    noHighlight?: boolean;
 }
 
 /** Additional parameters for {@link GlideFt.aggregate | FT.AGGREGATE} command. */
@@ -632,9 +619,7 @@ export interface FtInfoOptions {
  *   rather than pre-restricting the vector index's own search space. {@link FtHybridVsimArm.efRuntime}
  *   on the same VSIM arm is rejected when this policy is set (confirmed live and guarded
  *   client-side: "EF_RUNTIME is irrelevant for POLICY ADHOC").
- * - `"BATCHES"`: Evaluates the filter in batches drawn from the vector index. Required for
- *   {@link FtHybridVsimFilter.batchSize} to be set (confirmed live and guarded client-side:
- *   "BATCH_SIZE requires POLICY BATCHES").
+ * - `"BATCHES"`: Evaluates the filter in batches drawn from the vector index.
  */
 export type HybridFilterPolicy = "ADHOC" | "BATCHES";
 
@@ -654,16 +639,6 @@ export interface FtHybridVsimFilter {
      * all -- confirmed live).
      */
     policy?: HybridFilterPolicy;
-    /**
-     * Tunes how many candidates `POLICY BATCHES` draws per batch. Requires
-     * `policy: "BATCHES"`. Confirmed live: the value is accepted but currently discarded by the
-     * server, so this currently has no observable effect; included for forward compatibility
-     * and because the server still validates its presence/ordering against `policy`. Validated
-     * client-side too: {@link GlideFt.hybrid} throws an `Error` if `batchSize` is set without
-     * `policy: "BATCHES"`, rather than serializing the invalid combination and relying on a
-     * server round trip to reject it.
-     */
-    batchSize?: number;
 }
 
 /**
@@ -731,9 +706,8 @@ export interface FtHybridVsimArm {
     vector: GlideString;
     /**
      * The number of nearest neighbours to return. Confirmed live: optional on the wire --
-     * omitting the whole KNN block (which happens when `k`, `efRuntime` and `shardKRatio` are
-     * all unset) defaults to 10, the same default RediSearch documents for FT.HYBRID's VSIM
-     * clause.
+     * omitting the whole KNN block (which happens when `k` and `efRuntime` are both unset)
+     * defaults to 10.
      */
     k?: number;
     /**
@@ -744,13 +718,6 @@ export interface FtHybridVsimArm {
      * invalid combination and relying on a server round trip to reject it.
      */
     efRuntime?: number;
-    /**
-     * Tunes how much of `k` each shard returns during a cluster fanout. Confirmed live: parsed
-     * and accepted but does not change query results, only how much work each shard does to
-     * produce them -- accepted here so a query written for RediSearch is not rejected by this
-     * client either.
-     */
-    shardKRatio?: number;
     /**
      * Exposes this arm's score (the vector distance) under the given column name. See
      * {@link FtHybridSearchArm.yieldScoreAs}'s docstring for the LOAD-clause restriction that
@@ -814,8 +781,7 @@ export interface FtHybridLinear {
  * alias (if any), a positional default `@__arm<i>_score`, and (for this SEARCH+VSIM two-arm
  * shape) `@__search_score` / `@__vector_score` specifically.
  *
- * This is a valkey-search extension not present in RediSearch's FT.HYBRID (included here anyway
- * rather than dropped).
+ * This is a valkey-search extension.
  */
 export interface FtHybridFunction {
     method: "FUNCTION";
@@ -880,13 +846,12 @@ export type FtHybridOptions = {
     withCursor?: FtWithCursor;
     /**
      * Restricts the query to the local shard rather than fanning out across the cluster. This is
-     * a valkey-search extension not present in RediSearch's FT.HYBRID (included here anyway
-     * rather than dropped). Confirmed live: LOCALONLY is accepted anywhere in this tail BEFORE
-     * PARAMS (including after DIALECT or a LOAD clause) but is rejected ("Unexpected argument
-     * `LOCALONLY`") once PARAMS has been parsed, regardless of what follows PARAMS. `GlideFt.hybrid`
-     * always emits it before `params` and `clauses` (PARAMS always follows it immediately), so
-     * this restriction is handled transparently regardless of the order its own arguments were
-     * given in.
+     * a valkey-search extension. Confirmed live: LOCALONLY is accepted anywhere in this tail
+     * BEFORE PARAMS (including after DIALECT or a LOAD clause) but is rejected ("Unexpected
+     * argument `LOCALONLY`") once PARAMS has been parsed, regardless of what follows PARAMS.
+     * `GlideFt.hybrid` always emits it before `params` and `clauses` (PARAMS always follows it
+     * immediately), so this restriction is handled transparently regardless of the order its own
+     * arguments were given in.
      */
     localOnly?: boolean;
     /** Overrides the timeout parameter of the module, in milliseconds. */

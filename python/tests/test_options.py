@@ -28,9 +28,6 @@ from glide_shared.commands.server_modules.ft_options.ft_aggregate_options import
 )
 from glide_shared.commands.server_modules.ft_options.ft_create_options import (
     FtCreateOptions,
-    NumericField,
-    TagField,
-    TextField,
 )
 from glide_shared.commands.server_modules.ft_options.ft_hybrid_options import (
     FtHybridCombine,
@@ -52,6 +49,8 @@ from glide_shared.commands.stream import (
     TrimByMinId,
 )
 from glide_shared.constants import TEncodable
+from glide_shared.exceptions import RequestError
+from glide_shared.routes import SlotIdRoute, SlotType
 
 from tests.utils.ft_test_helpers import json_groupby_column
 from tests.utils.utils import is_single_response
@@ -553,22 +552,18 @@ class TestFtHybridVsimArm:
         args = FtHybridVsimArm("vec", "$q", k=5).to_args()
         assert args == ["VSIM", "@vec", "$q", "KNN", "2", "K", "5"]
 
-    def test_ef_runtime_and_shard_k_ratio(self):
-        args = FtHybridVsimArm(
-            "vec", "$q", k=5, ef_runtime=100, shard_k_ratio=0.5
-        ).to_args()
+    def test_k_and_ef_runtime(self):
+        args = FtHybridVsimArm("vec", "$q", k=5, ef_runtime=100).to_args()
         assert args == [
             "VSIM",
             "@vec",
             "$q",
             "KNN",
-            "6",
+            "4",
             "K",
             "5",
             "EF_RUNTIME",
             "100",
-            "SHARD_K_RATIO",
-            "0.5",
         ]
 
     def test_ef_runtime_rejected_with_adhoc_filter_policy(self):
@@ -641,25 +636,11 @@ class TestFtHybridVsimFilter:
         ).to_args()
         assert args == ["FILTER", "3", "@title:hello", "POLICY", "ADHOC"]
 
-    def test_batch_size_requires_policy_batches(self):
-        with pytest.raises(ValueError):
-            FtHybridVsimFilter("@title:hello", batch_size=10)
-
-    def test_policy_batches_with_batch_size(self):
+    def test_policy_batches_forces_counted_form(self):
         args = FtHybridVsimFilter(
-            "@title:hello",
-            policy=HybridFilterPolicy.BATCHES,
-            batch_size=10,
+            "@title:hello", policy=HybridFilterPolicy.BATCHES
         ).to_args()
-        assert args == [
-            "FILTER",
-            "5",
-            "@title:hello",
-            "POLICY",
-            "BATCHES",
-            "BATCH_SIZE",
-            "10",
-        ]
+        assert args == ["FILTER", "3", "@title:hello", "POLICY", "BATCHES"]
 
 
 class TestFtHybridCombine:
@@ -824,23 +805,6 @@ class TestFtCreateOptionsScoreField:
         assert args == ["FILTER", "@price>0", "SCORE_FIELD", "price"]
 
 
-class TestFtCreateOptionsNoHighlight:
-
-    def test_no_highlight_absent_by_default(self):
-        assert "NOHL" not in FtCreateOptions().to_args()
-
-    def test_no_highlight_emits_flag(self):
-        args = FtCreateOptions(no_highlight=True).to_args()
-        assert args == ["NOHL"]
-
-
-class TestFtCreateFieldUnfRequiresSortable:
-    @pytest.mark.parametrize("field_class", [TextField, TagField, NumericField])
-    def test_unf_without_sortable_raises(self, field_class):
-        with pytest.raises(ValueError, match="unf requires sortable=True"):
-            field_class("field", unf=True)
-
-
 class TestFtCreateOptionsFilter:
     def test_empty_filter_raises(self):
         with pytest.raises(ValueError, match="filter cannot be empty"):
@@ -952,3 +916,18 @@ class TestZeroValuedArgsAreForwarded:
             ["key"],
             ["key", "2"],
         ]
+
+
+class TestSlotIdRoute:
+    @pytest.mark.parametrize("slot_id", [0, 16383])
+    def test_accepts_slot_ids_in_range(self, slot_id: int):
+        assert SlotIdRoute(SlotType.PRIMARY, slot_id).slot_id == slot_id
+
+    @pytest.mark.parametrize("slot_id", [-1, 16384])
+    def test_rejects_out_of_range_slot_ids(self, slot_id: int):
+        with pytest.raises(
+            RequestError,
+            match=rf"^Invalid slot ID: {slot_id}\. Slot ID must be between 0 and 16383$",
+        ) as excinfo:
+            SlotIdRoute(SlotType.PRIMARY, slot_id)
+        assert excinfo.type is RequestError

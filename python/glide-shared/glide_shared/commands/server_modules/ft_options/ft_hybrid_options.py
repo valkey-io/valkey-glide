@@ -33,8 +33,7 @@ class HybridFilterPolicy(Enum):
     pre-restricting the vector index's own search space. ``EF_RUNTIME`` on the same VSIM arm is
     rejected when this policy is set."""
     BATCHES = "BATCHES"
-    """Evaluates the filter in batches drawn from the vector index. Required for `batch_size` to
-    be set on `FtHybridVsimFilter`."""
+    """Evaluates the filter in batches drawn from the vector index."""
 
 
 class FtHybridVsimFilter:
@@ -51,7 +50,6 @@ class FtHybridVsimFilter:
         self,
         expression: TEncodable,
         policy: Optional[HybridFilterPolicy] = None,
-        batch_size: Optional[int] = None,
     ):
         """
         Initialize a new FtHybridVsimFilter instance.
@@ -62,20 +60,9 @@ class FtHybridVsimFilter:
             policy (Optional[HybridFilterPolicy]): Controls how the filter is applied. See
                 `HybridFilterPolicy`. Setting this uses the counted VSIM FILTER form, which the
                 server requires in order to recognise POLICY.
-            batch_size (Optional[int]): Tunes how many candidates ``POLICY BATCHES`` draws per
-                batch. Requires ``policy=HybridFilterPolicy.BATCHES``. The server accepts the value
-                but currently discards it (valkey-search issue #1457), so it has no observable
-                effect yet. It is still sent, and the server validates its presence and ordering
-                against ``policy``.
-
-        Raises:
-            ValueError: If `batch_size` is set without ``policy=HybridFilterPolicy.BATCHES``.
         """
-        if batch_size is not None and policy != HybridFilterPolicy.BATCHES:
-            raise ValueError("batch_size requires policy=HybridFilterPolicy.BATCHES.")
         self.expression = expression
         self.policy = policy
-        self.batch_size = batch_size
 
     def to_args(self) -> List[TEncodable]:
         """
@@ -83,19 +70,14 @@ class FtHybridVsimFilter:
 
         Returns:
             List[TEncodable]: A list of FILTER clause arguments, in the server's counted form
-                when `policy` or `batch_size` is set, or the uncounted extension form otherwise.
+                when `policy` is set, or the uncounted valkey-search extension form otherwise.
         """
-        sub_args: List[TEncodable] = []
-        if self.policy is not None:
-            sub_args.extend([FtHybridKeywords.POLICY, self.policy.value])
-        if self.batch_size is not None:
-            sub_args.extend([FtHybridKeywords.BATCH_SIZE, str(self.batch_size)])
-        if not sub_args:
+        if self.policy is None:
             return [FtHybridKeywords.FILTER, self.expression]
-        token_count = 1 + len(sub_args)
+        sub_args: List[TEncodable] = [FtHybridKeywords.POLICY, self.policy.value]
         return [
             FtHybridKeywords.FILTER,
-            str(token_count),
+            str(1 + len(sub_args)),
             self.expression,
         ] + sub_args
 
@@ -159,8 +141,7 @@ class FtHybridVsimArm:
     The VSIM arm of an FT.HYBRID query: a vector similarity search against a vector field, run
     alongside the SEARCH arm and fused with it.
 
-    The query vector can be given two ways, mirroring ``redis-py``'s ``vector_data`` convention so
-    code written against RediSearch's typed client ports over with the same two call shapes:
+    The query vector can be given two ways:
 
     - As raw bytes (or any other `TEncodable`): the client generates an internal ``$``-prefixed
       PARAMS entry under the hood and references it on the wire. FT.HYBRID's VSIM clause has no
@@ -180,7 +161,6 @@ class FtHybridVsimArm:
         vector: TEncodable,
         k: Optional[int] = None,
         ef_runtime: Optional[int] = None,
-        shard_k_ratio: Optional[float] = None,
         yield_score_as: Optional[TEncodable] = None,
         filter: Optional[FtHybridVsimFilter] = None,
     ):
@@ -196,15 +176,10 @@ class FtHybridVsimArm:
                 A string starting with ``$`` is always treated as a parameter reference, never as
                 literal vector bytes.
             k (Optional[int]): The number of nearest neighbours to return. Optional on the wire:
-                omitting the whole KNN block (which happens when `k`, `ef_runtime` and
-                `shard_k_ratio` are all unset) defaults to 10, the same default RediSearch
-                documents for FT.HYBRID's VSIM clause.
+                omitting the whole KNN block (which happens when `k` and `ef_runtime` are both
+                unset) defaults to 10.
             ef_runtime (Optional[int]): HNSW search-time effort parameter. Only valid when the KNN
                 block is written (RANGE is not currently supported by this typed API).
-            shard_k_ratio (Optional[float]): Tunes how much of `k` each shard returns during a
-                cluster fanout. The server parses and accepts it but does not change query results,
-                only how much work each shard does to produce them. It is accepted here so a query
-                written for RediSearch is not rejected by this client.
             yield_score_as (Optional[TEncodable]): Exposes this arm's score (the vector distance)
                 under the given column name. See `FtHybridSearchArm.yield_score_as`'s docstring for
                 the LOAD-clause restriction that applies identically here.
@@ -215,9 +190,7 @@ class FtHybridVsimArm:
             ValueError: If `ef_runtime` is set while `filter.policy` is
                 `HybridFilterPolicy.ADHOC` -- the server rejects that combination outright
                 ("EF_RUNTIME is irrelevant for POLICY ADHOC", see `HybridFilterPolicy.ADHOC`'s
-                docstring). Mirrors the client-side validation `FtHybridVsimFilter` already does
-                for `batch_size` with a non-`BATCHES` policy, so this is caught immediately rather
-                than on a server round trip.
+                docstring). This is caught immediately rather than on a server round trip.
         """
         if (
             ef_runtime is not None
@@ -233,7 +206,6 @@ class FtHybridVsimArm:
         self.vector = vector
         self.k = k
         self.ef_runtime = ef_runtime
-        self.shard_k_ratio = shard_k_ratio
         self.yield_score_as = yield_score_as
         self.filter = filter
 
@@ -283,20 +255,12 @@ class FtHybridVsimArm:
         else:
             field_ref = f"@{self.field}"
         args: List[TEncodable] = [FtHybridKeywords.VSIM, field_ref, param_ref]
-        if (
-            self.k is not None
-            or self.ef_runtime is not None
-            or self.shard_k_ratio is not None
-        ):
+        if self.k is not None or self.ef_runtime is not None:
             sub_args: List[TEncodable] = []
             if self.k is not None:
                 sub_args.extend([FtHybridKeywords.K, str(self.k)])
             if self.ef_runtime is not None:
                 sub_args.extend([FtHybridKeywords.EF_RUNTIME, str(self.ef_runtime)])
-            if self.shard_k_ratio is not None:
-                sub_args.extend(
-                    [FtHybridKeywords.SHARD_K_RATIO, str(self.shard_k_ratio)]
-                )
             args.extend([FtHybridKeywords.KNN, str(len(sub_args))] + sub_args)
         if self.yield_score_as is not None:
             args.extend([FtHybridKeywords.YIELD_SCORE_AS, self.yield_score_as])
@@ -447,7 +411,7 @@ class FtHybridFunction(FtHybridCombine):
     ``YIELD_SCORE_AS`` alias (if any), a positional default ``@__arm<i>_score``, and (for this
     SEARCH+VSIM two-arm shape) ``@__search_score`` / ``@__vector_score`` specifically.
 
-    This is a valkey-search extension not present in RediSearch's FT.HYBRID.
+    This is a valkey-search extension.
 
     Since: Valkey 9.1.0 and Valkey Search 1.3.0.
     """
@@ -547,10 +511,10 @@ class FtHybridOptions:
             with_cursor (Optional[FtWithCursor]): Requests a paged reply. See
                 `FtWithCursor`.
             local_only (Optional[bool]): Restricts the query to the local shard rather than fanning
-                out across the cluster. This is a valkey-search extension not present in RediSearch's
-                FT.HYBRID. LOCALONLY is accepted only before PARAMS on the wire, and the server rejects
-                it once PARAMS has been parsed. `to_args` always emits it before `params` and `clauses`,
-                so the order of the options does not affect it.
+                out across the cluster. This is a valkey-search extension. LOCALONLY is accepted only
+                before PARAMS on the wire, and the server rejects it once PARAMS has been parsed.
+                `to_args` always emits it before `params` and `clauses`, so the order of the
+                options does not affect it.
             timeout (Optional[int]): Overrides the timeout parameter of the module, in
                 milliseconds.
             params (Optional[Mapping[TEncodable, TEncodable]]): Param key/value pairs referenced

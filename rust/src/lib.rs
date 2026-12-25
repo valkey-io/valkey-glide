@@ -64,6 +64,7 @@ pub use write::ValkeyWrite;
 
 // Core types
 pub use error::GlideError;
+pub use routes::MultiNodeRoute;
 pub use routes::Route;
 pub use routes::SlotType;
 
@@ -143,6 +144,14 @@ pub use commands::geo::GeoSearchResult;
 pub use commands::geo::GeoSearchShape;
 pub use commands::geo::GeoSearchStoreOptions;
 pub use commands::geo::GeoUnit;
+pub use commands::graph::FromGraphValue;
+pub use commands::graph::GraphColumnIndex;
+pub use commands::graph::GraphQueryOptions;
+pub use commands::graph::GraphResult;
+pub use commands::graph::GraphRow;
+pub use commands::graph::GraphRows;
+pub use commands::graph::GraphStatistics;
+pub use commands::graph::GraphValue;
 pub use commands::set::SIsMemberStatusCode;
 pub use commands::sorted_set::AggregationType;
 pub use commands::sorted_set::LexBound;

@@ -11,9 +11,6 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import glide.api.models.GlideString;
 import glide.api.models.commands.FT.FTCreateOptions.DataType;
 import glide.api.models.commands.FT.FTCreateOptions.DistanceMetric;
-import glide.api.models.commands.FT.FTCreateOptions.NumericField;
-import glide.api.models.commands.FT.FTCreateOptions.TagField;
-import glide.api.models.commands.FT.FTCreateOptions.TextField;
 import glide.api.models.commands.FT.FTCreateOptions.VectorFieldFlat;
 import glide.api.models.commands.FT.FTCreateOptions.VectorType;
 import java.util.Arrays;
@@ -22,22 +19,21 @@ import org.junit.jupiter.api.Test;
 
 /**
  * Argv-serialization tests for the valkey-search 1.3 stable surface added to the FT.* option
- * classes: INKEYS, FLOAT16/BFLOAT16 vector types, FT.CREATE FILTER/SCORE_FIELD/NOHL, per-field UNF,
- * and {@code count}'s LIMIT 0 0 serialization. Mirrors Node's {@code GlideFtOptions.test.ts} and
- * Python's {@code test_options.py}.
+ * classes: INKEYS, FLOAT16/BFLOAT16 vector types, FT.CREATE FILTER/SCORE_FIELD, and {@code count}'s
+ * LIMIT 0 0 serialization. Mirrors Node's {@code GlideFtOptions.test.ts} and Python's {@code
+ * test_options.py}.
  */
 public class FTSearchAggregateOptionsSerializationTest {
 
     // ---- FTCreateOptions ----
 
     @Test
-    public void testFTCreateOptions_filterScoreFieldNoHighlight() {
+    public void testFTCreateOptions_filterScoreField() {
         GlideString[] args =
                 FTCreateOptions.builder()
                         .dataType(DataType.HASH)
                         .filter("@price > 0")
                         .scoreField("boost")
-                        .noHighlight(true)
                         .build()
                         .toArgs();
         List<GlideString> argList = Arrays.asList(args);
@@ -45,7 +41,6 @@ public class FTSearchAggregateOptionsSerializationTest {
         assertEquals(gs("@price > 0"), args[argList.indexOf(gs("FILTER")) + 1]);
         assertTrue(argList.contains(gs("SCORE_FIELD")));
         assertEquals(gs("boost"), args[argList.indexOf(gs("SCORE_FIELD")) + 1]);
-        assertTrue(argList.contains(gs("NOHL")));
     }
 
     @Test
@@ -53,58 +48,6 @@ public class FTSearchAggregateOptionsSerializationTest {
         assertThrows(
                 IllegalArgumentException.class,
                 () -> FTCreateOptions.builder().dataType(DataType.HASH).filter("").build().toArgs());
-    }
-
-    @Test
-    public void testFTCreateOptions_noHighlightOmittedWhenUnset() {
-        GlideString[] args = FTCreateOptions.builder().dataType(DataType.HASH).build().toArgs();
-        assertFalse(Arrays.asList(args).contains(gs("NOHL")));
-    }
-
-    // ---- Field UNF ----
-
-    @Test
-    public void testTextField_sortableThenUnf() {
-        String[] args = new TextField(false, null, false, false, true, true).toArgs();
-        List<String> argList = Arrays.asList(args);
-        int sortableIndex = argList.indexOf("SORTABLE");
-        assertTrue(sortableIndex >= 0);
-        assertEquals("UNF", args[sortableIndex + 1]);
-    }
-
-    @Test
-    public void testTextField_unfWithoutSortableThrows() {
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> new TextField(false, null, false, false, false, true));
-    }
-
-    @Test
-    public void testTagField_sortableThenUnf() {
-        String[] args = new TagField(',', false, true, true).toArgs();
-        List<String> argList = Arrays.asList(args);
-        int sortableIndex = argList.indexOf("SORTABLE");
-        assertTrue(sortableIndex >= 0);
-        assertEquals("UNF", args[sortableIndex + 1]);
-    }
-
-    @Test
-    public void testTagField_unfWithoutSortableThrows() {
-        assertThrows(IllegalArgumentException.class, () -> new TagField(',', false, false, true));
-    }
-
-    @Test
-    public void testNumericField_sortableThenUnf() {
-        String[] args = new NumericField(true, true).toArgs();
-        List<String> argList = Arrays.asList(args);
-        int sortableIndex = argList.indexOf("SORTABLE");
-        assertTrue(sortableIndex >= 0);
-        assertEquals("UNF", args[sortableIndex + 1]);
-    }
-
-    @Test
-    public void testNumericField_unfWithoutSortableThrows() {
-        assertThrows(IllegalArgumentException.class, () -> new NumericField(false, true));
     }
 
     // ---- Vector field types ----

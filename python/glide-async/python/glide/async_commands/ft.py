@@ -81,7 +81,7 @@ async def create(
         # withsuffixtrie/nosuffixtrie are mutually exclusive.
         >>> await ft.create(glide_client, "product_idx",
         ...     schema=[
-        ...         TextField("title", sortable=True, nostem=True, weight=2.0,
+        ...         TextField("title", sortable=True, nostem=True,
         ...                   withsuffixtrie=True),
         ...         NumericField("price", sortable=True),
         ...         TagField("category", sortable=True),

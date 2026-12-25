@@ -36,18 +36,16 @@ def test_rdma_is_absent_from_the_request_unless_configured():
 
 
 @pytest.mark.parametrize(
-    "config_class",
+    "config_class,position",
     [
-        BaseClientConfiguration,
-        GlideClientConfiguration,
-        GlideClusterClientConfiguration,
+        (BaseClientConfiguration, 20),
+        (GlideClientConfiguration, 23),
+        (GlideClusterClientConfiguration, 23),
     ],
 )
-def test_rdma_is_the_last_parameter(config_class):
-    # A parameter added anywhere else moves every later one, so code that
-    # passes those by position would set the wrong field.
+def test_rdma_keeps_its_positional_index(config_class, position):
     parameters = list(inspect.signature(config_class.__init__).parameters)
-    assert parameters[-1] == "rdma"
+    assert parameters.index("rdma") == position
 
 
 def test_a_positional_argument_after_compression_keeps_its_field():

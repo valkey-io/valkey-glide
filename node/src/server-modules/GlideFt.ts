@@ -103,7 +103,7 @@ export class GlideFt {
      * // Note: noStopWords/stopWords are mutually exclusive;
      * // withOffsets/noOffsets are mutually exclusive.
      * await GlideFt.create(client, "text_idx", [
-     *     { type: "TEXT", name: "title", sortable: true, nostem: true, weight: 2.0,
+     *     { type: "TEXT", name: "title", sortable: true, nostem: true,
      *       withsuffixtrie: true },
      *     { type: "NUMERIC", name: "price", sortable: true },
      *     { type: "TAG", name: "category", sortable: true },
@@ -204,10 +204,6 @@ export class GlideFt {
             if (options.scoreField !== undefined) {
                 args.push("SCORE_FIELD", options.scoreField);
             }
-
-            if (options.noHighlight) {
-                args.push("NOHL");
-            }
         }
 
         args.push("SCHEMA");
@@ -239,12 +235,6 @@ export class GlideFt {
 
                     if (f.sortable) {
                         args.push("SORTABLE");
-
-                        if (f.unf) {
-                            args.push("UNF");
-                        }
-                    } else if (f.unf) {
-                        throw new Error("unf requires sortable to be set.");
                     }
 
                     break;
@@ -261,12 +251,6 @@ export class GlideFt {
 
                     if (f.sortable) {
                         args.push("SORTABLE");
-
-                        if (f.unf) {
-                            args.push("UNF");
-                        }
-                    } else if (f.unf) {
-                        throw new Error("unf requires sortable to be set.");
                     }
 
                     break;
@@ -275,12 +259,6 @@ export class GlideFt {
                 case "NUMERIC": {
                     if (f.sortable) {
                         args.push("SORTABLE");
-
-                        if (f.unf) {
-                            args.push("UNF");
-                        }
-                    } else if (f.unf) {
-                        throw new Error("unf requires sortable to be set.");
                     }
 
                     break;
@@ -1215,30 +1193,17 @@ function _addFtHybridVsimArm(
         );
     }
 
-    if (
-        arm.filter?.batchSize !== undefined &&
-        arm.filter?.policy !== "BATCHES"
-    ) {
-        throw new Error("batchSize requires filter.policy: 'BATCHES'.");
-    }
-
     const fieldRef = Buffer.isBuffer(arm.field)
         ? Buffer.concat([Buffer.from("@"), arm.field])
         : `@${arm.field}`;
 
     const args: GlideString[] = ["VSIM", fieldRef, paramRef];
 
-    if (
-        arm.k !== undefined ||
-        arm.efRuntime !== undefined ||
-        arm.shardKRatio !== undefined
-    ) {
+    if (arm.k !== undefined || arm.efRuntime !== undefined) {
         const subArgs: GlideString[] = [];
         if (arm.k !== undefined) subArgs.push("K", arm.k.toString());
         if (arm.efRuntime !== undefined)
             subArgs.push("EF_RUNTIME", arm.efRuntime.toString());
-        if (arm.shardKRatio !== undefined)
-            subArgs.push("SHARD_K_RATIO", arm.shardKRatio.toString());
         args.push("KNN", subArgs.length.toString(), ...subArgs);
     }
 
@@ -1249,8 +1214,6 @@ function _addFtHybridVsimArm(
         const filter = arm.filter;
         const subArgs: GlideString[] = [];
         if (filter.policy !== undefined) subArgs.push("POLICY", filter.policy);
-        if (filter.batchSize !== undefined)
-            subArgs.push("BATCH_SIZE", filter.batchSize.toString());
 
         if (subArgs.length === 0) {
             args.push("FILTER", filter.expression);

@@ -94,6 +94,8 @@ from glide_shared import (
     GlideClusterClientConfiguration,
     GlideCredentialProvider,
     GlideError,
+    GraphResult,
+    GraphStatistics,
     HashFieldConditionalChange,
     HybridFilterPolicy,
     IamAuthConfig,
@@ -214,6 +216,7 @@ from .monitor_client import MonitorClient
 from .opentelemetry import OpenTelemetry
 from .sync_commands import (
     ft,
+    glide_graph,
     glide_json,
 )
 from .sync_commands.cluster_scan_cursor import ClusterScanCursor
@@ -366,6 +369,10 @@ __all__ = [
     # Monitor
     "MonitorClient",
     "MonitorMsg",
+    # Graph
+    "glide_graph",
+    "GraphResult",
+    "GraphStatistics",
     # Json
     "glide_json",
     "json_batch",

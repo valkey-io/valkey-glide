@@ -127,7 +127,7 @@ impl MultipleNodeRoutingInfo {
     /// with the `Special` response policy or none.
     pub fn allows_partial_results(&self, response_policy: Option<ResponsePolicy>) -> bool {
         matches!(self, Self::AllNodes | Self::AllMasters)
-            && matches!(response_policy, None | Some(ResponsePolicy::Special))
+            && ResponsePolicy::keys_replies_by_node(response_policy)
     }
 }
 
@@ -161,7 +161,7 @@ pub fn aggregate(values: Vec<Value>, op: AggregateOp) -> RedisResult<Value> {
             _ => {
                 return RedisResult::Err(
                     (
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into(),
@@ -182,30 +182,37 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
     let initial_value = match op {
         LogicalAggregateOp::And => true,
     };
-    let results = values.into_iter().try_fold(Vec::new(), |acc, curr| {
-        let values = match curr {
-            Value::Array(values) => values,
+    let no_results: Option<Vec<bool>> = None;
+    let results = values.into_iter().try_fold(no_results, |acc, curr| {
+        let shard_values = match curr {
+            Value::Array(shard_values) => shard_values,
             _ => {
                 return RedisResult::Err(
                     (
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into(),
                 );
             }
         };
-        let mut acc = if acc.is_empty() {
-            vec![initial_value; values.len()]
-        } else {
-            acc
+        let mut acc = match acc {
+            None => vec![initial_value; shard_values.len()],
+            Some(acc) if acc.len() != shard_values.len() => {
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected all shards to return the same number of results",
+                )
+                    .into());
+            }
+            Some(acc) => acc,
         };
-        for (index, value) in values.into_iter().enumerate() {
+        for (index, value) in shard_values.into_iter().enumerate() {
             let int = match value {
                 Value::Int(int) => int,
                 _ => {
                     return Err((
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into());
@@ -215,10 +222,11 @@ pub fn logical_aggregate(values: Vec<Value>, op: LogicalAggregateOp) -> RedisRes
                 LogicalAggregateOp::And => acc[index] && (int > 0),
             };
         }
-        Ok(acc)
+        Ok(Some(acc))
     })?;
     Ok(Value::Array(
         results
+            .unwrap_or_default()
             .into_iter()
             .map(|result| Value::Int(result as i64))
             .collect(),
@@ -230,30 +238,37 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
     let initial_value = match op {
         ArrayAggregateOp::Min => i64::MAX,
     };
-    let results = values.into_iter().try_fold(Vec::new(), |acc, curr| {
-        let values = match curr {
-            Value::Array(values) => values,
+    let no_results: Option<Vec<i64>> = None;
+    let results = values.into_iter().try_fold(no_results, |acc, curr| {
+        let shard_values = match curr {
+            Value::Array(shard_values) => shard_values,
             _ => {
                 return RedisResult::Err(
                     (
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into(),
                 );
             }
         };
-        let mut acc = if acc.is_empty() {
-            vec![initial_value; values.len()]
-        } else {
-            acc
+        let mut acc = match acc {
+            None => vec![initial_value; shard_values.len()],
+            Some(acc) if acc.len() != shard_values.len() => {
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected all shards to return the same number of results",
+                )
+                    .into());
+            }
+            Some(acc) => acc,
         };
-        for (index, value) in values.into_iter().enumerate() {
+        for (index, value) in shard_values.into_iter().enumerate() {
             let int = match value {
                 Value::Int(int) => int,
                 _ => {
                     return Err((
-                        ErrorKind::TypeError,
+                        ErrorKind::ResponseError,
                         "expected array of integers as response",
                     )
                         .into());
@@ -263,9 +278,15 @@ pub fn aggregate_array(values: Vec<Value>, op: ArrayAggregateOp) -> RedisResult<
                 ArrayAggregateOp::Min => min(acc[index], int),
             };
         }
-        Ok(acc)
+        Ok(Some(acc))
     })?;
-    Ok(Value::Array(results.into_iter().map(Value::Int).collect()))
+    Ok(Value::Array(
+        results
+            .unwrap_or_default()
+            .into_iter()
+            .map(Value::Int)
+            .collect(),
+    ))
 }
 /// Aggregate array responses into a single map.
 // TODO #7689: Count each channel once per node reply before summing across nodes.
@@ -282,15 +303,19 @@ pub fn combine_map_results(values: Vec<Value>) -> RedisResult<Value> {
                         if let Some(Value::Int(value)) = iter.next() {
                             *map.entry(key_bytes).or_insert(0) += value;
                         } else {
-                            return Err((ErrorKind::TypeError, "expected integer value").into());
+                            return Err((ErrorKind::ResponseError, "expected integer value").into());
                         }
                     } else {
-                        return Err((ErrorKind::TypeError, "expected string key").into());
+                        return Err((ErrorKind::ResponseError, "expected string key").into());
                     }
                 }
             }
             _ => {
-                return Err((ErrorKind::TypeError, "expected array of values as response").into());
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected array of values as response",
+                )
+                    .into());
             }
         }
     }
@@ -311,7 +336,11 @@ pub fn combine_array_results(values: Vec<Value>) -> RedisResult<Value> {
         match value {
             Value::Array(values) => results.extend(values),
             _ => {
-                return Err((ErrorKind::TypeError, "expected array of values as response").into());
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected array of values as response",
+                )
+                    .into());
             }
         }
     }
@@ -435,37 +464,46 @@ pub(crate) fn combine_and_sort_array_results(
     route_arg_indices: &[(Route, Vec<usize>)],
     args_pattern: &MultiSlotArgPattern,
 ) -> RedisResult<Value> {
-    let result_indices = calculate_multi_slot_result_indices(route_arg_indices, args_pattern)?;
-    let mut results = Vec::new();
-    results.resize(
-        values.iter().fold(0, |acc, value| match value {
-            Value::Array(values) => values.len() + acc,
-            _ => 0,
-        }),
-        Value::Nil,
-    );
+    let result_indices: Vec<_> =
+        calculate_multi_slot_result_indices(route_arg_indices, args_pattern)?.collect();
+
     if values.len() != result_indices.len() {
         return Err(RedisError::from((
             ErrorKind::ClientError,
             "Mismatch in the number of multi-slot results compared to the expected result count.",
             format!(
                 "Expected: {:?}, Found: {:?}",
-                values.len(),
-                result_indices.len()
+                result_indices.len(),
+                values.len()
             ),
         )));
     }
 
+    let mut results = vec![Value::Nil; result_indices.iter().map(|indices| indices.len()).sum()];
     for (key_indices, value) in result_indices.into_iter().zip(values) {
         match value {
             Value::Array(values) => {
-                assert_eq!(values.len(), key_indices.len());
+                if values.len() != key_indices.len() {
+                    return Err(RedisError::from((
+                        ErrorKind::ResponseError,
+                        "Mismatch in the number of results returned by a shard in a multi-slot command.",
+                        format!(
+                            "Expected: {:?}, Found: {:?}",
+                            key_indices.len(),
+                            values.len()
+                        ),
+                    )));
+                }
                 for (index, value) in key_indices.iter().zip(values) {
                     results[*index] = value;
                 }
             }
             _ => {
-                return Err((ErrorKind::TypeError, "expected array of values as response").into());
+                return Err((
+                    ErrorKind::ResponseError,
+                    "expected array of values as response",
+                )
+                    .into());
             }
         }
     }
@@ -594,6 +632,12 @@ where
 }
 
 impl ResponsePolicy {
+    /// Whether the reply to a command with `response_policy` sent to several nodes maps each
+    /// node's address to that node's reply, as for the `Special` response policy or none.
+    pub(crate) fn keys_replies_by_node(response_policy: Option<ResponsePolicy>) -> bool {
+        matches!(response_policy, None | Some(ResponsePolicy::Special))
+    }
+
     /// Parse the command for the matching response policy.
     pub fn for_command(cmd: &[u8]) -> Option<ResponsePolicy> {
         match cmd {
@@ -612,13 +656,15 @@ impl ResponsePolicy {
             | b"CLIENT REPLY" | b"CLIENT SETNAME" | b"CLIENT SETINFO" | b"CLIENT UNPAUSE"
             | b"CONFIG SET" | b"CONFIG RESETSTAT" | b"CONFIG REWRITE" | b"FLUSHALL"
             | b"FLUSHDB" | b"FUNCTION DELETE" | b"FUNCTION FLUSH" | b"FUNCTION LOAD"
-            | b"FUNCTION RESTORE" | b"MEMORY PURGE" | b"MSET" | b"JSON.MSET" | b"PING"
-            | b"SCRIPT FLUSH" | b"SCRIPT LOAD" | b"SELECT" | b"SLOWLOG RESET" | b"UNWATCH"
-            | b"WATCH" | b"RESET" | b"SAVE" => Some(ResponsePolicy::AllSucceeded),
+            | b"FUNCTION RESTORE" | b"GRAPH.CONFIG SET" | b"GRAPH.UDF DELETE"
+            | b"GRAPH.UDF FLUSH" | b"GRAPH.UDF LOAD" | b"MEMORY PURGE" | b"MSET" | b"JSON.MSET"
+            | b"PING" | b"SCRIPT FLUSH" | b"SCRIPT LOAD" | b"SELECT" | b"SLOWLOG RESET"
+            | b"UNWATCH" | b"WATCH" | b"RESET" | b"SAVE" => Some(ResponsePolicy::AllSucceeded),
 
             b"KEYS"
             | b"FT._ALIASLIST"
             | b"FT._LIST"
+            | b"GRAPH.LIST"
             | b"MGET"
             | b"JSON.MGET"
             | b"SLOWLOG GET"
@@ -685,6 +731,7 @@ enum RouteBy {
     FirstKey,
     MultiShard(MultiSlotArgPattern),
     Random,
+    RandomPrimary,
     SecondArg,
     SecondArgAfterKeyCount,
     SecondArgSlot,
@@ -708,6 +755,8 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"CONFIG SET"
         | b"FUNCTION KILL"
         | b"FUNCTION STATS"
+        // FalkorDB neither replicates nor persists its configuration.
+        | b"GRAPH.CONFIG SET"
         | b"PUBSUB CHANNELS"
         | b"PUBSUB NUMPAT"
         | b"PUBSUB NUMSUB"
@@ -736,6 +785,10 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"FUNCTION FLUSH"
         | b"FUNCTION LOAD"
         | b"FUNCTION RESTORE"
+        | b"GRAPH.LIST"
+        | b"GRAPH.UDF DELETE"
+        | b"GRAPH.UDF FLUSH"
+        | b"GRAPH.UDF LOAD"
         | b"INFO"
         | b"KEYS"
         | b"LATENCY DOCTOR"
@@ -783,7 +836,21 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"OBJECT FREQ"
         | b"OBJECT IDLETIME"
         | b"OBJECT REFCOUNT"
-        | b"JSON.DEBUG" => RouteBy::SecondArg,
+        | b"JSON.DEBUG"
+        // GRAPH.CONSTRAINT CREATE|DROP <key> ... and GRAPH.MEMORY USAGE <key>.
+        | b"GRAPH.CONSTRAINT"
+        | b"GRAPH.MEMORY" => RouteBy::SecondArg,
+
+        // FalkorDB graph commands keyed by their first argument. They are the
+        // default, listed so the graph routing reads in one place. GRAPH.COPY
+        // names two keys; the server rejects them with CROSSSLOT unless both
+        // share a slot. GRAPH.RO_QUERY goes to a replica under a read-from-replica
+        // setting, through `is_readonly_cmd`.
+        b"GRAPH.COPY" | b"GRAPH.DELETE" | b"GRAPH.EXPLAIN" | b"GRAPH.PROFILE"
+        | b"GRAPH.QUERY" | b"GRAPH.RO_QUERY" => RouteBy::FirstKey,
+
+        // FalkorDB flags GRAPH.UDF as a write, so replicas reject even its LIST.
+        b"GRAPH.UDF LIST" => RouteBy::RandomPrimary,
 
         b"MIGRATE" => RouteBy::ThirdArg,
 
@@ -841,6 +908,7 @@ fn base_routing(cmd: &[u8]) -> RouteBy {
         | b"CONFIG GET"
         | b"ECHO"
         | b"FUNCTION LIST"
+        | b"GRAPH.CONFIG GET"
         | b"LASTSAVE"
         | b"LOLWUT"
         | b"MODULE LIST"
@@ -905,9 +973,11 @@ impl RoutingInfo {
                     true
                 }
             }
-            RouteBy::AllNodes | RouteBy::AllPrimaries | RouteBy::Random | RouteBy::Undefined => {
-                false
-            }
+            RouteBy::AllNodes
+            | RouteBy::AllPrimaries
+            | RouteBy::Random
+            | RouteBy::RandomPrimary
+            | RouteBy::Undefined => false,
         }
     }
 
@@ -986,6 +1056,10 @@ impl RoutingInfo {
 
             RouteBy::Random => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
 
+            RouteBy::RandomPrimary => Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::RandomPrimary,
+            )),
+
             RouteBy::ThirdArgAfterKeyCount => {
                 let key_count = r
                     .arg_idx(2)
@@ -1020,10 +1094,13 @@ impl RoutingInfo {
                     .map(|key| RoutingInfo::for_key(cmd, key))
             }
 
+            // A slot past the last one has no owner: leave it unrouted, like one that does not
+            // parse, so the async client sends it to an arbitrary node and the server reports it.
             RouteBy::SecondArgSlot => r
                 .arg_idx(2)
                 .and_then(|arg| std::str::from_utf8(arg).ok())
                 .and_then(|slot| slot.parse::<u16>().ok())
+                .filter(|slot| *slot < crate::cluster_topology::SLOT_SIZE)
                 .map(|slot| {
                     RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
                         slot,
@@ -1051,6 +1128,7 @@ impl RoutingInfo {
             RouteBy::AllNodes
             | RouteBy::AllPrimaries
             | RouteBy::Random
+            | RouteBy::RandomPrimary
             | RouteBy::SecondArgSlot
             | RouteBy::Undefined => None,
 
@@ -1093,10 +1171,18 @@ impl RoutingInfo {
 
     fn for_key(cmd: &[u8], key: &[u8]) -> RoutingInfo {
         RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(get_route(
-            is_readonly_cmd(cmd),
+            is_readonly_cmd(cmd) && !is_cursor_cmd(cmd),
             key,
         )))
     }
+}
+
+/// Returns `true` for the scan commands. A cursor is only valid on the node that
+/// issued it, so every call of one scan must reach the same node.
+pub fn is_cursor_cmd(cmd: &[u8]) -> bool {
+    [&b"SCAN"[..], b"HSCAN", b"SSCAN", b"ZSCAN"]
+        .iter()
+        .any(|name| cmd.eq_ignore_ascii_case(name))
 }
 
 /// Returns true if the given `routable` represents a readonly command.
@@ -1107,10 +1193,67 @@ pub fn is_readonly(routable: &impl Routable) -> bool {
     }
 }
 
+/// Returns `true` if resending `routable` after an error that doesn't say whether
+/// the server got it could do harm, so the cluster client must not resend it
+/// immediately. Two kinds of command qualify:
+/// - an RDMA transfer, which may still be using the client's memory;
+/// - a graph write, which may already have been applied.
+///
+/// Read-only graph commands such as `GRAPH.RO_QUERY` stay resendable. The name
+/// is read through [`Routable::command`], so its case doesn't matter.
+pub fn is_resend_unsafe(routable: &impl Routable) -> bool {
+    routable
+        .command()
+        .is_some_and(|cmd| is_resend_unsafe_cmd(&cmd))
+}
+
+/// [`is_resend_unsafe`] for a name in [`Routable::command`] form: upper case,
+/// with a container command's subcommand, e.g. `GRAPH.UDF LOAD`. Any other
+/// form returns `false`, which is why this function is private.
+fn is_resend_unsafe_cmd(cmd: &[u8]) -> bool {
+    lends_memory(cmd) || is_graph_write(cmd)
+}
+
 /// Returns `true` if the given `cmd` is an RDMA transfer, which lends the
 /// client's memory to the server until the server replies.
-pub(crate) fn lends_memory(cmd: &[u8]) -> bool {
+fn lends_memory(cmd: &[u8]) -> bool {
     matches!(cmd, b"BLOB.RDMA_GET" | b"BLOB.RDMA_SET")
+}
+
+/// Returns `true` if the given `cmd` is a FalkorDB graph command that may change
+/// data or server state, so running it twice is not the same as running it once.
+///
+/// The list is every `GRAPH.*` command FalkorDB 6.2.1 flags `write` in
+/// `COMMAND INFO`, with three exceptions:
+/// - `GRAPH.EXPLAIN` is flagged `write` but only plans its query;
+/// - `GRAPH.UDF LIST` only reads, though one flag covers every `GRAPH.UDF`
+///   subcommand;
+/// - `GRAPH.CONFIG SET` changes server state, though `GRAPH.CONFIG` is flagged
+///   `readonly`.
+///
+/// `GRAPH.PROFILE` is a write: it runs its query, so profiling a `CREATE` creates
+/// the data. Every other graph command, such as `GRAPH.RO_QUERY` or `GRAPH.INFO`,
+/// is resendable. `test_graph_write_list_matches_server_flags` in glide-core checks
+/// this list against a live server, so a new `write` command fails that test until
+/// it is added here or listed as an exception.
+fn is_graph_write(cmd: &[u8]) -> bool {
+    matches!(
+        cmd,
+        b"GRAPH.QUERY"
+            | b"GRAPH.PROFILE"
+            | b"GRAPH.DELETE"
+            | b"GRAPH.COPY"
+            | b"GRAPH.CONSTRAINT"
+            | b"GRAPH.BULK"
+            | b"GRAPH.RESTORE"
+            | b"GRAPH.EFFECT"
+            | b"GRAPH.RECORD"
+            | b"GRAPH.DEBUG"
+            | b"GRAPH.UDF LOAD"
+            | b"GRAPH.UDF DELETE"
+            | b"GRAPH.UDF FLUSH"
+            | b"GRAPH.CONFIG SET"
+    )
 }
 
 /// Returns `true` if the given `cmd` is a readonly command.
@@ -1212,16 +1355,27 @@ pub fn is_readonly_cmd(cmd: &[u8]) -> bool {
             | b"GET"
             | b"GETBIT"
             | b"GETRANGE"
+            // FalkorDB flags these readonly, so replicas accept them.
+            | b"GRAPH.CONFIG GET"
+            // Also in `is_graph_write`: replicas accept it, but it changes server
+            // state, so it is not resent after an ambiguous I/O error.
+            | b"GRAPH.CONFIG SET"
+            | b"GRAPH.LIST"
+            | b"GRAPH.RO_QUERY"
             | b"HELLO"
             | b"HEXISTS"
+            | b"HEXPIRETIME"
             | b"HGET"
             | b"HGETALL"
             | b"HKEYS"
             | b"HLEN"
             | b"HMGET"
+            | b"HPEXPIRETIME"
+            | b"HPTTL"
             | b"HRANDFIELD"
             | b"HSCAN"
             | b"HSTRLEN"
+            | b"HTTL"
             | b"HVALS"
             | b"JSON.ARRINDEX"
             | b"JSON.ARRLEN"
@@ -1378,6 +1532,8 @@ pub fn is_container_command(primary: &[u8]) -> bool {
             | b"CLUSTER"
             | b"LATENCY"
             | b"SENTINEL"
+            | b"GRAPH.CONFIG"
+            | b"GRAPH.UDF"
     )
 }
 
@@ -1702,7 +1858,6 @@ impl IntoIterator for &ShardAddrs {
 pub struct Route(u16, SlotAddr);
 
 impl Route {
-    // TODO #7681: Reject slot IDs above 16383 when building a slot-ID route.
     /// Returns a new Route.
     pub fn new(slot: u16, slot_addr: SlotAddr) -> Self {
         Self(slot, slot_addr)
@@ -1733,10 +1888,14 @@ fn random_slot() -> u16 {
 #[cfg(test)]
 mod tests_routing {
     use super::{
-        command_for_multi_slot_indices, AggregateOp, MultiSlotArgPattern, MultipleNodeRoutingInfo,
-        ResponsePolicy, Route, RoutingInfo, ShardAddrs, SingleNodeRoutingInfo, SlotAddr,
+        command_for_multi_slot_indices, AggregateOp, ArrayAggregateOp, LogicalAggregateOp,
+        MultiSlotArgPattern, MultipleNodeRoutingInfo, ResponsePolicy, Route, RoutingInfo,
+        ShardAddrs, SingleNodeRoutingInfo, SlotAddr,
     };
-    use crate::cluster_routing::{is_readonly, is_readonly_cmd, Routable, ShardUpdateResult};
+    use crate::cluster_routing::{
+        is_graph_write, is_readonly, is_readonly_cmd, is_resend_unsafe, is_resend_unsafe_cmd,
+        Routable, ShardUpdateResult,
+    };
     use crate::{cluster_topology::slot, cmd, parser::parse_redis_value, Cmd, Value};
     use core::panic;
     use std::sync::{Arc, RwLock};
@@ -1844,12 +2003,36 @@ mod tests_routing {
     }
 
     #[test]
+    fn test_routing_info_key_scans_are_pinned_to_the_primary() {
+        for name in ["HSCAN", "SSCAN", "ZSCAN"] {
+            let mut scan = cmd(name);
+            scan.arg("foo").arg("0");
+            assert_routes_to_primary_of_key(&scan, "foo");
+        }
+        let mut read = cmd("HGET");
+        read.arg("foo").arg("field");
+        assert_eq!(slot_addr_of(&read), SlotAddr::ReplicaOptional);
+    }
+    #[test]
     fn test_rdma_transfers_do_not_fall_back_to_a_random_node() {
         // A random node may be a READONLY replica, which would answer an RDMA read
         // itself instead of replying MOVED.
         assert!(RoutingInfo::is_key_routing_command(b"GET"));
         assert!(!RoutingInfo::is_key_routing_command(b"BLOB.RDMA_GET"));
         assert!(!RoutingInfo::is_key_routing_command(b"BLOB.RDMA_SET"));
+    }
+
+    #[test]
+    fn test_slot_argument_routes_only_to_an_existing_slot() {
+        let route =
+            |slot: &str| RoutingInfo::for_routable(cmd("CLUSTER").arg("COUNTKEYSINSLOT").arg(slot));
+        assert_eq!(
+            route("16383"),
+            Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(16383, SlotAddr::Master))
+            ))
+        );
+        assert_eq!(route("16384"), None);
     }
 
     #[test]
@@ -2138,7 +2321,7 @@ mod tests_routing {
         cmd.arg("foo") // key slot 12182
             .arg("bar") // value
             .arg("foo2") // key slot 1044
-            .arg("bar2")    // value
+            .arg("bar2") // value
             .arg("{foo}foo3") // key slot 12182
             .arg("bar3"); // value
         let routing = RoutingInfo::for_routable(&cmd);
@@ -2181,8 +2364,7 @@ mod tests_routing {
     #[test]
     fn test_multi_shard_key_with_two_arg_triples() {
         let mut cmd = cmd("JSON.MSET");
-        cmd
-            .arg("foo") // key slot 12182
+        cmd.arg("foo") // key slot 12182
             .arg("$.a") // path
             .arg("bar") // value
             .arg("foo2") // key slot 1044
@@ -2255,7 +2437,7 @@ mod tests_routing {
 
     #[test]
     fn test_combining_results_into_single_array_only_keys() {
-        // For example `MGET foo bar baz {baz}baz2 {bar}bar2 {foo}foo2`
+        // For example, `MGET foo bar baz {baz}baz2 {bar}bar2 {foo}foo2`
         let res1 = Value::Array(vec![Value::Nil, Value::Okay]);
         let res2 = Value::Array(vec![
             Value::BulkString("1".as_bytes().to_vec().into()),
@@ -2287,7 +2469,7 @@ mod tests_routing {
 
     #[test]
     fn test_combining_results_into_single_array_key_value_paires() {
-        // For example `MSET foo bar foo2 bar2 {foo}foo3 bar3`
+        // For example, `MSET foo bar foo2 bar2 {foo}foo3 bar3`
         let res1 = Value::Array(vec![Value::Okay]);
         let res2 = Value::Array(vec![
             Value::BulkString("1".as_bytes().to_vec().into()),
@@ -2314,7 +2496,7 @@ mod tests_routing {
 
     #[test]
     fn test_combining_results_into_single_array_keys_and_path() {
-        // For example `JSON.MGET foo bar {foo}foo2 $.a`
+        // For example, `JSON.MGET foo bar {foo}foo2 $.a`
         let res1 = Value::Array(vec![Value::Okay]);
         let res2 = Value::Array(vec![
             Value::BulkString("1".as_bytes().to_vec().into()),
@@ -2341,7 +2523,7 @@ mod tests_routing {
 
     #[test]
     fn test_combining_results_into_single_array_key_with_two_arg_triples() {
-        // For example `JSON.MSET foo $.a bar foo2 $.f.a bar2 {foo}foo3 $.f bar3`
+        // For example, `JSON.MSET foo $.a bar foo2 $.f.a bar2 {foo}foo3 $.f bar3`
         let res1 = Value::Array(vec![Value::Okay]);
         let res2 = Value::Array(vec![
             Value::BulkString("1".as_bytes().to_vec().into()),
@@ -2364,6 +2546,165 @@ mod tests_routing {
                 Value::Nil
             ])
         );
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_missing_shard_result() {
+        // For example, `MGET k1 k2` where only one shard's result is received
+        let res1 = Value::Array(vec![Value::Nil]);
+        let results = super::combine_and_sort_array_results(
+            vec![res1],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0]),
+                (Route(12182, SlotAddr::Master), vec![1]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ClientError);
+        assert_eq!(err.detail(), Some("Expected: 2, Found: 1"));
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_shard_with_too_few_results() {
+        // For example, `MGET k1 k2 k3 k4` where the second slot's shard returns one value
+        let res1 = Value::Array(vec![Value::Nil, Value::Nil]);
+        let res2 = Value::Array(vec![Value::Nil]);
+        let results = super::combine_and_sort_array_results(
+            vec![res1, res2],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0, 1]),
+                (Route(12182, SlotAddr::Master), vec![2, 3]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_shard_with_too_many_results() {
+        // For example, `MGET k1 k2 k3` where the second slot's shard returns two values
+        let res1 = Value::Array(vec![Value::Nil, Value::Nil]);
+        let res2 = Value::Array(vec![Value::Nil, Value::Nil]);
+        let results = super::combine_and_sort_array_results(
+            vec![res1, res2],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0, 1]),
+                (Route(12182, SlotAddr::Master), vec![2]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_combining_results_into_single_array_shard_with_non_array_result() {
+        // For example, `MGET k1 k2` where the second slot's shard returns an integer
+        let res1 = Value::Array(vec![Value::Nil]);
+        let res2 = Value::Int(1);
+        let results = super::combine_and_sort_array_results(
+            vec![res1, res2],
+            &[
+                (Route(5061, SlotAddr::Master), vec![0]),
+                (Route(12182, SlotAddr::Master), vec![1]),
+            ],
+            &MultiSlotArgPattern::KeysOnly,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_logical_aggregate() {
+        // For example, `SCRIPT EXISTS sha1 sha2` where the second script is missing from the first shard
+        let results = super::logical_aggregate(
+            vec![
+                Value::Array(vec![Value::Int(1), Value::Int(0)]),
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+            ],
+            LogicalAggregateOp::And,
+        )
+        .unwrap();
+
+        assert_eq!(results, Value::Array(vec![Value::Int(1), Value::Int(0)]));
+    }
+
+    #[test]
+    fn test_logical_aggregate_shards_with_mismatched_response_lengths() {
+        // For example, `SCRIPT EXISTS sha1` where the second shard returns two values
+        let results = super::logical_aggregate(
+            vec![
+                Value::Array(vec![Value::Int(1)]),
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+            ],
+            LogicalAggregateOp::And,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_logical_aggregate_shards_with_empty_first_response() {
+        // For example, `SCRIPT EXISTS sha1` where the first shard returns no values
+        let results = super::logical_aggregate(
+            vec![Value::Array(vec![]), Value::Array(vec![Value::Int(1)])],
+            LogicalAggregateOp::And,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_aggregate_array() {
+        // For example, `WAITAOF 1 1 0` where the second shard has fewer local and replica fsyncs
+        let results = super::aggregate_array(
+            vec![
+                Value::Array(vec![Value::Int(1), Value::Int(2)]),
+                Value::Array(vec![Value::Int(0), Value::Int(1)]),
+            ],
+            ArrayAggregateOp::Min,
+        )
+        .unwrap();
+
+        assert_eq!(results, Value::Array(vec![Value::Int(0), Value::Int(1)]));
+    }
+
+    #[test]
+    fn test_aggregate_array_shards_with_mismatched_response_lengths() {
+        // For example, `WAITAOF 1 1 0` where the second shard returns three values
+        let results = super::aggregate_array(
+            vec![
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+                Value::Array(vec![Value::Int(1), Value::Int(1), Value::Int(1)]),
+            ],
+            ArrayAggregateOp::Min,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
+    }
+
+    #[test]
+    fn test_aggregate_array_shards_with_empty_first_response() {
+        // For example, `WAITAOF 1 1 0` where the first shard returns no values
+        let results = super::aggregate_array(
+            vec![
+                Value::Array(vec![]),
+                Value::Array(vec![Value::Int(1), Value::Int(1)]),
+            ],
+            ArrayAggregateOp::Min,
+        );
+
+        let err = results.unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError);
     }
 
     // TODO #7689: Add a case with a channel repeated within one node's reply.
@@ -2464,6 +2805,273 @@ mod tests_routing {
         );
     }
 
+    /// Builds a command from space-separated words, e.g. `graph("GRAPH.UDF LOAD lib code")`.
+    fn graph(words: &str) -> Cmd {
+        let mut words = words.split(' ');
+        let mut command = cmd(words.next().unwrap());
+        for word in words {
+            command.arg(word);
+        }
+        command
+    }
+
+    #[test]
+    fn test_graph_two_word_command_names() {
+        for (command, name) in [
+            ("GRAPH.UDF LOAD lib code", "GRAPH.UDF LOAD"),
+            ("graph.udf list", "GRAPH.UDF LIST"),
+            ("GRAPH.CONFIG SET TIMEOUT_DEFAULT 0", "GRAPH.CONFIG SET"),
+            ("Graph.Config get TIMEOUT", "GRAPH.CONFIG GET"),
+            // Other graph commands keep a one-word name: their argument 1 is a key.
+            ("GRAPH.QUERY udf RETURN 1", "GRAPH.QUERY"),
+            ("GRAPH.CONSTRAINT CREATE g", "GRAPH.CONSTRAINT"),
+            ("GRAPH.UDF", "GRAPH.UDF"),
+        ] {
+            assert_eq!(
+                Routable::command(&graph(command)).unwrap(),
+                name.as_bytes(),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_graph_key_commands_route_by_their_key() {
+        // (command, key, routes by the read setting)
+        for (command, key, readonly) in [
+            ("GRAPH.QUERY g MATCH (n) RETURN n", "g", false),
+            ("GRAPH.RO_QUERY g MATCH (n) RETURN n", "g", true),
+            ("graph.ro_query g MATCH (n) RETURN n", "g", true),
+            ("GRAPH.DELETE g", "g", false),
+            ("GRAPH.EXPLAIN g MATCH (n) RETURN n", "g", false),
+            ("GRAPH.PROFILE g MATCH (n) RETURN n", "g", false),
+            ("GRAPH.COPY {g}src {g}dst", "{g}src", false),
+            // The key is argument 2: argument 1 is a subcommand.
+            (
+                "GRAPH.CONSTRAINT CREATE g UNIQUE NODE P PROPERTIES 1 v",
+                "g",
+                false,
+            ),
+            (
+                "GRAPH.CONSTRAINT DROP g UNIQUE NODE P PROPERTIES 1 v",
+                "g",
+                false,
+            ),
+            ("GRAPH.MEMORY USAGE g", "g", false),
+        ] {
+            let routable = graph(command);
+            let expected = Route::new(
+                crate::cluster_topology::get_slot(key.as_bytes()),
+                if readonly {
+                    SlotAddr::ReplicaOptional
+                } else {
+                    SlotAddr::Master
+                },
+            );
+            assert_eq!(
+                RoutingInfo::for_routable(&routable),
+                Some(RoutingInfo::SingleNode(
+                    SingleNodeRoutingInfo::SpecificNode(expected)
+                )),
+                "{command}"
+            );
+            assert_eq!(
+                RoutingInfo::key_for_command(&routable),
+                Some(key.as_bytes()),
+                "{command}"
+            );
+            assert!(
+                RoutingInfo::is_key_routing_command(&Routable::command(&routable).unwrap()),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_graph_keyless_commands_routing() {
+        for (command, expected) in [
+            (
+                "GRAPH.LIST",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::CombineArrays),
+                )),
+            ),
+            (
+                "GRAPH.UDF LOAD lib code",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+            (
+                "graph.udf load REPLACE lib code",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+            (
+                "GRAPH.UDF DELETE lib",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+            (
+                "GRAPH.UDF FLUSH",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+            (
+                "GRAPH.UDF LIST",
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary),
+            ),
+            (
+                "GRAPH.CONFIG GET TIMEOUT",
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+            ),
+            (
+                "GRAPH.CONFIG SET TIMEOUT_DEFAULT 0",
+                RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllNodes,
+                    Some(ResponsePolicy::AllSucceeded),
+                )),
+            ),
+        ] {
+            let routable = graph(command);
+            assert_eq!(
+                RoutingInfo::for_routable(&routable),
+                Some(expected),
+                "{command}"
+            );
+            assert_eq!(RoutingInfo::key_for_command(&routable), None, "{command}");
+            assert!(
+                !RoutingInfo::is_key_routing_command(&Routable::command(&routable).unwrap()),
+                "{command}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_is_graph_write() {
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.DELETE",
+            "GRAPH.COPY",
+            "GRAPH.CONSTRAINT",
+            "GRAPH.UDF LOAD",
+            "GRAPH.UDF DELETE",
+            "GRAPH.UDF FLUSH",
+            "GRAPH.CONFIG SET",
+            "GRAPH.BULK",
+            "GRAPH.RESTORE",
+            "GRAPH.EFFECT",
+            "GRAPH.RECORD",
+            "GRAPH.DEBUG",
+            // Runs its query, which may write.
+            "GRAPH.PROFILE",
+        ] {
+            assert!(is_graph_write(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "GRAPH.RO_QUERY",
+            // Flagged `write` by the server, but only plans its query.
+            "GRAPH.EXPLAIN",
+            "GRAPH.LIST",
+            "GRAPH.UDF LIST",
+            "GRAPH.CONFIG GET",
+            "GRAPH.MEMORY",
+            "GRAPH.SLOWLOG",
+            "GRAPH.INFO",
+            // Not on the list: test_graph_write_list_matches_server_flags in
+            // glide-core catches a new server command flagged `write`.
+            "GRAPH.SOMETHING_NEW",
+            "SET",
+            "INCR",
+            "BLOB.RDMA_SET",
+        ] {
+            assert!(!is_graph_write(name.as_bytes()), "{name}");
+        }
+    }
+
+    #[test]
+    fn test_is_resend_unsafe() {
+        for command in [
+            "BLOB.RDMA_GET k",
+            "BLOB.RDMA_SET k",
+            "GRAPH.QUERY g q",
+            "GRAPH.PROFILE g q",
+            "GRAPH.UDF LOAD lib code",
+            // The name is read through `Routable::command`, so case doesn't matter.
+            "graph.query g q",
+            "Graph.Udf load lib code",
+        ] {
+            assert!(is_resend_unsafe(&graph(command)), "{command}");
+        }
+        for command in [
+            "GRAPH.RO_QUERY g q",
+            "GRAPH.EXPLAIN g q",
+            "GRAPH.UDF LIST",
+            "graph.udf list",
+            "GRAPH.INFO",
+            "GET k",
+            "SET k v",
+            "INCR k",
+        ] {
+            assert!(!is_resend_unsafe(&graph(command)), "{command}");
+        }
+        assert!(!is_resend_unsafe(&Cmd::new()), "no command name");
+    }
+
+    /// The byte form expects `Routable::command` form; any other form reads as
+    /// resendable, which is why only the `Routable` form is public.
+    #[test]
+    fn test_is_resend_unsafe_cmd_expects_routable_form() {
+        assert!(is_resend_unsafe_cmd(b"GRAPH.QUERY"));
+        assert!(is_resend_unsafe_cmd(b"GRAPH.UDF LOAD"));
+        assert!(!is_resend_unsafe_cmd(b"graph.query"));
+        assert!(!is_resend_unsafe_cmd(b"GRAPH.UDF"));
+    }
+
+    #[test]
+    fn test_graph_commands_replicas_accept() {
+        for name in [
+            "GRAPH.RO_QUERY",
+            "GRAPH.LIST",
+            "GRAPH.CONFIG GET",
+            "GRAPH.CONFIG SET",
+        ] {
+            assert!(is_readonly_cmd(name.as_bytes()), "{name}");
+        }
+        for name in [
+            "GRAPH.QUERY",
+            "GRAPH.DELETE",
+            "GRAPH.COPY",
+            "GRAPH.CONSTRAINT",
+            "GRAPH.EXPLAIN",
+            "GRAPH.PROFILE",
+            "GRAPH.MEMORY",
+            "GRAPH.UDF LOAD",
+            "GRAPH.UDF LIST",
+        ] {
+            assert!(!is_readonly_cmd(name.as_bytes()), "{name}");
+        }
+        assert!(is_readonly(&graph("graph.config get TIMEOUT")));
+        assert!(!is_readonly(&graph("graph.udf list")));
+    }
+
+    /// Replicas accept `GRAPH.CONFIG SET`, since FalkorDB flags `GRAPH.CONFIG`
+    /// `readonly`, but it changes server state, so it is not resent.
+    #[test]
+    fn test_graph_config_set_is_readonly_and_resend_unsafe() {
+        assert!(is_readonly_cmd(b"GRAPH.CONFIG SET"));
+        assert!(is_graph_write(b"GRAPH.CONFIG SET"));
+        assert!(is_resend_unsafe(&graph("GRAPH.CONFIG SET TIMEOUT 1000")));
+    }
+
     #[test]
     fn test_is_read_only() {
         assert!(is_readonly_cmd(b"SENTINEL MASTERS"));
@@ -2473,6 +3081,10 @@ mod tests_routing {
         assert!(is_readonly_cmd(b"SENTINEL CKQUORUM"));
         assert!(is_readonly_cmd(b"PSUBSCRIBE"));
         assert!(is_readonly_cmd(b"PUNSUBSCRIBE"));
+        assert!(is_readonly_cmd(b"HTTL"));
+        assert!(is_readonly_cmd(b"HPTTL"));
+        assert!(is_readonly_cmd(b"HEXPIRETIME"));
+        assert!(is_readonly_cmd(b"HPEXPIRETIME"));
 
         assert!(!is_readonly_cmd(b"SENTINEL FAILOVER"));
 

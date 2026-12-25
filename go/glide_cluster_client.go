@@ -66,15 +66,16 @@ type ClusterClient struct {
 //	  - **Pub/Sub Subscriptions**: Predefine Pub/Sub channels and patterns to subscribe to upon connection establishment.
 //	      Supports exact channels, patterns, and sharded channels (available since Valkey 7.0.0).
 func NewClusterClient(config *config.ClusterClientConfiguration) (*ClusterClient, error) {
-	client, err := createClient(config)
-	if err != nil {
-		return nil, err
-	}
+	var handler *MessageHandler
 	if config.HasSubscription() {
 		subConfig := config.GetSubscription()
-		client.setMessageHandler(NewMessageHandler(subConfig.GetCallback(), subConfig.GetContext()))
+		handler = NewMessageHandler(subConfig.GetCallback(), subConfig.GetContext())
 	} else {
-		client.setMessageHandler(NewMessageHandler(nil, nil))
+		handler = NewMessageHandler(nil, nil)
+	}
+	client, err := createClient(config, handler)
+	if err != nil {
+		return nil, err
 	}
 
 	return &ClusterClient{baseClient: *client, clientConfig: config}, nil
@@ -328,6 +329,35 @@ func (client *ClusterClient) InfoWithOptions(
 		return models.CreateEmptyClusterValue[string](), err
 	}
 	return models.CreateClusterSingleValue[string](data), nil
+}
+
+// Gets information and statistics about the server from all primaries (when `route` is nil) or all nodes, as a map from
+// each node address to its [models.NodeResult]: its reply string or its error. Each target node maps to its reply, or
+// to its error if it fails or does not answer before the request timeout. If every connected node fails, you still get
+// the map, with an error in every entry. The call itself returns an error when the client has no connection to any
+// target node, or when the client is too busy to return the map within the request timeout plus a small margin. Any
+// route other than [config.AllPrimaries] or [config.AllNodes] returns an error.
+//
+// See [valkey.io] for details.
+//
+// [valkey.io]: https://valkey.io/commands/info/
+func (client *ClusterClient) InfoWithPartialResults(
+	ctx context.Context,
+	infoOptions options.InfoOptions,
+	route config.MultiNodeRoute,
+) (map[string]models.NodeResult, error) {
+	if route != nil && route != config.AllPrimaries && route != config.AllNodes {
+		return nil, errors.New("InfoWithPartialResults needs a multi-node route: AllPrimaries or AllNodes")
+	}
+	optionArgs, err := infoOptions.ToArgs()
+	if err != nil {
+		return nil, err
+	}
+	response, err := client.executeCommandWithOptions(ctx, C.Info, optionArgs, route, true)
+	if err != nil {
+		return nil, err
+	}
+	return handleNodeResultMapResponse(response)
 }
 
 // CustomCommandWithRoute executes a single command, specified by args, without checking inputs. Every part of the command,
@@ -2823,7 +2853,7 @@ func (client *ClusterClient) FunctionKill(ctx context.Context) (string, error) {
 	if err != nil {
 		return models.DefaultStringResponse, err
 	}
-	return handleStringResponse(result)
+	return handleOkResponse(result)
 }
 
 // Kills a function that is currently executing.

@@ -17,6 +17,7 @@ import traceback
 import uuid
 
 import pytest
+from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.config import (
     AwsCredentials,
     GlideClientConfiguration,
@@ -25,6 +26,7 @@ from glide_shared.config import (
     NodeAddress,
     RdmaConfiguration,
     RdmaProvider,
+    ReadFrom,
     ServerCredentials,
     ServiceType,
 )
@@ -91,6 +93,45 @@ def _pooled_id(pool, lease_id: int) -> int:
     return out[0]
 
 
+def test_borrow_finalizer_can_run_while_cffi_is_locked():
+    glide_ffi = _GlideFFI()
+    released = []
+
+    class LeaseLibrary:
+        def glide_pool_lease_client(self, _pool_id, _lease_id, _client_id):
+            return 1
+
+        @property
+        def glide_pool_release_client_ref(self):
+            # Exercise CFFI's real lookup without freeing a fake native pointer.
+            getattr(glide_ffi.lib, "glide_pool_release_client_ref")
+            return released.append
+
+    pool = object.__new__(ClientPool)
+    pool._ffi = glide_ffi.ffi
+    pool._lib = LeaseLibrary()
+    pool._client_cache = {}
+    pool._cache_lock = threading.Lock()
+    pool._pool_id = 1
+    pool._create_pid = os.getpid()
+    pool._client_config = GlideClientConfiguration(addresses=[NodeAddress("127.0.0.1")])
+    pool._conn_req_bytes = b""
+    client = pool._get_or_create_client(2)
+    pool._client_cache.clear()
+
+    def collect_while_locked():
+        nonlocal client
+        with glide_ffi.ffi._lock:
+            del client
+            gc.collect()
+
+    collector = threading.Thread(target=collect_while_locked, daemon=True)
+    collector.start()
+    collector.join(5)
+    assert not collector.is_alive(), "the borrow finalizer waited on its CFFI lock"
+    assert released == [1]
+
+
 class TestClientPool:
     """Tests for the ClientPool class backed by glide-core::pool via FFI."""
 
@@ -127,6 +168,41 @@ class TestClientPool:
                 result = client.get(key)
                 assert result == b"hello" or result == "hello"
                 client.delete([key])
+        finally:
+            pool.close()
+
+    def test_pool_borrowed_client_hscan_returns_every_entry(self):
+        """A cursor is only valid on the node that issued it, so PREFER_REPLICA must
+        not move a scan loop between the 2 replicas of a shard (#7893)."""
+        entries = 1000
+        config = GlideClusterClientConfiguration(
+            addresses=require_cluster_addresses(),
+            request_timeout=5000,
+            read_from=ReadFrom.PREFER_REPLICA,
+        )
+        pool = ClientPool(config, PoolConfig(max_size=2, min_idle=1))
+        _wait_for_pool_ready(pool, 1)
+        key = _make_key(True, "hscan")
+        try:
+            with pool.borrow() as client:
+                # WAIT goes to every primary and returns the minimum. With nothing to
+                # replicate, WAIT 0 0 returns the number of connected replicas.
+                if client.custom_command(["WAIT", "0", "0"]) < 2:
+                    pytest.skip("needs 2 replicas per shard")
+                try:
+                    client.hset(key, {f"f{i}": f"v{i}" for i in range(entries)})
+                    # Wait for the replicas, so the result depends on routing alone.
+                    assert client.custom_command(["WAIT", "2", "5000"]) >= 2
+                    seen = set()
+                    cursor = b"0"
+                    for _ in range(entries):
+                        cursor, items = client.hscan(key, cursor, count=10)
+                        seen.update(items[::2])
+                        if cursor == b"0":
+                            break
+                    assert seen == {f"f{i}".encode() for i in range(entries)}
+                finally:
+                    client.delete([key])
         finally:
             pool.close()
 
@@ -598,7 +674,7 @@ class TestPoolPubsubRejection:
     def test_pool_rejects_pubsub_config(self):
         """Pool creation with pubsub subscriptions raises ValueError."""
         config = GlideClientConfiguration(
-            addresses=[_get_standalone_address()],
+            addresses=[NodeAddress()],
             request_timeout=5000,
             pubsub_subscriptions=GlideClientConfiguration.PubSubSubscriptions(
                 callback=None,
@@ -635,7 +711,7 @@ class TestPoolPubsubRejection:
         """Custom providers are direct-client-only in this release."""
         import glide_sync.client_pool as pool_module
 
-        monkeypatch.setattr(pool_module, "_GlideFFI", None)
+        monkeypatch.setattr(pool_module, "_SYNC_FFI", None)
         config = GlideClientConfiguration(
             addresses=[NodeAddress()],
             credentials=ServerCredentials(
@@ -661,7 +737,7 @@ class TestPoolRdmaRejection:
     def test_pool_rejects_rdma_config(self, config_class):
         """Refused before any client is created, so no server is needed."""
         config = config_class(
-            addresses=[_get_standalone_address()],
+            addresses=[NodeAddress()],
             rdma=RdmaConfiguration(provider=RdmaProvider.Tcp()),
         )
         with pytest.raises(ValueError, match="RDMA"):

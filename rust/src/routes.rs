@@ -34,6 +34,17 @@ impl SlotType {
     }
 }
 
+/// A route to several nodes, each of which returns its own reply.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MultiNodeRoute {
+    /// All nodes (primaries and replicas).
+    AllNodes,
+    /// All primary nodes.
+    #[default]
+    AllPrimaries,
+}
+
 // TODO #7678: Replace with redis-rs's routing types (`RoutingInfo`, `SingleNodeRoutingInfo`,
 // `MultipleNodeRoutingInfo`, `Route`), with a validated `Slot` instead of a `u16` slot ID.
 /// Describes where a command should be routed in cluster mode.
@@ -56,7 +67,8 @@ pub enum Route {
         /// Primary or replica.
         slot_type: SlotType,
     },
-    /// Route to the node owning the given slot id (0..16383).
+    /// Route to the node owning the given slot id, 0 to 16383. A larger id fails the
+    /// request with [`GlideError::Request`](crate::GlideError::Request).
     SlotId {
         /// The slot id.
         slot_id: u16,

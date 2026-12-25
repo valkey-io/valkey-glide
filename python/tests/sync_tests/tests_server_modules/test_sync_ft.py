@@ -1459,7 +1459,6 @@ class TestSyncFt:
         )
         assert ft.dropindex(glide_sync_client, index_skip) == OK
 
-        # SCORE — accepted for RediSearch interoperability (only 1.0 is valid).
         score_prefix = "{ft-create-score-" + str(uuid.uuid4()) + "}:"
         index_score = score_prefix + "index"
         assert (
@@ -2754,50 +2753,6 @@ class TestSyncFt:
         assert ft.dropindex(glide_sync_client, index) == OK
 
     @pytest.mark.requires_search_1_3
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_ft_create_sortable_unf(self, glide_sync_client: TSyncGlideClient):
-        prefix = "{ft-unf-" + str(uuid.uuid4()) + "}:"
-        index = prefix + "index"
-
-        assert (
-            ft.create(
-                glide_sync_client,
-                index,
-                schema=[TextField("title", sortable=True, unf=True)],
-                options=FtCreateOptions(data_type=DataType.HASH, prefixes=[prefix]),
-            )
-            == OK
-        )
-
-        info_raw = ft.info(glide_sync_client, index)
-        info = pair_flat_list(info_raw)
-        attributes_raw = cast(List, info[b"attributes"])
-        assert len(attributes_raw) == 1
-        attr = pair_flat_list(attributes_raw[0])
-        assert attr[b"SORTABLE"] == b"1"
-        assert attr[b"UNF"] == b"1"
-
-        glide_sync_client.hset(prefix + "1", {"title": "apple"})
-        glide_sync_client.hset(prefix + "2", {"title": "Banana"})
-        self._poll_until_indexed(glide_sync_client, index, 2)
-
-        result = ft.search(
-            glide_sync_client,
-            index,
-            "*",
-            options=FtSearchOptions(
-                return_fields=[ReturnField("title")],
-                sortby="title",
-                sortby_order=OrderBy.ASC,
-            ),
-        )
-        ordered_keys = list(cast(Mapping[TEncodable, Mapping], result[1]).keys())
-        assert ordered_keys == [(prefix + "2").encode(), (prefix + "1").encode()]
-
-        assert ft.dropindex(glide_sync_client, index) == OK
-
-    @pytest.mark.requires_search_1_3
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_ft_multi_shard_no_hashtag(
@@ -3130,27 +3085,6 @@ class TestSyncFt:
         )
         assert result_past_end[0] == 10
         assert len(result_past_end) == 1
-
-        assert ft.dropindex(glide_sync_client, index) == OK
-
-    @pytest.mark.requires_search_1_3
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_ft_create_no_highlight(self, glide_sync_client: TSyncGlideClient):
-        prefix = "{ft-nohl-" + str(uuid.uuid4()) + "}:"
-        index = prefix + "index"
-
-        assert (
-            ft.create(
-                glide_sync_client,
-                index,
-                schema=[TextField("title")],
-                options=FtCreateOptions(
-                    data_type=DataType.HASH, prefixes=[prefix], no_highlight=True
-                ),
-            )
-            == OK
-        )
 
         assert ft.dropindex(glide_sync_client, index) == OK
 

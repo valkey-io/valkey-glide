@@ -1798,46 +1798,53 @@ pub(crate) mod test_cache {
         #[values(false, true)] use_cluster: bool,
     ) {
         block_on_all(async move {
-            let mut test_basics = setup_test_basics(
-                use_cluster,
-                TestConfiguration {
-                    shared_server: false,
-                    protocol: ProtocolVersion::RESP3,
-                    client_side_cache: Some(ClientSideCache {
-                        cache_id: "nil_invalidation_test".to_string().into(),
-                        max_cache_kb: 1024,
-                        entry_ttl_ms: 0,
-                        eviction_policy: None,
-                        enable_metrics: true,
-                        server_assisted: true,
-                        ..Default::default()
-                    }),
+            let cached_configuration = TestConfiguration {
+                shared_server: false,
+                protocol: ProtocolVersion::RESP3,
+                client_side_cache: Some(ClientSideCache {
+                    cache_id: format!("nil_invalidation_test_{use_cluster}").into(),
+                    max_cache_kb: 1024,
+                    entry_ttl_ms: 0,
+                    eviction_policy: None,
+                    enable_metrics: true,
+                    server_assisted: true,
                     ..Default::default()
-                },
-            )
-            .await;
+                }),
+                ..Default::default()
+            };
+
+            // Seed the key before the tracked client exists. Glide does not enable NOLOOP,
+            // and in BCAST mode any write to a tracked key (from any client) sends an
+            // invalidation to every tracking client. Writing first means no invalidation
+            // for the key can reach the tracked client. The cluster has no replicas, so
+            // no replica replays the write as a late invalidation. The tracked client is
+            // created directly because in standalone mode `setup_test_basics` also builds
+            // and drops an extra client on the same cache, and a dropped tracking
+            // connection flushes the cache.
+            let backing = if use_cluster {
+                BackingServer::Cluster(Some(RedisCluster::new(false, &None, Some(3), Some(0))))
+            } else {
+                BackingServer::Standalone(Some(RedisServer::new(standalone_server_type(false))))
+            };
+            let mut writer = create_client(&backing, TestConfiguration::default()).await;
 
             let key = generate_random_string(10);
-
             let mut set_cmd = redis::Cmd::new();
             set_cmd.arg("SET").arg(&key).arg("value");
-            test_basics
-                .client
-                .send_command(&mut set_cmd, None)
-                .await
-                .unwrap();
+            writer.send_command(&mut set_cmd, None).await.unwrap();
+
+            let mut cached_client = create_client(&backing, cached_configuration).await;
 
             // Populate cache
             let mut get_cmd = redis::Cmd::new();
             get_cmd.arg("GET").arg(&key);
-            test_basics
-                .client
+            cached_client
                 .send_command(&mut get_cmd, None)
                 .await
                 .unwrap();
 
             // Verify cache has the entry
-            let entry_count_before = test_basics.client.cache_entry_count().unwrap();
+            let entry_count_before = cached_client.cache_entry_count().unwrap();
             assert_eq!(
                 entry_count_before,
                 Value::Int(1),
@@ -1847,17 +1854,19 @@ pub(crate) mod test_cache {
             // FLUSHDB triggers a nil invalidation push in BCAST mode, flushing the entire cache
             let mut flushdb = redis::Cmd::new();
             flushdb.arg("FLUSHDB");
-            let _ = test_basics.client.send_command(&mut flushdb, None).await;
-
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            cached_client
+                .send_command(&mut flushdb, None)
+                .await
+                .unwrap();
 
             // Cache should be empty after nil invalidation (triggered by FLUSHDB)
-            let entry_count_after = test_basics.client.cache_entry_count().unwrap();
-            assert_eq!(
-                entry_count_after,
-                Value::Int(0),
-                "cache should be empty after nil invalidation"
-            );
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while cached_client.cache_entry_count().unwrap() != Value::Int(0) {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("cache should be empty after nil invalidation");
         });
     }
 
@@ -1901,6 +1910,88 @@ pub(crate) mod test_cache {
                 result.is_err(),
                 "server_assisted=true with RESP2 should fail at connection time"
             );
+        });
+    }
+
+    /// Test that a server rejecting `CLIENT TRACKING` fails client creation at once with
+    /// the server's reply, instead of retrying until `connection_timeout` runs out.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_server_assisted_tracking_rejected_fails_fast() {
+        block_on_all(async move {
+            let server = RedisServer::new(standalone_server_type(false));
+            let addr = server.get_client_addr();
+
+            let admin_client = redis::Client::open(redis::ConnectionInfo {
+                addr: addr.clone(),
+                redis: redis::RedisConnectionInfo::default(),
+            })
+            .unwrap();
+            let admin = retry(|| async {
+                admin_client
+                    .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+                    .await
+                    .ok()
+            })
+            .await;
+            // A user that may run everything except CLIENT commands.
+            let mut acl = redis::cmd("ACL");
+            acl.arg("SETUSER")
+                .arg("notrack")
+                .arg("on")
+                .arg(">pw")
+                .arg("~*")
+                .arg("&*")
+                .arg("+@all")
+                .arg("-client");
+            admin.send_packed_command(&acl).await.unwrap();
+
+            let configuration = |server_assisted: bool| TestConfiguration {
+                shared_server: false,
+                connection_info: Some(redis::RedisConnectionInfo {
+                    username: Some("notrack".to_string()),
+                    password: Some("pw".to_string()),
+                    ..Default::default()
+                }),
+                client_side_cache: Some(ClientSideCache {
+                    cache_id: format!("tracking_rejected_{server_assisted}").into(),
+                    max_cache_kb: 64,
+                    entry_ttl_ms: 1000,
+                    server_assisted,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let connect = |server_assisted: bool| {
+                let mut request = create_connection_request(
+                    std::slice::from_ref(&addr),
+                    &configuration(server_assisted),
+                );
+                request.connection_timeout = 5_000;
+                glide_core::client::Client::new(request.into(), None)
+            };
+
+            // Control: the same user connects when the cache needs no tracking.
+            assert!(connect(false).await.is_ok());
+
+            let start = std::time::Instant::now();
+            let err = match connect(true).await {
+                Ok(_) => panic!("CLIENT TRACKING was rejected, client creation must fail"),
+                Err(err) => err,
+            };
+            let elapsed = start.elapsed();
+            let message = err.to_string();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "client creation took {elapsed:?}, it must not wait for connection_timeout: {message}"
+            );
+            assert!(
+                message.contains("Failed to enable server-assisted client tracking"),
+                "{message}"
+            );
+            assert!(message.contains("NOPERM"), "{message}");
+            assert!(!message.contains("timed out"), "{message}");
         });
     }
 
@@ -2003,6 +2094,460 @@ pub(crate) mod test_cache {
             })
             .await;
             assert_eq!(value, Value::BulkString(b"after".to_vec().into()));
+        });
+    }
+
+    // ---- Client::peek_cached_string: the cache lookup a binding makes on the caller's
+    // thread. Each state in which it declines gets a test here, and so does each
+    // connection state in which it still answers. ----
+
+    fn peek_cache(cache_id: &str) -> ClientSideCache {
+        ClientSideCache {
+            cache_id: cache_id.to_string().into(),
+            max_cache_kb: 1024,
+            entry_ttl_ms: 0,
+            eviction_policy: None,
+            enable_metrics: true,
+            ..Default::default()
+        }
+    }
+
+    fn standalone_address(server: &BackingServer) -> redis::ConnectionAddr {
+        match server {
+            BackingServer::Standalone(server) => server
+                .as_ref()
+                .map(|server| server.get_client_addr())
+                .unwrap_or(get_shared_server_address(false)),
+            BackingServer::Cluster(_) => unreachable!("standalone tests only"),
+        }
+    }
+
+    async fn set_and_fill(client: &mut glide_core::client::Client, key: &str, value: &str) {
+        client
+            .send_command(redis::cmd("SET").arg(key).arg(value), None)
+            .await
+            .expect("SET");
+        let got = client
+            .send_command(redis::cmd("GET").arg(key), None)
+            .await
+            .expect("GET");
+        assert_eq!(got, Value::BulkString(value.as_bytes().to_vec().into()));
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_reads_cache_without_counting() {
+        block_on_all(async {
+            let key = format!("peek_counts:{}", generate_random_string(10));
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_counts_cache:{}",
+                        generate_random_string(10)
+                    ))),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
+            assert_eq!(client.peek_cached_string(key.as_bytes()), None);
+            set_and_fill(client, &key, "v1").await; // one miss
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()).as_deref(),
+                Some(&b"v1"[..])
+            );
+            assert_eq!(
+                client.cache_total_lookups().unwrap(),
+                Value::Int(1),
+                "a peek counts nothing"
+            );
+            client.record_cache_hit();
+            assert_eq!(client.cache_total_lookups().unwrap(), Value::Int(2));
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_other_key_types() {
+        block_on_all(async {
+            let hash = format!("peek_type:{}", generate_random_string(10));
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_type_cache:{}",
+                        generate_random_string(10)
+                    ))),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+
+            client
+                .send_command(redis::cmd("HSET").arg(&hash).arg("f").arg("v"), None)
+                .await
+                .expect("HSET");
+            client
+                .send_command(redis::cmd("HGETALL").arg(&hash), None)
+                .await
+                .expect("HGETALL");
+            assert_eq!(
+                client.peek_cached_string(hash.as_bytes()),
+                None,
+                "a cached hash is not a string hit"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_during_raw_multi() {
+        block_on_all(async {
+            let key = format!("peek_multi:{}", generate_random_string(10));
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_multi_cache:{}",
+                        generate_random_string(10)
+                    ))),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            set_and_fill(client, &key, "v").await;
+            assert!(client.peek_cached_string(key.as_bytes()).is_some());
+
+            client
+                .send_command(&mut redis::cmd("MULTI"), None)
+                .await
+                .expect("MULTI");
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()),
+                None,
+                "a GET inside MULTI belongs to the transaction"
+            );
+            client
+                .send_command(&mut redis::cmd("DISCARD"), None)
+                .await
+                .expect("DISCARD");
+            assert!(client.peek_cached_string(key.as_bytes()).is_some());
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_with_compression() {
+        block_on_all(async {
+            let key = format!("peek_compressed:{}", generate_random_string(10));
+            let test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let address = standalone_address(&test_basics.server);
+            let mut request = create_connection_request(
+                std::slice::from_ref(&address),
+                &TestConfiguration {
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_compressed_cache:{}",
+                        generate_random_string(10)
+                    ))),
+                    ..Default::default()
+                },
+            );
+            request.compression_config =
+                protobuf::MessageField::some(glide_core::connection_request::CompressionConfig {
+                    enabled: true,
+                    min_compression_size: 64,
+                    ..Default::default()
+                });
+            let mut client = glide_core::client::Client::new(request.into(), None)
+                .await
+                .expect("client with compression");
+
+            // Bindings compress arguments before they reach the core, so store what they send.
+            let value = "compressible-".repeat(200);
+            let compressed = client
+                .compression_manager()
+                .expect("compression is on")
+                .compress_value(value.as_bytes())
+                .into_owned();
+            assert_ne!(compressed, value.as_bytes());
+            client
+                .send_command(redis::cmd("SET").arg(&key).arg(compressed), None)
+                .await
+                .expect("SET");
+            // The filling GET caches the compressed bytes and returns the original value.
+            let filled = client
+                .send_command(redis::cmd("GET").arg(&key), None)
+                .await
+                .expect("GET");
+            assert_eq!(filled, Value::BulkString(value.clone().into_bytes().into()));
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()),
+                None,
+                "the cache holds compressed bytes"
+            );
+            // Dispatch still answers from the cache and decompresses.
+            let again = client
+                .send_command(redis::cmd("GET").arg(&key), None)
+                .await
+                .expect("GET");
+            assert_eq!(again, Value::BulkString(value.into_bytes().into()));
+            assert_eq!(client.cache_hit_rate().unwrap(), Value::Double(0.5));
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_while_lazy() {
+        block_on_all(async {
+            let key = format!("peek_lazy:{}", generate_random_string(10));
+            let cache_id = format!("peek_lazy_cache:{}", generate_random_string(10));
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: true,
+                    client_side_cache: Some(peek_cache(&cache_id)),
+                    ..Default::default()
+                },
+            )
+            .await;
+            set_and_fill(&mut test_basics.client, &key, "v").await;
+
+            // A second client on the same cache, not connected yet.
+            let mut lazy = create_client(
+                &test_basics.server,
+                TestConfiguration {
+                    shared_server: true,
+                    lazy_connect: true,
+                    client_side_cache: Some(peek_cache(&cache_id)),
+                    ..Default::default()
+                },
+            )
+            .await;
+            assert!(lazy.is_lazy());
+            assert_eq!(
+                lazy.peek_cached_string(key.as_bytes()),
+                None,
+                "a lazy client connects before answering"
+            );
+            lazy.send_command(&mut redis::cmd("PING"), None)
+                .await
+                .expect("PING connects");
+            assert_eq!(
+                lazy.peek_cached_string(key.as_bytes()).as_deref(),
+                Some(&b"v"[..])
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_serves_while_breaker_open() {
+        block_on_all(async {
+            let key = format!("peek_breaker:{}", generate_random_string(10));
+            // Its own server: CLIENT PAUSE below would stall every client of a shared one.
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let address = standalone_address(&test_basics.server);
+            let mut request = create_connection_request(
+                std::slice::from_ref(&address),
+                &TestConfiguration {
+                    request_timeout: Some(300),
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_breaker_cache:{}",
+                        generate_random_string(10)
+                    ))),
+                    ..Default::default()
+                },
+            );
+            request.client_circuit_breaker = protobuf::MessageField::some(
+                glide_core::connection_request::ClientCircuitBreakerConfig {
+                    window_size_ms: 60_000,
+                    // SET and the filling GET succeed first, so one timeout is 1 failure in 3.
+                    failure_rate_threshold: 0.25,
+                    min_errors: 1,
+                    open_timeout_ms: 60_000,
+                    count_timeouts: true,
+                    consecutive_successes: 1,
+                    ..Default::default()
+                },
+            );
+            let mut client = glide_core::client::Client::new(request.into(), None)
+                .await
+                .expect("client with a breaker");
+            set_and_fill(&mut client, &key, "v").await;
+            assert!(client.peek_cached_string(key.as_bytes()).is_some());
+
+            // Trip the breaker with a timeout.
+            test_basics
+                .client
+                .send_command(redis::cmd("CLIENT").arg("PAUSE").arg(1000), None)
+                .await
+                .expect("pause the server");
+            let _ = client
+                .send_command(redis::cmd("GET").arg(format!("{key}:uncached")), None)
+                .await;
+            assert!(
+                !client.is_circuit_breaker_healthy(),
+                "the timeout trips the breaker"
+            );
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()).as_deref(),
+                Some(&b"v"[..]),
+                "a hit uses no connection"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_serves_while_disconnected() {
+        block_on_all(async {
+            let key = format!("peek_disconnected:{}", generate_random_string(10));
+            // Its own server: the test stops it.
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: false,
+                    request_timeout: Some(300),
+                    client_side_cache: Some(peek_cache(&format!(
+                        "peek_disconnected_cache:{}",
+                        generate_random_string(10)
+                    ))),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            set_and_fill(client, &key, "v").await;
+
+            let BackingServer::Standalone(Some(server)) = &mut test_basics.server else {
+                unreachable!("standalone test with its own server");
+            };
+            server.stop();
+            // Once the client sees the drop, dispatch waits for a reconnect and times out.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while client
+                    .send_command(redis::cmd("GET").arg(&key), None)
+                    .await
+                    .is_ok()
+                {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("dispatch fails once the server is gone");
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()).as_deref(),
+                Some(&b"v"[..]),
+                "a hit uses no connection"
+            );
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_for_pooled_clients() {
+        block_on_all(async {
+            let key = format!("peek_pooled:{}", generate_random_string(10));
+            let cache_id = format!("peek_pooled_cache:{}", generate_random_string(10));
+            let configuration = || TestConfiguration {
+                shared_server: true,
+                client_side_cache: Some(peek_cache(&cache_id)),
+                ..Default::default()
+            };
+            let mut test_basics = setup_test_basics(false, configuration()).await;
+            set_and_fill(&mut test_basics.client, &key, "v").await;
+            assert!(
+                test_basics
+                    .client
+                    .peek_cached_string(key.as_bytes())
+                    .is_some()
+            );
+
+            // A pool-managed client may need its borrow-time re-AUTH before answering.
+            let pooled = create_client(&test_basics.server, configuration()).await;
+            assert!(pooled.peek_cached_string(key.as_bytes()).is_some());
+            pooled.mark_pool_managed();
+            assert_eq!(pooled.peek_cached_string(key.as_bytes()), None);
+        });
+    }
+
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_peek_cached_string_declines_server_assisted(#[values(false, true)] use_cluster: bool) {
+        block_on_all(async move {
+            let key = format!("peek_assisted:{}", generate_random_string(10));
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    protocol: ProtocolVersion::RESP3,
+                    client_side_cache: Some(ClientSideCache {
+                        server_assisted: true,
+                        ..peek_cache(&format!(
+                            "peek_assisted_cache:{}",
+                            generate_random_string(10)
+                        ))
+                    }),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            client
+                .send_command(redis::cmd("SET").arg(&key).arg("v"), None)
+                .await
+                .expect("SET");
+            // Tracking may not be active on every connection at once, so poll until a GET is
+            // answered from the cache.
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                loop {
+                    client
+                        .send_command(redis::cmd("GET").arg(&key), None)
+                        .await
+                        .expect("GET");
+                    if client.cache_hit_rate().unwrap() != Value::Double(0.0) {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the key is cached");
+            assert_eq!(
+                client.peek_cached_string(key.as_bytes()),
+                None,
+                "an invalidation push could race the read"
+            );
         });
     }
 }

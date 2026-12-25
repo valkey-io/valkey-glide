@@ -485,7 +485,7 @@ describe("GlideClusterClient", () => {
     );
 
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
-        `info with allowPartialResults keeps replies when a primary is slow_%p`,
+        `infoWithPartialResults keeps replies when a primary is slow_%p`,
         async (protocol) => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(cluster.getAddresses(), protocol, {
@@ -512,14 +512,10 @@ describe("GlideClusterClient", () => {
                     route,
                 });
 
-                // Without the option, one slow primary fails the whole call.
+                // With info(), one slow primary fails the whole call.
                 await expect(client.info()).rejects.toThrow(TimeoutError);
 
-                const result = await client.info({
-                    allowPartialResults: true,
-                });
-                expect(typeof result).toEqual("object");
-                const replies = result as Record<string, string | RequestError>;
+                const replies = await client.infoWithPartialResults();
                 expect(Object.keys(replies).sort()).toEqual(primaries);
 
                 for (const address of primaries.slice(1)) {
@@ -549,7 +545,7 @@ describe("GlideClusterClient", () => {
     );
 
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
-        `info with allowPartialResults keeps the error reply of a denied primary_%p`,
+        `infoWithPartialResults keeps the error reply of a denied primary_%p`,
         async (protocol) => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(cluster.getAddresses(), protocol),
@@ -592,15 +588,13 @@ describe("GlideClusterClient", () => {
                     },
                 );
 
-                // Without the option, the denied primary fails the whole call.
+                // With info(), the denied primary fails the whole call.
                 const plain = await denied
                     .info()
                     .catch((error: unknown) => error);
                 expect(plain).toBeInstanceOf(RequestError);
 
-                const replies = (await denied.info({
-                    allowPartialResults: true,
-                })) as Record<string, string | RequestError>;
+                const replies = await denied.infoWithPartialResults();
                 expect(Object.keys(replies).sort()).toEqual(primaries);
                 expect(replies[primaries[0]]).toBeInstanceOf(RequestError);
                 expect(replies[primaries[0]]).not.toBeInstanceOf(TimeoutError);
@@ -624,7 +618,7 @@ describe("GlideClusterClient", () => {
     );
 
     it(
-        "info with allowPartialResults returns a ConnectionError for a primary it cannot reach",
+        "infoWithPartialResults returns a ConnectionError for a primary it cannot reach",
         async () => {
             const protocol = ProtocolVersion.RESP3;
             client = await GlideClusterClient.createClient(
@@ -648,11 +642,18 @@ describe("GlideClusterClient", () => {
             let cutOff: GlideClusterClient | undefined;
 
             try {
+                // A request that reaches the connection as it is killed can
+                // wait about 2.5 s for the client's reconnect attempt before
+                // it fails with a connection error, so a short timeout would
+                // report the node as timed out.
                 cutOff = await GlideClusterClient.createClient(
                     getClientConfigurationOption(
                         cluster.getAddresses(),
                         protocol,
-                        { credentials: { username, password } },
+                        {
+                            credentials: { username, password },
+                            requestTimeout: 5000,
+                        },
                     ),
                 );
                 const primaries = Object.keys(await cutOff.info()).sort();
@@ -674,9 +675,7 @@ describe("GlideClusterClient", () => {
                     { route },
                 );
 
-                const replies = (await cutOff.info({
-                    allowPartialResults: true,
-                })) as Record<string, string | RequestError>;
+                const replies = await cutOff.infoWithPartialResults();
                 expect(replies[primaries[0]]).toBeInstanceOf(ConnectionError);
             } finally {
                 cutOff?.close();
@@ -689,7 +688,7 @@ describe("GlideClusterClient", () => {
     );
 
     it(
-        "info with a non-boolean allowPartialResults resolves",
+        "infoWithPartialResults rejects a single-node route",
         async () => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(
@@ -697,19 +696,18 @@ describe("GlideClusterClient", () => {
                     ProtocolVersion.RESP3,
                 ),
             );
-            const primaries = Object.keys(await client.info()).sort();
-
-            // Plain JavaScript can pass any value here.
-            const replies = await client.info({
-                allowPartialResults: 1 as unknown as boolean,
+            // Plain JavaScript has no type check on the route.
+            const rejected = client.infoWithPartialResults({
+                route: "randomNode" as unknown as "allNodes",
             });
-            expect(Object.keys(replies).sort()).toEqual(primaries);
+            await expect(rejected).rejects.toBeInstanceOf(RequestError);
+            await expect(rejected).rejects.toThrow("multi-node route");
         },
         TIMEOUT,
     );
 
     it(
-        "allowPartialResults has no effect outside info",
+        "infoWithPartialResults queries all nodes",
         async () => {
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(
@@ -717,16 +715,13 @@ describe("GlideClusterClient", () => {
                     ProtocolVersion.RESP3,
                 ),
             );
-            // A variable passes the type check, and plain JavaScript has none.
-            const options = {
-                route: "allPrimaries" as const,
-                allowPartialResults: true,
-            };
-
-            // ECHO without its argument fails on every primary.
-            await expect(
-                client.customCommand(["ECHO"], options),
-            ).rejects.toThrow(RequestError);
+            const nodes = await client.info({ route: "allNodes" });
+            const replies = await client.infoWithPartialResults({
+                route: "allNodes",
+            });
+            expect(Object.keys(replies).sort()).toEqual(
+                Object.keys(nodes).sort(),
+            );
         },
         TIMEOUT,
     );
@@ -3469,7 +3464,7 @@ describe("GlideClusterClient", () => {
                         );
 
                     // Stage 3: Set test data and perform GET operations
-                    const key = "foo_{12182}"; // Key targets slot 12182
+                    const key = "foo"; // "foo" hashes to slot 12182
                     await client_for_testing_az.set(key, "testvalue");
 
                     for (let i = 0; i < get_calls; i++) {
@@ -3660,7 +3655,7 @@ describe("GlideClusterClient", () => {
                         );
 
                     // Stage 3: Perform GET operations against slot 12182.
-                    const key = "foo_{12182}"; // Key targets slot 12182
+                    const key = "foo"; // "foo" hashes to slot 12182
 
                     for (let i = 0; i < get_calls; i++) {
                         await client_for_testing_az.get(key);
@@ -4432,6 +4427,60 @@ describe("GlideClusterClient", () => {
             const info =
                 (await client.clientTrackingInfo()) as ClientTrackingInfo;
             assertClientTrackingInfo(info, true);
+        },
+        TIMEOUT,
+    );
+
+    // Both route types run the same check, so one replica ID shows it is called.
+    it.each([
+        ...[16384, -1, 2 ** 32, 1.5].map((id) => ({
+            type: "primarySlotId" as const,
+            id,
+        })),
+        { type: "replicaSlotId" as const, id: 16384 },
+    ])(
+        "rejects $type route to invalid slot ID $id",
+        async (route) => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            // The exact class and message: TimeoutError and others extend
+            // RequestError, and the native layer words its rejection differently.
+            const rejection = (request: Promise<unknown>) =>
+                request.then(
+                    () => undefined,
+                    (error: Error) => [error.constructor, error.message],
+                );
+            const expected = [
+                RequestError,
+                `Invalid slot ID: ${route.id}. Slot ID must be between 0 and 16383`,
+            ];
+
+            expect(
+                await rejection(client.customCommand(["PING"], { route })),
+            ).toEqual(expected);
+        },
+        TIMEOUT,
+    );
+
+    it.each([0, 16383])(
+        "accepts slot ID %p at the edge of the slot range",
+        async (slot) => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+
+            expect(
+                await client.customCommand(["PING"], {
+                    route: { type: "primarySlotId", id: slot },
+                }),
+            ).toEqual("PONG");
         },
         TIMEOUT,
     );

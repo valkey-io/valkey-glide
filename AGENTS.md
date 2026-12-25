@@ -126,7 +126,7 @@ cargo fmt --all -- --check
 
 **Rust — core and shared crates (`glide-core/`, `ffi/`, `glide-telemetry/`, `glide-logger/`):**
 
-See [glide-core/AGENTS.md](./glide-core/AGENTS.md) for per-crate test invocations (several require `-- --test-threads=1`) and the Miri UB tests under `ffi/miri-tests/`. The same lint gate below runs in each of `rust/`, `glide-core/`, `ffi/`, `glide-telemetry/`, `glide-logger/`, `benchmarks/rust/`, and the embedded Rust glue in `java/`, `node/rust-client/`, `python/glide-async/` (Go has no Rust directory of its own; its CI re-checks `ffi/` directly). The one exception is `glide-core/redis-rs/redis/` (the vendored engine fork), which uses a lighter gate — see glide-core/AGENTS.md.
+See [glide-core/AGENTS.md](./glide-core/AGENTS.md) for per-crate test invocations (several require `-- --test-threads=1`) and the Miri UB tests under `ffi/miri-tests/`. The same lint gate below runs in each of `rust/`, `glide-core/`, `ffi/`, `glide-telemetry/`, `glide-logger/`, `benchmarks/rust/`, and the embedded Rust glue in `java/`, `node/rust-client/`, `python/glide-shared/` (Go has no Rust directory of its own; its CI re-checks `ffi/` directly). The one exception is `glide-core/redis-rs/redis/` (the vendored engine fork), which uses a lighter gate — see glide-core/AGENTS.md.
 
 ```bash
 cargo fmt --all -- --check
@@ -261,11 +261,11 @@ Use conventional commit format for all commit messages:
 [optional footer(s)]
 ```
 
-**Common types:** `feat`, `fix`, `perf`, `docs`, `style`, `refactor`, `test`, `chore`
+**Types:** `feat`, `fix`, `perf`, `revert`, `docs`, `style`, `refactor`, `test`, `build`, `ci`, `chore`
 
 **Example:** `feat(java): add cluster scan support for Java client`
 
-The PR title uses the same format with a lowercase type; it is checked and becomes the release notes entry. A backport keeps the original PR's type, e.g. `fix(core): ... (backport #123)`; porting already-released fixes to `main` is `chore:`.
+The PR title uses the same format with a lowercase type; it is checked and becomes the release notes entry. Do not update CHANGELOG.md; it is no longer maintained. See [PR titles and release notes](SUBMITTING_PRS.md#pr-titles-and-release-notes) for which types are listed and how to title backports.
 
 ## Guardrails & Policies
 

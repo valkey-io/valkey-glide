@@ -45,10 +45,11 @@ LIB_FILE = find_libglide_ffi(CURR_DIR)
 
 class _GlideFFI:
     """
-    FFI manager. Each package (glide-async, glide-sync) creates its own instance
-    to avoid corrupting CFFI's internal Python-side state (type cache, callback
-    registry, GC tracking) when accessed from different threads. The underlying
-    Rust library is the same shared object with process-global state regardless.
+    FFI manager. Each instance parses the whole cdef, so glide_shared and the
+    async package share the module-level ``GlideFFI`` below; glide-sync's
+    client builds its own (``glide_sync._ffi_instance._SYNC_FFI``). The
+    underlying Rust library is the same shared object with process-global
+    state regardless.
     """
 
     def __init__(self):
@@ -118,6 +119,18 @@ class _GlideFFI:
             CommandResult* command(
                 const void* client_adapter_ptr,
                 uintptr_t channel,
+                int command_type,
+                unsigned long arg_count,
+                const size_t *args,
+                const unsigned long* args_len,
+                const unsigned char* route_bytes,
+                size_t route_bytes_len,
+                uint64_t span_ptr
+            );
+
+            CommandResult* command_with_partial_results(
+                const void* client_adapter_ptr,
+                uintptr_t request_id,
                 int command_type,
                 unsigned long arg_count,
                 const size_t *args,
@@ -310,6 +323,7 @@ class _GlideFFI:
                 const uint8_t** args;
                 size_t arg_count;
                 const size_t* args_len;
+                const RouteInfo* route_info;
             } CmdInfo;
 
             typedef struct {
@@ -573,6 +587,11 @@ class _GlideFFI:
 
         # Load the shared library
         self._lib = self._ffi.dlopen(str(LIB_FILE.resolve()))
+
+        # Resolve declared symbols before any finalizer can look them up while
+        # its thread already holds a CFFI lock.
+        for name in dir(self._lib):
+            getattr(self._lib, name)
 
     @property
     def ffi(self):

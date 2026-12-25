@@ -17,9 +17,6 @@ public enum HybridFilterPolicy {
      * rejected when this policy is set ("EF_RUNTIME is irrelevant for POLICY ADHOC").
      */
     ADHOC,
-    /**
-     * Evaluates the filter in batches drawn from the vector index. Required for {@code batchSize} to
-     * be set on {@link FTHybridVsimFilter} ("BATCH_SIZE requires POLICY BATCHES").
-     */
+    /** Evaluates the filter in batches drawn from the vector index. */
     BATCHES
 }

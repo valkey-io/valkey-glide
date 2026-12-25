@@ -21,87 +21,49 @@ import lombok.NonNull;
 public class FTHybridVsimFilter {
     private final GlideString expression;
     private final HybridFilterPolicy policy;
-    private final Integer batchSize;
 
     /**
-     * Initialize a new instance with no policy or batch size (the uncounted extension form).
+     * Initialize a new instance with no policy (the uncounted extension form).
      *
      * @param expression The filter expression, in the same query language FT.SEARCH uses.
      */
     public FTHybridVsimFilter(@NonNull String expression) {
-        this(gs(expression), null, null);
+        this.expression = gs(expression);
+        this.policy = null;
     }
 
     /**
-     * Initialize a new instance with no policy or batch size (the uncounted extension form).
+     * Initialize a new instance with no policy (the uncounted extension form).
      *
      * @param expression The filter expression, in the same query language FT.SEARCH uses.
      */
     public FTHybridVsimFilter(@NonNull GlideString expression) {
-        this(expression, null, null);
+        this.expression = expression;
+        this.policy = null;
     }
 
     /**
-     * Initialize a new instance with a policy and no batch size.
+     * Initialize a new instance with a policy.
      *
      * @param expression The filter expression.
      * @param policy Controls how the filter is applied. Setting this forces the wire-level counted
      *     VSIM FILTER form (required for the server to recognise POLICY at all).
      */
     public FTHybridVsimFilter(@NonNull String expression, @NonNull HybridFilterPolicy policy) {
-        this(gs(expression), policy, null);
+        this.expression = gs(expression);
+        this.policy = policy;
     }
 
     /**
-     * Initialize a new instance with a policy and no batch size.
+     * Initialize a new instance with a policy.
      *
      * @param expression The filter expression.
      * @param policy Controls how the filter is applied. Setting this forces the wire-level counted
      *     VSIM FILTER form (required for the server to recognise POLICY at all).
      */
     public FTHybridVsimFilter(@NonNull GlideString expression, @NonNull HybridFilterPolicy policy) {
-        this(expression, policy, null);
-    }
-
-    /**
-     * Initialize a new instance.
-     *
-     * @param expression The filter expression.
-     * @param policy Controls how the filter is applied. See {@link HybridFilterPolicy}.
-     * @param batchSize Tunes how many candidates {@code POLICY BATCHES} draws per batch. Requires
-     *     {@code policy == HybridFilterPolicy.BATCHES}. The value is accepted but currently discarded
-     *     by the server (valkey-search issue #1457), so this currently has no observable effect;
-     *     included for forward compatibility and because the server still validates its
-     *     presence/ordering against {@code policy}.
-     * @throws IllegalArgumentException If {@code batchSize} is set without {@code policy ==
-     *     HybridFilterPolicy.BATCHES}.
-     */
-    public FTHybridVsimFilter(
-            @NonNull String expression, HybridFilterPolicy policy, Integer batchSize) {
-        this(gs(expression), policy, batchSize);
-    }
-
-    /**
-     * Initialize a new instance.
-     *
-     * @param expression The filter expression.
-     * @param policy Controls how the filter is applied. See {@link HybridFilterPolicy}.
-     * @param batchSize Tunes how many candidates {@code POLICY BATCHES} draws per batch. Requires
-     *     {@code policy == HybridFilterPolicy.BATCHES}. The value is accepted but currently discarded
-     *     by the server (valkey-search issue #1457), so this currently has no observable effect;
-     *     included for forward compatibility and because the server still validates its
-     *     presence/ordering against {@code policy}.
-     * @throws IllegalArgumentException If {@code batchSize} is set without {@code policy ==
-     *     HybridFilterPolicy.BATCHES}.
-     */
-    public FTHybridVsimFilter(
-            @NonNull GlideString expression, HybridFilterPolicy policy, Integer batchSize) {
-        if (batchSize != null && policy != HybridFilterPolicy.BATCHES) {
-            throw new IllegalArgumentException("batchSize requires policy=HybridFilterPolicy.BATCHES.");
-        }
         this.expression = expression;
         this.policy = policy;
-        this.batchSize = batchSize;
     }
 
     public HybridFilterPolicy getPolicy() {
@@ -114,10 +76,6 @@ public class FTHybridVsimFilter {
         if (policy != null) {
             subArgs.add(gs("POLICY"));
             subArgs.add(gs(policy.toString()));
-        }
-        if (batchSize != null) {
-            subArgs.add(gs("BATCH_SIZE"));
-            subArgs.add(gs(batchSize.toString()));
         }
         if (subArgs.isEmpty()) {
             return new GlideString[] {gs("FILTER"), expression};

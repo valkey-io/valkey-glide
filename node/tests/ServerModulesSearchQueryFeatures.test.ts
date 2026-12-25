@@ -616,70 +616,6 @@ describe("GlideFt", () => {
                     }
                 });
 
-                it("FT.CREATE SORTABLE UNF round-trips through FT.INFO and sorts in ASCII order", async () => {
-                    if (!capability) return;
-
-                    client = await GlideClusterClient.createClient(
-                        getClientConfigurationOption(
-                            cluster.getAddresses(),
-                            protocol,
-                        ),
-                    );
-                    const prefix = "{" + getRandomKey() + "}:";
-                    const indexName = prefix + "unf_idx";
-                    const titleField: TextField = {
-                        type: "TEXT",
-                        name: "title",
-                        sortable: true,
-                        unf: true,
-                    };
-
-                    await GlideFt.create(client, indexName, [titleField], {
-                        dataType: "HASH",
-                        prefixes: [prefix],
-                    });
-
-                    try {
-                        const info = (await GlideFt.info(
-                            client,
-                            indexName,
-                        )) as Record<string, unknown>;
-                        const attributes = info["attributes"] as unknown[];
-                        expect(attributes.length).toBe(1);
-                        const titleAttr = attributes[0];
-                        expect(
-                            readMapField(titleAttr, "SORTABLE")?.toString(),
-                        ).toBe("1");
-                        expect(readMapField(titleAttr, "UNF")?.toString()).toBe(
-                            "1",
-                        );
-
-                        await client.hset(prefix + "1", { title: "apple" });
-                        await client.hset(prefix + "2", { title: "Banana" });
-                        await sleep();
-
-                        const result = await GlideFt.search(
-                            client,
-                            indexName,
-                            "*",
-                            {
-                                returnFields: [{ fieldIdentifier: "title" }],
-                                sortby: "title",
-                                sortbyOrder: "ASC",
-                            },
-                        );
-                        const orderedKeys = (
-                            result[1] as unknown as { key: GlideString }[]
-                        ).map((e) => e.key.toString());
-                        expect(orderedKeys).toEqual([
-                            prefix + "2",
-                            prefix + "1",
-                        ]);
-                    } finally {
-                        await client.customCommand(["FT.DROPINDEX", indexName]);
-                    }
-                });
-
                 it("FT.CREATE SCORE_FIELD affects ranking", async () => {
                     if (!capability) return;
 
@@ -759,40 +695,6 @@ describe("GlideFt", () => {
                             );
                             expect(scoreField?.toString()).toBe("boost");
                         }
-                    } finally {
-                        await client.customCommand(["FT.DROPINDEX", indexName]);
-                    }
-                });
-
-                it("FT.CREATE NOHL is accepted and the index resolves through FT.INFO", async () => {
-                    if (!capability) return;
-
-                    client = await GlideClusterClient.createClient(
-                        getClientConfigurationOption(
-                            cluster.getAddresses(),
-                            protocol,
-                        ),
-                    );
-                    const prefix = "{" + getRandomKey() + "}:";
-                    const indexName = prefix + "nohl_idx";
-
-                    await GlideFt.create(
-                        client,
-                        indexName,
-                        [{ type: "TEXT", name: "title" }],
-                        {
-                            dataType: "HASH",
-                            prefixes: [prefix],
-                            noHighlight: true,
-                        },
-                    );
-
-                    try {
-                        const info = (await GlideFt.info(
-                            client,
-                            indexName,
-                        )) as Record<string, unknown>;
-                        expect(String(info["index_name"])).toBe(indexName);
                     } finally {
                         await client.customCommand(["FT.DROPINDEX", indexName]);
                     }

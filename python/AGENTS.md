@@ -12,7 +12,7 @@ This is the Python client binding for Valkey GLIDE, providing both async and syn
 
 **Key Components:**
 
-- `glide-async/` - Async client (Maturin-packaged); responses arrive from Rust worker threads over an anonymous pipe
+- `glide-async/` - Async client (Maturin-packaged; maturin builds the glide-shared crate's `_fast_response` into the wheel); responses arrive from Rust worker threads over an anonymous pipe
 - `glide-sync/` - Sync client (setuptools-packaged); responses are direct FFI return values
 - `glide-shared/` - Shared Python logic plus the PyO3 `_fast_response` parser (Maturin hybrid crate)
 - `tests/` - Shared test suite for both clients
@@ -85,6 +85,8 @@ cp ../ffi/target/release/libglide_ffi.dylib glide-shared/glide_shared/   # .so o
 
 # Manual async client build (from glide-async/)
 source ../.env/bin/activate
+cp ../README.md .   # pyproject.toml names it as the readme; maturin fails without it
+mkdir -p python/glide_shared   # maturin puts the _fast_response module it builds here
 maturin develop --release
 
 # Manual sync client build (from glide-sync/) — setup.py vendors ffi/ + glide-shared/ into
@@ -154,10 +156,10 @@ python3 dev.py lint --check            # Check-only mode
 - `flake8` - Style and error checking
 - `mypy` - Type checking
 
-**Rust Components** (the PyO3 glue — CI lints this from `python/glide-async/` via the shared Rust gate; there is no `python/Cargo.toml`):
+**Rust Components** (the `_fast_response` PyO3 parser — CI lints this from `python/glide-shared/` via the shared Rust gate; there is no `python/Cargo.toml`):
 
 ```bash
-# From python/glide-async/ — runs the full repo-wide Rust gate (fmt --check, clippy ×2, cargo deny, cargo doc).
+# From python/glide-shared/ — runs the full repo-wide Rust gate (fmt --check, clippy ×2, cargo deny, cargo doc).
 # See ../AGENTS.md for the exact command list.
 cargo fmt --all -- --check
 cargo clippy --all-features --all-targets -- -D warnings
@@ -168,11 +170,10 @@ cargo clippy --all-features --all-targets -- -D warnings
 ### Generated Outputs (Never Commit)
 
 - `.env/` - Python virtual environment
-- `glide-async/target/`, `glide-shared/target/`, `glide-sync/ffi/target/` - Rust build artifacts
+- `glide-shared/target/`, `glide-sync/ffi/target/` - Rust build artifacts
 - `glide-shared/glide_shared/protobuf/*_pb2.py*` - Generated protobuf files
 - `glide-shared/glide_shared/_fast_response*.so`, `glide-shared/glide_shared/libglide_ffi.*` - Native modules copied in by the build
-- `glide-async/python/glide/glide*.so` - PyO3 module built by maturin
-- `glide-async/python/glide_shared/` - `glide_shared` vendored into the async wheel
+- `glide-async/python/glide_shared/` - `glide_shared` vendored into the async wheel, and the `_fast_response` module `maturin develop` builds
 - `glide-sync/glide_sync/libglide_ffi.so`, `glide-sync/{ffi,glide-core,glide-logger,glide-telemetry,glide_shared,glide-shared-rs}/` - FFI library and crates vendored by `setup.py` (removed after a successful build; left behind if it fails)
 - `glide-async/README.md`, `glide-sync/README.md` - Copied from `python/README.md` at build time
 - `build/`, `dist/`, `*.egg-info/` - Packaging artifacts
@@ -195,7 +196,7 @@ cargo clippy --all-features --all-targets -- -D warnings
 
 ### Python Free-Threading (3.14t) Concurrency Rules
 
-The async client (`glide-async/python/glide/glide_client.py`) supports free-threaded CPython (`3.14t`, GIL disabled). The module declares `#[pymodule(gil_used = false)]` in `glide-async/src/lib.rs`, and when `_FREE_THREADED` is true, response parsing runs on a `ThreadPoolExecutor` so completions can arrive on a non-event-loop thread.
+The async client (`glide-async/python/glide/glide_client.py`) supports free-threaded CPython (`3.14t`, GIL disabled). The `_fast_response` module declares `#[pymodule(gil_used = false)]` in `glide-shared/src/lib.rs`, and when `_FREE_THREADED` is true, response parsing runs on a `ThreadPoolExecutor` so completions can arrive on a non-event-loop thread.
 
 Cross-thread wakeups are the sharp edge. Under trio, `_CompatFuture._is_done` is an `anyio.Event` backed by a `trio.Event`, and trio primitives are **not thread-safe**: `.set()` from a foreign thread marks the event set but never reschedules the parked waiter, so the `await` hangs with no timeout firing (the main thread is parked in native code where Python signal handlers, including pytest-timeout's, cannot run). Any object completed from the response thread pool must hop back to its owning loop/run: asyncio uses `loop.call_soon_threadsafe`, trio uses the `trio.lowlevel.TrioToken.run_sync_soon` captured at future-creation time. When touching future/event completion, verify the wake path for both asyncio and trio.
 
@@ -223,16 +224,15 @@ Reproduce a suspected hang with a stack dump: `kill -ABRT <pid>` (faulthandler p
 
 ```text
 python/
-├── glide-async/                # Async client (PyO3 + Maturin)
-│   ├── Cargo.toml              # Rust dependencies
-│   ├── pyproject.toml          # Python package config
-│   ├── python/glide/           # Python async client code
-│   └── src/                    # Rust PyO3 bindings
+├── glide-async/                # Async client (CFFI + Maturin)
+│   ├── pyproject.toml          # Python package config; builds glide-shared's crate
+│   └── python/glide/           # Python async client code
 ├── glide-sync/                 # Sync client (CFFI + setuptools)
 │   ├── pyproject.toml          # Python package config
 │   ├── glide_sync/             # Python sync client code
 │   └── setup.py                # Build configuration
 ├── glide-shared/               # Shared logic for both clients
+│   ├── Cargo.toml              # Rust _fast_response parser (PyO3)
 │   ├── pyproject.toml          # Shared package config
 │   └── glide_shared/           # Shared Python code
 ├── tests/                      # Shared test suite

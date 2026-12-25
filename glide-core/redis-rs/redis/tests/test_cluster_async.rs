@@ -1574,7 +1574,40 @@ mod cluster_async {
 
     #[tokio::test]
     #[serial_test::parallel(otel)]
+    async fn test_all_nodes_cluster_scan_stays_on_replicas() {
+        test_cluster_scan_stays_on_replicas_helper(
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AllNodes,
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(otel)]
+    async fn test_az_affinity_replicas_and_primary_cluster_scan_stays_on_replicas() {
+        test_cluster_scan_stays_on_replicas_helper(
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AZAffinityReplicasAndPrimary(
+                "us-east-1a".to_string(),
+            ),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::parallel(otel)]
     async fn test_az_affinity_all_nodes_cluster_scan_stays_on_replicas() {
+        test_cluster_scan_stays_on_replicas_helper(
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AZAffinityAllNodes(
+                "us-east-1a".to_string(),
+            ),
+        )
+        .await;
+    }
+
+    /// Cluster scan asks the slot map for a replica of each shard; strategies whose optional
+    /// reads include the primary must still keep the scan on replicas.
+    async fn test_cluster_scan_stays_on_replicas_helper(
+        strategy: redis::cluster_slotmap::ReadFromReplicaStrategy,
+    ) {
         // Skip test if version is less than Valkey 8.0
         if engine_version_less_than("8.0").await {
             return;
@@ -1587,7 +1620,6 @@ mod cluster_async {
         let cluster =
             TestClusterContext::new((replica_num * primaries_num) + primaries_num, replica_num);
         // Node AZs are deliberately left unset: the slot-map path used by cluster scan is AZ-blind.
-        let client_az = "us-east-1a".to_string();
 
         let mut connection = cluster.async_connection(None).await;
         let cluster_addresses: Vec<_> = cluster
@@ -1619,11 +1651,7 @@ mod cluster_async {
             .unwrap();
 
         let mut client = ClusterClient::builder(cluster_addresses.clone())
-            .read_from(
-                redis::cluster_slotmap::ReadFromReplicaStrategy::AZAffinityAllNodes(
-                    client_az.clone(),
-                ),
-            )
+            .read_from(strategy)
             .build()
             .unwrap()
             .get_async_connection(None, None, None, None)
@@ -2148,6 +2176,8 @@ mod cluster_async {
     }
 
     impl Connect for ErrorConnection {
+        fn kill(&self) {}
+
         fn connect<'a, T>(
             info: T,
             response_timeout: std::time::Duration,
@@ -3307,13 +3337,14 @@ mod cluster_async {
                 let rest_ids: Vec<_> = rest.iter().map(|(id, _, _, _)| id.clone()).collect();
 
                 // Connect through node0 (use node0 as initial node)
-                let client = redis::cluster::ClusterClientBuilder::new(vec![cluster.nodes[0].clone()])
-                        .use_protocol(use_protocol())
-                        // Force slots refresh to be immediate after MOVED error
-                        .slots_refresh_rate_limit(Duration::from_secs(0), 0)
-                        .refresh_topology_from_initial_nodes(refresh_topology_from_initial_nodes)
-                        .build()
-                        .unwrap();
+                let initial_nodes = vec![cluster.nodes[0].clone()];
+                let client = redis::cluster::ClusterClientBuilder::new(initial_nodes)
+                    .use_protocol(use_protocol())
+                    // Force slots refresh to be immediate after MOVED error
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                    .refresh_topology_from_initial_nodes(refresh_topology_from_initial_nodes)
+                    .build()
+                    .unwrap();
 
                 let mut conn = client
                     .get_async_connection(None, None, None, None)
@@ -3914,6 +3945,63 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_that_lost_every_connection_reconnects_without_being_resent() {
+        // A scan already retried each of its steps, so when it ends with every connection lost
+        // the caller gets that error and the scan is not sent again, but the client still
+        // reconnects to its initial nodes, which opens new connections.
+        let name =
+            "test_async_cluster_scan_that_lost_every_connection_reconnects_without_being_resent";
+        let connects = Arc::new(AtomicU32::new(0));
+        let scans = Arc::new(AtomicU32::new(0));
+        let (handler_connects, handler_scans) = (connects.clone(), scans.clone());
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            move |cmd: &[u8], _| {
+                if contains_slice(cmd, b"SETNAME") {
+                    handler_connects.fetch_add(1, Ordering::SeqCst);
+                }
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"INFO") {
+                    return Err(Ok(Value::BulkString(
+                        b"cluster_my_epoch:1\r\n".to_vec().into(),
+                    )));
+                }
+                respond_startup(name, cmd)?;
+                if contains_slice(cmd, b"SCAN") {
+                    handler_scans.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(Err(
+                    (ErrorKind::AllConnectionsUnavailable, "no connection").into()
+                ))
+            },
+        );
+        let connects_before = connects.load(Ordering::SeqCst);
+
+        runtime.block_on(async {
+            let err = connection
+                .cluster_scan(redis::ScanStateRC::new(), redis::ClusterScanArgs::default())
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::AllConnectionsUnavailable, "{err:?}");
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while connects.load(Ordering::SeqCst) == connects_before {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the client did not reconnect");
+            // The scan's first try and its one retry.
+            assert_eq!(scans.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_scan_retries_within_the_retry_budget() {
         let (result, _) = scan_with_failing_scans(
             "test_async_cluster_scan_retries_within_the_retry_budget",
@@ -4015,8 +4103,8 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder(vec![&*format!("redis://{name}")])
-                    .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
-                    .read_from_replicas(), // Allow reads from replicas
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
+                .read_from_replicas(), // Allow reads from replicas
             name,
             move |cmd: &[u8], port| {
                 if contains_slice(cmd, b"PING")
@@ -4235,8 +4323,8 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder(vec![&*format!("redis://{name}")])
-            .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
-            .read_from_replicas(), // Allow reads from replicas
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
+                .read_from_replicas(), // Allow reads from replicas
             name,
             move |cmd: &[u8], port| {
                 if contains_slice(cmd, b"PING")
@@ -4356,8 +4444,8 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder(vec![&*format!("redis://{name}")])
-                    .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
-                    .read_from_replicas(), // Allow reads from replicas
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
+                .read_from_replicas(), // Allow reads from replicas
             name,
             move |cmd: &[u8], port| {
                 if contains_slice(cmd, b"PING")
@@ -4735,6 +4823,8 @@ mod cluster_async {
     struct NoAskingOptInConnection(MockConnection);
 
     impl Connect for NoAskingOptInConnection {
+        fn kill(&self) {}
+
         fn connect<'a, T>(
             info: T,
             response_timeout: Duration,
@@ -5886,6 +5976,34 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_partial_results_keep_the_kind_of_a_reply_cut_short() {
+        let name = "test_async_cluster_partial_results_keep_the_kind_of_a_reply_cut_short";
+        let value = info_to_all_primaries(name, true, move |received_cmd, port| {
+            respond_startup_with_replica_using_config(name, received_cmd, None)?;
+            if port == 6381 {
+                // What a node's connection raises when it closes partway through a reply.
+                return Err(Err((
+                    ErrorKind::ParseError,
+                    "parse error",
+                    "unexpected end of input".to_string(),
+                )
+                    .into()));
+            }
+            Err(Ok(info_reply(port)))
+        })
+        .unwrap();
+
+        let pairs = sorted_map(value);
+        let Value::ServerError(err) = &pairs[1].1 else {
+            panic!("expected an error for 6381, got {pairs:?}");
+        };
+        let err: RedisError = err.clone().into();
+        assert_eq!(err.kind(), ErrorKind::ParseError, "{err:?}");
+        assert!(err.is_unrecoverable_error(), "{err:?}");
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_partial_results_stop_at_the_fan_out_deadline() {
         let name = "test_async_cluster_partial_results_stop_at_the_fan_out_deadline";
         // The deadline has passed before any node can answer.
@@ -6477,6 +6595,8 @@ mod cluster_async {
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_handle_missing_slots_in_split_multi_shard_command() {
+        // Like a single-key command, the sub-commands for slots that no node owns reach a node
+        // and return its error. Like a server, the mock answers CLUSTERDOWN for those keys.
         let name = "test_async_cluster_handle_missing_slots_in_split_multi_shard_command";
         let mut cmd = cmd("MGET");
         cmd.arg("foo").arg("bar").arg("baz");
@@ -6499,6 +6619,9 @@ mod cluster_async {
                         slot_range: (8192..16383),
                     }]),
                 )?;
+                if contains_slice(received_cmd, b"bar") || contains_slice(received_cmd, b"baz") {
+                    return Err(parse_redis_value(b"-CLUSTERDOWN Hash slot not served\r\n"));
+                }
                 Err(Ok(Value::Array(vec![Value::BulkString(
                     format!("{port}").into_bytes().into(),
                 )])))
@@ -6508,10 +6631,7 @@ mod cluster_async {
         let result = runtime
             .block_on(cmd.query_async::<_, Vec<String>>(&mut connection))
             .unwrap_err();
-        assert!(
-            matches!(result.kind(), ErrorKind::ConnectionNotFoundForRoute)
-                || result.is_connection_dropped()
-        );
+        assert_eq!(result.kind(), ErrorKind::ClusterDown, "{result:?}");
     }
 
     #[test]
@@ -6876,6 +6996,244 @@ mod cluster_async {
             Ok(Value::Array(vec![Value::Int(16), Value::Int(0)]))
         );
         assert_eq!(requests.load(atomic::Ordering::SeqCst), 2);
+    }
+
+    /// Sends `command` through a two-primary mock cluster whose first request
+    /// fails with `first_error`, and returns the result and the number of
+    /// requests the mock received.
+    fn query_graph_after_one_error(
+        name: &'static str,
+        command: redis::Cmd,
+        first_error: fn() -> RedisResult<Value>,
+    ) -> (RedisResult<Value>, usize) {
+        let requests = Arc::new(atomic::AtomicUsize::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
+            name,
+            {
+                let requests = requests.clone();
+                move |cmd: &[u8], _port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    match requests.fetch_add(1, atomic::Ordering::SeqCst) {
+                        0 => Err(first_error()),
+                        _ => Err(Ok(Value::Okay)),
+                    }
+                }
+            },
+        );
+        let result = runtime.block_on(command.query_async::<_, Value>(&mut connection));
+        (result, requests.load(atomic::Ordering::SeqCst))
+    }
+
+    /// An I/O error that does not say whether the command was sent.
+    fn ambiguous_io_error() -> RedisResult<Value> {
+        Err(RedisError::from(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "io-error",
+        )))
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_graph_write_is_not_retried_after_an_io_error() {
+        for (name, command) in [
+            (
+                "test_async_cluster_graph_query_is_not_retried_after_an_io_error",
+                cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone(),
+            ),
+            (
+                "test_async_cluster_graph_constraint_is_not_retried_after_an_io_error",
+                cmd("graph.constraint")
+                    .arg("CREATE")
+                    .arg("foo")
+                    .arg("UNIQUE")
+                    .clone(),
+            ),
+            (
+                // PROFILE runs its query, so profiling a CREATE writes.
+                "test_async_cluster_graph_profile_is_not_retried_after_an_io_error",
+                cmd("GRAPH.PROFILE").arg("foo").arg("CREATE ()").clone(),
+            ),
+        ] {
+            let (result, received) = query_graph_after_one_error(name, command, ambiguous_io_error);
+            // A second attempt could apply the write twice, so the error goes back
+            // to the caller instead.
+            assert!(result.unwrap_err().is_io_error(), "{name}");
+            assert_eq!(received, 1, "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_graph_udf_load_is_not_retried_after_an_io_error() {
+        // Sent to both nodes: one fails, and neither is sent again.
+        for (name, command) in [
+            (
+                "test_async_cluster_graph_udf_load_is_not_retried_after_an_io_error",
+                cmd("GRAPH.UDF").arg("LOAD").arg("lib").arg("code").clone(),
+            ),
+            (
+                "test_async_cluster_graph_config_set_is_not_retried_after_an_io_error",
+                cmd("GRAPH.CONFIG")
+                    .arg("SET")
+                    .arg("RESULTSET_SIZE")
+                    .arg(100)
+                    .clone(),
+            ),
+        ] {
+            let (result, received) = query_graph_after_one_error(name, command, ambiguous_io_error);
+            assert!(result.unwrap_err().is_io_error(), "{name}");
+            assert_eq!(received, 2, "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_graph_read_is_retried_after_an_io_error() {
+        for (name, command) in [
+            (
+                "test_async_cluster_graph_ro_query_is_retried_after_an_io_error",
+                cmd("GRAPH.RO_QUERY").arg("foo").arg("RETURN 1").clone(),
+            ),
+            (
+                "test_async_cluster_graph_explain_is_retried_after_an_io_error",
+                cmd("GRAPH.EXPLAIN").arg("foo").arg("RETURN 1").clone(),
+            ),
+            (
+                "test_async_cluster_graph_udf_list_is_retried_after_an_io_error",
+                cmd("GRAPH.UDF").arg("LIST").clone(),
+            ),
+            (
+                // FalkorDB flags it `readonly`, so it is not on the list of graph writes.
+                "test_async_cluster_graph_info_is_retried_after_an_io_error",
+                cmd("GRAPH.INFO").arg("foo").clone(),
+            ),
+        ] {
+            let (result, received) = query_graph_after_one_error(name, command, ambiguous_io_error);
+            assert_eq!(result, Ok(Value::Okay), "{name}");
+            assert_eq!(received, 2, "{name}");
+        }
+    }
+
+    /// Sends a non-atomic batch of `GET foo` and `command` through a two-primary
+    /// mock cluster. The first command the mock receives fails the whole batch
+    /// with an ambiguous I/O error. Returns the result and the number of batch
+    /// commands the mock received (startup commands not counted).
+    fn query_batch_after_one_io_error(
+        name: &'static str,
+        command: redis::Cmd,
+    ) -> (RedisResult<Vec<Value>>, usize) {
+        let requests = Arc::new(atomic::AtomicUsize::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
+            name,
+            {
+                let requests = requests.clone();
+                move |cmd: &[u8], _port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    match requests.fetch_add(1, atomic::Ordering::SeqCst) {
+                        0 => Err(ambiguous_io_error()),
+                        _ => Err(Ok(Value::Okay)),
+                    }
+                }
+            },
+        );
+        let mut batch = redis::pipe();
+        batch.get("foo").add_command(command);
+        let result = runtime.block_on(batch.query_async::<_, Vec<Value>>(&mut connection));
+        (result, requests.load(atomic::Ordering::SeqCst))
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_with_graph_write_is_not_retried_after_an_io_error() {
+        let name = "test_async_cluster_batch_with_graph_write_is_not_retried_after_an_io_error";
+        let (result, received) = query_batch_after_one_io_error(
+            name,
+            cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone(),
+        );
+        // The server may have applied the write before the error, so the batch
+        // is not sent again and the error goes back to the caller. A non-atomic
+        // batch gives each command the node's error, so it fails with code `IoError`.
+        let err = result.unwrap_err();
+        assert_eq!(err.code(), Some("IoError"), "{err:?}");
+        assert_eq!(received, 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_with_graph_read_is_retried_after_an_io_error() {
+        let name = "test_async_cluster_batch_with_graph_read_is_retried_after_an_io_error";
+        let (result, received) = query_batch_after_one_io_error(
+            name,
+            cmd("GRAPH.RO_QUERY").arg("foo").arg("RETURN 1").clone(),
+        );
+        assert_eq!(result, Ok(vec![Value::Okay, Value::Okay]));
+        // The failed attempt, then both commands again.
+        assert_eq!(received, 3);
+    }
+
+    /// A batch split across nodes is resent per node: the node that got only
+    /// `GET` is sent it again, and the node that got the graph write is not.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_resends_only_the_node_without_a_graph_write() {
+        let name = "test_async_cluster_batch_resends_only_the_node_without_a_graph_write";
+        let gets = Arc::new(atomic::AtomicUsize::new(0));
+        let graph_writes = Arc::new(atomic::AtomicUsize::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(3),
+            name,
+            {
+                let gets = gets.clone();
+                let graph_writes = graph_writes.clone();
+                move |cmd: &[u8], _port| {
+                    respond_startup_two_nodes(name, cmd)?;
+                    if contains_slice(cmd, b"GRAPH.QUERY") {
+                        graph_writes.fetch_add(1, atomic::Ordering::SeqCst);
+                        return Err(Ok(Value::Okay));
+                    }
+                    match gets.fetch_add(1, atomic::Ordering::SeqCst) {
+                        0 => Err(ambiguous_io_error()),
+                        _ => Err(Ok(Value::Okay)),
+                    }
+                }
+            },
+        );
+        // `bar` (slot 5061) is on the first node, `foo` (slot 12182) on the second.
+        let mut batch = redis::pipe();
+        batch
+            .get("bar")
+            .add_command(cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone());
+        let result = runtime.block_on(batch.query_async::<_, Vec<Value>>(&mut connection));
+        assert_eq!(result, Ok(vec![Value::Okay, Value::Okay]));
+        assert_eq!(gets.load(atomic::Ordering::SeqCst), 2);
+        assert_eq!(graph_writes.load(atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_graph_write_is_retried_after_tryagain() {
+        // The server refused it before running it.
+        let (result, received) = query_graph_after_one_error(
+            "test_async_cluster_graph_write_is_retried_after_tryagain",
+            cmd("GRAPH.QUERY").arg("foo").arg("CREATE ()").clone(),
+            || parse_redis_value(b"-TRYAGAIN mock\r\n"),
+        );
+        assert_eq!(result, Ok(Value::Okay));
+        assert_eq!(received, 2);
     }
 
     /// A transfer whose connection could not send it, such as one whose RDMA
@@ -7526,9 +7884,10 @@ mod cluster_async {
             3,
             0,
             |builder| {
-                builder.periodic_topology_checks(Duration::from_millis(10))
-                            // Disable the rate limiter to refresh slots immediately
-                            .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                builder
+                    .periodic_topology_checks(Duration::from_millis(10))
+                    // Disable the rate limiter to refresh slots immediately
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
             },
             false,
         );
@@ -7765,9 +8124,10 @@ mod cluster_async {
             3,
             0,
             |builder| {
-                builder.retries(2)
-                // Disable the rate limiter to refresh slots immediately
-                .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                builder
+                    .retries(2)
+                    // Disable the rate limiter to refresh slots immediately
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
             },
             false,
         );
@@ -7983,9 +8343,10 @@ mod cluster_async {
             3,
             0,
             |builder| {
-                builder.periodic_topology_checks(Duration::from_millis(10))
-                // Disable the rate limiter to refresh slots immediately on the periodic checks
-                .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                builder
+                    .periodic_topology_checks(Duration::from_millis(10))
+                    // Disable the rate limiter to refresh slots immediately on the periodic checks
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
             },
             false,
         );
@@ -8271,6 +8632,75 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_dont_route_key_scan_to_a_random_node() {
+        // A random node may be a READONLY replica, which would answer with a cursor it
+        // did not issue. So when no connection is found for the key's slot, the scan must
+        // fail instead of going to a random node.
+        let name = "test_async_cluster_dont_route_key_scan_to_a_random_node";
+        let request_counter = Arc::new(AtomicU32::new(0));
+        let cloned_req_counter = request_counter.clone();
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            move |received_cmd: &[u8], _| {
+                let slots_config_vec = vec![MockSlotRange {
+                    primary_port: 6379,
+                    replica_ports: vec![],
+                    // Don't cover all slots
+                    slot_range: (0_u16..8000_u16),
+                }];
+                respond_startup_with_config(name, received_cmd, Some(slots_config_vec), false)?;
+                // If requests are sent to random nodes, they will be caught and counted here.
+                request_counter.fetch_add(1, Ordering::Relaxed);
+                Err(Ok(Value::Nil))
+            },
+        );
+        runtime
+            .block_on(async move {
+                // The keyslot of "foo" is 12182 and it isn't covered by any node.
+                for name in ["HSCAN", "SSCAN", "ZSCAN"] {
+                    let mut scan = cmd(name);
+                    scan.arg("foo").arg("0");
+                    let res_err = connection.req_packed_command(&scan).await.unwrap_err();
+                    assert_eq!(
+                        res_err.kind(),
+                        ErrorKind::ConnectionNotFoundForRoute,
+                        "{name}: {res_err:?}"
+                    );
+                }
+                // A pipeline reaches the connection lookup without a command name.
+                let route = SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    get_slot(b"foo"),
+                    SlotAddr::Master,
+                ));
+                for atomic in [true, false] {
+                    let mut pipeline = redis::pipe();
+                    if atomic {
+                        pipeline.atomic();
+                    }
+                    pipeline.cmd("HSCAN").arg("foo").arg("0");
+                    let res_err = connection
+                        .route_pipeline(&pipeline, 0, 1, Some(route.clone()), None)
+                        .await
+                        .unwrap_err();
+                    assert_eq!(
+                        res_err.kind(),
+                        ErrorKind::ConnectionNotFoundForRoute,
+                        "atomic={atomic}: {res_err:?}"
+                    );
+                }
+                assert_eq!(cloned_req_counter.load(Ordering::Relaxed), 0);
+                Ok::<_, RedisError>(())
+            })
+            .unwrap();
+    }
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_route_to_random_on_key_based_cmd() {
         // This test verifies that key-based commands get routed to a random node
         // when no connection is found for the given route. The command should
@@ -8326,6 +8756,183 @@ mod cluster_async {
             .unwrap();
     }
 
+    /// The 3-shard slot map of the tests of a slot whose owner has no connection: 6379, 6380 and
+    /// 6381 own a third of the slots each.
+    fn three_shards() -> Vec<MockSlotRange> {
+        [(6379, 0, 5460), (6380, 5461, 10922), (6381, 10923, 16383)]
+            .map(|(primary_port, start, end)| MockSlotRange {
+                primary_port,
+                replica_ports: vec![],
+                slot_range: (start..end),
+            })
+            .into()
+    }
+
+    /// A client that retries once with a 1 ms wait between tries. When `refuse_6380` is set, 6380
+    /// refuses every command, so the client never gets a connection to it. The startup commands
+    /// get `slots`, and every other command goes to `handler`.
+    fn env_with_slots(
+        name: &'static str,
+        slots: Vec<MockSlotRange>,
+        refuse_6380: bool,
+        handler: impl Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync + 'static,
+    ) -> MockEnv {
+        let builder = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .retries(1)
+            .min_retry_wait(1)
+            .max_retry_wait(2);
+        MockEnv::with_client_builder(builder, name, move |received_cmd: &[u8], port| {
+            if refuse_6380 && port == 6380 {
+                return Err(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionRefused,
+                )
+                .into()));
+            }
+            respond_startup_with_config(name, received_cmd, Some(slots.clone()), false)?;
+            handler(received_cmd, port)
+        })
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_route_to_random_on_multi_slot_cmd() {
+        // As after a scale-in (#7950): the slot map still lists 6380, which refuses every
+        // command, as the owner of the slot of "key1", which moved to 6381. Like a single-key
+        // command, the MGET part for that slot must go to a connected node and follow its MOVED
+        // reply instead of failing. 6381 owns no slot at startup, so 6379 is the only node the
+        // part can go to.
+        let name = "test_async_cluster_route_to_random_on_multi_slot_cmd";
+        let mut slots = three_shards();
+        slots[2].primary_port = 6379;
+        // Slots 5061, 9189 and 12182.
+        let keys = ["bar", "key1", "foo"];
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, slots, true, move |received_cmd: &[u8], port| {
+            if port == 6379 && contains_slice(received_cmd, b"key1") {
+                return Err(parse_redis_value(
+                    format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
+                ));
+            }
+            // Each key's value is its name.
+            Err(Ok(Value::Array(
+                keys.iter()
+                    .filter(|key| contains_slice(received_cmd, key.as_bytes()))
+                    .map(|key| Value::BulkString(key.as_bytes().to_vec().into()))
+                    .collect(),
+            )))
+        });
+
+        let values: Vec<String> = runtime
+            .block_on(cmd("MGET").arg(&keys[..]).query_async(&mut connection))
+            .unwrap();
+        assert_eq!(values, keys);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_multi_slot_cmd_not_retried_after_its_sub_commands_retried() {
+        // The MGET part for the slot of "key1" retries on its own, so the MGET fails with that
+        // part's error and its other parts are not sent again. In a lasting outage, 6380 owns the
+        // slot and refuses every command, and the other nodes redirect "key1" to it. When every
+        // connection is lost, the part's last attempt finds no node at all.
+        for (name, owner_down, expected) in [
+            (
+                "test_async_cluster_multi_slot_cmd_not_retried_after_its_sub_commands_retried",
+                true,
+                ErrorKind::ConnectionNotFoundForRoute,
+            ),
+            (
+                "test_async_cluster_multi_slot_cmd_not_retried_after_its_sub_commands_lost_every_connection",
+                false,
+                ErrorKind::AllConnectionsUnavailable,
+            ),
+        ] {
+            let attempts = Arc::new(AtomicU32::new(0));
+            let attempts_clone = attempts.clone();
+            let other_part_sent = Arc::new(AtomicU32::new(0));
+            let other_part_sent_clone = other_part_sent.clone();
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = env_with_slots(
+                name,
+                three_shards(),
+                owner_down,
+                move |received_cmd: &[u8], _| {
+                    if contains_slice(received_cmd, b"key1") {
+                        let attempt = attempts_clone.fetch_add(1, Ordering::Relaxed);
+                        return Err(if owner_down {
+                            parse_redis_value(format!("-MOVED 9189 {name}:6380\r\n").as_bytes())
+                        } else if attempt == 0 {
+                            Err((ErrorKind::TryAgain, "try again").into())
+                        } else {
+                            Err((ErrorKind::AllConnectionsUnavailable, "no connection").into())
+                        });
+                    }
+                    if contains_slice(received_cmd, b"bar") {
+                        other_part_sent_clone.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(Ok(Value::Array(vec![Value::Nil])))
+                },
+            );
+
+            // Slots 5061, 9189 and 12182.
+            let err = runtime
+                .block_on(
+                    cmd("MGET")
+                        .arg(&["bar", "key1", "foo"])
+                        .query_async::<_, Vec<Option<String>>>(&mut connection),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), expected, "{name}: {err:?}");
+            assert_eq!(other_part_sent.load(Ordering::Relaxed), 1, "{name}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_multi_slot_cmd_without_response_policy_keys_replies_by_primary() {
+        // SUBSCRIBE has no response policy, so its reply maps each slot's primary to its part's
+        // reply. It is a read, so under a replica read strategy its parts run on replicas, and
+        // each node replies with its port.
+        let name =
+            "test_async_cluster_multi_slot_cmd_without_response_policy_keys_replies_by_primary";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).read_from_replicas(),
+            name,
+            move |received_cmd: &[u8], port| {
+                respond_startup_with_replica(name, received_cmd)?;
+                Err(Ok(Value::Int(port.into())))
+            },
+        );
+
+        let value = runtime
+            .block_on(
+                cmd("SUBSCRIBE")
+                    .arg("bar")
+                    .arg("foo")
+                    .query_async::<_, Value>(&mut connection),
+            )
+            .unwrap();
+        // Slots 5061 and 12182 are on 6379 and 6381, with replicas 6380 and 6382.
+        assert_eq!(
+            sorted_map(value),
+            [(6379, 6380), (6381, 6382)]
+                .map(|(primary, replier)| (format!("{name}:{primary}"), Value::Int(replier)))
+        );
+    }
+
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_do_not_retry_when_receiver_was_dropped() {
@@ -8371,6 +8978,76 @@ mod cluster_async {
         });
 
         assert_eq!(request_counter.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_do_not_retry_multi_node_cmd_parts_when_receiver_was_dropped() {
+        // The parts of a multi-slot or all-primaries command are requests of their own, so they
+        // must also stop when the caller gives up, and not land a write the caller already saw
+        // time out. The caller gives up once every part was sent.
+        for (name, cmd_name, args, parts) in [
+            (
+                "test_async_cluster_do_not_retry_multi_slot_cmd_parts_when_receiver_was_dropped",
+                "MSET",
+                // Slots 12182 and 5061.
+                &["foo", "1", "bar", "2"][..],
+                2,
+            ),
+            (
+                "test_async_cluster_do_not_retry_all_primaries_cmd_parts_when_receiver_was_dropped",
+                "DBSIZE",
+                &[][..],
+                1,
+            ),
+        ] {
+            let mut command = cmd(cmd_name);
+            command.arg(args);
+            let sent = Arc::new(AtomicU32::new(0));
+            let sent_clone = sent.clone();
+            let all_sent = Arc::new(tokio::sync::Notify::new());
+            let all_sent_clone = all_sent.clone();
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                ..
+            } = MockEnv::with_client_builder(
+                ClusterClient::builder(vec![&*format!("redis://{name}")])
+                    .retries(5)
+                    // Shorter than the wait below, so a part that keeps retrying is seen.
+                    .max_retry_wait(50)
+                    .min_retry_wait(50),
+                name,
+                move |received_cmd: &[u8], _| {
+                    respond_startup(name, received_cmd)?;
+
+                    if contains_slice(received_cmd, cmd_name.as_bytes()) {
+                        if sent_clone.fetch_add(1, Ordering::Relaxed) + 1 == parts {
+                            all_sent_clone.notify_one();
+                        }
+                        return Err(Err((ErrorKind::TryAgain, "seriously, try again").into()));
+                    }
+
+                    Err(Ok(Value::Okay))
+                },
+            );
+
+            runtime.block_on(async move {
+                let request = Box::pin(command.query_async::<_, Value>(&mut connection));
+                match futures::future::select(request, Box::pin(all_sent.notified())).await {
+                    futures::future::Either::Left((result, _)) => {
+                        panic!("{name}: the command ended before its parts were sent: {result:?}")
+                    }
+                    // The caller gives up.
+                    futures::future::Either::Right((_, request)) => drop(request),
+                }
+
+                // Give the parts time to retry. We expect they won't.
+                sleep(Duration::from_millis(100).into()).await;
+            });
+
+            assert_eq!(sent.load(Ordering::Relaxed), parts, "{name}");
+        }
     }
 
     #[test]
@@ -8805,8 +9482,8 @@ mod cluster_async {
                 .arg("+ssubscribe")
                 .arg("+sunsubscribe")
                 .arg("+unsubscribe")
-                .arg("+ping")      // Allow PING initially
-                .arg("+cluster")   // Allow CLUSTER commands for topology discovery
+                .arg("+ping") // Allow PING initially
+                .arg("+cluster") // Allow CLUSTER commands for topology discovery
                 .arg("allkeys")
                 .query_async(&mut admin_connection)
                 .await
@@ -8829,7 +9506,7 @@ mod cluster_async {
             let _: () = redis::cmd("ACL")
                 .arg("SETUSER")
                 .arg(test_user)
-                .arg("-ping")  // Revoke PING
+                .arg("-ping") // Revoke PING
                 .query_async(&mut admin_connection)
                 .await
                 .unwrap();
@@ -8882,15 +9559,35 @@ mod cluster_async {
         let connection = cluster.async_connection(None).await;
 
         let request_count = 10_000;
+        // Route each SET by address to its slot's primary. A key-routed SET would take the
+        // caller-task fast path and never use the channel; a by-address one goes through the
+        // event loop, and the node is the one the key-routed SET would reach.
+        let routes: Vec<_> = (0..request_count)
+            .map(|i| {
+                let key = format!("key:{}", i);
+                let address = connection
+                    .address_for_slot(get_slot(key.as_bytes()))
+                    .expect("every slot has a primary");
+                let (host, port) = address.rsplit_once(':').expect("address is host:port");
+                let routing = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                    host: host.to_string(),
+                    port: port.parse().expect("port is a number"),
+                });
+                (key, routing)
+            })
+            .collect();
         let start = std::time::Instant::now();
 
         // Spawn many concurrent operations (SET) that go to pending_requests channel
-        let tasks: Vec<_> = (0..request_count)
-            .map(|i| {
+        let tasks: Vec<_> = routes
+            .into_iter()
+            .enumerate()
+            .map(|(i, (key, routing))| {
                 let mut connection = connection.clone();
                 tokio::spawn(async move {
-                    let key = format!("key:{}", i);
-                    let _: () = connection.set(&key, i).await?;
+                    connection
+                        .route_command(cmd("SET").arg(&key).arg(i), routing)
+                        .await?;
                     Ok::<_, RedisError>(())
                 })
             })
@@ -9552,6 +10249,977 @@ mod cluster_async {
         connections
     }
 
+    // Caller-task fast path (`ClusterConnection::route_command`). A mock connection runs its
+    // handler in the task that sends the command, so the tokio task id seen by the handler tells
+    // whether the caller's task sent it (fast path) or the cluster event loop did.
+
+    /// The task that sent a command to a mock connection (`tokio::task::try_id()`).
+    type SenderTask = Option<tokio::task::Id>;
+    /// Written by a mock handler, read by the test.
+    type Recorded<T> = Arc<std::sync::Mutex<T>>;
+
+    /// A ready single-node route is sent from the caller's task; other routes take the event loop.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_sends_ready_single_node_route_from_caller_task() {
+        let name = "fast_path_caller_task";
+        let senders: Recorded<HashMap<&'static str, SenderTask>> = Default::default();
+
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, {
+            let senders = senders.clone();
+            move |cmd: &[u8], _| {
+                respond_startup(name, cmd)?;
+                let command = if contains_slice(cmd, b"GET") {
+                    "GET"
+                } else if contains_slice(cmd, b"ECHO") {
+                    "ECHO"
+                } else {
+                    return Err(Ok(Value::Nil));
+                };
+                senders
+                    .lock()
+                    .unwrap()
+                    .insert(command, tokio::task::try_id());
+                Err(Ok(Value::BulkString(b"123".to_vec().into())))
+            }
+        });
+
+        let (caller, get, echo) = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let mut connection = connection;
+                // Key-routed: SpecificNode, and the node's connection is in the map.
+                let get = cmd("GET")
+                    .arg("test")
+                    .query_async::<_, Option<i32>>(&mut connection)
+                    .await;
+                // By address: not a fast-path route.
+                let echo = connection
+                    .route_command(
+                        cmd("ECHO").arg("test"),
+                        RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                            host: name.to_string(),
+                            port: 6379,
+                        }),
+                    )
+                    .await;
+                (tokio::task::id(), get, echo)
+            })
+            .await
+            .expect("caller task panicked")
+        });
+
+        assert_eq!(get, Ok(Some(123)));
+        assert_eq!(echo, Ok(Value::BulkString(b"123".to_vec().into())));
+        let senders = senders.lock().unwrap();
+        assert_eq!(
+            senders["GET"],
+            Some(caller),
+            "a ready single-node route must be sent from the caller's task"
+        );
+        assert!(
+            senders["ECHO"].is_some() && senders["ECHO"] != Some(caller),
+            "a by-address route must be sent by the event loop task, got {:?} (caller {caller:?})",
+            senders["ECHO"]
+        );
+    }
+
+    /// With server-assisted client-side caching on, a ready single-node route is not sent on the
+    /// fast path: the event loop sends it, as before the fast path, so a read that follows the
+    /// client's own write is cached as it was (see `InnerCore::fast_path_connection`). The first
+    /// GET is the connection's first use and the second a later one: without the gate each would
+    /// take a different branch of `route_on_fast_path`'s `Shared::peek`.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_is_off_with_server_assisted_cache() {
+        let name = "fast_path_server_assisted_cache";
+        let gets: Recorded<Vec<SenderTask>> = Default::default();
+
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).server_assisted_cache(true),
+            name,
+            {
+                let gets = gets.clone();
+                move |cmd: &[u8], _| {
+                    respond_startup(name, cmd)?;
+                    if !contains_slice(cmd, b"GET") {
+                        return Err(Ok(Value::Nil));
+                    }
+                    gets.lock().unwrap().push(tokio::task::try_id());
+                    Err(Ok(Value::BulkString(b"123".to_vec().into())))
+                }
+            },
+        );
+
+        let (caller, replies) = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let mut connection = connection;
+                let mut replies = Vec::new();
+                for _ in 0..2 {
+                    // Key-routed: SpecificNode, and the node's connection is in the map.
+                    replies.push(
+                        cmd("GET")
+                            .arg("test")
+                            .query_async::<_, Option<i32>>(&mut connection)
+                            .await,
+                    );
+                }
+                (tokio::task::id(), replies)
+            })
+            .await
+            .expect("caller task panicked")
+        });
+
+        assert_eq!(replies, vec![Ok(Some(123)), Ok(Some(123))]);
+        let gets = gets.lock().unwrap();
+        assert_eq!(gets.len(), 2, "each GET is sent once: {gets:?}");
+        for sender in gets.iter() {
+            assert!(
+                sender.is_some() && *sender != Some(caller),
+                "with server-assisted caching on, a GET must be sent by the event loop task, \
+                 got {sender:?} (caller {caller:?})"
+            );
+        }
+    }
+
+    /// A MOVED reply to a fast-path attempt re-enters the event loop's retry machinery: the retry
+    /// follows the redirect, from the event loop task, and counts as the request's first retry.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_moved_error_is_retried_by_event_loop() {
+        let name = "fast_path_moved_retry";
+        let gets: Recorded<Vec<(u16, SenderTask)>> = Default::default();
+
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            {
+                let gets = gets.clone();
+                move |cmd: &[u8], port| {
+                    respond_startup(name, cmd)?;
+                    if !contains_slice(cmd, b"GET") {
+                        return Err(Ok(Value::Nil));
+                    }
+                    gets.lock().unwrap().push((port, tokio::task::try_id()));
+                    match port {
+                        6379 => Err(parse_redis_value(
+                            format!("-MOVED {} {name}:6380\r\n", get_slot(b"test")).as_bytes(),
+                        )),
+                        _ => Err(Ok(Value::BulkString(b"123".to_vec().into()))),
+                    }
+                }
+            },
+        );
+
+        let (caller, value) = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let mut connection = connection;
+                let value = cmd("GET")
+                    .arg("test")
+                    .query_async::<_, Option<i32>>(&mut connection)
+                    .await;
+                (tokio::task::id(), value)
+            })
+            .await
+            .expect("caller task panicked")
+        });
+
+        // `retries(1)`: the redirected attempt is the one retry the request gets, so the
+        // fast-path attempt was counted as attempt 0, as an event-loop attempt would be.
+        assert_eq!(value, Ok(Some(123)));
+        let gets = gets.lock().unwrap();
+        assert_eq!(gets.len(), 2, "one fast-path attempt, one redirected retry");
+        assert_eq!(
+            gets[0],
+            (6379, Some(caller)),
+            "first attempt on the fast path"
+        );
+        assert_eq!(gets[1].0, 6380, "the retry follows the MOVED redirect");
+        assert!(
+            gets[1].1.is_some() && gets[1].1 != Some(caller),
+            "the retry must be sent by the event loop task"
+        );
+    }
+
+    /// An ASK reply to a fast-path attempt is followed by the event loop: the retry goes to the
+    /// ASK target, with ASKING packed before it in the same write, from the event loop task.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_ask_error_is_retried_by_event_loop_with_asking() {
+        let name = "fast_path_ask_retry";
+        // (port, command, sending task) for each ASKING and GET the nodes received, and the
+        // GETs that came in the same write as an ASKING.
+        let received: Recorded<Vec<(u16, &'static str, SenderTask)>> = Default::default();
+        let asked_gets: Recorded<Vec<u16>> = Default::default();
+
+        let MockEnv {
+            runtime,
+            async_connection: connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
+            name,
+            {
+                let received = received.clone();
+                let asked_gets = asked_gets.clone();
+                move |cmd: &[u8], port| {
+                    respond_startup(name, cmd)?;
+                    if contains_slice(cmd, b"GET") && asked_in_same_write() {
+                        asked_gets.lock().unwrap().push(port);
+                    }
+                    let command = if contains_slice(cmd, b"ASKING") {
+                        "ASKING"
+                    } else if contains_slice(cmd, b"GET") {
+                        "GET"
+                    } else {
+                        return Err(Ok(Value::Nil));
+                    };
+                    received
+                        .lock()
+                        .unwrap()
+                        .push((port, command, tokio::task::try_id()));
+                    match (port, command) {
+                        (_, "ASKING") => Err(Ok(Value::Okay)),
+                        (6379, _) => Err(parse_redis_value(
+                            format!("-ASK {} {name}:6380\r\n", get_slot(b"test")).as_bytes(),
+                        )),
+                        _ => Err(Ok(Value::BulkString(b"123".to_vec().into()))),
+                    }
+                }
+            },
+        );
+
+        let (caller, value) = runtime.block_on(async move {
+            tokio::spawn(async move {
+                let mut connection = connection;
+                let value = cmd("GET")
+                    .arg("test")
+                    .query_async::<_, Option<i32>>(&mut connection)
+                    .await;
+                (tokio::task::id(), value)
+            })
+            .await
+            .expect("caller task panicked")
+        });
+
+        assert_eq!(value, Ok(Some(123)));
+        let received = received.lock().unwrap();
+        let summary: Vec<_> = received.iter().map(|(p, c, _)| (*p, *c)).collect();
+        assert_eq!(
+            summary,
+            vec![(6379, "GET"), (6380, "ASKING"), (6380, "GET")],
+            "the ASK retry must send ASKING to the target before the command"
+        );
+        assert_eq!(
+            *asked_gets.lock().unwrap(),
+            vec![6380],
+            "the ASK retry must pack ASKING in the same write as the command"
+        );
+        assert_eq!(
+            received[0].2,
+            Some(caller),
+            "first attempt on the fast path"
+        );
+        for (_, command, sender) in &received[1..] {
+            assert!(
+                sender.is_some() && *sender != Some(caller),
+                "{command} on the ASK target must be sent by the event loop task"
+            );
+        }
+    }
+
+    /// While the event loop is recovering (here: `RefreshingSlots`, held open by a blocked
+    /// CLUSTER SLOTS), a request whose route has a ready connection still goes to the event loop
+    /// and its recovery queue, and is sent only after recovery completes.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_stands_down_during_recovery() {
+        let name = "fast_path_recovery_fallback";
+        let moved_fired = Arc::new(AtomicBool::new(false));
+        let refresh_blocked = Arc::new(AtomicBool::new(false));
+        let release_refresh = Arc::new(AtomicBool::new(false));
+        // (refresh released when sent, sending task) for the request issued during recovery.
+        let during_recovery_send: Recorded<Option<(bool, SenderTask)>> = Default::default();
+        // The sending task of each request issued after recovery.
+        let after_recovery_senders: Recorded<Vec<SenderTask>> = Default::default();
+
+        let _handler = MockConnectionBehavior::register_new(name, {
+            let moved_fired = moved_fired.clone();
+            let refresh_blocked = refresh_blocked.clone();
+            let release_refresh = release_refresh.clone();
+            let during_recovery_send = during_recovery_send.clone();
+            let after_recovery_senders = after_recovery_senders.clone();
+            Arc::new(move |cmd: &[u8], _port| {
+                if contains_slice(cmd, b"PING")
+                    || contains_slice(cmd, b"SETNAME")
+                    || contains_slice(cmd, b"READONLY")
+                {
+                    return Err(Ok(Value::SimpleString("OK".into())));
+                }
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    if moved_fired.load(Ordering::SeqCst) {
+                        // Hold the slot refresh (and so the event loop's recovery) open until
+                        // the test releases it.
+                        refresh_blocked.store(true, Ordering::SeqCst);
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while !release_refresh.load(Ordering::SeqCst)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    return Err(Ok(Value::Array(vec![Value::Array(vec![
+                        Value::Int(0),
+                        Value::Int(16383),
+                        Value::Array(vec![
+                            Value::BulkString(name.as_bytes().to_vec().into()),
+                            Value::Int(6379),
+                        ]),
+                    ])])));
+                }
+                if contains_slice(cmd, b"during_recovery") {
+                    *during_recovery_send.lock().unwrap() = Some((
+                        release_refresh.load(Ordering::SeqCst),
+                        tokio::task::try_id(),
+                    ));
+                    return Err(Ok(Value::BulkString(b"2".to_vec().into())));
+                }
+                if contains_slice(cmd, b"after_recovery") {
+                    after_recovery_senders
+                        .lock()
+                        .unwrap()
+                        .push(tokio::task::try_id());
+                }
+                if contains_slice(cmd, b"trigger") && !moved_fired.swap(true, Ordering::SeqCst) {
+                    // Non-circular MOVED: the event loop refreshes slots (RefreshingSlots).
+                    return Err(parse_redis_value(
+                        format!("-MOVED {} {name}:6380\r\n", get_slot(b"trigger")).as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::BulkString(b"1".to_vec().into())))
+            })
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("failed to build runtime");
+        let client = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .retries(5)
+            .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+            .build()
+            .expect("failed to build ClusterClient");
+        let connection: ClusterConnection<MockConnection> = runtime
+            .block_on(client.get_async_generic_connection())
+            .expect("failed to get async connection");
+
+        let (trigger, caller, during_recovery) = runtime.block_on(async move {
+            let trigger = tokio::spawn({
+                let mut connection = connection.clone();
+                async move {
+                    cmd("GET")
+                        .arg("trigger")
+                        .query_async::<_, Option<i32>>(&mut connection)
+                        .await
+                }
+            });
+            let wait_for_refresh = async {
+                while !refresh_blocked.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(5), wait_for_refresh)
+                .await
+                .expect("the MOVED reply should start a slot refresh");
+            // The refresh task is spawned just before the event loop enters `Recover`.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+
+            let during_recovery = tokio::spawn({
+                let mut connection = connection.clone();
+                async move {
+                    let value = cmd("GET")
+                        .arg("during_recovery")
+                        .query_async::<_, Option<i32>>(&mut connection)
+                        .await;
+                    (tokio::task::id(), value)
+                }
+            });
+            // Give a (wrong) fast-path send time to happen while the refresh is still blocked.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            release_refresh.store(true, Ordering::SeqCst);
+
+            let (caller, during_recovery) =
+                tokio::time::timeout(Duration::from_secs(10), during_recovery)
+                    .await
+                    .expect("request issued during recovery timed out")
+                    .expect("task panicked");
+            let trigger = tokio::time::timeout(Duration::from_secs(10), trigger)
+                .await
+                .expect("MOVED request timed out")
+                .expect("task panicked");
+
+            // After recovery the fast path opens again (a flag stuck in recovery would send
+            // every request through the event loop, and the tests above would still pass). The
+            // event loop clears it at the end of a poll, which can come just after the replies
+            // above, so allow a few attempts.
+            let mut fast_path_reopened = false;
+            for _ in 0..100 {
+                let (caller, value) = tokio::spawn({
+                    let mut connection = connection.clone();
+                    async move {
+                        let value = cmd("GET")
+                            .arg("after_recovery")
+                            .query_async::<_, Option<i32>>(&mut connection)
+                            .await;
+                        (tokio::task::id(), value)
+                    }
+                })
+                .await
+                .expect("task panicked");
+                assert_eq!(value, Ok(Some(1)));
+                if after_recovery_senders.lock().unwrap().last() == Some(&Some(caller)) {
+                    fast_path_reopened = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert!(
+                fast_path_reopened,
+                "after recovery, a ready single-node route must take the fast path again"
+            );
+            (trigger, caller, during_recovery)
+        });
+
+        assert_eq!(trigger, Ok(Some(1)));
+        assert_eq!(during_recovery, Ok(Some(2)));
+        let (released, sender) = during_recovery_send
+            .lock()
+            .unwrap()
+            .expect("request issued during recovery was never sent");
+        assert!(
+            released,
+            "a request issued during recovery must not be sent before recovery completes"
+        );
+        assert!(
+            sender.is_some() && sender != Some(caller),
+            "a request issued during recovery must be sent by the event loop task"
+        );
+    }
+
+    /// A fast-path attempt sent before recovery began whose error arrives during recovery is
+    /// treated like an event-loop attempt in flight: retried after recovery. It is not a new
+    /// request, so the recovery queue must not buffer, cap or fail it (the queue cap here is 0,
+    /// which fails every new request arriving during recovery).
+    ///
+    /// The caller's task hands the error to the event loop, then sends a new request (`probe`)
+    /// through the same channel. The event loop takes messages in order, so when the probe is
+    /// failed as a new request arriving during recovery, the error has reached the event loop
+    /// during that recovery too. The refresh is released only then.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_error_during_recovery_is_retried_not_queued() {
+        let name = "fast_path_error_during_recovery";
+        let moved_fired = Arc::new(AtomicBool::new(false));
+        let refresh_blocked = Arc::new(AtomicBool::new(false));
+        let release_refresh = Arc::new(AtomicBool::new(false));
+        let in_flight_sent = Arc::new(AtomicBool::new(false));
+        let in_flight_attempts = Arc::new(atomic::AtomicUsize::new(0));
+        // The task that sent each attempt of the in-flight request.
+        let in_flight_senders: Recorded<Vec<SenderTask>> = Default::default();
+
+        let wait_for = |flag: &AtomicBool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while !flag.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+        let _handler = MockConnectionBehavior::register_new(name, {
+            let moved_fired = moved_fired.clone();
+            let refresh_blocked = refresh_blocked.clone();
+            let release_refresh = release_refresh.clone();
+            let in_flight_sent = in_flight_sent.clone();
+            let in_flight_attempts = in_flight_attempts.clone();
+            let in_flight_senders = in_flight_senders.clone();
+            Arc::new(move |cmd: &[u8], _port| {
+                if contains_slice(cmd, b"PING")
+                    || contains_slice(cmd, b"SETNAME")
+                    || contains_slice(cmd, b"READONLY")
+                {
+                    return Err(Ok(Value::SimpleString("OK".into())));
+                }
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    if moved_fired.load(Ordering::SeqCst) {
+                        refresh_blocked.store(true, Ordering::SeqCst);
+                        wait_for(&release_refresh);
+                    }
+                    return Err(Ok(Value::Array(vec![Value::Array(vec![
+                        Value::Int(0),
+                        Value::Int(16383),
+                        Value::Array(vec![
+                            Value::BulkString(name.as_bytes().to_vec().into()),
+                            Value::Int(6379),
+                        ]),
+                    ])])));
+                }
+                if contains_slice(cmd, b"in_flight") {
+                    in_flight_senders
+                        .lock()
+                        .unwrap()
+                        .push(tokio::task::try_id());
+                    if in_flight_attempts.fetch_add(1, Ordering::SeqCst) == 0 {
+                        // The fast-path attempt: on the wire before recovery, answered during it.
+                        in_flight_sent.store(true, Ordering::SeqCst);
+                        wait_for(&refresh_blocked);
+                        // Margin only: the event loop enters `Recover` in the poll that spawns the
+                        // refresh task, before it takes another message, so the order the probe
+                        // checks does not depend on this pause.
+                        std::thread::sleep(Duration::from_millis(50));
+                        return Err(parse_redis_value(b"-TRYAGAIN mock\r\n"));
+                    }
+                    return Err(Ok(Value::BulkString(b"2".to_vec().into())));
+                }
+                if contains_slice(cmd, b"trigger") && !moved_fired.swap(true, Ordering::SeqCst) {
+                    return Err(parse_redis_value(
+                        format!("-MOVED {} {name}:6380\r\n", get_slot(b"trigger")).as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::BulkString(b"1".to_vec().into())))
+            })
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("failed to build runtime");
+        let client = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .retries(5)
+            .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+            .recovery_requests_queue_size(0)
+            .build()
+            .expect("failed to build ClusterClient");
+        let connection: ClusterConnection<MockConnection> = runtime
+            .block_on(client.get_async_generic_connection())
+            .expect("failed to get async connection");
+
+        let (caller, in_flight, trigger, probe) = runtime.block_on(async move {
+            let probe_failed: Recorded<Option<RedisResult<Value>>> = Default::default();
+            let in_flight = tokio::spawn({
+                let mut connection = connection.clone();
+                let mut probe_connection = connection.clone();
+                let probe_failed = probe_failed.clone();
+                async move {
+                    let mut get_cmd = cmd("GET");
+                    get_cmd.arg("in_flight");
+                    let mut get = Box::pin(get_cmd.query_async::<_, Option<i32>>(&mut connection));
+                    // This poll sends the fast-path attempt, waits in the node's handler until
+                    // the node replies during recovery, and hands the error to the event loop.
+                    let polled = futures::poll!(&mut get);
+                    assert!(polled.is_pending());
+                    // The request now waits for the event loop, which holds it until the refresh
+                    // ends: the caller's command is Queued again, as it is for a request the event
+                    // loop routes on a clone.
+                    assert_eq!(
+                        get_cmd.watchdog_phase.load(Ordering::Acquire),
+                        redis::PHASE_QUEUED,
+                        "a fast-path request handed to the event loop must be marked Queued"
+                    );
+                    let probe = probe_connection
+                        .route_command(
+                            cmd("GET").arg("probe"),
+                            RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                                host: name.to_string(),
+                                port: 6379,
+                            }),
+                        )
+                        .await;
+                    *probe_failed.lock().unwrap() = Some(probe);
+                    (tokio::task::id(), get.await)
+                }
+            });
+            let wait_until = |flag: Arc<AtomicBool>, what: &'static str| async move {
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !flag.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect(what);
+            };
+            wait_until(
+                in_flight_sent.clone(),
+                "the fast-path attempt should be sent",
+            )
+            .await;
+            let trigger = tokio::spawn({
+                let mut connection = connection.clone();
+                async move {
+                    cmd("GET")
+                        .arg("trigger")
+                        .query_async::<_, Option<i32>>(&mut connection)
+                        .await
+                }
+            });
+            wait_until(
+                refresh_blocked,
+                "the MOVED reply should start a slot refresh",
+            )
+            .await;
+            // Release the refresh once the probe, sent after the fast-path error, has been
+            // failed as a new request during recovery.
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while probe_failed.lock().unwrap().is_none() {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the probe should be answered during recovery");
+            let probe = probe_failed.lock().unwrap().take().unwrap();
+            release_refresh.store(true, Ordering::SeqCst);
+
+            let (caller, in_flight) = tokio::time::timeout(Duration::from_secs(10), in_flight)
+                .await
+                .expect("in-flight request timed out")
+                .expect("task panicked");
+            let trigger = tokio::time::timeout(Duration::from_secs(10), trigger)
+                .await
+                .expect("MOVED request timed out")
+                .expect("task panicked");
+            (caller, in_flight, trigger, probe)
+        });
+
+        let probe_error = probe.expect_err("setup: the probe must arrive during recovery");
+        assert!(
+            probe_error.to_string().contains("Connection in recovery"),
+            "setup: the probe must be failed by the recovery queue, got {probe_error}"
+        );
+        assert_eq!(
+            in_flight,
+            Ok(Some(2)),
+            "a fast-path error arriving during recovery must be retried, not failed by the \
+             recovery queue"
+        );
+        assert_eq!(in_flight_attempts.load(Ordering::SeqCst), 2);
+        let senders = in_flight_senders.lock().unwrap();
+        assert_eq!(
+            senders[0],
+            Some(caller),
+            "the first attempt must be sent on the fast path, from the caller's task"
+        );
+        assert!(
+            senders[1].is_some() && senders[1] != Some(caller),
+            "the retry must be sent by the event loop task"
+        );
+        assert_eq!(trigger, Ok(Some(1)));
+    }
+
+    /// More requests than tokio's cooperative budget (128 per task poll) are buffered during
+    /// recovery. All of them reach the node before any request issued while they are being
+    /// drained, and the fast path opens again once they are done.
+    ///
+    /// The mock connection, like a real one, sends a command when the request is first polled and
+    /// takes a unit of budget only to wait for the reply. Tokio defers the wake of a task that ran
+    /// out of budget, so `FuturesUnordered` does not count it as a yield and polls every drained
+    /// request once in the poll that drains them: all of them are sent before the event loop
+    /// returns and clears its recovery flag. The node issues the new requests from new tasks when
+    /// it has received 200 of the 300 drained ones, which is past the first 128, and holds the
+    /// event loop until each of them has been polled once on the other worker. A request that took
+    /// the fast path would reach the node in that poll, ahead of the drained requests not yet
+    /// sent; one that did not is then waiting for the event loop.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_drained_requests_are_sent_before_new_ones() {
+        const QUEUED: usize = 300;
+        const FRESH: usize = 50;
+        const FRESH_AFTER: usize = 200;
+        let name = "fast_path_drained_order";
+        let moved_fired = Arc::new(AtomicBool::new(false));
+        let refresh_blocked = Arc::new(AtomicBool::new(false));
+        let release_refresh = Arc::new(AtomicBool::new(false));
+        // The order in which the node received the buffered and the new requests.
+        let arrivals: Recorded<Vec<&'static str>> = Default::default();
+        // The task that sent each buffered request, and each attempt of the MOVED request (its
+        // retry is sent by the event loop).
+        let buffered_senders: Recorded<Vec<SenderTask>> = Default::default();
+        let trigger_senders: Recorded<Vec<SenderTask>> = Default::default();
+        // The task that sent each request issued after everything else finished.
+        let after_senders: Recorded<Vec<SenderTask>> = Default::default();
+        // Set once the connection exists; the node uses it to issue the new requests.
+        let fresh_connection: Arc<std::sync::OnceLock<ClusterConnection<MockConnection>>> =
+            Default::default();
+        type FreshRequest = tokio::task::JoinHandle<RedisResult<Option<i32>>>;
+        let fresh_requests: Recorded<Vec<FreshRequest>> = Default::default();
+        // New requests polled once, and whether all of them were while the event loop was held.
+        let fresh_polled = Arc::new(atomic::AtomicUsize::new(0));
+        let all_fresh_polled = Arc::new(AtomicBool::new(false));
+
+        let _handler = MockConnectionBehavior::register_new(name, {
+            let moved_fired = moved_fired.clone();
+            let refresh_blocked = refresh_blocked.clone();
+            let release_refresh = release_refresh.clone();
+            let arrivals = arrivals.clone();
+            let buffered_senders = buffered_senders.clone();
+            let trigger_senders = trigger_senders.clone();
+            let after_senders = after_senders.clone();
+            let fresh_connection = fresh_connection.clone();
+            let fresh_requests = fresh_requests.clone();
+            let fresh_polled = fresh_polled.clone();
+            let all_fresh_polled = all_fresh_polled.clone();
+            Arc::new(move |cmd: &[u8], _port| {
+                if contains_slice(cmd, b"PING")
+                    || contains_slice(cmd, b"SETNAME")
+                    || contains_slice(cmd, b"READONLY")
+                {
+                    return Err(Ok(Value::SimpleString("OK".into())));
+                }
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    if moved_fired.load(Ordering::SeqCst) {
+                        refresh_blocked.store(true, Ordering::SeqCst);
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while !release_refresh.load(Ordering::SeqCst)
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                    return Err(Ok(Value::Array(vec![Value::Array(vec![
+                        Value::Int(0),
+                        Value::Int(16383),
+                        Value::Array(vec![
+                            Value::BulkString(name.as_bytes().to_vec().into()),
+                            Value::Int(6379),
+                        ]),
+                    ])])));
+                }
+                if contains_slice(cmd, b"buffered") {
+                    buffered_senders.lock().unwrap().push(tokio::task::try_id());
+                    let issue_fresh = {
+                        let mut arrivals = arrivals.lock().unwrap();
+                        arrivals.push("buffered");
+                        arrivals.len() == FRESH_AFTER
+                    };
+                    if issue_fresh {
+                        let connection = fresh_connection.get().expect("connection is set");
+                        let runtime = tokio::runtime::Handle::current();
+                        // Spawn from a thread outside the runtime, so that every new task is in
+                        // the shared queue: a task spawned on this worker could wait in its LIFO
+                        // slot, which other workers don't take from, until the handler returns.
+                        let spawned: Vec<FreshRequest> = std::thread::scope(|scope| {
+                            scope
+                                .spawn(|| {
+                                    (0..FRESH)
+                                        .map(|_| {
+                                            let mut connection = connection.clone();
+                                            let fresh_polled = fresh_polled.clone();
+                                            runtime.spawn(async move {
+                                                let mut get = redis::cmd("GET");
+                                                get.arg("fresh");
+                                                let mut get =
+                                                    Box::pin(get.query_async::<_, Option<i32>>(
+                                                        &mut connection,
+                                                    ));
+                                                let polled = futures::poll!(&mut get);
+                                                fresh_polled.fetch_add(1, Ordering::SeqCst);
+                                                match polled {
+                                                    std::task::Poll::Ready(value) => value,
+                                                    std::task::Poll::Pending => get.await,
+                                                }
+                                            })
+                                        })
+                                        .collect()
+                                })
+                                .join()
+                                .unwrap()
+                        });
+                        fresh_requests.lock().unwrap().extend(spawned);
+                        // Hold the event loop here (this handler runs on its task) until every
+                        // new request has been polled once on the other worker. If the fast path
+                        // were open, that poll would send it to the node now, ahead of the 100
+                        // drained requests not yet sent; with it closed, it waits for the event
+                        // loop.
+                        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                        while fresh_polled.load(Ordering::SeqCst) < FRESH
+                            && std::time::Instant::now() < deadline
+                        {
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                        all_fresh_polled.store(
+                            fresh_polled.load(Ordering::SeqCst) == FRESH,
+                            Ordering::SeqCst,
+                        );
+                    }
+                } else if contains_slice(cmd, b"fresh") {
+                    arrivals.lock().unwrap().push("fresh");
+                } else if contains_slice(cmd, b"after") {
+                    after_senders.lock().unwrap().push(tokio::task::try_id());
+                } else if contains_slice(cmd, b"trigger") {
+                    trigger_senders.lock().unwrap().push(tokio::task::try_id());
+                    if moved_fired.swap(true, Ordering::SeqCst) {
+                        return Err(Ok(Value::BulkString(b"1".to_vec().into())));
+                    }
+                    return Err(parse_redis_value(
+                        format!("-MOVED {} {name}:6380\r\n", get_slot(b"trigger")).as_bytes(),
+                    ));
+                }
+                Err(Ok(Value::BulkString(b"1".to_vec().into())))
+            })
+        });
+
+        // Two workers: the blocked slot refresh holds one, the event loop and callers use the
+        // other.
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("failed to build runtime");
+        let client = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .retries(5)
+            .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+            .build()
+            .expect("failed to build ClusterClient");
+        let connection: ClusterConnection<MockConnection> = runtime
+            .block_on(client.get_async_generic_connection())
+            .expect("failed to get async connection");
+        assert!(fresh_connection.set(connection.clone()).is_ok());
+
+        let get = |connection: &ClusterConnection<MockConnection>, key: &'static str| {
+            let mut connection = connection.clone();
+            async move {
+                cmd("GET")
+                    .arg(key)
+                    .query_async::<_, Option<i32>>(&mut connection)
+                    .await
+            }
+        };
+        let (trigger, buffered, fresh_results, caller_task_sent_after) =
+            runtime.block_on(async move {
+                let trigger = tokio::spawn(get(&connection, "trigger"));
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while !refresh_blocked.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                })
+                .await
+                .expect("the MOVED reply should start a slot refresh");
+                // The refresh task is spawned just before the event loop enters `Recover`.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+
+                let buffered: Vec<_> = (0..QUEUED)
+                    .map(|_| tokio::spawn(get(&connection, "buffered")))
+                    .collect();
+                // Let every buffered request reach the event loop's recovery queue.
+                tokio::time::sleep(Duration::from_millis(200)).await;
+
+                release_refresh.store(true, Ordering::SeqCst);
+
+                let buffered = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    futures::future::join_all(buffered),
+                )
+                .await
+                .expect("buffered requests timed out");
+                let fresh = std::mem::take(&mut *fresh_requests.lock().unwrap());
+                let fresh_results =
+                    tokio::time::timeout(Duration::from_secs(10), futures::future::join_all(fresh))
+                        .await
+                        .expect("new requests timed out");
+                let trigger = tokio::time::timeout(Duration::from_secs(10), trigger)
+                    .await
+                    .expect("MOVED request timed out")
+                    .expect("task panicked");
+
+                // The fast path must open again. The event loop clears its recovery flag at the
+                // end of a poll, which can come just after the callers above got their replies,
+                // so allow a few attempts.
+                let mut caller_task_sent_after = false;
+                for _ in 0..100 {
+                    let (caller, value) = tokio::spawn({
+                        let after = get(&connection, "after");
+                        async move { (tokio::task::id(), after.await) }
+                    })
+                    .await
+                    .expect("task panicked");
+                    assert_eq!(value, Ok(Some(1)));
+                    if after_senders.lock().unwrap().last() == Some(&Some(caller)) {
+                        caller_task_sent_after = true;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                (trigger, buffered, fresh_results, caller_task_sent_after)
+            });
+
+        assert!(
+            all_fresh_polled.load(Ordering::SeqCst),
+            "setup: every new request must be polled once while the drain is held, polled {}",
+            fresh_polled.load(Ordering::SeqCst)
+        );
+        assert_eq!(trigger, Ok(Some(1)));
+        for result in buffered {
+            assert_eq!(result.expect("task panicked"), Ok(Some(1)));
+        }
+        assert_eq!(fresh_results.len(), FRESH);
+        for result in fresh_results {
+            assert_eq!(result.expect("task panicked"), Ok(Some(1)));
+        }
+        let arrivals = arrivals.lock().unwrap();
+        assert_eq!(
+            arrivals.iter().filter(|a| **a == "buffered").count(),
+            QUEUED
+        );
+        // Every buffered request must have been sent by the event loop, from the recovery queue.
+        // One sent from its own task started too late to be buffered: the setup failed, not the
+        // order the test checks.
+        let trigger_senders = trigger_senders.lock().unwrap();
+        assert_eq!(
+            trigger_senders.len(),
+            2,
+            "setup: the MOVED request is sent once and retried once"
+        );
+        let event_loop = trigger_senders[1];
+        let not_buffered = buffered_senders
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|sender| **sender != event_loop)
+            .count();
+        assert_eq!(
+            not_buffered, 0,
+            "setup: {not_buffered} of the {QUEUED} buffered requests were not sent by the event \
+             loop ({event_loop:?}): their tasks started after the recovery"
+        );
+        let last_buffered = arrivals.iter().rposition(|a| *a == "buffered").unwrap();
+        let fresh_before = arrivals[..last_buffered]
+            .iter()
+            .filter(|a| **a == "fresh")
+            .count();
+        assert_eq!(
+            fresh_before, 0,
+            "{fresh_before} requests issued after recovery reached the node before the last of \
+             the {QUEUED} requests buffered during it"
+        );
+        assert!(
+            caller_task_sent_after,
+            "the fast path must open again once the drained requests are done"
+        );
+    }
+
     /// Sets up a single-node mock cluster whose node stays healthy (answers PING) but replies to
     /// SET with a circular MOVED until the client opens a new connection, as an old instance kept
     /// alive behind the same endpoint does after a failover (#7333). Returns the env and the
@@ -9667,6 +11335,564 @@ mod cluster_async {
 
         assert_eq!(second, Ok(Some("OK".to_string())));
         assert_eq!(set_calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// Sends a SET whose fast-path attempt gets an error that the event loop answers without
+    /// retrying and then recovers from, and a second SET as soon as the caller has that error.
+    /// `set_reply(index, replaced, pings)` is the node's reply to the `index`th SET, where
+    /// `replaced` says whether the client has opened connections since the first SET and `pings`
+    /// is how many PINGs the node has received since then (a reconnect's health check sends one).
+    /// `ping_reply(index)` is the node's reply to the `index`th PING since the first SET; PINGs
+    /// before it get `OK`. Returns the caller's task, both results, and each SET's sender task
+    /// and whether `hold2` was holding the event loop when the node received it.
+    ///
+    /// The node keeps open the window between the error reaching the caller and the event loop
+    /// entering recovery. A by-address request (`hold1`) holds the event loop until it has been
+    /// handed, in this order, a by-address request from another task (`wake`), the caller's failed
+    /// attempt and a by-address request from the caller's task (`hold2`). The event loop then
+    /// polls them in one poll: the failed attempt first, so it answers the caller; then `wake`,
+    /// whose answer wakes the other task. Tokio puts the task a worker wakes in that worker's
+    /// LIFO slot and moves the one already there to its run queue, so the caller can run on
+    /// another worker while the event loop goes on; on a loaded client that is any caller
+    /// answered before the last one in a poll. `hold2` then holds the event loop until the caller
+    /// has received the error and polled its next SET once, which is when a fast-path send would
+    /// reach the node.
+    #[allow(clippy::type_complexity)]
+    fn next_command_after_unretried_error<S, P>(
+        name: &'static str,
+        retries: u32,
+        set_reply: S,
+        ping_reply: P,
+    ) -> (
+        tokio::task::Id,
+        RedisResult<Option<String>>,
+        RedisResult<Option<String>>,
+        Vec<(SenderTask, bool)>,
+    )
+    where
+        S: Fn(usize, bool, usize) -> Result<(), RedisResult<Value>> + Send + Sync + 'static,
+        P: Fn(usize) -> RedisResult<Value> + Send + Sync + 'static,
+    {
+        // Mock connections open when the node received the first SET.
+        let connections_at_first = Arc::new(atomic::AtomicUsize::new(usize::MAX));
+        let hold1_started = Arc::new(AtomicBool::new(false));
+        let wake_sent = Arc::new(AtomicBool::new(false));
+        let both_sent = Arc::new(AtomicBool::new(false));
+        let held_until_both_sent = Arc::new(AtomicBool::new(false));
+        let next_set_polled = Arc::new(AtomicBool::new(false));
+        let holding = Arc::new(AtomicBool::new(false));
+        let held_until_next_set = Arc::new(AtomicBool::new(false));
+        // Each SET: the task that sent it, and whether `hold2` was holding the event loop.
+        let sets: Recorded<Vec<(SenderTask, bool)>> = Default::default();
+        // PINGs received since the first SET.
+        let pings = Arc::new(atomic::AtomicUsize::new(0));
+
+        let wait_for = |flag: &AtomicBool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !flag.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            true
+        };
+        let _handler = MockConnectionBehavior::register_new(name, {
+            let connections_at_first = connections_at_first.clone();
+            let hold1_started = hold1_started.clone();
+            let both_sent = both_sent.clone();
+            let held_until_both_sent = held_until_both_sent.clone();
+            let next_set_polled = next_set_polled.clone();
+            let holding = holding.clone();
+            let held_until_next_set = held_until_next_set.clone();
+            let sets = sets.clone();
+            let pings = pings.clone();
+            Arc::new(move |cmd: &[u8], _port| {
+                if contains_slice(cmd, b"PING") {
+                    if sets.lock().unwrap().is_empty() {
+                        return Err(Ok(Value::SimpleString("OK".into())));
+                    }
+                    return Err(ping_reply(pings.fetch_add(1, Ordering::SeqCst)));
+                }
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    return Err(Ok(create_topology_from_config(
+                        name,
+                        vec![MockSlotRange {
+                            primary_port: 6379,
+                            replica_ports: vec![],
+                            slot_range: 0..16383,
+                        }],
+                    )));
+                }
+                if contains_slice(cmd, b"hold1") {
+                    // On the event loop's task.
+                    hold1_started.store(true, Ordering::SeqCst);
+                    held_until_both_sent.store(wait_for(&both_sent), Ordering::SeqCst);
+                    return Err(Ok(Value::BulkString(b"1".to_vec().into())));
+                }
+                if contains_slice(cmd, b"hold2") {
+                    // On the event loop's task, polled after the error was answered.
+                    holding.store(true, Ordering::SeqCst);
+                    held_until_next_set.store(wait_for(&next_set_polled), Ordering::SeqCst);
+                    holding.store(false, Ordering::SeqCst);
+                    return Err(Ok(Value::BulkString(b"2".to_vec().into())));
+                }
+                // Match the RESP-encoded command name, so that `SETNAME` doesn't match.
+                if !contains_slice(cmd, b"\r\nSET\r\n") {
+                    return Err(Ok(Value::SimpleString("OK".into())));
+                }
+                let index = {
+                    let mut sets = sets.lock().unwrap();
+                    sets.push((tokio::task::try_id(), holding.load(Ordering::SeqCst)));
+                    sets.len() - 1
+                };
+                let connections = mock_connection_count(name);
+                let _ = connections_at_first.compare_exchange(
+                    usize::MAX,
+                    connections,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                );
+                set_reply(
+                    index,
+                    connections > connections_at_first.load(Ordering::SeqCst),
+                    pings.load(Ordering::SeqCst),
+                )
+            })
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("failed to build runtime");
+        let client = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .retries(retries)
+            .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+            .build()
+            .expect("failed to build ClusterClient");
+        let connection: ClusterConnection<MockConnection> = runtime
+            .block_on(client.get_async_generic_connection())
+            .expect("failed to get async connection");
+
+        let by_address = |connection: &ClusterConnection<MockConnection>, key: &'static str| {
+            let mut connection = connection.clone();
+            async move {
+                connection
+                    .route_command(
+                        cmd("GET").arg(key),
+                        RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                            host: name.to_string(),
+                            port: 6379,
+                        }),
+                    )
+                    .await
+            }
+        };
+        let (caller, first, second, hold1, hold2) = runtime.block_on(async move {
+            let hold1 = tokio::spawn(by_address(&connection, "hold1"));
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !hold1_started.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the event loop should send hold1");
+            let wake = tokio::spawn({
+                let wake_sent = wake_sent.clone();
+                let mut wake = Box::pin(by_address(&connection, "wake"));
+                async move {
+                    let polled = futures::poll!(&mut wake);
+                    assert!(polled.is_pending());
+                    wake_sent.store(true, Ordering::SeqCst);
+                    wake.await
+                }
+            });
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while !wake_sent.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("wake should be handed to the event loop");
+
+            let caller = tokio::spawn({
+                let mut set_connection = connection.clone();
+                let hold2 = by_address(&connection, "hold2");
+                async move {
+                    let mut set = cmd("SET");
+                    set.arg("key").arg("value");
+                    let sets = async {
+                        let first = set
+                            .query_async::<_, Option<String>>(&mut set_connection)
+                            .await;
+                        // Send the next command at once, polling it once before telling the node.
+                        let mut second =
+                            Box::pin(set.query_async::<_, Option<String>>(&mut set_connection));
+                        let polled = futures::poll!(&mut second);
+                        next_set_polled.store(true, Ordering::SeqCst);
+                        let second = match polled {
+                            std::task::Poll::Ready(second) => second,
+                            std::task::Poll::Pending => second.await,
+                        };
+                        (first, second)
+                    };
+                    let mut sets = Box::pin(sets);
+                    let mut hold2 = Box::pin(hold2);
+                    // The first poll of each sends it: the SET from this task (the fast path), its
+                    // error to the event loop, then hold2 to the event loop.
+                    let sets_polled = futures::poll!(&mut sets);
+                    let hold2_polled = futures::poll!(&mut hold2);
+                    assert!(sets_polled.is_pending() && hold2_polled.is_pending());
+                    both_sent.store(true, Ordering::SeqCst);
+                    let ((first, second), hold2) = futures::join!(sets, hold2);
+                    (tokio::task::id(), first, second, hold2)
+                }
+            });
+            let (caller, first, second, hold2) =
+                tokio::time::timeout(Duration::from_secs(20), caller)
+                    .await
+                    .expect("the SETs timed out")
+                    .expect("task panicked");
+            let hold1 = tokio::time::timeout(Duration::from_secs(20), hold1)
+                .await
+                .expect("hold1 timed out")
+                .expect("task panicked");
+            let wake = tokio::time::timeout(Duration::from_secs(20), wake)
+                .await
+                .expect("wake timed out")
+                .expect("task panicked");
+            assert_eq!(wake, Ok(Value::SimpleString("OK".into())));
+            (caller, first, second, hold1, hold2)
+        });
+
+        assert_eq!(hold1, Ok(Value::BulkString(b"1".to_vec().into())));
+        assert_eq!(hold2, Ok(Value::BulkString(b"2".to_vec().into())));
+        assert!(
+            held_until_both_sent.load(Ordering::SeqCst),
+            "setup: hold1 must hold the event loop until the caller has sent its SET and hold2"
+        );
+        assert!(
+            held_until_next_set.load(Ordering::SeqCst),
+            "setup: hold2 must hold the event loop until the caller has polled its next SET"
+        );
+        let sets = std::mem::take(&mut *sets.lock().unwrap());
+        assert_eq!(
+            sets[0],
+            (Some(caller), false),
+            "the first SET takes the fast path"
+        );
+        (caller, first, second, sets)
+    }
+
+    /// With no retries left, the event loop answers a circular MOVED before it enters the
+    /// reconnect that replaces the connection. A command the caller sends as soon as it has that
+    /// reply must not take the fast path to the connection being replaced: like a request sent
+    /// through the event loop, it waits for the replacement.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_closes_before_a_terminal_moved_reply() {
+        let name = "fast_path_closes_before_moved_reply";
+        let (caller, first, second, sets) = next_command_after_unretried_error(
+            name,
+            0,
+            move |_, replaced, _| {
+                if replaced {
+                    Err(Ok(Value::SimpleString("OK".into())))
+                } else {
+                    Err(parse_redis_value(
+                        format!("-MOVED {} {name}:6379\r\n", get_slot(b"key")).as_bytes(),
+                    ))
+                }
+            },
+            |_| Ok(Value::SimpleString("OK".into())),
+        );
+
+        assert_eq!(first.unwrap_err().kind(), ErrorKind::Moved);
+        assert_eq!(
+            second,
+            Ok(Some("OK".to_string())),
+            "the next SET must wait for the replacement connection (SETs: {sets:?}, caller \
+             {caller:?})"
+        );
+        assert_eq!(sets.len(), 2, "SETs: {sets:?}");
+        assert!(
+            sets[1].0.is_some() && sets[1].0 != Some(caller) && !sets[1].1,
+            "the next SET must be sent by the event loop after the replacement, got {:?} (caller \
+             {caller:?})",
+            sets[1]
+        );
+    }
+
+    /// A Reconnect-class error is not retried (#7737): the event loop answers it, then reconnects
+    /// the node. As after a circular MOVED, the caller's next command must wait for that
+    /// reconnect instead of taking the fast path while it is being decided. Here the node passes
+    /// the reconnect's health check (`CheckExisting` PINGs the user connection and keeps it), so
+    /// the next SET is answered `OK` only once the node has seen that PING, and `-ERR early`
+    /// before it.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_closes_before_an_unretried_reconnect_error() {
+        let name = "fast_path_closes_before_reconnect_error";
+        let (caller, first, second, sets) = next_command_after_unretried_error(
+            name,
+            1,
+            move |index, _, pings| match index {
+                0 => Err(Err(RedisError::from(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "mock connection reset",
+                )))),
+                _ if pings > 0 => Err(Ok(Value::SimpleString("OK".into()))),
+                _ => Err(parse_redis_value(b"-ERR early\r\n")),
+            },
+            |_| Ok(Value::SimpleString("OK".into())),
+        );
+
+        assert_eq!(first.unwrap_err().kind(), ErrorKind::IoError);
+        assert_eq!(
+            second,
+            Ok(Some("OK".to_string())),
+            "the next SET must wait for the reconnect's health check (SETs: {sets:?}, caller \
+             {caller:?})"
+        );
+        assert_eq!(sets.len(), 2, "SETs: {sets:?}");
+        assert!(
+            sets[1].0.is_some() && sets[1].0 != Some(caller) && !sets[1].1,
+            "the next SET must be sent by the event loop after the reconnect, got {:?} (caller \
+             {caller:?})",
+            sets[1]
+        );
+    }
+
+    /// As `test_async_cluster_fast_path_closes_before_an_unretried_reconnect_error`, but the
+    /// user connection fails the reconnect's health check, so the reconnect replaces it. The next
+    /// SET must wait for the replacement and be answered on a different mock connection than the
+    /// first SET.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_closes_before_a_reconnect_that_replaces_the_connection() {
+        let name = "fast_path_closes_before_replacing_reconnect";
+        // The mock connection that received the first SET. Only another connection may answer
+        // the next SET: a new management connection alone would not do.
+        let first_set_connection = atomic::AtomicUsize::new(usize::MAX);
+        let (caller, first, second, sets) = next_command_after_unretried_error(
+            name,
+            1,
+            move |index, _, _| {
+                let connection =
+                    handler_connection_id().expect("the handler runs on a mock connection");
+                match index {
+                    0 => {
+                        first_set_connection.store(connection, Ordering::SeqCst);
+                        Err(Err(RedisError::from(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionReset,
+                            "mock connection reset",
+                        ))))
+                    }
+                    _ if connection != first_set_connection.load(Ordering::SeqCst) => {
+                        Err(Ok(Value::SimpleString("OK".into())))
+                    }
+                    _ => Err(parse_redis_value(b"-ERR old connection\r\n")),
+                }
+            },
+            // The health check's PING fails; the new connection's own setup PINGs pass.
+            |index| {
+                if index == 0 {
+                    parse_redis_value(b"-ERR mock health check failed\r\n")
+                } else {
+                    Ok(Value::SimpleString("OK".into()))
+                }
+            },
+        );
+
+        assert_eq!(first.unwrap_err().kind(), ErrorKind::IoError);
+        assert_eq!(
+            second,
+            Ok(Some("OK".to_string())),
+            "the next SET must wait for the replacement connection (SETs: {sets:?}, caller \
+             {caller:?})"
+        );
+        assert_eq!(sets.len(), 2, "SETs: {sets:?}");
+        assert!(
+            sets[1].0.is_some() && sets[1].0 != Some(caller) && !sets[1].1,
+            "the next SET must be sent by the event loop after the replacement, got {:?} (caller \
+             {caller:?})",
+            sets[1]
+        );
+    }
+
+    /// A MOVED reply with a retry left starts a slot refresh when the event loop's poll of its
+    /// requests ends, but that poll goes on: it sends the retry to the redirect target and polls
+    /// the other requests. The fast path must be closed from the moment the MOVED result is
+    /// handled, so a command another caller sends meanwhile meets the refresh's queue, as it
+    /// would through the event loop, instead of taking the fast path. The node holds the event
+    /// loop in the retry's handler until the other caller has polled its SET once.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_fast_path_closes_when_a_result_starts_a_recovery() {
+        let name = "fast_path_closes_on_recovery_result";
+        let holding = Arc::new(AtomicBool::new(false));
+        let next_set_polled = Arc::new(AtomicBool::new(false));
+        let held_until_next_set = Arc::new(AtomicBool::new(false));
+        // Each SET: (key, port, the task that sent it, whether the retry was holding the loop).
+        let sets: Recorded<Vec<(&'static str, u16, SenderTask, bool)>> = Default::default();
+
+        let wait_for = |flag: &AtomicBool| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            while !flag.load(Ordering::SeqCst) {
+                if std::time::Instant::now() >= deadline {
+                    return false;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            true
+        };
+        let _handler = MockConnectionBehavior::register_new(name, {
+            let holding = holding.clone();
+            let next_set_polled = next_set_polled.clone();
+            let held_until_next_set = held_until_next_set.clone();
+            let sets = sets.clone();
+            Arc::new(move |cmd: &[u8], port| {
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                    return Err(Ok(create_topology_from_config(
+                        name,
+                        vec![
+                            MockSlotRange {
+                                primary_port: 6379,
+                                replica_ports: vec![],
+                                slot_range: 0..8191,
+                            },
+                            MockSlotRange {
+                                primary_port: 6380,
+                                replica_ports: vec![],
+                                slot_range: 8192..16383,
+                            },
+                        ],
+                    )));
+                }
+                // Match the RESP-encoded command name, so that `SETNAME` doesn't match.
+                if !contains_slice(cmd, b"\r\nSET\r\n") {
+                    return Err(Ok(Value::SimpleString("OK".into())));
+                }
+                // Both keys hash to 6379's slots.
+                let key = if contains_slice(cmd, b"moved_a") {
+                    "moved_a"
+                } else {
+                    "b"
+                };
+                sets.lock().unwrap().push((
+                    key,
+                    port,
+                    tokio::task::try_id(),
+                    holding.load(Ordering::SeqCst),
+                ));
+                match (key, port) {
+                    ("moved_a", 6379) => Err(parse_redis_value(
+                        format!("-MOVED {} {name}:6380\r\n", get_slot(b"moved_a")).as_bytes(),
+                    )),
+                    ("moved_a", _) => {
+                        // The retry, on the event loop's task, before the poll that handled the
+                        // MOVED has ended.
+                        holding.store(true, Ordering::SeqCst);
+                        held_until_next_set.store(wait_for(&next_set_polled), Ordering::SeqCst);
+                        holding.store(false, Ordering::SeqCst);
+                        Err(Ok(Value::SimpleString("OK".into())))
+                    }
+                    _ => Err(Ok(Value::SimpleString("OK".into()))),
+                }
+            })
+        });
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(4)
+            .enable_all()
+            .build()
+            .expect("failed to build runtime");
+        let client = ClusterClient::builder(vec![&*format!("redis://{name}")])
+            .retries(1)
+            .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+            .build()
+            .expect("failed to build ClusterClient");
+        let connection: ClusterConnection<MockConnection> = runtime
+            .block_on(client.get_async_generic_connection())
+            .expect("failed to get async connection");
+
+        let ((first_caller, first), (next_caller, next)) = runtime.block_on(async move {
+            let first = tokio::spawn({
+                let mut connection = connection.clone();
+                async move {
+                    let result = cmd("SET")
+                        .arg("moved_a")
+                        .arg("value")
+                        .query_async::<_, Option<String>>(&mut connection)
+                        .await;
+                    (tokio::task::id(), result)
+                }
+            });
+            let next = tokio::spawn({
+                let mut connection = connection.clone();
+                let holding = holding.clone();
+                let next_set_polled = next_set_polled.clone();
+                async move {
+                    tokio::time::timeout(Duration::from_secs(5), async {
+                        while !holding.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                        }
+                    })
+                    .await
+                    .expect("the MOVED retry should hold the event loop");
+                    let mut set = cmd("SET");
+                    set.arg("b").arg("value");
+                    let mut set = Box::pin(set.query_async::<_, Option<String>>(&mut connection));
+                    let polled = futures::poll!(&mut set);
+                    next_set_polled.store(true, Ordering::SeqCst);
+                    let result = match polled {
+                        std::task::Poll::Ready(result) => result,
+                        std::task::Poll::Pending => set.await,
+                    };
+                    (tokio::task::id(), result)
+                }
+            });
+            let first = tokio::time::timeout(Duration::from_secs(20), first)
+                .await
+                .expect("the MOVED SET timed out")
+                .expect("task panicked");
+            let next = tokio::time::timeout(Duration::from_secs(20), next)
+                .await
+                .expect("the next SET timed out")
+                .expect("task panicked");
+            (first, next)
+        });
+
+        assert_eq!(first, Ok(Some("OK".to_string())));
+        assert_eq!(next, Ok(Some("OK".to_string())));
+        assert!(
+            held_until_next_set.load(Ordering::SeqCst),
+            "setup: the retry must hold the event loop until the next SET has been polled"
+        );
+        let sets = std::mem::take(&mut *sets.lock().unwrap());
+        assert_eq!(sets.len(), 3, "SETs: {sets:?}");
+        assert_eq!(
+            (sets[0].0, sets[0].1, sets[0].2),
+            ("moved_a", 6379, Some(first_caller)),
+            "setup: the first SET takes the fast path (SETs: {sets:?})"
+        );
+        assert_eq!(
+            (sets[1].0, sets[1].1, sets[1].3),
+            ("moved_a", 6380, false),
+            "setup: the event loop sends the retry to the MOVED target (SETs: {sets:?})"
+        );
+        assert!(
+            sets[1].2.is_some() && sets[1].2 != Some(first_caller),
+            "setup: the retry is sent by the event loop (SETs: {sets:?})"
+        );
+        let (key, _, sender, during_hold) = sets[2];
+        assert_eq!(key, "b", "SETs: {sets:?}");
+        assert!(
+            sender.is_some() && sender != Some(next_caller) && !during_hold,
+            "the next SET must wait for the event loop's refresh, not take the fast path while \
+             the poll that handled the MOVED goes on (SETs: {sets:?}, caller {next_caller:?})"
+        );
     }
 
     /// Pipeline variant of `test_async_cluster_circular_moved_replaces_healthy_connection`.
@@ -10482,8 +12708,9 @@ mod cluster_async {
     }
 
     // If a caller passes an empty MultiSlot routing plan, the fan-out guard
-    // must fail with a non-retryable ClientError so the retryable empty-
-    // receivers branch stays scoped to the topology-refresh race (#6759).
+    // must fail with a non-retryable ClientError: an empty plan is a caller
+    // bug, not the connectivity failure an empty set of receivers reports
+    // (#6759).
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_multi_slot_empty_slots_is_client_error() {
@@ -10527,18 +12754,18 @@ mod cluster_async {
     }
 
     // Same empty MultiSlot input as the guard test above, but with retries(3)
-    // to prove the guard short-circuits the retry loop and never triggers a
-    // slot refresh. The retryable empty-receivers branch is covered directly
-    // by `empty_receivers_is_retryable_connection_not_found` in
+    // to prove the guard's error is not retried and never triggers a slot
+    // refresh. The empty-receivers error that fan-outs report is covered
+    // directly by `empty_receivers_is_retryable_connection_not_found` in
     // `glide-core/redis-rs/redis/src/cluster_async/mod.rs`.
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_multi_slot_empty_slots_guard_no_retry_on_retries_gt_zero() {
         let name = "test_async_cluster_multi_slot_empty_slots_guard_no_retry_on_retries_gt_zero";
-        // Counts CLUSTER SLOTS the mock sees after startup. Each retry driven
-        // by the retryable empty-receivers branch would trigger a slot
-        // refresh, so this stays at zero when the guard is active. The
-        // caller-side `Cmd::watchdog_retry_count` cannot be used here because
+        // Counts CLUSTER SLOTS the mock sees after startup. A retry of the
+        // guard's error would trigger a slot refresh, so this stays at zero
+        // while the error is not retried. The caller-side
+        // `Cmd::watchdog_retry_count` cannot be used here because
         // `route_command` clones the `Cmd` and `Cmd::clone` resets the
         // counter.
         let post_startup_cluster_slots = Arc::new(atomic::AtomicUsize::new(0));
@@ -10595,9 +12822,195 @@ mod cluster_async {
         let refreshes = post_startup_cluster_slots.load(Ordering::SeqCst);
         assert_eq!(
             refreshes, 0,
-            "guard must short-circuit the retry loop: observed {refreshes} \
-             post-startup CLUSTER SLOTS refresh(es), which only fires if the \
-             retryable empty-receivers branch leaked through",
+            "the guard's error must not be retried: observed {refreshes} \
+             post-startup CLUSTER SLOTS refresh(es)",
+        );
+    }
+
+    /// A failed attempt reads as queued only while the command waits for its
+    /// retry: a failure that is not retried stays sent, for the timeout watchdog.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_watchdog_phase_after_a_failed_attempt() {
+        let name = "test_async_cluster_watchdog_phase_after_a_failed_attempt";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(3)
+                .min_retry_wait(60_000),
+            name,
+            move |received_cmd: &[u8], _port| {
+                respond_startup(name, received_cmd)?;
+                if contains_slice(received_cmd, b"not-retried") {
+                    Err(parse_redis_value(b"-ERR mock\r\n"))
+                } else {
+                    Err(parse_redis_value(b"-TRYAGAIN mock\r\n"))
+                }
+            },
+        );
+        let shared_cmd = |key: &str| {
+            let mut cmd = cmd("GET");
+            cmd.arg(key);
+            Arc::new(cmd)
+        };
+        let routing = || RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+
+        let not_retried = shared_cmd("not-retried");
+        runtime
+            .block_on(connection.route_command_with_fan_out_deadline(
+                not_retried.clone(),
+                routing(),
+                None,
+            ))
+            .expect_err("the mock fails the command");
+        assert_eq!(not_retried.watchdog_retry_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            not_retried.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT
+        );
+
+        let retried = shared_cmd("retried");
+        let phase_while_waiting = runtime.block_on(async {
+            let request =
+                connection.route_command_with_fan_out_deadline(retried.clone(), routing(), None);
+            let probe = async {
+                while retried.watchdog_retry_count.load(Ordering::Acquire) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                retried.watchdog_phase.load(Ordering::Acquire)
+            };
+            tokio::select! {
+                result = request => panic!("the retry must still be waiting, got {result:?}"),
+                phase = probe => phase,
+            }
+        });
+        assert_eq!(phase_while_waiting, redis::PHASE_QUEUED);
+    }
+
+    /// A lock that already holds a copy keeps it, and the event loop still routes
+    /// the command it was given.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command() {
+        let name = "test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |received_cmd: &[u8], _port| {
+            respond_startup(name, received_cmd)?;
+            if contains_slice(received_cmd, b"new-key") {
+                Err(Ok(Value::BulkString(b"new".to_vec().into())))
+            } else {
+                Err(Ok(Value::BulkString(b"old".to_vec().into())))
+            }
+        });
+        let lock = OnceLock::new();
+        let mut old = cmd("GET");
+        old.arg("old-key");
+        let _ = lock.set(Arc::new(old));
+        let mut new = cmd("GET");
+        new.arg("new-key");
+
+        let value = runtime
+            .block_on(connection.route_command_with_event_loop_copy(
+                &new,
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+                &lock,
+            ))
+            .unwrap();
+        assert_eq!(value, Value::BulkString(b"new".to_vec().into()));
+    }
+
+    /// The command the event loop holds reads as sent only when it carries a fast-path attempt.
+    /// A timed-out fast-path attempt is not retried, and the command then reads as sent, as it
+    /// does when the event loop sends the attempt: the copy that
+    /// `route_command_with_event_loop_copy` makes, and the caller's `Arc` that
+    /// `route_command_with_fan_out_deadline` hands over. The watchdog reads this phase when a
+    /// timeout races the connection's response timer. A command the event loop routes with no
+    /// fast-path attempt reads as queued until it is sent.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_event_loop_command_reads_sent_only_after_a_fast_path_attempt() {
+        let name =
+            "test_async_cluster_event_loop_command_reads_sent_only_after_a_fast_path_attempt";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(0),
+            name,
+            move |received_cmd: &[u8], _port| {
+                respond_startup(name, received_cmd)?;
+                Err(Err(
+                    std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+                ))
+            },
+        );
+        let get = || {
+            let mut get = cmd("GET");
+            get.arg("key");
+            get
+        };
+        let fast_path_route = || {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                get_slot(b"key"),
+                SlotAddr::Master,
+            )))
+        };
+
+        let lock = OnceLock::new();
+        runtime
+            .block_on(connection.route_command_with_event_loop_copy(
+                &get(),
+                fast_path_route(),
+                &lock,
+            ))
+            .expect_err("the mock times out the command");
+        let copy = lock.get().expect("the event loop routes a copy");
+        assert_eq!(
+            copy.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT,
+            "the event loop's copy"
+        );
+
+        let shared = Arc::new(get());
+        runtime
+            .block_on(connection.route_command_with_fan_out_deadline(
+                shared.clone(),
+                fast_path_route(),
+                None,
+            ))
+            .expect_err("the mock times out the command");
+        assert_eq!(
+            shared.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT,
+            "the caller's shared command"
+        );
+
+        // Last, because the failed lookup starts a slot refresh. The fast path never takes a
+        // `ByAddress` route, and this node is not in the connection map, so the event loop finds
+        // no connection to send the command on.
+        let unknown_node = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: "unknown-node".to_string(),
+            port: 6379,
+        });
+        let lock = OnceLock::new();
+        runtime
+            .block_on(connection.route_command_with_event_loop_copy(&get(), unknown_node, &lock))
+            .expect_err("the client has no connection to the node");
+        let copy = lock.get().expect("the event loop routes a copy");
+        assert_eq!(
+            copy.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_QUEUED,
+            "a copy with no fast-path attempt"
         );
     }
 

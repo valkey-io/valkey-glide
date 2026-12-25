@@ -36,7 +36,6 @@ public class FTHybridVsimArm {
     private final byte[] rawVector;
     private final Integer k;
     private final Integer efRuntime;
-    private final Double shardKRatio;
     private final GlideString yieldScoreAs;
     private final FTHybridVsimFilter filter;
 
@@ -46,7 +45,6 @@ public class FTHybridVsimArm {
             byte[] rawVector,
             Integer k,
             Integer efRuntime,
-            Double shardKRatio,
             GlideString yieldScoreAs,
             FTHybridVsimFilter filter) {
         if (efRuntime != null && filter != null && filter.getPolicy() == HybridFilterPolicy.ADHOC) {
@@ -60,7 +58,6 @@ public class FTHybridVsimArm {
         this.rawVector = rawVector;
         this.k = k;
         this.efRuntime = efRuntime;
-        this.shardKRatio = shardKRatio;
         this.yieldScoreAs = yieldScoreAs;
         this.filter = filter;
     }
@@ -74,7 +71,7 @@ public class FTHybridVsimArm {
      * @param vectorParamRef The {@code $name} parameter reference. Must start with {@code $}.
      */
     public FTHybridVsimArm(@NonNull String field, @NonNull String vectorParamRef) {
-        this(gs(field), requireParamReference(vectorParamRef), null, null, null, null, null, null);
+        this(gs(field), requireParamReference(vectorParamRef), null, null, null, null, null);
     }
 
     /**
@@ -87,7 +84,7 @@ public class FTHybridVsimArm {
      *     parameter reference, regardless of content.
      */
     public FTHybridVsimArm(@NonNull String field, @NonNull byte[] vector) {
-        this(gs(field), null, vector.clone(), null, null, null, null, null);
+        this(gs(field), null, vector.clone(), null, null, null, null);
     }
 
     /**
@@ -96,26 +93,12 @@ public class FTHybridVsimArm {
      * @param field The vector field's identifier, without the leading {@code @}.
      * @param vectorParamRef The {@code $name} parameter reference. Must start with {@code $}.
      * @param k The number of nearest neighbours to return. Omitting the whole KNN block (when {@code
-     *     k}, {@code efRuntime} and {@code shardKRatio} are all {@code null}) defaults to 10
-     *     server-side.
+     *     k} and {@code efRuntime} are both {@code null}) defaults to 10 server-side.
      * @param efRuntime HNSW search-time effort parameter. Only valid when the KNN block is written.
-     * @param shardKRatio Tunes how much of {@code k} each shard returns during a cluster fanout.
      */
     public FTHybridVsimArm(
-            @NonNull String field,
-            @NonNull String vectorParamRef,
-            Integer k,
-            Integer efRuntime,
-            Double shardKRatio) {
-        this(
-                gs(field),
-                requireParamReference(vectorParamRef),
-                null,
-                k,
-                efRuntime,
-                shardKRatio,
-                null,
-                null);
+            @NonNull String field, @NonNull String vectorParamRef, Integer k, Integer efRuntime) {
+        this(gs(field), requireParamReference(vectorParamRef), null, k, efRuntime, null, null);
     }
 
     /**
@@ -126,15 +109,10 @@ public class FTHybridVsimArm {
      * @param vector The raw query vector bytes. Always treated as raw vector data.
      * @param k The number of nearest neighbours to return.
      * @param efRuntime HNSW search-time effort parameter.
-     * @param shardKRatio Tunes how much of {@code k} each shard returns during a cluster fanout.
      */
     public FTHybridVsimArm(
-            @NonNull String field,
-            @NonNull byte[] vector,
-            Integer k,
-            Integer efRuntime,
-            Double shardKRatio) {
-        this(gs(field), null, vector.clone(), k, efRuntime, shardKRatio, null, null);
+            @NonNull String field, @NonNull byte[] vector, Integer k, Integer efRuntime) {
+        this(gs(field), null, vector.clone(), k, efRuntime, null, null);
     }
 
     /**
@@ -144,7 +122,6 @@ public class FTHybridVsimArm {
      * @param vectorParamRef The {@code $name} parameter reference. Must start with {@code $}.
      * @param k The number of nearest neighbours to return.
      * @param efRuntime HNSW search-time effort parameter.
-     * @param shardKRatio Tunes how much of {@code k} each shard returns during a cluster fanout.
      * @param yieldScoreAs Exposes this arm's score (the vector similarity, not the raw distance)
      *     under the given column name.
      */
@@ -153,17 +130,8 @@ public class FTHybridVsimArm {
             @NonNull String vectorParamRef,
             Integer k,
             Integer efRuntime,
-            Double shardKRatio,
             GlideString yieldScoreAs) {
-        this(
-                gs(field),
-                requireParamReference(vectorParamRef),
-                null,
-                k,
-                efRuntime,
-                shardKRatio,
-                yieldScoreAs,
-                null);
+        this(gs(field), requireParamReference(vectorParamRef), null, k, efRuntime, yieldScoreAs, null);
     }
 
     /**
@@ -174,7 +142,6 @@ public class FTHybridVsimArm {
      * @param vector The raw query vector bytes. Always treated as raw vector data.
      * @param k The number of nearest neighbours to return.
      * @param efRuntime HNSW search-time effort parameter.
-     * @param shardKRatio Tunes how much of {@code k} each shard returns during a cluster fanout.
      * @param yieldScoreAs Exposes this arm's score (the vector similarity, not the raw distance)
      *     under the given column name.
      */
@@ -183,9 +150,8 @@ public class FTHybridVsimArm {
             @NonNull byte[] vector,
             Integer k,
             Integer efRuntime,
-            Double shardKRatio,
             GlideString yieldScoreAs) {
-        this(gs(field), null, vector.clone(), k, efRuntime, shardKRatio, yieldScoreAs, null);
+        this(gs(field), null, vector.clone(), k, efRuntime, yieldScoreAs, null);
     }
 
     /**
@@ -196,7 +162,6 @@ public class FTHybridVsimArm {
      * @param vectorParamRef The {@code $name} parameter reference. Must start with {@code $}.
      * @param k The number of nearest neighbours to return.
      * @param efRuntime HNSW search-time effort parameter.
-     * @param shardKRatio Tunes how much of {@code k} each shard returns during a cluster fanout.
      * @param yieldScoreAs Exposes this arm's score (the vector similarity, not the raw distance)
      *     under the given column name.
      * @param filter A pre-filter on the vector search. See {@link FTHybridVsimFilter}.
@@ -208,18 +173,10 @@ public class FTHybridVsimArm {
             @NonNull String vectorParamRef,
             Integer k,
             Integer efRuntime,
-            Double shardKRatio,
             GlideString yieldScoreAs,
             FTHybridVsimFilter filter) {
         this(
-                gs(field),
-                requireParamReference(vectorParamRef),
-                null,
-                k,
-                efRuntime,
-                shardKRatio,
-                yieldScoreAs,
-                filter);
+                gs(field), requireParamReference(vectorParamRef), null, k, efRuntime, yieldScoreAs, filter);
     }
 
     /**
@@ -231,7 +188,6 @@ public class FTHybridVsimArm {
      *     byte happens to equal the ASCII value of {@code $} (0x24).
      * @param k The number of nearest neighbours to return.
      * @param efRuntime HNSW search-time effort parameter.
-     * @param shardKRatio Tunes how much of {@code k} each shard returns during a cluster fanout.
      * @param yieldScoreAs Exposes this arm's score (the vector similarity, not the raw distance)
      *     under the given column name.
      * @param filter A pre-filter on the vector search. See {@link FTHybridVsimFilter}.
@@ -243,10 +199,9 @@ public class FTHybridVsimArm {
             @NonNull byte[] vector,
             Integer k,
             Integer efRuntime,
-            Double shardKRatio,
             GlideString yieldScoreAs,
             FTHybridVsimFilter filter) {
-        this(gs(field), null, vector.clone(), k, efRuntime, shardKRatio, yieldScoreAs, filter);
+        this(gs(field), null, vector.clone(), k, efRuntime, yieldScoreAs, filter);
     }
 
     /**
@@ -286,7 +241,6 @@ public class FTHybridVsimArm {
         private final byte[] rawVector;
         private Integer k;
         private Integer efRuntime;
-        private Double shardKRatio;
         private GlideString yieldScoreAs;
         private FTHybridVsimFilter filter;
 
@@ -297,8 +251,8 @@ public class FTHybridVsimArm {
         }
 
         /**
-         * The number of nearest neighbours to return. Omitting the whole KNN block (when {@code k},
-         * {@code efRuntime} and {@code shardKRatio} are all unset) defaults to 10 server-side.
+         * The number of nearest neighbours to return. Omitting the whole KNN block (when {@code k} and
+         * {@code efRuntime} are both unset) defaults to 10 server-side.
          */
         public Builder k(int k) {
             this.k = k;
@@ -308,12 +262,6 @@ public class FTHybridVsimArm {
         /** HNSW search-time effort parameter. Only valid when the KNN block is written. */
         public Builder efRuntime(int efRuntime) {
             this.efRuntime = efRuntime;
-            return this;
-        }
-
-        /** Tunes how much of {@code k} each shard returns during a cluster fanout. */
-        public Builder shardKRatio(double shardKRatio) {
-            this.shardKRatio = shardKRatio;
             return this;
         }
 
@@ -349,7 +297,7 @@ public class FTHybridVsimArm {
          */
         public FTHybridVsimArm build() {
             return new FTHybridVsimArm(
-                    field, vectorParamRef, rawVector, k, efRuntime, shardKRatio, yieldScoreAs, filter);
+                    field, vectorParamRef, rawVector, k, efRuntime, yieldScoreAs, filter);
         }
     }
 
@@ -406,7 +354,7 @@ public class FTHybridVsimArm {
         args.add(gs("VSIM"));
         args.add(gs("@").concat(field));
         args.add(paramRef);
-        if (k != null || efRuntime != null || shardKRatio != null) {
+        if (k != null || efRuntime != null) {
             ArrayList<GlideString> subArgs = new ArrayList<>();
             if (k != null) {
                 subArgs.add(gs("K"));
@@ -415,10 +363,6 @@ public class FTHybridVsimArm {
             if (efRuntime != null) {
                 subArgs.add(gs("EF_RUNTIME"));
                 subArgs.add(gs(efRuntime.toString()));
-            }
-            if (shardKRatio != null) {
-                subArgs.add(gs("SHARD_K_RATIO"));
-                subArgs.add(gs(shardKRatio.toString()));
             }
             args.add(gs("KNN"));
             args.add(gs(Integer.toString(subArgs.size())));

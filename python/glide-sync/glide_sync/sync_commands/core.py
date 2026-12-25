@@ -33,6 +33,7 @@ from glide_shared.commands.core_options import (
     _build_hsetex_args,
     _build_sort_args,
 )
+from glide_shared.commands.server_modules.graph import _GraphRequest
 from glide_shared.commands.sorted_set import (
     AggregationType,
     GeoSearchByBox,
@@ -84,6 +85,7 @@ class CoreCommands(Protocol):
         route: Optional[Route] = ...,
         response_buffer: Optional[memoryview] = ...,
         response_buffers: Optional[List[memoryview]] = ...,
+        allow_partial_results: bool = ...,
     ) -> TResult: ...
 
     def _execute_batch(
@@ -117,6 +119,14 @@ class CoreCommands(Protocol):
     def _update_connection_password(
         self, password: Optional[str], immediate_auth: bool
     ) -> TResult: ...
+
+    def _graph_command(self, request: _GraphRequest) -> TResult:
+        """
+        Internal: sends a typed graph request that only the `glide_graph` module
+        builds, and returns glide-core's tagged reply. Not part of the public
+        API: use `glide_graph` instead. It may change between releases.
+        """
+        return self._execute_command(request.request_type, request.args)
 
     def update_connection_password(
         self, password: Optional[str], immediate_auth=False

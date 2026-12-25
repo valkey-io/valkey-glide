@@ -48,6 +48,9 @@ jobs:
                     needs.changes.outputs.code != 'false'))
 
         continue-on-error: true
+        outputs:
+            clean_tree_outcome: ${{ steps.clean-tree.outcome }}
+            attribution_scope_outcome: ${{ steps.attribution-scope.outcome }}
         env:
             PYTHON_ASYNC_ATTRIBUTIONS: "python/glide-async/THIRD_PARTY_LICENSES_PYTHON_ASYNC"
             PYTHON_SYNC_ATTRIBUTIONS: "python/glide-sync/THIRD_PARTY_LICENSES_PYTHON_SYNC"
@@ -59,6 +62,7 @@ jobs:
             EVENT_NAME: ${{ github.event_name }}
             HEAD_REF: ${{ github.head_ref }}
             ORT_VERSION: "59.0.0"
+            ORT_SHA256: "8a5bfeeec6eb37c4511cd8fa93a65341b2fa4167bed0043e1ef6dc06edb56583"
 
         steps:
             - name: Setup target branch and commit
@@ -75,11 +79,19 @@ jobs:
                   ref: ${{ env.TARGET_BRANCH }}
                   repository: ${{ github.event.pull_request.head.repo.full_name }}
                   token: ${{ secrets.GITHUB_TOKEN }}
-                  fetch-depth: 0 # Fetch all history for all branches and tags
+                  fetch-depth: ${{ github.event_name == 'pull_request' && 1 || 0 }}
 
             - name: Setup target commit
               run: |
                   echo "TARGET_COMMIT=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+
+            - name: Use the workflow revision's ORT action
+              run: |
+                  # Older targets may use Gradle. Forks and shallow checkouts can lack the workflow commit.
+                  if ! git cat-file -e "$GITHUB_WORKFLOW_SHA^{commit}" 2>/dev/null; then
+                      git fetch --depth=1 --no-tags "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_SHA"
+                  fi
+                  git restore --source="$GITHUB_WORKFLOW_SHA" --worktree -- .github/actions/run-ort-tools
 
             - name: Set up JDK 21 for the ORT package
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
@@ -87,34 +99,19 @@ jobs:
                   distribution: "temurin"
                   java-version: 21
 
-            - name: Cache ORT and Gradle packages
-              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-              id: cache-ort
-              with:
-                  path: |
-                      ./ort
-                      ~/.gradle/caches
-                      ~/.gradle/wrapper
-                  key: ${{ runner.os }}-ort-${{ env.ORT_VERSION }}
-
-            - name: Checkout ORT Repository
-              if: steps.cache-ort.outputs.cache-hit != 'true'
-              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-              with:
-                  repository: "oss-review-toolkit/ort"
-                  path: "./ort"
-                  ref: ${{ env.ORT_VERSION }}
-                  submodules: recursive
+            - name: Install ORT release
+              working-directory: ${{ runner.temp }}
+              run: |
+                  archive="ort-$ORT_VERSION.tgz"
+                  curl -fsSL --retry 3 -o "$archive" "https://github.com/oss-review-toolkit/ort/releases/download/$ORT_VERSION/$archive"
+                  echo "$ORT_SHA256  $archive" | sha256sum --check
+                  tar -xzf "$archive"
+                  # The Java client build switches to JDK 11 later in this job.
+                  echo "ORT_JAVA_HOME=$JAVA_HOME" >> "$GITHUB_ENV"
+                  echo "$RUNNER_TEMP/ort-$ORT_VERSION/bin" >> "$GITHUB_PATH"
 
             - name: Install Rust toolchain
               uses: dtolnay/rust-toolchain@c56a35af9328d0bc581dc86c05e58f97f7c38a0e # 1.85
-
-            - name: Build and install ORT
-              if: steps.cache-ort.outputs.cache-hit != 'true'
-              working-directory: ./ort/
-              run: |
-                  export JAVA_OPTS="$JAVA_OPTS -Xmx8g"
-                  ./gradlew installDist
 
             - name: Create ORT config file
               run: |
@@ -164,6 +161,12 @@ jobs:
               with:
                   folder_path: "${{ github.workspace }}/python/glide-sync"
 
+              # Both Python wheels ship the _fast_response module built from this crate.
+            - name: Run ORT tools for Python Shared Code
+              uses: ./.github/actions/run-ort-tools
+              with:
+                  folder_path: "${{ github.workspace }}/python/glide-shared"
+
               ### Rust glide-core ###
             - name: Run ORT tools for glide-core
               uses: ./.github/actions/run-ort-tools
@@ -184,10 +187,10 @@ jobs:
                   java-version: 11
 
             - name: Install protoc (protobuf)
-              uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3
+              uses: ./.github/actions/install-protoc
               with:
                   version: "29.1"
-                  repo-token: ${{ secrets.GITHUB_TOKEN }}
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
 
             - name: Build java artifact
               working-directory: ./java
@@ -270,6 +273,22 @@ jobs:
                     echo "No unapproved packages found."
                   fi
 
+            - name: Discard the workflow revision's ORT action
+              if: ${{ !cancelled() }}
+              run: |
+                  # The restored action is the workflow's copy, not part of the target's tree.
+                  if git cat-file -e HEAD:.github/actions/run-ort-tools 2>/dev/null; then
+                      git restore --worktree -- .github/actions/run-ort-tools
+                  fi
+                  git clean -fdq -- .github/actions/run-ort-tools
+
+            - name: Ensure ORT analysis leaves the worktree clean
+              id: clean-tree
+              if: ${{ !cancelled() }}
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: ORT analysis, package builds, and source generation
+
               ### Check for attributions diff ### (FFI attributions merged to FFI clients' attributions)
             - name: Check for diff
               run: |
@@ -281,14 +300,59 @@ jobs:
                   : Workaround for empty attributions for go packages. See discussions in https://github.com/valkey-io/valkey-glide/pull/3469 and in https://github.com/oss-review-toolkit/ort/issues/10454
                   curl https://raw.githubusercontent.com/valkey-io/valkey-glide/9c9ef0ae2c2ee865c7867f6ac0d3f9aac054bac8/go/THIRD_PARTY_LICENSES_GO -o "$GO_ATTRIBUTIONS"
                   cat go/ort_results/NOTICE_DEFAULT >> "$GO_ATTRIBUTIONS"
-                  : Merge FFI attributions into GO and PYTHON_SYNC attributions
+                  : Merge the FFI and glide-shared crate attributions into the clients that ship those libraries
                   cat ffi/ort_results/NOTICE_DEFAULT >> "$GO_ATTRIBUTIONS"
-                  cat ffi/ort_results/NOTICE_DEFAULT >> "$PYTHON_SYNC_ATTRIBUTIONS"
+                  cat ffi/ort_results/NOTICE_DEFAULT python/glide-shared/ort_results/NOTICE_DEFAULT >> "$PYTHON_ASYNC_ATTRIBUTIONS"
+                  cat ffi/ort_results/NOTICE_DEFAULT python/glide-shared/ort_results/NOTICE_DEFAULT >> "$PYTHON_SYNC_ATTRIBUTIONS"
                   GIT_DIFF=$(git diff "$PYTHON_ASYNC_ATTRIBUTIONS" "$PYTHON_SYNC_ATTRIBUTIONS" "$NODE_ATTRIBUTIONS" "$RUST_ATTRIBUTIONS" "$JAVA_ATTRIBUTIONS" "$GO_ATTRIBUTIONS")
                   if [ -n "$GIT_DIFF" ]; then
                     echo "FOUND_DIFF=true" >> "$GITHUB_ENV"
                   else
                     echo "FOUND_DIFF=false" >> "$GITHUB_ENV"
+                  fi
+
+            - name: Validate attribution changes stay within declared scope
+              id: attribution-scope
+              if: ${{ !cancelled() }}
+              shell: bash
+              run: |
+                  set -euo pipefail
+
+                  allowed_paths=(
+                    "$PYTHON_ASYNC_ATTRIBUTIONS"
+                    "$PYTHON_SYNC_ATTRIBUTIONS"
+                    "$NODE_ATTRIBUTIONS"
+                    "$RUST_ATTRIBUTIONS"
+                    "$JAVA_ATTRIBUTIONS"
+                    "$GO_ATTRIBUTIONS"
+                  )
+                  unexpected_paths=()
+                  changed_paths_file="$(mktemp)"
+                  trap 'rm -f "$changed_paths_file"' EXIT
+                  bash "$GITHUB_WORKSPACE/.github/scripts/changed-paths.sh" "$GITHUB_WORKSPACE" > "$changed_paths_file"
+
+                  while IFS= read -r -d '' path; do
+                    allowed=false
+                    for allowed_path in "${allowed_paths[@]}"; do
+                      if [[ "$path" == "$allowed_path" ]]; then
+                        allowed=true
+                        break
+                      fi
+                    done
+                    if [[ "$allowed" == false ]]; then
+                      unexpected_paths+=("$path")
+                    fi
+                  done < "$changed_paths_file"
+
+                  if (( ${#unexpected_paths[@]} > 0 )); then
+                    echo "::error::ORT attribution generation changed paths outside its declared scope"
+                    echo "::group::Worktree status (first 200 entries)"
+                    git status --short --untracked-files=all | sed -n '1,200p'
+                    echo "::endgroup::"
+                    echo "::group::Unexpected paths (first 200 entries)"
+                    printf 'Unexpected path: %q\n' "${unexpected_paths[@]}" | sed -n '1,200p'
+                    echo "::endgroup::"
+                    exit 1
                   fi
 
               ### Create PR, Note a potential race on the source branch ###
@@ -348,3 +412,21 @@ jobs:
                       echo "::warning file=$FILE::WARNING! The attribution file '$FILE' differs in this PR."
                     fi
                   done
+
+    enforce-clean-tree:
+        name: Enforce ORT worktree checks
+        needs: run-ort
+        if: ${{ always() && needs.run-ort.result != 'skipped' }}
+        runs-on: ubuntu-24.04
+        permissions: {}
+        steps:
+            # Analysis/tool failures remain non-blocking. Worktree violations do not.
+            - name: Enforce worktree and attribution scope outcomes
+              env:
+                  CLEAN_TREE_OUTCOME: ${{ needs.run-ort.outputs.clean_tree_outcome }}
+                  ATTRIBUTION_SCOPE_OUTCOME: ${{ needs.run-ort.outputs.attribution_scope_outcome }}
+              run: |
+                  if [[ "$CLEAN_TREE_OUTCOME" == failure || "$ATTRIBUTION_SCOPE_OUTCOME" == failure ]]; then
+                    echo "::error::ORT changed files outside its declared attribution scope."
+                    exit 1
+                  fi

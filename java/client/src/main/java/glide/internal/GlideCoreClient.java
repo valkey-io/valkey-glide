@@ -72,8 +72,6 @@ public class GlideCoreClient implements AutoCloseable {
 
     private static native void onNativeInit();
 
-    private static native void freeNativeBuffer(long id);
-
     private static final ConcurrentHashMap<Long, WeakReference<BaseClient>> clients =
             new ConcurrentHashMap<>();
 
@@ -103,20 +101,6 @@ public class GlideCoreClient implements AutoCloseable {
             BaseClient c = ref.get();
             if (c != null) c.__enqueuePubSubMessage(m);
         }
-    }
-
-    // Register cleanup action to free native memory when the given ByteBuffer is GC'd
-    static void registerNativeBufferCleaner(java.nio.ByteBuffer buffer, long id) {
-        if (buffer == null || id == 0) return;
-        PhantomReference<java.nio.ByteBuffer> ref = new PhantomReference<>(buffer, CLEANUP_QUEUE);
-        CLEANUP_ACTIONS.put(
-                ref,
-                () -> {
-                    try {
-                        freeNativeBuffer(id);
-                    } catch (Throwable ignored) {
-                    }
-                });
     }
 
     /** Handle for the native client resource. */
@@ -403,7 +387,18 @@ public class GlideCoreClient implements AutoCloseable {
         return future;
     }
 
-    /** Execute a single command asynchronously via JNI. */
+    /** Cached value of {@code GET key}, or {@code null} to send the command (also when closed). */
+    public byte[] tryGetCached(byte[] key, boolean requireUtf8) {
+        long handle = nativeClientHandle.get();
+        return handle == 0 ? null : GlideNativeBridge.tryGetCached(handle, key, requireUtf8);
+    }
+
+    /**
+     * Execute a single command asynchronously via JNI.
+     *
+     * @param allowPartialResults when true, a command sent to several nodes returns each node's reply
+     *     or error instead of failing on the first node error
+     */
     public CompletableFuture<Object> executeCommandAsync(
             int requestType,
             byte[][] args,
@@ -411,6 +406,7 @@ public class GlideCoreClient implements AutoCloseable {
             int routeType,
             String routeParam,
             boolean expectUtf8Response,
+            boolean allowPartialResults,
             long timeoutMs,
             long spanPtr) {
         try {
@@ -442,6 +438,7 @@ public class GlideCoreClient implements AutoCloseable {
                     routeType,
                     routeParam,
                     expectUtf8Response,
+                    allowPartialResults,
                     spanPtr);
 
             return future;

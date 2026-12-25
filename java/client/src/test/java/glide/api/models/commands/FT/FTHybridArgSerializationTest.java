@@ -108,36 +108,32 @@ public class FTHybridArgSerializationTest {
 
     @Test
     public void testVsimArm_knnBlockOmittedWhenNoKnnSubArgsGiven() {
-        // Omitting the whole KNN block defaults K to 10 server-side -- the same default
-        // RediSearch documents.
         GlideString[] args = new FTHybridVsimArm("vec", "$q").toArgs();
         assertFalse(Arrays.asList(args).contains(gs("KNN")));
     }
 
     @Test
     public void testVsimArm_kEmitsKnnBlock() {
-        GlideString[] args = new FTHybridVsimArm("vec", "$q", 5, null, null).toArgs();
+        GlideString[] args = new FTHybridVsimArm("vec", "$q", 5, null).toArgs();
         assertArrayEquals(
                 new GlideString[] {gs("VSIM"), gs("@vec"), gs("$q"), gs("KNN"), gs("2"), gs("K"), gs("5")},
                 args);
     }
 
     @Test
-    public void testVsimArm_efRuntimeAndShardKRatio() {
-        GlideString[] args = new FTHybridVsimArm("vec", "$q", 5, 100, 0.5).toArgs();
+    public void testVsimArm_kAndEfRuntime() {
+        GlideString[] args = new FTHybridVsimArm("vec", "$q", 5, 100).toArgs();
         assertArrayEquals(
                 new GlideString[] {
                     gs("VSIM"),
                     gs("@vec"),
                     gs("$q"),
                     gs("KNN"),
-                    gs("6"),
+                    gs("4"),
                     gs("K"),
                     gs("5"),
                     gs("EF_RUNTIME"),
-                    gs("100"),
-                    gs("SHARD_K_RATIO"),
-                    gs("0.5")
+                    gs("100")
                 },
                 args);
     }
@@ -153,7 +149,6 @@ public class FTHybridArgSerializationTest {
                                 null,
                                 100,
                                 null,
-                                null,
                                 new FTHybridVsimFilter("@title:hello", HybridFilterPolicy.ADHOC)));
     }
 
@@ -166,7 +161,6 @@ public class FTHybridArgSerializationTest {
                                 null,
                                 100,
                                 null,
-                                null,
                                 new FTHybridVsimFilter("@title:hello", HybridFilterPolicy.BATCHES))
                         .toArgs();
         assertTrue(Arrays.asList(args).contains(gs("EF_RUNTIME")));
@@ -174,13 +168,13 @@ public class FTHybridArgSerializationTest {
 
     @Test
     public void testVsimArm_efRuntimeAllowedWithUnfilteredVsim() {
-        GlideString[] args = new FTHybridVsimArm("vec", "$q", null, 100, null).toArgs();
+        GlideString[] args = new FTHybridVsimArm("vec", "$q", null, 100).toArgs();
         assertTrue(Arrays.asList(args).contains(gs("EF_RUNTIME")));
     }
 
     @Test
     public void testVsimArm_yieldScoreAsAfterKnnBlock() {
-        GlideString[] args = new FTHybridVsimArm("vec", "$q", 5, null, null, gs("vs")).toArgs();
+        GlideString[] args = new FTHybridVsimArm("vec", "$q", 5, null, gs("vs")).toArgs();
         assertArrayEquals(
                 new GlideString[] {
                     gs("VSIM"),
@@ -200,7 +194,7 @@ public class FTHybridArgSerializationTest {
     public void testVsimArm_filterAppendedAfterYieldScoreAs() {
         GlideString[] args =
                 new FTHybridVsimArm(
-                                "vec", "$q", null, null, null, gs("vs"), new FTHybridVsimFilter("@title:hello"))
+                                "vec", "$q", null, null, gs("vs"), new FTHybridVsimFilter("@title:hello"))
                         .toArgs();
         assertArrayEquals(
                 new GlideString[] {
@@ -244,7 +238,6 @@ public class FTHybridArgSerializationTest {
                 FTHybridVsimArm.builder("vec", "$q")
                         .k(5)
                         .efRuntime(100)
-                        .shardKRatio(0.5)
                         .yieldScoreAs("vs")
                         .build()
                         .toArgs();
@@ -254,13 +247,11 @@ public class FTHybridArgSerializationTest {
                     gs("@vec"),
                     gs("$q"),
                     gs("KNN"),
-                    gs("6"),
+                    gs("4"),
                     gs("K"),
                     gs("5"),
                     gs("EF_RUNTIME"),
                     gs("100"),
-                    gs("SHARD_K_RATIO"),
-                    gs("0.5"),
                     gs("YIELD_SCORE_AS"),
                     gs("vs")
                 },
@@ -296,25 +287,11 @@ public class FTHybridArgSerializationTest {
     }
 
     @Test
-    public void testVsimFilter_batchSizeRequiresPolicyBatches() {
-        assertThrows(
-                IllegalArgumentException.class, () -> new FTHybridVsimFilter(gs("@title:hello"), null, 10));
-    }
-
-    @Test
-    public void testVsimFilter_policyBatchesWithBatchSize() {
+    public void testVsimFilter_policyBatchesForcesCountedForm() {
         GlideString[] args =
-                new FTHybridVsimFilter("@title:hello", HybridFilterPolicy.BATCHES, 10).toArgs();
+                new FTHybridVsimFilter("@title:hello", HybridFilterPolicy.BATCHES).toArgs();
         assertArrayEquals(
-                new GlideString[] {
-                    gs("FILTER"),
-                    gs("5"),
-                    gs("@title:hello"),
-                    gs("POLICY"),
-                    gs("BATCHES"),
-                    gs("BATCH_SIZE"),
-                    gs("10")
-                },
+                new GlideString[] {gs("FILTER"), gs("3"), gs("@title:hello"), gs("POLICY"), gs("BATCHES")},
                 args);
     }
 
@@ -664,7 +641,7 @@ public class FTHybridArgSerializationTest {
         // own argv from the FILTER. A LOAD clause in between would mask the bug even if PARAMS
         // were missing, so this test deliberately omits one.
         FTHybridSearchArm searchArm = FTHybridSearchArm.withYieldScoreAs("goodbye", "ss");
-        FTHybridVsimArm vsimArm = new FTHybridVsimArm("vec", "$q", 5, null, null);
+        FTHybridVsimArm vsimArm = new FTHybridVsimArm("vec", "$q", 5, null);
         Map<String, GlideString> params = new HashMap<>();
         params.put("q", gs("rawbytesforvec"));
         FTHybridOptions options =

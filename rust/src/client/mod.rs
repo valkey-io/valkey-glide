@@ -11,7 +11,7 @@ use crate::error::GlideError;
 use crate::executor::CommandExecutor;
 use crate::pipeline::dispatch_pipeline;
 use crate::pipeline_options::PipelineOptions;
-use crate::routes::Route;
+use crate::routes::{MultiNodeRoute, Route};
 use crate::value::FromValkeyValue;
 use crate::{ValkeyFuture, ValkeyResult, ValkeyValue};
 use async_trait::async_trait;
@@ -377,6 +377,49 @@ impl GlideClusterClient {
         ValkeyValue::from_redis(value)
     }
 
+    /// Get server information from several nodes, keeping the replies of the
+    /// nodes that answered when other nodes fail (`INFO` with partial results).
+    ///
+    /// Sends `INFO` with `sections` (the default sections when empty) to
+    /// `route`, or to all primaries when `route` is `None`, and returns each
+    /// target node's reply or error, keyed by node address.
+    pub async fn info_with_partial_results(
+        &self,
+        sections: &[crate::commands::options::InfoSection],
+        route: Option<MultiNodeRoute>,
+    ) -> ValkeyResult<std::collections::HashMap<String, ValkeyResult<String>>> {
+        let route = match route.unwrap_or_default() {
+            MultiNodeRoute::AllNodes => Route::AllNodes,
+            MultiNodeRoute::AllPrimaries => Route::AllPrimaries,
+        };
+        let mut cmd = crate::cmd::cmd("INFO").with_arg(sections);
+        cmd.as_redis_mut().set_allow_partial_results(true);
+        let routing = route.to_routing_info(Some(cmd.as_redis()));
+        let mut client = self.inner.clone();
+        let value = client
+            .send_command(cmd.as_redis_mut(), Some(routing))
+            .await
+            .map_err(GlideError::from_redis_error)?;
+        let Value::Map(entries) = value else {
+            return Err(GlideError::Request(format!(
+                "unexpected INFO reply: {value:?}"
+            )));
+        };
+        entries
+            .into_iter()
+            .map(|(address, reply)| {
+                let address = String::from_owned_valkey_value(ValkeyValue::from_redis(address)?)?;
+                let reply = match reply {
+                    Value::ServerError(err) => Err(GlideError::from_redis_error(err.into())),
+                    reply => {
+                        ValkeyValue::from_redis(reply).and_then(String::from_owned_valkey_value)
+                    }
+                };
+                Ok((address, reply))
+            })
+            .collect()
+    }
+
     // TODO #7672: Return `ValkeyResult<Option<Vec<ValkeyValue>>>`
     // with `None` for a transaction aborted by `WATCH`.
     /// Execute a [`crate::Pipeline`] with GLIDE execution options,
@@ -523,6 +566,33 @@ macro_rules! impl_async_command {
 
 impl_async_command!(GlideClient);
 impl_async_command!(GlideClusterClient);
+
+// ---- Graph dispatch ---------------------------------------------------------
+
+macro_rules! impl_graph_dispatch {
+    ($ty:ty) => {
+        #[::sealed::sealed]
+        impl crate::commands::graph::GraphDispatch for $ty {
+            fn glide_graph_command<'a>(
+                &'a self,
+                request: crate::commands::graph::GraphRequest,
+            ) -> ValkeyFuture<'a, crate::commands::graph::GraphResult> {
+                let mut client = self.inner.clone();
+                let query = request.into_query();
+                Box::pin(async move {
+                    let reply = client
+                        .send_graph_command(&query, None)
+                        .await
+                        .map_err(GlideError::from_redis_error)?;
+                    crate::commands::graph::GraphResult::from_core(reply)
+                })
+            }
+        }
+    };
+}
+
+impl_graph_dispatch!(GlideClient);
+impl_graph_dispatch!(GlideClusterClient);
 
 // ---- Script dispatch --------------------------------------------------------
 
