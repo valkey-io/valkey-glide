@@ -381,6 +381,7 @@ def build_async_client(
         cwd=GLIDE_ASYNC_DIR,
         env=env,
         label="maturin develop",
+        attempts=3,
     )
     print("[OK] Async client build completed")
 
