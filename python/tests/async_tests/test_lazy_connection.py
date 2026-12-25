@@ -4,7 +4,7 @@ from typing import Any, AsyncGenerator, Union, cast
 
 import pytest
 from glide.glide_client import GlideClient, GlideClusterClient
-from glide_shared.config import GlideClientConfiguration, NodeAddress, ProtocolVersion
+from glide_shared.config import NodeAddress, ProtocolVersion
 from glide_shared.exceptions import ConnectionError as GlideConnectionError
 from glide_shared.routes import AllNodes
 
@@ -291,8 +291,8 @@ class TestLazyConnection:
                     addresses=[NodeAddress(non_existent_host)],
                 )
 
-                # But command execution should fail with appropriate error
-                with pytest.raises(Exception) as cmd_excinfo:
+                # But command execution should fail with a connection error
+                with pytest.raises(GlideConnectionError) as cmd_excinfo:
                     await lazy_client.ping()
 
                 # Verify the error message contains expected text
@@ -309,17 +309,3 @@ class TestLazyConnection:
         finally:
             if monitoring_client:
                 await monitoring_client.close()
-
-
-@pytest.mark.anyio
-@pytest.mark.requires_tcp
-async def test_lazy_connection_to_dead_port_raises_connection_error():
-    """A lazy client that cannot connect fails its first command with ConnectionError."""
-    lazy_client = await GlideClient.create(
-        GlideClientConfiguration([NodeAddress("127.0.0.1", 1)], lazy_connect=True)
-    )
-    try:
-        with pytest.raises(GlideConnectionError):
-            await lazy_client.ping()
-    finally:
-        await lazy_client.close()

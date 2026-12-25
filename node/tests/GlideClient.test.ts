@@ -2424,28 +2424,11 @@ describe("GlideClient", () => {
             });
 
             try {
-                // But command execution should fail with appropriate error
-                await expect(lazyClient.ping()).rejects.toThrow(
+                // But command execution should fail with a connection error
+                const ping = lazyClient.ping();
+                await expect(ping).rejects.toThrow(ConnectionError);
+                await expect(ping).rejects.toThrow(
                     /connect|connection|resolve|network|host/i,
-                );
-            } finally {
-                lazyClient.close();
-            }
-        },
-        TIMEOUT,
-    );
-
-    it(
-        "lazy connection to a dead port fails with ConnectionError",
-        async () => {
-            const lazyClient = await GlideClient.createClient({
-                addresses: [{ host: "127.0.0.1", port: 1 }],
-                lazyConnect: true,
-            });
-
-            try {
-                await expect(lazyClient.ping()).rejects.toThrow(
-                    ConnectionError,
                 );
             } finally {
                 lazyClient.close();
