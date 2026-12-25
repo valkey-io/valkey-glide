@@ -30,13 +30,25 @@ from glide_shared.config import (
     ServerCredentials,
     ServiceType,
 )
-from glide_shared.exceptions import ClosingError
+from glide_shared.exceptions import ClosingError, ConfigurationError
 from glide_shared.routes import AllNodes
 from glide_sync.client_pool import ClientPool, PoolConfig
 from glide_sync.glide_client import GlideClient, GlideClusterClient
 
+from tests.constants import (
+    IAM_TEST_CLUSTER_NAME,
+    IAM_TEST_REGION_US_EAST_1,
+    IAM_USERNAME,
+)
+from tests.utils.utils import (
+    create_sync_client_config,
+)
 from tests.utils.utils import get_standalone_address as _get_standalone_address
-from tests.utils.utils import require_cluster_addresses, sync_check_if_server_version_lt
+from tests.utils.utils import (
+    require_cluster_addresses,
+    sync_check_if_server_version_lt,
+    sync_wait_for,
+)
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -705,27 +717,141 @@ class TestPoolPubsubRejection:
         with pytest.raises(ValueError, match="pubsub"):
             ClientPool(config, PoolConfig(max_size=2, min_idle=1))
 
-    def test_pool_rejects_custom_credential_provider_before_native_call(
+
+class _CountingProvider:
+    """A thread-safe synchronous credential provider that counts its calls."""
+
+    def __init__(self):
+        self.calls = 0
+        self._lock = threading.Lock()
+
+    def __call__(self):
+        with self._lock:
+            self.calls += 1
+        return AwsCredentials("test_access_key", "test_secret_key")
+
+
+async def _async_provider():
+    return AwsCredentials("test_access_key", "test_secret_key")
+
+
+def _iam_pool_config(request, cluster_mode: bool, provider):
+    """A pool config with IAM auth and a custom provider, against the TLS fixtures."""
+    tls_cluster = getattr(
+        pytest, "valkey_tls_cluster" if cluster_mode else "standalone_tls_cluster", None
+    )
+    if tls_cluster is None:
+        pytest.skip("IAM tests require a TLS server; none provisioned")
+    return create_sync_client_config(
+        request=request,
+        cluster_mode=cluster_mode,
+        credentials=ServerCredentials(
+            username=IAM_USERNAME,
+            iam_config=IamAuthConfig(
+                cluster_name=IAM_TEST_CLUSTER_NAME,
+                service=ServiceType.ELASTICACHE,
+                region=IAM_TEST_REGION_US_EAST_1,
+                credential_provider=provider,
+            ),
+        ),
+        request_timeout=5000,
+        valkey_cluster=tls_cluster,
+        use_tls=True,
+        tls_insecure=True,
+    )
+
+
+def _unconnected_iam_config(provider) -> GlideClientConfiguration:
+    """An IAM config for a pool that never connects. It uses TLS, as IAM
+    requires, so a client create still calls the provider."""
+    return GlideClientConfiguration(
+        addresses=[NodeAddress()],
+        use_tls=True,
+        credentials=ServerCredentials(
+            username="user",
+            iam_config=IamAuthConfig(
+                cluster_name="cluster",
+                service=ServiceType.ELASTICACHE,
+                region="us-east-1",
+                credential_provider=provider,
+            ),
+        ),
+    )
+
+
+class TestPoolCredentialProvider:
+    """Custom IAM credential providers in sync pools."""
+
+    def test_pool_rejects_async_credential_provider_before_native_call(
         self, monkeypatch
     ):
-        """Custom providers are direct-client-only in this release."""
+        """The sync client cannot run an async provider, so the pool says so up front."""
         import glide_sync.client_pool as pool_module
 
         monkeypatch.setattr(pool_module, "_SYNC_FFI", None)
-        config = GlideClientConfiguration(
-            addresses=[NodeAddress()],
-            credentials=ServerCredentials(
-                username="user",
-                iam_config=IamAuthConfig(
-                    cluster_name="cluster",
-                    service=ServiceType.ELASTICACHE,
-                    region="us-east-1",
-                    credential_provider=lambda: AwsCredentials("access", "secret"),
-                ),
-            ),
+        with pytest.raises(ConfigurationError, match="async credential providers"):
+            ClientPool(
+                _unconnected_iam_config(_async_provider),
+                PoolConfig(max_size=1, min_idle=0),
+            )
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    def test_pool_accepts_custom_credential_provider(self, request, cluster_mode):
+        """A client the pool creates on demand gets its token from the provider."""
+        provider = _CountingProvider()
+        config = _iam_pool_config(request, cluster_mode, provider)
+        pool = ClientPool(config, PoolConfig(max_size=2, min_idle=0))
+        try:
+            key = _make_key(cluster_mode, "iam-provider")
+            with pool.borrow() as client:
+                client.set(key, "v")
+                assert client.get(key) == b"v"
+                client.delete([key])
+            assert provider.calls >= 1
+        finally:
+            pool.close()
+
+    def test_close_closes_the_credential_owner(self):
+        from glide_shared import ffi_helpers
+
+        pool = ClientPool(
+            _unconnected_iam_config(_CountingProvider()),
+            PoolConfig(max_size=1, min_idle=0),
         )
-        with pytest.raises(ValueError, match="cannot use a custom IAM"):
-            ClientPool(config, PoolConfig(max_size=1, min_idle=0))
+        owner = pool._credential_owner
+        pool.close()
+        assert not owner.is_open()
+        assert ffi_helpers._credential_provider_owners.get(owner.callback_id) is None
+
+    def test_close_from_the_provider_is_rejected(self):
+        """A provider that closes its own pool gets an error; the pool stays open."""
+        errors = []
+        pools = []
+        pool_ready = threading.Event()
+
+        def provider():
+            pool_ready.wait(10)
+            try:
+                pools[0].close()
+            except RuntimeError as error:
+                errors.append(str(error))
+                raise
+            return AwsCredentials("test_access_key", "test_secret_key")
+
+        pool = ClientPool(
+            _unconnected_iam_config(provider), PoolConfig(max_size=1, min_idle=1)
+        )
+        pools.append(pool)
+        pool_ready.set()
+        try:
+            sync_wait_for(lambda: bool(errors), "close() never failed in the provider")
+            assert errors == [
+                "Cannot close a pool from its own credential provider callback"
+            ]
+            with pytest.raises(TimeoutError):
+                pool.acquire(timeout=0)
+        finally:
+            pool.close()
 
 
 class TestPoolRdmaRejection:

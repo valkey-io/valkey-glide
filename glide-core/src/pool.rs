@@ -138,6 +138,14 @@ pub struct PoolMutex(std::sync::Mutex<ClientPool>);
 
 pub type PoolGuard<'a> = std::sync::MutexGuard<'a, ClientPool>;
 
+/// Wait before the next client create after one fails. Each further failed
+/// step (a failure after the previous wait ended) doubles it, up to
+/// [`CREATE_BACKOFF_MAX`].
+const CREATE_BACKOFF_BASE: Duration = Duration::from_millis(100);
+/// Kept well under the 5 s default acquire timeout of every binding, so an
+/// acquire that starts at the longest wait still gets a create attempt.
+const CREATE_BACKOFF_MAX: Duration = Duration::from_secs(2);
+
 impl PoolMutex {
     pub fn new(pool: ClientPool) -> Self {
         Self(std::sync::Mutex::new(pool))
@@ -168,6 +176,17 @@ pub struct ClientPool {
     /// names no lease and cannot release or reach the client's next borrow.
     leases: HashMap<u64, u64>,
     client_leases: HashMap<u64, u64>,
+    /// Backoff steps since a created client last joined the pool.
+    create_failures: u32,
+    /// `should_create` refuses until this instant, after a failed create.
+    create_retry_at: Option<Instant>,
+    /// `total_count` when the last failed create gave its slot back, less the
+    /// clients discarded since. While a backoff is pending, `should_create`
+    /// starts a create only up to it, so each wait lets one create start
+    /// however many acquires wait. A create already running when the wait
+    /// began, such as the previous wait's retry, is in the base and does not
+    /// hold that one back.
+    create_retry_base: u32,
 }
 
 /// Whether the serialized `ConnectionRequest` asks for RDMA. Bytes that do not
@@ -214,6 +233,9 @@ impl ClientPool {
             discarded_ids: Vec::new(),
             leases: HashMap::new(),
             client_leases: HashMap::new(),
+            create_failures: 0,
+            create_retry_at: None,
+            create_retry_base: 0,
         })
     }
 
@@ -284,9 +306,14 @@ impl ClientPool {
         Some(entry)
     }
 
-    /// Whether background creation should be triggered (room below max_size).
+    /// Whether background creation should be triggered: room below max_size,
+    /// and, after a failed create, its wait over and no create started since.
     pub fn should_create(&self) -> bool {
-        self.state == PoolState::Running && self.total_count < self.config.max_size
+        self.state == PoolState::Running
+            && self.total_count < self.config.max_size
+            && self.create_retry_at.is_none_or(|retry_at| {
+                Instant::now() >= retry_at && self.total_count <= self.create_retry_base
+            })
     }
 
     /// Add a newly created client to the idle pool. Returns the assigned client_id.
@@ -307,7 +334,7 @@ impl ClientPool {
             state: ClientState::Idle,
             is_blocking: flag.clone(),
         };
-        self.idle.push_back(entry);
+        self.seat_reserved(entry);
         self.total_count += 1;
         get_blocking_flag_registry().insert(client_id, flag);
         client_id
@@ -330,9 +357,18 @@ impl ClientPool {
             state: ClientState::Idle,
             is_blocking: flag.clone(),
         };
-        self.idle.push_back(entry);
+        self.seat_reserved(entry);
         get_blocking_flag_registry().insert(client_id, flag);
         client_id
+    }
+
+    /// Put a client the caller created on a reserved slot into the idle pool,
+    /// for a binding that builds the [`PooledClient`] itself. A created client
+    /// ends the create backoff.
+    pub fn seat_reserved(&mut self, entry: PooledClient) {
+        self.create_failures = 0;
+        self.create_retry_at = None;
+        self.idle.push_back(entry);
     }
 
     /// Reserve `n` slots against `max_size` up front, before any warmup connection
@@ -393,6 +429,9 @@ impl ClientPool {
     /// holds for that id. Also clears both core registries, so callers need not.
     pub fn discard_client(&mut self, client_id: u64) {
         self.total_count = self.total_count.saturating_sub(1);
+        // Every client that exists during a backoff was counted in the base:
+        // seating a new one ends the backoff.
+        self.create_retry_base = self.create_retry_base.saturating_sub(1);
         self.discarded_ids.push(client_id);
         unregister_pool_client(client_id);
         unregister_blocking_flag(client_id);
@@ -410,8 +449,25 @@ impl ClientPool {
 
     /// Give back a slot reserved by a binding that never became a client.
     /// No id exists, so there is nothing for a binding to reclaim.
+    ///
+    /// The create behind it failed, so [`should_create`](Self::should_create)
+    /// refuses until a backoff passes: 100 ms, doubling with each failed step
+    /// up to 2 s, and then lets one create start for that step. Creates that
+    /// fail while a backoff is pending (warmup, or creates started before the
+    /// first failure) count as the same step. Without it, a waiting acquire
+    /// would start the next create at once, and a create that fails at once (a
+    /// failing credential provider) would repeat for the whole acquire timeout.
     pub fn release_reservation(&mut self) {
         self.total_count = self.total_count.saturating_sub(1);
+        self.create_retry_base = self.total_count;
+        let now = Instant::now();
+        if self.create_retry_at.is_none_or(|retry_at| now >= retry_at) {
+            self.create_failures = self.create_failures.saturating_add(1);
+            let backoff = CREATE_BACKOFF_BASE
+                .saturating_mul(1u32 << (self.create_failures - 1).min(16))
+                .min(CREATE_BACKOFF_MAX);
+            self.create_retry_at = Some(now + backoff);
+        }
         let (_, condvar) = &*self.release_notify;
         condvar.notify_one();
     }
@@ -2358,9 +2414,9 @@ mod closed_scope_connection_tests {
 
 #[cfg(test)]
 mod client_pool_marking_tests {
-    use super::{ClientPool, PoolConfig};
+    use super::{CREATE_BACKOFF_MAX, ClientPool, PoolConfig};
     use crate::client::Client as GlideClient;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     /// A lazy (no-network) client for pool intake tests. `lazy_connect: true` means
     /// construction never touches the network.
@@ -2564,6 +2620,100 @@ mod client_pool_marking_tests {
             "after quiescing, total_count must settle at exactly max_size"
         );
         assert_eq!(pool.idle.len() as u32, max_size);
+    }
+
+    /// A created client ends the backoff that failed creates started, so the
+    /// next create can start at once.
+    #[tokio::test]
+    async fn seating_a_created_client_ends_the_create_backoff() {
+        let mut pool = warmup_pool(4, 0);
+        for _ in 0..2 {
+            pool.total_count += 1;
+            pool.release_reservation();
+        }
+        assert!(
+            !pool.should_create(),
+            "a failed create must start a backoff"
+        );
+
+        pool.total_count += 1;
+        pool.add_client_reserved(lazy_client().await);
+
+        assert!(pool.should_create(), "a seated client must end the backoff");
+    }
+
+    /// However many backoff steps fail in a row, the next create waits at most
+    /// 2 s, well inside the 5 s default acquire timeout of every binding.
+    #[test]
+    fn the_create_backoff_is_capped() {
+        let mut pool = warmup_pool(4, 0);
+        for _ in 0..40 {
+            // End the pending wait, so each failure is a new step.
+            pool.create_retry_at = pool.create_retry_at.map(|_| Instant::now());
+            pool.total_count += 1;
+            pool.release_reservation();
+        }
+        let wait = pool.create_retry_at.expect("a backoff is pending") - Instant::now();
+        assert!(wait <= CREATE_BACKOFF_MAX, "the next create waits {wait:?}");
+    }
+
+    /// Creates that fail while a backoff is pending (warmup, or creates started
+    /// before the first failure) count as one step and do not lengthen it.
+    #[test]
+    fn failures_during_one_wait_are_one_step() {
+        let mut pool = warmup_pool(8, 0);
+        pool.total_count += 6;
+        pool.release_reservation();
+        let retry_at = pool.create_retry_at;
+
+        for _ in 0..5 {
+            pool.release_reservation();
+        }
+
+        assert_eq!(
+            pool.create_retry_at, retry_at,
+            "a later failure moved the wait"
+        );
+        assert_eq!(pool.create_failures, 1, "a later failure added a step");
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum Discard {
+        None,
+        BeforeTheRetry,
+        WhileTheRetryRuns,
+    }
+
+    /// When a backoff ends, one create may start, and waiting acquires start no
+    /// more until it fails or seats a client, also when a live client is
+    /// discarded before or during that retry.
+    #[rstest::rstest]
+    #[case::no_discard(Discard::None)]
+    #[case::discard_before_the_retry(Discard::BeforeTheRetry)]
+    #[case::discard_while_the_retry_runs(Discard::WhileTheRetryRuns)]
+    fn one_retry_runs_at_a_time_after_a_backoff(#[case] discard: Discard) {
+        let mut pool = warmup_pool(8, 0);
+        // Two live clients and one create that fails.
+        pool.total_count += 3;
+        pool.release_reservation();
+        if matches!(discard, Discard::BeforeTheRetry) {
+            pool.discard_client(u64::MAX - 7259);
+        }
+        pool.create_retry_at = Some(Instant::now());
+        assert!(
+            pool.should_create(),
+            "the wait is over, so one retry may start"
+        );
+
+        pool.total_count += 1;
+        if matches!(discard, Discard::WhileTheRetryRuns) {
+            pool.discard_client(u64::MAX - 7259);
+        }
+
+        assert!(
+            !pool.should_create(),
+            "a second retry may not start while the first runs"
+        );
     }
 }
 
