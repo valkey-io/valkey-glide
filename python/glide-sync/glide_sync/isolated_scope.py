@@ -26,6 +26,7 @@ import threading
 from typing import Optional
 
 from glide_shared._glide_ffi import _GlideFFI
+from glide_shared.exceptions import get_request_error_class
 
 
 class IsolatedScope:
@@ -184,7 +185,9 @@ class IsolatedScope:
         if result.command_error != self._ffi.NULL:
             err = result.command_error
             msg = self._ffi.string(err.command_error_message).decode("utf-8")
-            raise RuntimeError(f"Scope command error: {msg}")
+            raise get_request_error_class(err.command_error_type)(
+                f"Scope command error: {msg}"
+            )
 
         # Parse response
         if result.response == self._ffi.NULL:

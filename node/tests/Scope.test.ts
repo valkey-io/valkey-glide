@@ -117,6 +117,40 @@ describe("IsolatedScope", () => {
     );
 
     it(
+        "a scope command raises the class of its error code",
+        async () => {
+            const scope = await IsolatedScope.acquire(client, connReqBytes);
+
+            try {
+                const id = await scope.executeCommand("CLIENT", "ID");
+                await client.customCommand([
+                    "CLIENT",
+                    "KILL",
+                    "ID",
+                    String(id),
+                ]);
+                // A scope never reconnects, so a dropped connection is closed for good.
+                await expect(scope.ping()).rejects.toThrow(ClosingError);
+            } finally {
+                scope.release();
+            }
+        },
+        TIMEOUT,
+    );
+
+    it(
+        "acquire on a closed client throws ClosingError",
+        async () => {
+            const closed = await GlideClient.createClient(config);
+            closed.close();
+            await expect(IsolatedScope.acquire(closed)).rejects.toThrow(
+                ClosingError,
+            );
+        },
+        TIMEOUT,
+    );
+
+    it(
         "GET and SET",
         async () => {
             const scope = await IsolatedScope.acquire(client, connReqBytes);

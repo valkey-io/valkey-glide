@@ -246,7 +246,7 @@ func (client *Client) ScopedConnection(ctx context.Context, timeout time.Duratio
 	client.mu.Lock()
 	if client.coreClient == nil {
 		client.mu.Unlock()
-		return nil, errors.New("client is closed")
+		return nil, NewClosingError("client is closed")
 	}
 	clientID := uint64(uintptr(client.coreClient))
 	client.mu.Unlock()
@@ -380,7 +380,7 @@ func (client *ClusterClient) ScopedConnection(
 	client.mu.Lock()
 	if client.coreClient == nil {
 		client.mu.Unlock()
-		return nil, errors.New("client is closed")
+		return nil, NewClosingError("client is closed")
 	}
 	clientID := uint64(uintptr(client.coreClient))
 	client.mu.Unlock()
