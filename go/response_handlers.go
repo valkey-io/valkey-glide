@@ -492,40 +492,22 @@ func handleAnyResponse(response *C.struct_CommandResponse) (any, error) {
 func handleLocationArrayResponse(response *C.struct_CommandResponse) ([]options.Location, error) {
 	defer C.free_command_response(response)
 
-	typeErr := checkResponseType(response, C.Array, false)
-	if typeErr != nil {
-		return nil, typeErr
+	if err := checkResponseType(response, C.Array, false); err != nil {
+		return nil, err
 	}
-
-	slice := make([]options.Location, 0, response.array_value_len)
-	for _, v := range unsafe.Slice(response.array_value, response.array_value_len) {
-		responseArray, err := parseArray(&v)
-		if err != nil {
-			return nil, err
-		}
-		location := options.Location{
-			Name: responseArray.([]any)[0].(string),
-		}
-
-		additionalData := responseArray.([]any)[1].([]any)
-		for _, value := range additionalData {
-			if v, ok := value.(float64); ok {
-				location.Dist = v
-			}
-			if v, ok := value.(int64); ok {
-				location.Hash = v
-			}
-			if coordArray, ok := value.([]any); ok {
-				location.Coord = options.GeospatialData{
-					Longitude: coordArray[0].(float64),
-					Latitude:  coordArray[1].(float64),
-				}
-			}
-		}
-		slice = append(slice, location)
+	data, err := parseArray(response)
+	if err != nil {
+		return nil, err
 	}
-
-	return slice, nil
+	res, err := internal.ConvertLocationArrayResponse(data)
+	if err != nil {
+		return nil, err
+	}
+	locations, ok := res.([]options.Location)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for GEOSEARCH locations: %T", res)
+	}
+	return locations, nil
 }
 
 func handleStringOrNilArrayResponse(response *C.struct_CommandResponse) ([]models.Result[string], error) {

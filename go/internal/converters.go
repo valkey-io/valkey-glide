@@ -345,44 +345,56 @@ func Convert2DArrayOfFloat(data any) (any, error) {
 	// actually returns a [][]float64
 }
 
-// GeoSearchWithFullOptions
+// ConvertLocationArrayResponse handles bare GEOSEARCH member names and
+// the [name, [details]] entries returned when any WITH option is set.
 func ConvertLocationArrayResponse(data any) (any, error) {
-	converted, err := arrayConverter[[]any]{
-		arrayConverter[any]{
-			nil,
-			false,
-		},
-		false,
-	}.convert(data)
-	if err != nil {
-		return nil, err
+	items, ok := data.([]any)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type for GEOSEARCH response: %T", data)
 	}
 
-	result := make([]options.Location, 0, len(converted.([][]any)))
-	for _, responseArray := range converted.([][]any) {
-		location := options.Location{
-			Name: responseArray[0].(string),
+	locations := make([]options.Location, len(items))
+	for i, item := range items {
+		if name, ok := item.(string); ok {
+			locations[i].Name = name
+			continue
 		}
 
-		additionalData := responseArray[1].([]any)
-		for _, value := range additionalData {
-			if v, ok := value.(float64); ok {
-				location.Dist = v
-			}
-			if v, ok := value.(int64); ok {
-				location.Hash = v
-			}
-			if coordArray, ok := value.([]any); ok {
-				location.Coord = options.GeospatialData{
-					Longitude: coordArray[0].(float64),
-					Latitude:  coordArray[1].(float64),
+		entry, ok := item.([]any)
+		if !ok || len(entry) != 2 {
+			return nil, fmt.Errorf("expected a member name or [name, details] at GEOSEARCH index %d", i)
+		}
+		name, ok := entry[0].(string)
+		if !ok {
+			return nil, fmt.Errorf("unexpected type for GEOSEARCH member at index %d: %T", i, entry[0])
+		}
+		details, ok := entry[1].([]any)
+		if !ok {
+			return nil, fmt.Errorf("unexpected type for GEOSEARCH details at index %d: %T", i, entry[1])
+		}
+		locations[i].Name = name
+		for _, detail := range details {
+			switch v := detail.(type) {
+			case float64:
+				locations[i].Dist = v
+			case int64:
+				locations[i].Hash = v
+			case []any:
+				if len(v) != 2 {
+					return nil, fmt.Errorf("expected two GEOSEARCH coordinates at index %d, got %d", i, len(v))
 				}
+				lon, lonOK := v[0].(float64)
+				lat, latOK := v[1].(float64)
+				if !lonOK || !latOK {
+					return nil, fmt.Errorf("expected numeric GEOSEARCH coordinates at index %d", i)
+				}
+				locations[i].Coord = options.GeospatialData{Longitude: lon, Latitude: lat}
+			default:
+				return nil, fmt.Errorf("unexpected type for GEOSEARCH detail at index %d: %T", i, v)
 			}
 		}
-		result = append(result, location)
 	}
-
-	return result, nil
+	return locations, nil
 }
 
 // FunctionList
