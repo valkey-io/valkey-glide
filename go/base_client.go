@@ -227,7 +227,10 @@ func createClient(cfg clientConfiguration, handler *MessageHandler) (*baseClient
 			unregisterResolver(clientID)
 			unregisterCredentialProvider(clientID)
 		}
-		return nil, NewConnectionError(message)
+		return nil, creationError(
+			message,
+			cResponse.connection_error_type == C.ConnectionErrorType_Configuration,
+		)
 	}
 
 	client.coreClient = cResponse.conn_ptr
@@ -237,6 +240,15 @@ func createClient(cfg clientConfiguration, handler *MessageHandler) (*baseClient
 	registerClient(client, uintptr(cResponse.conn_ptr))
 
 	return client, nil
+}
+
+// creationError is the error for a failed client creation: *ConfigurationError when the core
+// rejected the settings, *ConnectionError otherwise.
+func creationError(message string, configuration bool) error {
+	if configuration {
+		return NewConfigurationError(message)
+	}
+	return NewConnectionError(message)
 }
 
 // Close terminates the client by closing all associated resources.
