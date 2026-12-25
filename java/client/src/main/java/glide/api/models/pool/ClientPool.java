@@ -178,39 +178,45 @@ public class ClientPool implements AutoCloseable {
                             long deadlineNanos = System.nanoTime() + timeout.toNanos();
                             long backoffMs = 1;
 
-                            while (System.nanoTime() < deadlineNanos) {
-                                if (result.isDone()) return null;
-                                if (state.get() != RUNNING) {
-                                    throw new RuntimeException(new ClosingException("Pool is closed"));
-                                }
-
-                                long leaseId = GlidePoolResolver.glidePoolTryAcquire(poolId);
-                                if (leaseId >= 0) {
-                                    // test_on_borrow: PING to verify connection health
-                                    if (config.isTestOnBorrow()) {
-                                        try {
-                                            GlideClient client = getClient(leaseId);
-                                            client.ping().get(2, java.util.concurrent.TimeUnit.SECONDS);
-                                        } catch (Exception e) {
-                                            // Dead connection — release and retry
-                                            release(leaseId);
-                                            continue;
-                                        }
+                            boolean waiting = false;
+                            try {
+                                while (System.nanoTime() < deadlineNanos) {
+                                    if (result.isDone()) return null;
+                                    if (state.get() != RUNNING) {
+                                        throw new RuntimeException(new ClosingException("Pool is closed"));
                                     }
-                                    return new PooledGlideClient(getClient(leaseId), ClientPool.this, leaseId);
-                                }
-                                if (leaseId == -2) throw new RuntimeException("Pool was destroyed");
 
-                                long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000;
-                                long sleepMs = Math.min(backoffMs, Math.max(remainingMs, 0));
-                                if (sleepMs <= 0) break;
-                                try {
-                                    Thread.sleep(sleepMs);
-                                } catch (InterruptedException e) {
-                                    Thread.currentThread().interrupt();
-                                    throw new RuntimeException("Acquire interrupted", e);
+                                    long leaseId = GlidePoolResolver.glidePoolPollAcquire(poolId, waiting);
+                                    waiting = leaseId == -3;
+                                    if (leaseId >= 0) {
+                                        // test_on_borrow: PING to verify connection health
+                                        if (config.isTestOnBorrow()) {
+                                            try {
+                                                GlideClient client = getClient(leaseId);
+                                                client.ping().get(2, java.util.concurrent.TimeUnit.SECONDS);
+                                            } catch (Exception e) {
+                                                // Dead connection — release and retry
+                                                release(leaseId);
+                                                continue;
+                                            }
+                                        }
+                                        return new PooledGlideClient(getClient(leaseId), ClientPool.this, leaseId);
+                                    }
+                                    if (leaseId == -2) throw new RuntimeException("Pool was destroyed");
+
+                                    long remainingMs = (deadlineNanos - System.nanoTime()) / 1_000_000;
+                                    long sleepMs = Math.min(backoffMs, Math.max(remainingMs, 0));
+                                    if (sleepMs <= 0) break;
+                                    try {
+                                        Thread.sleep(sleepMs);
+                                    } catch (InterruptedException e) {
+                                        Thread.currentThread().interrupt();
+                                        throw new RuntimeException("Acquire interrupted", e);
+                                    }
+                                    backoffMs = Math.min(backoffMs * 2, 50);
                                 }
-                                backoffMs = Math.min(backoffMs * 2, 50);
+                            } finally {
+                                if (waiting) GlidePoolResolver.glidePoolCancelWait(poolId);
                             }
 
                             throw new RuntimeException(

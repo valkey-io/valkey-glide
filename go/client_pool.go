@@ -227,6 +227,12 @@ func (p *ClientPool) AcquireWithTimeout(ctx context.Context, timeout time.Durati
 
 	deadline := time.Now().Add(timeout)
 	backoff := time.Millisecond
+	waiting := false
+	defer func() {
+		if waiting {
+			C.glide_pool_cancel_wait(C.uint64_t(p.poolID))
+		}
+	}()
 
 	for {
 		select {
@@ -235,7 +241,8 @@ func (p *ClientPool) AcquireWithTimeout(ctx context.Context, timeout time.Durati
 		default:
 		}
 
-		clientID := C.glide_pool_try_acquire(C.uint64_t(p.poolID))
+		clientID := C.glide_pool_poll_acquire(C.uint64_t(p.poolID), C.bool(waiting))
+		waiting = clientID == -3
 		if clientID >= 0 {
 			return int64(clientID), nil
 		}

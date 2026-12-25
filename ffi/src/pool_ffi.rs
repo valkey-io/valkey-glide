@@ -8,7 +8,7 @@
 
 use super::*;
 use glide_core::fork_slot::ForkSlot;
-use glide_core::pool::{self, ClientPool, ClientState, PoolConfig, PoolState, PooledClient};
+use glide_core::pool::{self, ClientPool, PoolConfig, PoolState};
 use glide_core::scope;
 
 /// Drop an adapter [`Arc`] whose owning reference `create_pool_client` handed
@@ -180,8 +180,6 @@ fn create_pool_client(
         Arc::from_raw(adapter_ptr)
     };
     let client = adapter.core.client.clone();
-    // Enable the borrow-time IAM reconcile in send_command for pooled clients.
-    client.mark_pool_managed();
     let ptr = adapter_ptr as usize;
     // The pool keeps the reference create_client_internal returned. A binding
     // wrapper takes its own through glide_pool_lease_client, so the pool can
@@ -300,8 +298,7 @@ pub unsafe extern "C" fn glide_pool_create(
     // Store the ClientType for background creation
     get_pool_client_types().insert(pool_id, ct.clone());
 
-    // Reserve the warmup slots up front so should_create() reads the pool as full
-    // while these connections are still in flight; see ClientPool::reserve_warmup_slots.
+    // Count warmup dials toward the number of clients waiting callers need.
     if min_idle > 0 {
         let pool_arc = pool::get_pool(pool_id).unwrap();
         let reserved = pool_arc.lock().reserve_warmup_slots(min_idle);
@@ -322,22 +319,9 @@ pub unsafe extern "C" fn glide_pool_create(
                             drop_orphaned_adapter!(adapter_ptr);
                             return;
                         }
-                        // Use pre_cid (allocated before lock) to match POOL_ADAPTER_MAP entry;
-                        // p.next_id() would generate a different ID, breaking the adapter lookup.
+                        // Keep the id allocated for the adapter before the dial.
                         let client_id = pre_cid as u64;
-                        let flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-                        let entry = PooledClient {
-                            client_id,
-                            client: client.clone(),
-                            created_at: std::time::Instant::now(),
-                            last_idle_at: std::time::Instant::now(),
-                            borrowed_at: None,
-                            state: ClientState::Idle,
-                            is_blocking: flag.clone(),
-                        };
-                        // Slot already reserved above — do NOT increment total_count.
-                        pool.idle.push_back(entry);
-                        glide_core::pool::register_blocking_flag(client_id, flag);
+                        pool.seat_reserved(client_id, client.clone());
                         // Store adapter mapping
                         get_pool_clients().insert(
                             client_id,
@@ -392,6 +376,23 @@ fn release_pool_adapters(adapters: Vec<usize>) {
 /// [`glide_pool_lease_client`]), -1 if closed, -3 if exhausted, -2 if invalid pool.
 #[unsafe(no_mangle)]
 pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
+    try_acquire(pool_id, None)
+}
+
+/// Poll one acquire. Pass false initially and true after a -3 result. Only
+/// -3 leaves a waiter registered. Cancel that wait if no further poll follows.
+#[unsafe(no_mangle)]
+pub extern "C" fn glide_pool_poll_acquire(pool_id: u64, waiting: bool) -> i64 {
+    try_acquire(pool_id, Some(waiting))
+}
+
+/// Stop polling after a -3 from [`glide_pool_poll_acquire`].
+#[unsafe(no_mangle)]
+pub extern "C" fn glide_pool_cancel_wait(pool_id: u64) {
+    pool::cancel_wait(pool_id);
+}
+
+fn try_acquire(pool_id: u64, waiting: Option<bool>) -> i64 {
     let pool_arc = match pool::get_pool(pool_id) {
         Some(arc) => arc,
         None => return -2,
@@ -402,6 +403,9 @@ pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
 
     let mut pool = pool_arc.lock();
     let result = pool.try_acquire_lease();
+    if let Some(waiting) = waiting {
+        pool.update_waiter(waiting, result);
+    }
 
     // Record OTel metrics for pool hit/miss
     if result >= 0 {
@@ -410,9 +414,7 @@ pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
         let _ = GlideOpenTelemetry::record_pool_miss();
     }
 
-    if result < 0 && pool.should_create() {
-        // Trigger background creation
-        pool.total_count += 1;
+    if result < 0 && pool.reserve_create() {
         let pool_clone = pool_arc.clone();
         let bytes = pool.config.connection_request.clone();
         drop(pool);
@@ -432,21 +434,9 @@ pub extern "C" fn glide_pool_try_acquire(pool_id: u64) -> i64 {
                         drop_orphaned_adapter!(adapter_ptr);
                         return;
                     }
-                    // Use pre_cid (allocated before lock) to match POOL_ADAPTER_MAP entry;
-                    // p.next_id() would generate a different ID, breaking the adapter lookup.
+                    // Keep the id allocated for the adapter before the dial.
                     let client_id = pre_cid as u64;
-                    let flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-                    let entry = PooledClient {
-                        client_id,
-                        client: client.clone(),
-                        created_at: std::time::Instant::now(),
-                        last_idle_at: std::time::Instant::now(),
-                        borrowed_at: None,
-                        state: ClientState::Idle,
-                        is_blocking: flag.clone(),
-                    };
-                    pool.idle.push_back(entry);
-                    glide_core::pool::register_blocking_flag(client_id, flag);
+                    pool.seat_reserved(client_id, client.clone());
                     get_pool_clients().insert(
                         client_id,
                         PoolClientEntry {
@@ -485,6 +475,7 @@ pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> 
 
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
     let notify = pool_arc.lock().release_notify.clone();
+    let mut waiter = pool::PoolWaiter::new(pool_id);
 
     loop {
         let discarded = take_discarded_adapters(&mut pool_arc.lock());
@@ -492,12 +483,12 @@ pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> 
         let result = {
             let mut pool = pool_arc.lock();
             let r = pool.try_acquire_lease();
+            waiter.record(&mut pool, r);
             if r >= 0 {
                 let _ = GlideOpenTelemetry::record_pool_hit();
             }
             // Trigger background creation if needed
-            if r < 0 && pool.should_create() {
-                pool.total_count += 1;
+            if r < 0 && pool.reserve_create() {
                 let pool_clone = pool_arc.clone();
                 let bytes = pool.config.connection_request.clone();
                 drop(pool);
@@ -517,21 +508,9 @@ pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> 
                                 drop_orphaned_adapter!(adapter_ptr);
                                 return;
                             }
-                            // Use pre_cid (allocated before lock) to match POOL_ADAPTER_MAP entry;
-                            // p.next_id() would generate a different ID, breaking the adapter lookup.
+                            // Keep the id allocated for the adapter before the dial.
                             let cid = pre_cid as u64;
-                            let flag = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
-                            let entry = PooledClient {
-                                client_id: cid,
-                                client: client.clone(),
-                                created_at: std::time::Instant::now(),
-                                last_idle_at: std::time::Instant::now(),
-                                borrowed_at: None,
-                                state: ClientState::Idle,
-                                is_blocking: flag.clone(),
-                            };
-                            p.idle.push_back(entry);
-                            glide_core::pool::register_blocking_flag(cid, flag);
+                            p.seat_reserved(cid, client.clone());
                             get_pool_clients().insert(
                                 cid,
                                 PoolClientEntry {
@@ -1511,18 +1490,8 @@ mod pool_destroy_tests {
                 .expect("lazy client");
         {
             let mut pool = pool_arc.lock();
-            let flag = Arc::new(std::sync::atomic::AtomicU32::new(0));
-            pool.idle.push_back(PooledClient {
-                client_id,
-                client: client.clone(),
-                created_at: Instant::now(),
-                last_idle_at: Instant::now(),
-                borrowed_at: None,
-                state: ClientState::Idle,
-                is_blocking: flag.clone(),
-            });
-            pool.total_count += 1;
-            glide_core::pool::register_blocking_flag(client_id, flag);
+            assert!(pool.reserve_create());
+            pool.seat_reserved(client_id, client.clone());
             get_pool_clients().insert(
                 client_id,
                 PoolClientEntry {
@@ -1599,18 +1568,8 @@ mod pool_lease_tests {
                 .expect("lazy client");
         let pool_arc = pool::get_pool(pool_id).unwrap();
         let mut pool = pool_arc.lock();
-        let flag = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        pool.idle.push_back(PooledClient {
-            client_id,
-            client: client.clone(),
-            created_at: Instant::now(),
-            last_idle_at: Instant::now(),
-            borrowed_at: None,
-            state: ClientState::Idle,
-            is_blocking: flag.clone(),
-        });
-        pool.total_count += 1;
-        glide_core::pool::register_blocking_flag(client_id, flag);
+        assert!(pool.reserve_create());
+        pool.seat_reserved(client_id, client.clone());
         get_pool_clients().insert(
             client_id,
             PoolClientEntry {
