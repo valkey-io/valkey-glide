@@ -177,12 +177,11 @@ class TestMonitorAsync:
 
         def _collect_while_dropped_lives(msg: MonitorMsg) -> None:
             trigger_lines.append(msg)
-            # On trio, the dropped monitor's _enqueue_message has queued a
-            # _safe_send closure on the event loop with run_sync_soon. The
-            # closure captures the monitor, so it stays alive until the loop
-            # drains it. This collection can run while that closure is still
-            # queued, so retry on this thread (the loop keeps draining while
-            # the test awaits) until the client is gone.
+            # The dropped monitor's own callback holds it while it handles this
+            # line, and on trio the _safe_send closure it queues with
+            # run_sync_soon holds it until the event loop runs that closure. So
+            # one collection can miss it: retry on this thread (the loop keeps
+            # running while the test awaits) until the client is gone.
             if dropped is None:
                 return
             for _ in range(100):
