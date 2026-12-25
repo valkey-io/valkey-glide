@@ -6483,6 +6483,22 @@ mod tests_response_arena {
             .unwrap();
     }
 
+    /// A caller buffer gets its value even inside a subtree left for later
+    /// (past the stack limit).
+    #[test]
+    fn a_caller_buffer_gets_a_value_past_the_stack_limit() {
+        let mut value = Value::BulkString(bytes::Bytes::from_static(b"deep"));
+        for _ in 0..256 {
+            value = Value::Array(vec![value]);
+        }
+        let mut buf = [0u8; 4];
+        let (_, arena_ptr) =
+            valkey_value_to_arena_response(value, &[(buf.as_mut_ptr(), buf.len())])
+                .expect("arena build failed");
+        unsafe { free_response_arena(arena_ptr) };
+        assert_eq!(&buf, b"deep");
+    }
+
     /// Map-shaped tree: exercises `finalize`'s index->pointer fixups for
     /// `map_key`/`map_value` and nested string reads under MIRI.
     #[test]
