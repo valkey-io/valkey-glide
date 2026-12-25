@@ -148,6 +148,7 @@ public class GlideNativeBridge {
             String matchPattern,
             long count,
             String objectType,
+            boolean allowNonCoveredSlots,
             boolean expectUtf8Response,
             long callbackId);
 

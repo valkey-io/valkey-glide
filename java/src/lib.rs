@@ -2532,6 +2532,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeClusterScanA
     match_pattern: JString,
     count: jlong,
     object_type: JString,
+    allow_non_covered_slots: jni::sys::jboolean,
     expect_utf8: jni::sys::jboolean,
     callback_id: jlong,
 ) {
@@ -2658,6 +2659,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeClusterScanA
                     if let Some(obj_type) = obj_type {
                         scan_args_builder = scan_args_builder.with_object_type(obj_type.into());
                     }
+                    scan_args_builder =
+                        scan_args_builder.allow_non_covered_slots(allow_non_covered_slots != 0);
                     let scan_args = scan_args_builder.build();
 
                     // Execute cluster scan
