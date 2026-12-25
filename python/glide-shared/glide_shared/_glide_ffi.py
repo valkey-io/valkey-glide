@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+import atexit
 import platform
 from pathlib import Path
 
@@ -41,6 +42,14 @@ def find_libglide_ffi(lib_dir: Path) -> Path:
 
 CURR_DIR = Path(__file__).resolve().parent
 LIB_FILE = find_libglide_ffi(CURR_DIR)
+
+# How long exit waits for a credential provider, address resolver, Pub/Sub or
+# MONITOR callback that is running to return.
+_STOP_CALLBACKS_AT_EXIT_TIMEOUT_MS = 1000
+
+
+def _stop_foreign_callbacks(lib) -> None:
+    lib.stop_foreign_callbacks(_STOP_CALLBACKS_AT_EXIT_TIMEOUT_MS)
 
 
 class _GlideFFI:
@@ -583,6 +592,8 @@ class _GlideFFI:
                 const uint8_t* command_ptr,
                 size_t command_len
             );
+
+            bool stop_foreign_callbacks(uint64_t timeout_ms);
             """)
 
         # Load the shared library
@@ -592,6 +603,13 @@ class _GlideFFI:
         # its thread already holds a CFFI lock.
         for name in dir(self._lib):
             getattr(self._lib, name)
+
+        # Before 3.13.8, CPython ends a native thread that calls into it after
+        # finalization starts with pthread_exit, which aborts the process inside
+        # the library. Stop its callbacks while they can still run. Every
+        # instance loads the same library, so one registration serves them all.
+        atexit.unregister(_stop_foreign_callbacks)
+        atexit.register(_stop_foreign_callbacks, self._lib)
 
     @property
     def ffi(self):

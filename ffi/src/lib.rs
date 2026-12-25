@@ -435,6 +435,122 @@ pub type AddressResolverCallback = Option<
     ) -> u16,
 >;
 
+/// The credential provider, address resolver, Pub/Sub and MONITOR callbacks running now, and
+/// whether [`stop_foreign_callbacks`] has stopped new ones.
+static FOREIGN_CALLBACKS: ForeignCallbacks = ForeignCallbacks::new();
+
+/// Counts the foreign callbacks running in the low bits; [`ForeignCallbacks::STOPPED`] marks a
+/// stop.
+struct ForeignCallbacks(std::sync::atomic::AtomicUsize);
+
+/// A started foreign callback. Dropping it, also when the callback unwinds, ends it.
+struct RunningForeignCallback<'a>(&'a ForeignCallbacks);
+
+impl ForeignCallbacks {
+    const STOPPED: usize = 1 << (usize::BITS - 1);
+
+    const fn new() -> Self {
+        Self(std::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// Starts a callback, or returns `None` once callbacks are stopped.
+    fn start(&self) -> Option<RunningForeignCallback<'_>> {
+        #[cfg(unix)]
+        {
+            static RESET_IN_FORKED_CHILD: std::sync::Once = std::sync::Once::new();
+            RESET_IN_FORKED_CHILD.call_once(|| {
+                // A forked child keeps the count of the parent's running callbacks, whose threads
+                // it does not have, so its stop would wait for callbacks that never end.
+                extern "C" fn reset() {
+                    FOREIGN_CALLBACKS.0.store(0, Ordering::Release);
+                }
+                unsafe { libc::pthread_atfork(None, None, Some(reset)) };
+            });
+        }
+        if self.0.fetch_add(1, Ordering::AcqRel) & Self::STOPPED != 0 {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+            return None;
+        }
+        Some(RunningForeignCallback(self))
+    }
+
+    /// Stops new callbacks and waits up to `timeout` for the running ones to end. Returns whether
+    /// none is still running.
+    fn stop(&self, timeout: std::time::Duration) -> bool {
+        self.0.fetch_or(Self::STOPPED, Ordering::AcqRel);
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        while self.0.load(Ordering::Acquire) != Self::STOPPED {
+            if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        true
+    }
+}
+
+impl Drop for RunningForeignCallback<'_> {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Stops GLIDE from calling the credential provider, address resolver, Pub/Sub and MONITOR
+/// callbacks of every client, and waits up to `timeout_ms` milliseconds for the calls running now
+/// to return. Returns whether none is still running.
+///
+/// These callbacks run on GLIDE's threads. A language runtime that is shutting down may end a
+/// thread that calls into it: CPython 3.12 and earlier, and 3.13 before 3.13.8, call
+/// `pthread_exit`, which aborts the process when it unwinds through GLIDE's frames. A binding for
+/// such a runtime calls this while the runtime can still run callbacks, before it starts ending
+/// threads; Python calls it from an `atexit` hook.
+///
+/// The stop lasts for the rest of the process; a forked child starts with callbacks allowed.
+/// Afterwards a credential provider call fails, an address resolver returns the address it was
+/// given, and Pub/Sub and MONITOR messages that would go to a callback are dropped.
+#[unsafe(no_mangle)]
+pub extern "C" fn stop_foreign_callbacks(timeout_ms: u64) -> bool {
+    FOREIGN_CALLBACKS.stop(std::time::Duration::from_millis(timeout_ms))
+}
+
+#[cfg(all(test, not(miri)))]
+mod tests_foreign_callbacks {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn stop_waits_for_running_callbacks_up_to_the_timeout() {
+        let callbacks = ForeignCallbacks::new();
+        let running = callbacks.start().unwrap();
+        assert!(!callbacks.stop(Duration::from_millis(20)));
+        drop(running);
+        assert!(callbacks.stop(Duration::from_millis(20)));
+    }
+
+    #[test]
+    fn no_callback_starts_after_a_stop() {
+        let callbacks = ForeignCallbacks::new();
+        assert!(callbacks.stop(Duration::ZERO));
+        assert!(callbacks.start().is_none());
+        assert!(callbacks.stop(Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_does_not_wait_for_the_parents_callbacks() {
+        let running = FOREIGN_CALLBACKS.start().unwrap();
+        let child = unsafe { libc::fork() };
+        if child == 0 {
+            let stopped = FOREIGN_CALLBACKS.stop(Duration::ZERO);
+            unsafe { libc::_exit(if stopped { 0 } else { 1 }) };
+        }
+        drop(running);
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+}
+
 /// A wrapper around an FFI address resolver callback.
 #[derive(Clone, Copy)]
 struct FFIAddressResolver {
@@ -475,6 +591,9 @@ impl redis::AddressResolver for DispatchedResolver {
 impl FFIAddressResolver {
     /// Calls the foreign resolver on this thread.
     fn resolve(&self, host: &str, port: u16) -> (String, u16) {
+        let Some(_running) = FOREIGN_CALLBACKS.start() else {
+            return (host.to_string(), port);
+        };
         // Provide a buffer for the resolved host (1024 bytes should be more than enough for a hostname)
         let mut resolved_host_buf = vec![0u8; 1024];
         let mut resolved_host_len: usize = 0;
@@ -1106,6 +1225,11 @@ impl FFICredentialsProvider {
     ) -> Result<CredentialCallbackResult, glide_core::iam::GlideIAMError> {
         let mut lengths = [UNSET_CREDENTIAL_LENGTH; 3];
         let mut expires_at_millis = 0;
+        let Some(_running) = FOREIGN_CALLBACKS.start() else {
+            return Err(Self::credentials_error(
+                "Custom credentials provider not called: the process is exiting",
+            ));
+        };
 
         // `C-unwind` plus `catch_unwind` lets tests and Rust-based adapters report a Rust panic as
         // a credentials error. It does not make unwinding a foreign exception into Rust safe.
@@ -2613,6 +2737,9 @@ unsafe fn process_push_notification(
         return;
     }
     let Some((message, channel, pattern)) = extract_pubsub_data(push_msg) else {
+        return;
+    };
+    let Some(_running) = FOREIGN_CALLBACKS.start() else {
         return;
     };
 
@@ -9529,6 +9656,9 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         if ptr == 0 {
             return;
         }
+        let Some(_running) = FOREIGN_CALLBACKS.start() else {
+            return;
+        };
         let client_addr_bytes = line.client_addr.as_bytes();
         let command_bytes = line.command.as_bytes();
         let args_json = serde_json::to_string(&line.args).unwrap_or_else(|_| "[]".to_string());
