@@ -847,6 +847,22 @@ class TestAsyncPoolLibName:
         )
 
 
+class TestPoolAddressResolverRejection:
+    @pytest.mark.parametrize(
+        "config_class", [GlideClientConfiguration, GlideClusterClientConfiguration]
+    )
+    async def test_pool_rejects_address_resolver_before_native_call(
+        self, monkeypatch, config_class
+    ):
+        monkeypatch.setattr(client_pool_module, "_ASYNC_FFI", None)
+        config = config_class(
+            addresses=[NodeAddress()],
+            address_resolver=lambda host, port: pytest.fail("Resolver was called"),
+        )
+        with pytest.raises(ValueError, match="cannot use a custom address resolver"):
+            AsyncClientPool(config)
+
+
 class TestPoolPubsubRejection:
     """Pool creation should reject configs with pubsub subscriptions."""
 
