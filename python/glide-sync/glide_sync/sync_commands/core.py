@@ -185,7 +185,7 @@ class CoreCommands(Protocol):
             float: The cache hit rate as a float between 0.0 and 1.0.
 
         Raises:
-            RequestError: If client-side caching is not enabled or metrics tracking is disabled.
+            ConfigurationError: If client-side caching is not enabled or metrics tracking is disabled.
 
         Example:
             >>> hit_rate = client.get_cache_hit_rate()
@@ -202,7 +202,7 @@ class CoreCommands(Protocol):
             float: The cache miss rate as a float between 0.0 and 1.0.
 
         Raises:
-            RequestError: If client-side caching is not enabled or metrics tracking is disabled.
+            ConfigurationError: If client-side caching is not enabled or metrics tracking is disabled.
 
         Example:
             >>> miss_rate = client.get_cache_miss_rate()
@@ -219,7 +219,7 @@ class CoreCommands(Protocol):
             int: The number of entries in the cache.
 
         Raises:
-            RequestError: If client-side caching is not enabled.
+            ConfigurationError: If client-side caching is not enabled.
 
         Example:
             >>> entry_count = client.get_cache_entry_count()
@@ -236,7 +236,7 @@ class CoreCommands(Protocol):
             int: The number of evictions.
 
         Raises:
-            RequestError: If client-side caching is not enabled or metrics tracking is disabled.
+            ConfigurationError: If client-side caching is not enabled or metrics tracking is disabled.
 
         Example:
             >>> evictions = client.get_cache_evictions()
@@ -253,7 +253,7 @@ class CoreCommands(Protocol):
             int: The total number of cache lookups.
 
         Raises:
-            RequestError: If client-side caching is not enabled or metrics tracking is disabled.
+            ConfigurationError: If client-side caching is not enabled or metrics tracking is disabled.
 
         Example:
             >>> total = client.get_cache_total_lookups()
@@ -270,7 +270,7 @@ class CoreCommands(Protocol):
             int: The number of expirations.
 
         Raises:
-            RequestError: If client-side caching is not enabled or metrics tracking is disabled.
+            ConfigurationError: If client-side caching is not enabled or metrics tracking is disabled.
 
         Example:
             >>> expirations = client.get_cache_expirations()

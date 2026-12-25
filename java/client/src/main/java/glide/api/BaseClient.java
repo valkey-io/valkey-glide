@@ -1218,7 +1218,7 @@ public abstract class BaseClient
      *
      * @param metricsType The type of metric to retrieve.
      * @return A CompletableFuture that resolves to the requested cache metric.
-     * @throws RequestException if caching is not enabled or metrics are disabled.
+     * @throws ConfigurationError if caching is not enabled or metrics are disabled.
      */
     private CompletableFuture<Object> getCacheMetrics(CacheMetricsType metricsType) {
         return commandManager.submitGetCacheMetrics(metricsType, this::handleObjectOrNullResponse);
@@ -1231,7 +1231,7 @@ public abstract class BaseClient
      * when client-side caching is enabled with metrics collection.
      *
      * @return A CompletableFuture that resolves to the cache hit rate as a percentage (0.0 to 100.0).
-     * @throws RequestException if caching is not enabled or metrics are disabled.
+     * @throws ConfigurationError if caching is not enabled or metrics are disabled.
      * @example
      *     <pre>{@code
      * // Get cache hit rate
@@ -1251,7 +1251,7 @@ public abstract class BaseClient
      *
      * @return A CompletableFuture that resolves to the cache miss rate as a percentage (0.0 to
      *     100.0).
-     * @throws RequestException if caching is not enabled or metrics are disabled.
+     * @throws ConfigurationError if caching is not enabled or metrics are disabled.
      * @example
      *     <pre>{@code
      * // Get cache miss rate
@@ -1270,7 +1270,7 @@ public abstract class BaseClient
      * cache. Available when client-side caching is enabled.
      *
      * @return A CompletableFuture that resolves to the number of cache entries.
-     * @throws RequestException if caching is not enabled.
+     * @throws ConfigurationError if caching is not enabled.
      * @example
      *     <pre>{@code
      * // Get cache entry count
@@ -1290,7 +1290,7 @@ public abstract class BaseClient
      * collection.
      *
      * @return A CompletableFuture that resolves to the total number of evictions.
-     * @throws RequestException if caching is not enabled or metrics are disabled.
+     * @throws ConfigurationError if caching is not enabled or metrics are disabled.
      * @example
      *     <pre>{@code
      * // Get cache evictions count
@@ -1309,7 +1309,7 @@ public abstract class BaseClient
      * settings. Only available when client-side caching is enabled with metrics collection.
      *
      * @return A CompletableFuture that resolves to the total number of expirations.
-     * @throws RequestException if caching is not enabled or metrics are disabled.
+     * @throws ConfigurationError if caching is not enabled or metrics are disabled.
      * @example
      *     <pre>{@code
      * // Get cache expirations count
@@ -1329,7 +1329,7 @@ public abstract class BaseClient
      * collection.
      *
      * @return A CompletableFuture that resolves to the total number of cache lookups.
-     * @throws RequestException if caching is not enabled or metrics are disabled.
+     * @throws ConfigurationError if caching is not enabled or metrics are disabled.
      * @example
      *     <pre>{@code
      * // Get total cache lookups

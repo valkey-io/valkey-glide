@@ -4,7 +4,7 @@
 //! Mirrors the Python exception hierarchy (`glide_shared.exceptions`):
 //! `GlideError` is the base; specific kinds map 1:1 to the Python subclasses.
 
-use redis::{ErrorCategory, ErrorKind, RedisError};
+use redis::{ErrorCategory, RedisError};
 use thiserror::Error;
 
 /// Base error type for the GLIDE client.
@@ -75,9 +75,7 @@ impl GlideError {
             ErrorCategory::ExecAbort => GlideError::ExecAbort(msg),
             ErrorCategory::CircuitBreaker => GlideError::CircuitBreaker(msg),
             ErrorCategory::Closing => GlideError::Closing(msg),
-            ErrorCategory::Request if err.kind() == ErrorKind::InvalidClientConfig => {
-                GlideError::Configuration(msg)
-            }
+            ErrorCategory::Configuration => GlideError::Configuration(msg),
             ErrorCategory::Request => GlideError::Request(msg),
         }
     }
@@ -102,6 +100,7 @@ mod tests {
     //! [`GlideError::from_connection_error`] mapping into [`GlideError`], plus
     //! `class_name()`/`message()` for every variant.
     use super::*;
+    use redis::ErrorKind;
     use glide_core::client::ConnectionError as CE;
 
     // ---- From<RedisError> ------------------------------------------------

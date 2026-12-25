@@ -4,6 +4,7 @@ package glide.internal;
 import glide.api.logging.Logger;
 import glide.api.models.exceptions.CircuitBreakerException;
 import glide.api.models.exceptions.ClosingException;
+import glide.api.models.exceptions.ConfigurationError;
 import glide.api.models.exceptions.ExecAbortException;
 import glide.api.models.exceptions.RequestException;
 import glide.api.models.exceptions.TimeoutException;
@@ -389,6 +390,9 @@ public final class AsyncRegistry {
                 break;
             case 5:
                 ex = new ClosingException(msg);
+                break;
+            case 6:
+                ex = new ConfigurationError(msg);
                 break;
             default:
                 ex = new RequestException(msg);
