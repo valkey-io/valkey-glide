@@ -103,6 +103,8 @@ def get_request_error_class(
         return CircuitBreakerError
     if error_type == RequestErrorType.Closing:
         return ClosingError
+    if error_type == RequestErrorType.Configuration:
+        return ConfigurationError
     if error_type == RequestErrorType.Unspecified:
         return RequestError
     return RequestError

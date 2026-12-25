@@ -251,6 +251,8 @@ pub enum ErrorCategory {
     CircuitBreaker,
     /// The client is closed.
     Closing,
+    /// The client's settings make the request impossible.
+    Configuration,
 }
 
 #[derive(PartialEq, Debug, Clone, Display, Copy)]
@@ -1459,6 +1461,7 @@ impl RedisError {
             ErrorKind::ExecAbortError => ErrorCategory::ExecAbort,
             ErrorKind::CircuitBreakerOpen => ErrorCategory::CircuitBreaker,
             ErrorKind::ClientClosed => ErrorCategory::Closing,
+            ErrorKind::InvalidClientConfig => ErrorCategory::Configuration,
 
             ErrorKind::ParseError
             | ErrorKind::AuthenticationFailed
@@ -1486,7 +1489,6 @@ impl RedisError {
             | ErrorKind::TypeError
             | ErrorKind::BusyLoadingError
             | ErrorKind::NoScriptError
-            | ErrorKind::InvalidClientConfig
             | ErrorKind::Moved
             | ErrorKind::Ask
             | ErrorKind::TryAgain

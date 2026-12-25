@@ -118,6 +118,8 @@ func GoError(cErrorType uint32, errorMessage string) error {
 		return &CircuitBreakerError{errorMessage}
 	case C.Closing:
 		return &ClosingError{errorMessage}
+	case C.Configuration:
+		return &ConfigurationError{errorMessage}
 	default:
 		return errors.New(errorMessage)
 	}

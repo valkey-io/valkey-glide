@@ -1369,7 +1369,7 @@ class BaseClient(CoreCommands):
             The requested cache metric.
 
         Raises:
-            RequestError: If client-side caching is not enabled or metrics tracking is disabled.
+            ConfigurationError: If client-side caching is not enabled or metrics tracking is disabled.
         """
         if self._is_closed:
             raise ClosingError("Client is closed.")

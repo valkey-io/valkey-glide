@@ -1572,6 +1572,10 @@ export function getRequestErrorClass(
         return ClosingError;
     }
 
+    if (type === response.RequestErrorType.Configuration) {
+        return ConfigurationError;
+    }
+
     if (type === response.RequestErrorType.Unspecified) {
         return RequestError;
     }
@@ -2311,7 +2315,7 @@ export class BaseClient {
      *
      * @param metricsType - Type of metric to retrieve (e.g., hit rate, miss rate).
      * @returns The requested cache metric.
-     * @throws RequestError if client-side caching is not enabled or metrics tracking is disabled.
+     * @throws ConfigurationError if client-side caching is not enabled or metrics tracking is disabled.
      */
     private async getCacheMetrics(
         metricsType: command_request.CacheMetricsType,
@@ -10754,7 +10758,7 @@ export class BaseClient {
      * Get the cache hit rate (hits / total requests).
      *
      * @returns The cache hit rate as a number between 0.0 and 1.0.
-     * @throws RequestError if client-side caching is not enabled or metrics tracking is disabled.
+     * @throws ConfigurationError if client-side caching is not enabled or metrics tracking is disabled.
      * @example
      * ```typescript
      * const hitRate = await client.getCacheHitRate();
@@ -10771,7 +10775,7 @@ export class BaseClient {
      * Get the cache miss rate (misses / total requests).
      *
      * @returns The cache miss rate as a number between 0.0 and 1.0.
-     * @throws RequestError if client-side caching is not enabled or metrics tracking is disabled.
+     * @throws ConfigurationError if client-side caching is not enabled or metrics tracking is disabled.
      * @example
      * ```typescript
      * const missRate = await client.getCacheMissRate();
@@ -10788,7 +10792,7 @@ export class BaseClient {
      * Get the current number of entries in the client-side cache.
      *
      * @returns The number of entries in the cache.
-     * @throws RequestError if client-side caching is not enabled.
+     * @throws ConfigurationError if client-side caching is not enabled.
      * @example
      * ```typescript
      * const entryCount = await client.getCacheEntryCount();
@@ -10805,7 +10809,7 @@ export class BaseClient {
      * Get the total number of entries evicted from the client-side cache due to memory constraints.
      *
      * @returns The number of evictions.
-     * @throws RequestError if client-side caching is not enabled or metrics tracking is disabled.
+     * @throws ConfigurationError if client-side caching is not enabled or metrics tracking is disabled.
      * @example
      * ```typescript
      * const evictions = await client.getCacheEvictions();
@@ -10823,7 +10827,7 @@ export class BaseClient {
      * Get the total number of entries expired from the client-side cache.
      *
      * @returns The number of expirations.
-     * @throws RequestError if client-side caching is not enabled or metrics tracking is disabled.
+     * @throws ConfigurationError if client-side caching is not enabled or metrics tracking is disabled.
      * @example
      * ```typescript
      * const expirations = await client.getCacheExpirations();
@@ -10841,7 +10845,7 @@ export class BaseClient {
      * Get the total number of cache lookups (hits + misses).
      *
      * @returns The total number of cache lookups.
-     * @throws RequestError if client-side caching is not enabled or metrics tracking is disabled.
+     * @throws ConfigurationError if client-side caching is not enabled or metrics tracking is disabled.
      * @example
      * ```typescript
      * const totalLookups = await client.getCacheTotalLookups();

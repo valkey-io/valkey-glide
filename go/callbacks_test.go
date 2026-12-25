@@ -222,6 +222,19 @@ func TestFailureCallbackDeliversCopiedError(t *testing.T) {
 	}
 }
 
+// TestGoErrorReturnsConfigurationErrorForTheConfigurationCode verifies that the core's
+// configuration error code (RequestErrorType::Configuration) is a *ConfigurationError.
+func TestGoErrorReturnsConfigurationErrorForTheConfigurationCode(t *testing.T) {
+	const configurationErrorType = 6 // RequestErrorType::Configuration
+
+	err := GoError(configurationErrorType, "settings rejected")
+
+	var configErr *ConfigurationError
+	if !errors.As(err, &configErr) || err.Error() != "settings rejected" {
+		t.Fatalf("GoError = %T %v, want *ConfigurationError", err, err)
+	}
+}
+
 // TestWaitForResponseDiscardsCallbackWinningCancellation verifies cleanup when a callback claims first.
 func TestWaitForResponseDiscardsCallbackWinningCancellation(t *testing.T) {
 	resultChannel := make(chan payload)
