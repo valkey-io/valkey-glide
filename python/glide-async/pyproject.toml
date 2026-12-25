@@ -40,7 +40,9 @@ otel = ["opentelemetry-api>=1.6.0"]
 
 [build-system]
 requires = ["maturin==1.14.1"]
-build-backend = "maturin"
+# maturin, plus building the glide_ffi library when installing from the sdist.
+build-backend = "glide_build_backend"
+backend-path = ["build_backend"]
 
 [tool.maturin]
 # The client sends every request through the glide_ffi library, so the only
@@ -52,9 +54,12 @@ python-source = "python"
 python-packages = ["glide"]
 include = [
     "glide_shared/**/*.py",
-    "glide_shared/libglide_ffi.so",
-    "glide_shared/libglide_ffi.dylib",
-    "glide_shared/glide_ffi.dll",
+    { path = "glide_shared/libglide_ffi.so", format = "wheel" },
+    { path = "glide_shared/libglide_ffi.dylib", format = "wheel" },
+    { path = "glide_shared/glide_ffi.dll", format = "wheel" },
+    # The sdist carries the build backend and the glide_ffi sources it builds.
+    { path = "build_backend/*.py", format = "sdist" },
+    { path = "ffi-src/**/*", format = "sdist" },
 ]
 # maturin adds every file under the main module; keep out type stubs and
 # any native module in the pure-Python glide package.

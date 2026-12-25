@@ -77,7 +77,7 @@ ALLOWED_TRACKED = {
         "python/glide-async/.gitignore",
         "python/glide-sync/.gitignore",
     ],
-    "pypi-async": PYPROJECTS,
+    "pypi-async": ["ffi/.cargo/config.toml", *PYPROJECTS],
     "pypi-sync": PYPROJECTS,
     "npm-assembly": [
         "node/npm/glide/package.json",
@@ -198,6 +198,7 @@ class ReleaseWorktreeChecksTests(GitRepoTestCase):
     def test_ignored_build_artifacts_pass(self):
         self.write("ffi/target/generated.txt")
         self.write("python/glide-sync/dist/package.tar.gz")
+        self.write("python/glide-async/ffi-src/ffi/Cargo.toml")
         self.write("node/node_modules/package/index.js")
         for policy in VALIDATORS:
             with self.subTest(policy=policy):

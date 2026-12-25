@@ -14,6 +14,11 @@ module = "glide_shared._fast_response"
 ignore_missing_imports = true
 
 [[tool.mypy.overrides]]
+# The async build backend's build-time dependencies ship no type information.
+module = ["maturin", "puccinialin"]
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
 # Pre-existing type errors in test utilities (custom_command variance, dict indexing).
 # Does not suppress errors in actual test files.
 module = "tests.utils.*"
