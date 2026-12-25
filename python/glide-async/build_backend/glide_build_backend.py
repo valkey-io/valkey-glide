@@ -72,6 +72,9 @@ def build_sdist(
     if dev_build.exists():  # an interrupted build left the development build here
         shutil.rmtree(SHARED_DIR, ignore_errors=True)
         dev_build.rename(SHARED_DIR)
+    elif (SHARED_DIR / "__init__.py").exists():
+        # A killed build's sources copy: a development build has no __init__.py.
+        shutil.rmtree(SHARED_DIR)
     if SHARED_DIR.exists():
         dev_build.parent.mkdir(parents=True, exist_ok=True)
         SHARED_DIR.rename(dev_build)

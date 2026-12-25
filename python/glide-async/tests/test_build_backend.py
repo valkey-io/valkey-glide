@@ -107,6 +107,18 @@ def test_build_sdist_sets_a_development_build_aside(backend, tmp_path, interrupt
     assert files_under(backend.SHARED_DIR) == dev_build
 
 
+def test_build_sdist_removes_the_sources_copy_a_killed_build_left(backend, tmp_path):
+    for name in ["__init__.py"] + [f"protobuf/{p}_pb2.py" for p in PROTOS]:
+        touch(tmp_path / "python" / "glide-shared" / "glide_shared" / name)
+    for crate in backend.FFI_CRATES:
+        touch(tmp_path / crate / "Cargo.toml")
+    touch(backend.SHARED_DIR / "__init__.py")
+
+    backend.build_sdist("dist")
+
+    assert not backend.SHARED_DIR.exists()
+
+
 def test_build_sdist_refuses_without_the_generated_protobuf_modules(backend, tmp_path):
     touch(tmp_path / "python/glide-shared/glide_shared/protobuf/response_pb2.py")
 
