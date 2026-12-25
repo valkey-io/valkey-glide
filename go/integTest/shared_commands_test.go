@@ -11482,6 +11482,26 @@ func (suite *GlideTestSuite) TestGeoPos() {
 	})
 }
 
+func (suite *GlideTestSuite) TestGeoPos_MissingMember() {
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		ctx := context.Background()
+		key := uuid.NewString()
+		_, err := client.GeoAdd(ctx, key, map[string]options.GeospatialData{
+			"Palermo": {Longitude: 13.361389, Latitude: 38.115556},
+			"Catania": {Longitude: 15.087269, Latitude: 37.502669},
+		})
+		suite.NoError(err)
+
+		actual, err := client.GeoPos(ctx, key, []string{"Palermo", "missing", "Catania"})
+		suite.NoError(err)
+		if suite.Len(actual, 3) && suite.Len(actual[0], 2) && suite.Len(actual[2], 2) {
+			suite.InDeltaSlice([]float64{13.361389338970184, 38.1155563954963}, actual[0], 1e-6)
+			suite.Nil(actual[1])
+			suite.InDeltaSlice([]float64{15.087267458438873, 37.50266842333162}, actual[2], 1e-6)
+		}
+	})
+}
+
 func (suite *GlideTestSuite) TestGeoSearch() {
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
 		key1 := "{key}-1-" + uuid.New().String()
