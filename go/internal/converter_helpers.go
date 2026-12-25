@@ -126,12 +126,7 @@ func (node arrayConverter[T]) convert(data any) (any, error) {
 
 // Converts an untyped map into a []models.KeyValues
 func (node keyValuesConverter) convert(data any) ([]models.KeyValues, error) {
-	converters := mapConverter[[]string]{
-		arrayConverter[string]{},
-		false,
-	}
-
-	res, err := converters.convert(data)
+	res, err := ConvertMapOfStringArray(data)
 	if err != nil {
 		return nil, err
 	}

@@ -243,105 +243,6 @@ func parseSet(response *C.struct_CommandResponse) (any, error) {
 	return slice, nil
 }
 
-// convert (typecast) untyped response into a typed value
-// for example, an arbitrary array `[]any` into `[]string`
-type responseConverter interface {
-	convert(data any) (any, error)
-}
-
-// convert maps, T - type of the value, key is string
-type mapConverter[T any] struct {
-	next     responseConverter
-	canBeNil bool
-}
-
-// Converts an untyped map into a map[string]T
-func (node mapConverter[T]) convert(data any) (any, error) {
-	if data == nil {
-		if node.canBeNil {
-			return nil, nil
-		} else {
-			return nil, fmt.Errorf("unexpected type received: nil, expected: map[string]%v", internal.GetType[T]())
-		}
-	}
-	result := make(map[string]T)
-
-	// Iterate over the map and convert each value to T
-	for key, value := range data.(map[string]any) {
-		if node.next == nil {
-			// try direct conversion to T when there is no next converter
-			valueT, ok := value.(T)
-			if !ok {
-				return nil, fmt.Errorf("unexpected type of map element: %T, expected: %v", value, internal.GetType[T]())
-			}
-			result[key] = valueT
-		} else {
-			// nested iteration when there is a next converter
-			val, err := node.next.convert(value)
-			if err != nil {
-				return nil, err
-			}
-			if val == nil {
-				var null T
-				result[key] = null
-				continue
-			}
-			// convert to T
-			valueT, ok := val.(T)
-			if !ok {
-				return nil, fmt.Errorf("unexpected type of map element: %T, expected: %v", val, internal.GetType[T]())
-			}
-			result[key] = valueT
-		}
-	}
-
-	return result, nil
-}
-
-// convert arrays, T - type of the value
-type arrayConverter[T any] struct {
-	next     responseConverter
-	canBeNil bool
-}
-
-func (node arrayConverter[T]) convert(data any) (any, error) {
-	if data == nil {
-		if node.canBeNil {
-			return nil, nil
-		} else {
-			return nil, fmt.Errorf("unexpected type received: nil, expected: []%v", internal.GetType[T]())
-		}
-	}
-	arrData := data.([]any)
-	result := make([]T, 0, len(arrData))
-	for _, value := range arrData {
-		if node.next == nil {
-			valueT, ok := value.(T)
-			if !ok {
-				return nil, fmt.Errorf("unexpected type of array element: %T, expected: %v", value, internal.GetType[T]())
-			}
-			result = append(result, valueT)
-		} else {
-			val, err := node.next.convert(value)
-			if err != nil {
-				return nil, err
-			}
-			if val == nil {
-				var null T
-				result = append(result, null)
-				continue
-			}
-			valueT, ok := val.(T)
-			if !ok {
-				return nil, fmt.Errorf("unexpected type of array element: %T, expected: %v", val, internal.GetType[T]())
-			}
-			result = append(result, valueT)
-		}
-	}
-
-	return result, nil
-}
-
 func handleAnyArrayOrNilResponse(response *C.struct_CommandResponse) ([]any, error) {
 	defer C.free_command_response(response)
 
@@ -439,13 +340,7 @@ func handle2DStringArrayResponse(response *C.struct_CommandResponse) ([][]string
 	if err != nil {
 		return nil, err
 	}
-	converted, err := arrayConverter[[]string]{
-		arrayConverter[string]{
-			nil,
-			false,
-		},
-		false,
-	}.convert(array)
+	converted, err := internal.Convert2DArrayOfString(array)
 	if err != nil {
 		return nil, err
 	}
@@ -466,19 +361,15 @@ func handle2DFloat64OrNullArrayResponse(response *C.struct_CommandResponse) ([][
 	if err != nil {
 		return nil, err
 	}
-	converted, err := arrayConverter[[]float64]{
-		arrayConverter[float64]{
-			nil,
-			false,
-		},
-		false,
-	}.convert(array)
-	if err != nil {
-		return nil, err
-	}
-	res, ok := converted.([][]float64)
-	if !ok {
-		return nil, fmt.Errorf("unexpected type: %T", converted)
+	// Unlike internal.Convert2DArrayOfFloat, a nil row is an error here.
+	rows := array.([]any)
+	res := make([][]float64, 0, len(rows))
+	for _, row := range rows {
+		converted, err := internal.ConvertArrayOf[float64](row)
+		if err != nil {
+			return nil, err
+		}
+		res = append(res, converted.([]float64))
 	}
 	return res, nil
 }
@@ -740,9 +631,7 @@ func handleStringDoubleMapResponse(response *C.struct_CommandResponse) (map[stri
 	}
 	aMap := data.(map[string]any)
 
-	converted, err := mapConverter[float64]{
-		nil, false,
-	}.convert(aMap)
+	converted, err := internal.ConvertMapOf[float64](aMap)
 	if err != nil {
 		return nil, err
 	}
@@ -767,9 +656,7 @@ func handleStringToStringMapResponse(response *C.struct_CommandResponse) (map[st
 	}
 	aMap := data.(map[string]any)
 
-	converted, err := mapConverter[string]{
-		nil, false,
-	}.convert(aMap)
+	converted, err := internal.ConvertMapOf[string](aMap)
 	if err != nil {
 		return nil, err
 	}
@@ -805,41 +692,6 @@ func handleStringToStringOrNilMapResponse(response *C.struct_CommandResponse) (m
 	}
 
 	return result, nil
-}
-
-func handleStringToStringArrayMapOrNilResponse(
-	response *C.struct_CommandResponse,
-) (map[string][]string, error) {
-	defer C.free_command_response(response)
-
-	typeErr := checkResponseType(response, C.Map, true)
-	if typeErr != nil {
-		return nil, typeErr
-	}
-
-	if response.response_type == C.Null {
-		return nil, nil
-	}
-
-	data, err := parseMap(response)
-	if err != nil {
-		return nil, err
-	}
-
-	converters := mapConverter[[]string]{
-		arrayConverter[string]{},
-		false,
-	}
-
-	res, err := converters.convert(data)
-	if err != nil {
-		return nil, err
-	}
-	if result, ok := res.(map[string][]string); ok {
-		return result, nil
-	}
-
-	return nil, fmt.Errorf("unexpected type received: %T", res)
 }
 
 func handleKeyValuesArrayOrNilResponse(
@@ -931,10 +783,7 @@ func handleKeyWithArrayOfMembersAndScoresResponse(
 
 	arr := slice.([]any)
 	key := arr[0].(string)
-	converted, err := mapConverter[float64]{
-		nil,
-		false,
-	}.convert(arr[1])
+	converted, err := internal.ConvertMapOf[float64](arr[1])
 	if err != nil {
 		return models.CreateNilKeyWithArrayOfMembersAndScoresResult(), err
 	}
@@ -1124,10 +973,7 @@ func handleXAutoClaimJustIdResponse(response *C.struct_CommandResponse) (models.
 	if len < 2 || len > 3 {
 		return null, fmt.Errorf("unexpected response array length: %d", len)
 	}
-	converted, err := arrayConverter[string]{
-		nil,
-		false,
-	}.convert(arr[1])
+	converted, err := internal.ConvertArrayOf[string](arr[1])
 	if err != nil {
 		return null, err
 	}
@@ -1138,10 +984,7 @@ func handleXAutoClaimJustIdResponse(response *C.struct_CommandResponse) (models.
 	var deletedMessages []string
 	deletedMessages = nil
 	if len == 3 {
-		converted, err = arrayConverter[string]{
-			nil,
-			false,
-		}.convert(arr[2])
+		converted, err = internal.ConvertArrayOf[string](arr[2])
 		if err != nil {
 			return null, err
 		}
@@ -1278,10 +1121,7 @@ func handleXInfoConsumersResponse(response *C.struct_CommandResponse) ([]models.
 	if err != nil {
 		return nil, err
 	}
-	converted, err := arrayConverter[map[string]any]{
-		nil,
-		false,
-	}.convert(arrData)
+	converted, err := internal.ConvertArrayOf[map[string]any](arrData)
 	if err != nil {
 		return nil, err
 	}
@@ -1321,10 +1161,7 @@ func handleXInfoGroupsResponse(response *C.struct_CommandResponse) ([]models.XIn
 	if err != nil {
 		return nil, err
 	}
-	converted, err := arrayConverter[map[string]any]{
-		nil,
-		false,
-	}.convert(arrData)
+	converted, err := internal.ConvertArrayOf[map[string]any](arrData)
 	if err != nil {
 		return nil, err
 	}
@@ -1472,10 +1309,7 @@ func handleRawStringArrayMapResponse(response *C.struct_CommandResponse) (map[st
 		return nil, err
 	}
 
-	result, err := mapConverter[[]string]{
-		next:     arrayConverter[string]{},
-		canBeNil: false,
-	}.convert(data)
+	result, err := internal.ConvertMapOfStringArray(data)
 	if err != nil {
 		return nil, err
 	}
@@ -1499,10 +1333,7 @@ func handleMapOfStringMapResponse(response *C.struct_CommandResponse) (map[strin
 		return nil, err
 	}
 
-	result, err := mapConverter[map[string]string]{
-		next:     mapConverter[string]{},
-		canBeNil: false,
-	}.convert(data)
+	result, err := internal.ConvertMapOfStringMap(data)
 	if err != nil {
 		return nil, err
 	}
@@ -1550,9 +1381,7 @@ func handleStringIntMapResponse(response *C.struct_CommandResponse) (map[string]
 	}
 	aMap := data.(map[string]any)
 
-	converted, err := mapConverter[int64]{
-		nil, false,
-	}.convert(aMap)
+	converted, err := internal.ConvertMapOf[int64](aMap)
 	if err != nil {
 		return nil, err
 	}
@@ -1714,9 +1543,7 @@ func handleSortedSetWithScoresResponse(response *C.struct_CommandResponse, rever
 	}
 	aMap := data.(map[string]any)
 
-	converted, err := mapConverter[float64]{
-		nil, false,
-	}.convert(aMap)
+	converted, err := internal.ConvertMapOf[float64](aMap)
 	if err != nil {
 		return nil, err
 	}
