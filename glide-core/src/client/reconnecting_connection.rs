@@ -715,8 +715,9 @@ impl ReconnectingConnection {
                 // write into it, and so can `update_connection_password` while the loop runs.
                 let client = conn.backend.get_backend_client().clone();
 
-                let attempt_started = std::time::Instant::now();
-                let attempt_timeout = connection_options
+                // The probe gets its own full `connection_timeout`, so a slow
+                // dial cannot leave the PING without time to answer.
+                let probe_timeout = connection_options
                     .connection_timeout
                     .unwrap_or(DEFAULT_CONNECTION_TIMEOUT);
                 if let Ok(connection) =
@@ -733,11 +734,10 @@ impl ReconnectingConnection {
                         return;
                     }
                     let ping = redis::cmd("PING");
-                    let remaining = attempt_timeout.saturating_sub(attempt_started.elapsed());
                     let probe = tokio::select! {
                         biased;
                         _ = &mut killed => None,
-                        result = tokio::time::timeout(remaining, connection.send_packed_command(&ping)) => Some(result),
+                        result = tokio::time::timeout(probe_timeout, connection.send_packed_command(&ping)) => Some(result),
                     };
                     match probe {
                         Some(Err(_)) | Some(Ok(Err(_))) => connection.kill(),
