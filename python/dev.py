@@ -476,6 +476,7 @@ def build_sync_client(
         cwd=GLIDE_SYNC_DIR,
         env=env,
         label="install glide-sync",
+        attempts=3,
     )
     print("[OK] Sync client build completed")
 
