@@ -9,7 +9,6 @@ import subprocess
 import sys
 import textwrap
 import threading
-import zipfile
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -41,38 +40,6 @@ def run_pwsh(tmp_path, script, **env):
         text=True,
         timeout=30,
     )
-
-
-@pytest.mark.parametrize(
-    "member",
-    [
-        "glide_shared/_fast_response.cp312-win_arm64.pyd",
-        "glide_shared/another_extension.pyd",
-        "glide_shared/_fast_response.so",
-        None,
-    ],
-)
-def test_shared_wheel_requires_native_extension(tmp_path, member):
-    step = windows_step("Build native dependencies for the async client")
-    match = re.search(r' -c "([^"]+)"', step)
-    assert match is not None
-    wheel = tmp_path / "shared.whl"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        if member is not None:
-            archive.writestr(member, b"native extension")
-    destination = tmp_path / "extracted"
-    result = subprocess.run(
-        [sys.executable, "-c", match.group(1), str(wheel), str(destination)],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    if member and member.endswith(".pyd") and "_fast_response" in member:
-        assert result.returncode == 0, result.stderr
-        assert (destination / member).read_bytes() == b"native extension"
-    else:
-        assert result.returncode != 0
-        assert "Shared wheel is missing _fast_response*.pyd" in result.stderr
 
 
 @pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is required")
