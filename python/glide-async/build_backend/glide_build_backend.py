@@ -69,7 +69,9 @@ def build_sdist(
     # _fast_response). Set it aside, so the sdist gets exactly the shared sources
     # and the copy below does not stay behind to shadow glide-shared's.
     dev_build = ROOT / "target" / "glide_shared.dev-build"
-    shutil.rmtree(dev_build, ignore_errors=True)
+    if dev_build.exists():  # an interrupted build left the development build here
+        shutil.rmtree(SHARED_DIR, ignore_errors=True)
+        dev_build.rename(SHARED_DIR)
     if SHARED_DIR.exists():
         dev_build.parent.mkdir(parents=True, exist_ok=True)
         SHARED_DIR.rename(dev_build)
