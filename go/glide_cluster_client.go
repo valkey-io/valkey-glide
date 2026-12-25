@@ -2717,13 +2717,7 @@ func (client *ClusterClient) FunctionStats(ctx context.Context) (
 		return nil, err
 	}
 
-	stats, err := handleFunctionStatsResponse(response)
-	if err != nil {
-		return nil, err
-	}
-
-	// For multi-node routes, return the map of node addresses to FunctionStatsResult
-	return stats, nil
+	return handleFunctionStatsResponse(response)
 }
 
 // FunctionStatsWithRoute returns information about the function that's currently running and information about the
@@ -2743,7 +2737,8 @@ func (client *ClusterClient) FunctionStats(ctx context.Context) (
 //
 // Return value:
 //
-//	A [models.ClusterValue] containing a map of node addresses to their function statistics.
+//	A [models.ClusterValue] containing the function statistics. For a single-node route it is a single
+//	value; otherwise it is a map of node addresses to their function statistics.
 //
 // [valkey.io]: https://valkey.io/commands/function-stats/
 func (client *ClusterClient) FunctionStatsWithRoute(ctx context.Context,
@@ -2754,19 +2749,18 @@ func (client *ClusterClient) FunctionStatsWithRoute(ctx context.Context,
 		return models.CreateEmptyClusterValue[models.FunctionStatsResult](), err
 	}
 
+	if opts.Route != nil && !opts.Route.IsMultiNode() {
+		stats, err := handleNodeFunctionStatsResponse(response)
+		if err != nil {
+			return models.CreateEmptyClusterValue[models.FunctionStatsResult](), err
+		}
+		return models.CreateClusterSingleValue[models.FunctionStatsResult](stats), nil
+	}
+
 	stats, err := handleFunctionStatsResponse(response)
 	if err != nil {
 		return models.CreateEmptyClusterValue[models.FunctionStatsResult](), err
 	}
-
-	// single node routes return a single stat response
-	if len(stats) == 1 {
-		for _, result := range stats {
-			return models.CreateClusterSingleValue[models.FunctionStatsResult](result), nil
-		}
-	}
-
-	// For multi-node routes, return the map of node addresses to FunctionStatsResult
 	return models.CreateClusterMultiValue[models.FunctionStatsResult](stats), nil
 }
 

@@ -11,7 +11,6 @@ import (
 	"reflect"
 	"sort"
 	"strconv"
-	"time"
 	"unsafe"
 
 	"github.com/valkey-io/valkey-glide/go/v2/internal"
@@ -1563,60 +1562,34 @@ func handleStringIntMapResponse(response *C.struct_CommandResponse) (map[string]
 	return result, nil
 }
 
+// handleFunctionStatsResponse handles a FUNCTION STATS reply keyed by node address.
 func handleFunctionStatsResponse(response *C.struct_CommandResponse) (map[string]models.FunctionStatsResult, error) {
+	nodes, err := parseFunctionStatsMap(response)
+	if err != nil {
+		return nil, err
+	}
+	return internal.ConvertMultiNodeFunctionStats(nodes), nil
+}
+
+// handleNodeFunctionStatsResponse handles the FUNCTION STATS reply of one node.
+func handleNodeFunctionStatsResponse(response *C.struct_CommandResponse) (models.FunctionStatsResult, error) {
+	nodeMap, err := parseFunctionStatsMap(response)
+	if err != nil {
+		return models.FunctionStatsResult{}, err
+	}
+	return internal.ConvertNodeFunctionStats(nodeMap), nil
+}
+
+func parseFunctionStatsMap(response *C.struct_CommandResponse) (map[string]any, error) {
 	if err := checkResponseType(response, C.Map, false); err != nil {
 		return nil, err
 	}
-
 	data, err := parseMap(response)
 	if err != nil {
 		return nil, err
 	}
-
-	result := make(map[string]models.FunctionStatsResult)
-
-	// Process all nodes in the response
-	for nodeAddr, nodeData := range data.(map[string]any) {
-		nodeMap, ok := nodeData.(map[string]any)
-		if !ok {
-			continue // Skip if nodeData is not a map, e.g. when there isn't a running script
-		}
-
-		// Process engines
-		engines := make(map[string]models.Engine)
-		if enginesMap, ok := nodeMap["engines"].(map[string]any); ok {
-			for engineName, engineData := range enginesMap {
-				if engineMap, ok := engineData.(map[string]any); ok {
-					engine := models.Engine{
-						Language:      engineName,
-						FunctionCount: engineMap["functions_count"].(int64),
-						LibraryCount:  engineMap["libraries_count"].(int64),
-					}
-					engines[engineName] = engine
-				}
-			}
-		}
-
-		// Process running script
-		var runningScript models.RunningScript
-		if scriptData := nodeMap["running_script"]; scriptData != nil {
-			if scriptMap, ok := scriptData.(map[string]any); ok {
-				runningScript = models.RunningScript{
-					Name:     scriptMap["name"].(string),
-					Cmd:      scriptMap["command"].(string),
-					Args:     scriptMap["arguments"].([]string),
-					Duration: time.Duration(scriptMap["duration_ms"].(int64)) * time.Millisecond,
-				}
-			}
-		}
-
-		result[nodeAddr] = models.FunctionStatsResult{
-			Engines:       engines,
-			RunningScript: runningScript,
-		}
-	}
-
-	return result, nil
+	nodes, _ := data.(map[string]any)
+	return nodes, nil
 }
 
 func parseFunctionInfo(items any) []models.FunctionInfo {
