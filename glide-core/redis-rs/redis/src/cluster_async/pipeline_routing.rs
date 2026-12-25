@@ -675,20 +675,20 @@ fn process_pipeline_responses(
                 RetryMethod::NoRetry,
             ),
 
-            // If we received a redis error, we will convert it to a ServerError and append it to the relevant indices
+            // If the node's request failed, its error is the result of each of its commands.
+            // It keeps its kind, so a connection error stays a connection error.
             Ok(Err(err)) => {
                 let retry_method = err.retry_method();
-                (err.into(), retry_method)
+                (ServerError::from_error_keeping_kind(err), retry_method)
             }
-            // If we received a receive (connection) error, we will create a ServerError and append it to the relevant indices.
+            // If the node's response was never delivered, the connection failed.
             // If the pipeline retry strategy is set to retry connection errors, we will retry the commands, if not, we will trigger reconnection.
             Err(err) => (
-                ServerError::ExtensionError {
-                    code: ("BrokenPipe".to_string()),
-                    detail: (Some(format!(
-                        "Cluster: Failed to receive command response from internal sender. {err:?}"
-                    ))),
-                },
+                ServerError::from_error_keeping_kind(RedisError::from((
+                    ErrorKind::FatalReceiveError,
+                    "Cluster: Failed to receive command response from internal sender",
+                    format!("{err:?}"),
+                ))),
                 if pipeline_retry_strategy.retry_connection_error {
                     RetryMethod::ReconnectAndRetry
                 } else {
@@ -1454,5 +1454,25 @@ mod tests {
             ReadyToDialAddress::new("resolved-node:6381".to_owned()),
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn undelivered_node_response_is_a_connection_error() {
+        let (sender, receiver) = oneshot::channel::<RedisResult<Response>>();
+        drop(sender);
+        let dropped = receiver.now_or_never().unwrap().unwrap_err();
+        let mut responses: PipelineResponses = vec![Vec::new()];
+        process_pipeline_responses(
+            &mut responses,
+            vec![Err(dropped)],
+            vec![("node:6379".to_string(), vec![(0, None, false)])],
+            PipelineRetryStrategy::new(false, false),
+        )
+        .unwrap();
+
+        let Value::ServerError(error) = responses[0][0].1.clone() else {
+            panic!("{responses:?}");
+        };
+        assert_eq!(RedisError::from(error).kind(), ErrorKind::FatalReceiveError);
     }
 }
