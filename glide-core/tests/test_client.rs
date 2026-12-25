@@ -7635,6 +7635,47 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// While the server rejects a reconnect's password, a command fails at once with the
+    /// server's reason, as a connection error, instead of waiting for the request timeout
+    /// (#2696).
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_command_fails_at_once_while_the_server_rejects_the_reconnect() {
+        block_on_all(async {
+            let (_server, mut admin_conn, proto_request) =
+                setup_password_local_server("old-password").await;
+            let client = Client::new(proto_request.into(), None)
+                .await
+                .expect("Client::new with initial password should succeed");
+
+            set_requirepass(&mut admin_conn, "new-password").await;
+            admin_conn
+                .send_packed_command(redis::cmd("CLIENT").arg("KILL").arg("SKIPME").arg("YES"))
+                .await
+                .expect("CLIENT KILL should succeed");
+
+            let error = retry_until_timeout(
+                || async {
+                    let error = client
+                        .clone()
+                        .send_command(&mut redis::cmd("PING"), None)
+                        .await
+                        .expect_err("the server rejects the client's password");
+                    (error.kind() == redis::ErrorKind::AuthenticationFailed).then_some(error)
+                },
+                std::time::Duration::from_secs(10),
+            )
+            .await;
+            assert!(error.to_string().contains("WRONGPASS"), "{error}");
+            assert_eq!(
+                glide_core::errors::error_type(&error),
+                glide_core::errors::RequestErrorType::Disconnect
+            );
+        });
+    }
+
     /// A raw `AUTH <user> <password>` sent through the Client changes what a
     /// reconnect authenticates with, so it must change what a new scope
     /// authenticates with, for the username as well as the password.
