@@ -2791,4 +2791,125 @@ describe("GlideClient", () => {
         },
         TIMEOUT,
     );
+
+    it.each([false, true])(
+        "close detaches a client with a blocked command from the server (lazyConnect: %p)",
+        async (lazyConnect) => {
+            const config = getClientConfigurationOption(
+                cluster.getAddresses(),
+                ProtocolVersion.RESP3,
+            );
+            const observer = await GlideClient.createClient(config);
+            // A lazy client has no server-side id until it connects, and other test
+            // files may have their own XREADGROUP blocked on a shared server, so
+            // identify the blocked client by a unique name.
+            const blockedName = `blocked_close_${lazyConnect}_${getRandomKey()}`;
+            const blocked = await GlideClient.createClient({
+                ...config,
+                lazyConnect,
+                clientName: blockedName,
+            });
+            const key = getRandomKey();
+            const group = getRandomKey();
+            const consumer = getRandomKey();
+
+            const blockedClientLines = async () => {
+                const list = (await observer.customCommand([
+                    "CLIENT",
+                    "LIST",
+                ])) as string;
+                return list
+                    .split("\n")
+                    .filter((line) => line.includes(`name=${blockedName} `));
+            };
+
+            const isAttached = async () =>
+                (await blockedClientLines()).length > 0;
+
+            const isBlocked = async () =>
+                (await blockedClientLines()).some((line) =>
+                    / flags=\S*b/.test(line),
+                );
+
+            // Resolves true once the predicate has held at every poll for `holdMs`,
+            // false if that does not happen before the deadline.
+            const pollStable = async (
+                predicate: () => Promise<boolean>,
+                holdMs: number,
+                deadlineMs: number,
+            ) => {
+                const deadline = Date.now() + deadlineMs;
+                let heldSince: number | undefined;
+
+                while (Date.now() < deadline) {
+                    if (await predicate()) {
+                        heldSince ??= Date.now();
+                        if (Date.now() - heldSince >= holdMs) return true;
+                    } else {
+                        heldSince = undefined;
+                    }
+
+                    await sleep(5);
+                }
+
+                return false;
+            };
+
+            try {
+                expect(
+                    await observer.xgroupCreate(key, group, "$", {
+                        mkStream: true,
+                    }),
+                ).toEqual("OK");
+
+                const pending = blocked.xreadgroup(
+                    group,
+                    consumer,
+                    { [key]: ">" },
+                    { block: 30000 },
+                );
+
+                // A lazy client is closed before its connection is established. The
+                // queued command must not stay connected and blocked after close().
+                if (!lazyConnect) {
+                    await waitFor(isBlocked, "the client never blocked");
+                }
+
+                blocked.close();
+
+                await expect(pending).rejects.toThrow(ClosingError);
+
+                // The server must drop the connection promptly, not when BLOCK expires.
+                const isDetached = async () => !(await isAttached());
+
+                if (lazyConnect) {
+                    // The client is not attached before its handshake either, and
+                    // close() may land while that handshake is in progress: the
+                    // connection then shows up and is killed as soon as the handshake
+                    // finishes. Require the client to be gone and stay gone.
+                    expect(await pollStable(isDetached, 500, 5000)).toBe(true);
+                } else {
+                    await waitFor(
+                        isDetached,
+                        "the closed client is still attached 1 s after close()",
+                        1000,
+                    );
+                }
+
+                // An entry added now must not be claimed by the closed consumer.
+                expect(
+                    await observer.xadd(key, [["field", "value"]]),
+                ).not.toBeNull();
+                const [pendingCount] = await observer.xpending(key, group);
+                expect(pendingCount).toEqual(0);
+            } finally {
+                // A failure before the close above must not leave the blocked
+                // command pending on the server.
+                blocked.close();
+                await observer.del([key]);
+                observer.close();
+            }
+        },
+        TIMEOUT,
+    );
 });

@@ -499,6 +499,8 @@ impl ClientWrapper {
 pub struct LazyClient {
     config: ConnectionRequest,
     push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
+    /// The error of the last lazy connect attempt, for the commands that waited through it.
+    last_failure: Option<Arc<RedisError>>,
     /// The last failed background attempt's error.
     last_error: Option<String>,
 }
@@ -581,6 +583,13 @@ pub struct ClientShared {
     multi_active: Arc<AtomicBool>,
     // Whether this client is in cluster mode (immutable).
     is_cluster: bool,
+    /// Set by `kill()`. A lazy client checks it before connecting so a command queued
+    /// before `close()` cannot open a connection afterwards.
+    killed: AtomicBool,
+    /// Lazy connect attempts that failed. A command reads it before it waits for the client,
+    /// so one that waited through a failed attempt fails with that attempt's error instead
+    /// of starting another: commands queued behind an attempt share it.
+    lazy_connect_failures: AtomicU64,
     // Whether this client is in read-only mode (immutable).
     read_only: bool,
     search_coordinator: bool,
@@ -852,6 +861,18 @@ fn record_if_timed_out<T>(result: &RedisResult<T>) {
     if matches!(result, Err(e) if e.is_timeout()) {
         record_timeout_error();
     }
+}
+
+/// The error a request fails with once the user closed the client.
+fn client_closed() -> RedisError {
+    RedisError::from((ErrorKind::ClientClosed, "Client was closed"))
+}
+
+/// How long creating a client, eagerly or on a lazy client's first command, may take: the
+/// connection timeout plus a margin, so the connection logic inside can finish before this
+/// outer timeout fires.
+fn creation_timeout(request: &ConnectionRequest) -> Duration {
+    request.get_connection_timeout() + Duration::from_millis(500)
 }
 
 async fn run_with_timeout<T>(
@@ -1556,10 +1577,15 @@ impl Client {
         // non-send calls (scripts, scans, AUTH) fail too. Scopes use their own
         // connection and check the parent in `scope.rs`.
         self.reject_if_pool_discarded()?;
+        // Read before waiting: a connect attempt in progress holds the lock.
+        let failures_seen = self.lazy_connect_failures.load(Ordering::Acquire);
         {
             let guard = self.internal_client.read().await;
             match &*guard {
                 ClientWrapper::Lazy(lazy) if lazy.config.connect_in_background => {
+                    if self.killed.load(Ordering::Acquire) {
+                        return Err(client_closed());
+                    }
                     return Err(not_connected_yet(lazy.last_error.as_deref()));
                 }
                 ClientWrapper::Lazy(_) => {}
@@ -1583,9 +1609,46 @@ impl Client {
         let mut guard = self.internal_client.write().await;
         // A discard while the config was copied leaves the placeholder here.
         self.reject_if_pool_discarded()?;
+        if self.killed.load(Ordering::Acquire) {
+            return Err(RedisError::from((
+                ErrorKind::ClientClosed,
+                "Client was closed before the lazy connection was established",
+            )));
+        }
+        if let ClientWrapper::Lazy(lazy_client) = &*guard
+            && let Some(err) = &lazy_client.last_failure
+            && self.lazy_connect_failures.load(Ordering::Acquire) != failures_seen
+        {
+            // This command waited through that attempt.
+            return Err(err.clone_mostly("Lazy connect failed"));
+        }
         if let ClientWrapper::Lazy(_) = &*guard {
+            // Bounded like an eager creation: a server that accepts the connection but never
+            // answers would otherwise hold the write lock, and every queued command, forever.
+            let timeout = creation_timeout(&config);
+            let created =
+                tokio::time::timeout(timeout, self.connect_lazy_config(config, push_sender))
+                    .await
+                    .unwrap_or_else(|_| {
+                        Err(RedisError::from((
+                            ErrorKind::IoError,
+                            "Lazy connect failed",
+                            "connection attempt timed out".to_string(),
+                        )))
+                    });
+            let (wrapper, cert_material) = match created {
+                Ok(created) => created,
+                Err(err) => {
+                    if let ClientWrapper::Lazy(lazy_client) = &mut *guard {
+                        lazy_client.last_failure =
+                            Some(Arc::new(err.clone_mostly("Lazy connect failed")));
+                    }
+                    self.lazy_connect_failures.fetch_add(1, Ordering::Release);
+                    return Err(err);
+                }
+            };
+
             // Replace the lazy client with the real client
-            let (wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
             let _ = self.cert_material.set(cert_material);
             *guard = wrapper;
         }
@@ -1609,6 +1672,32 @@ impl Client {
         let guard = self.internal_client.read().await;
         self.reject_if_pool_discarded()?;
         Ok(guard.clone()) // ✅ Return clone of the now-initialized wrapper
+    }
+
+    /// Closes the underlying connections immediately.
+    ///
+    /// Unlike dropping the client, this does not wait for in-flight requests: a blocking
+    /// command (`XREADGROUP ... BLOCK`, `BLPOP`, ...) is cut off and the server discards it.
+    /// Pending requests fail with `ClientClosed`. The client must not be used afterwards.
+    pub async fn kill(&self) {
+        // Set first: a lazy client that has not connected yet checks this flag under the
+        // write lock in get_or_initialize_client and refuses to connect.
+        self.killed.store(true, Ordering::Release);
+        self.internal_client.read().await.kill();
+    }
+
+    /// A request that [`Self::kill`] cut off fails as a closed client, not as a disconnect
+    /// the client would reconnect from.
+    fn closed_if_killed<T>(&self, result: RedisResult<T>) -> RedisResult<T> {
+        match result {
+            Err(err)
+                if self.killed.load(Ordering::Acquire)
+                    && (err.is_unrecoverable_error() || err.is_connection_dropped()) =>
+            {
+                Err(client_closed())
+            }
+            result => result,
+        }
     }
 
     /// Returns the cert material too, to save only once the wrapper is installed.
@@ -1663,12 +1752,13 @@ impl Client {
         }
     }
 
-    /// `None` once connected or pool-discarded.
+    /// `None` once connected, pool-discarded or killed.
     fn background_placeholder<'a>(&self, wrapper: &'a ClientWrapper) -> Option<&'a LazyClient> {
         match wrapper {
             ClientWrapper::Lazy(lazy)
                 if lazy.config.connect_in_background
-                    && !self.pool_discarded.load(Ordering::Acquire) =>
+                    && !self.pool_discarded.load(Ordering::Acquire)
+                    && !self.killed.load(Ordering::Acquire) =>
             {
                 Some(lazy)
             }
@@ -2385,7 +2475,7 @@ impl Client {
             cb.on_result(is_error, error_kind, current_inflight);
         }
 
-        result
+        self.closed_if_killed(result)
     }
 
     /// Execute a command on a provided dedicated connection (for isolated execution).
@@ -2802,7 +2892,7 @@ impl Client {
 
         // The SCANs have no response timeout and try_scan retries without limit, so
         // this is the only bound on the call.
-        run_with_timeout(Some(self.request_timeout), async move {
+        let result = run_with_timeout(Some(self.request_timeout), async move {
             match client {
                 ClientWrapper::Standalone(_) => {
                     unreachable!("Cluster scan is not supported in standalone mode")
@@ -2821,7 +2911,8 @@ impl Client {
                 ClientWrapper::Lazy(_) => unreachable!("Lazy client should have been initialized"),
             }
         })
-        .await
+        .await;
+        self.closed_if_killed(result)
     }
 
     fn unpack_transaction_values(
@@ -2983,7 +3074,7 @@ impl Client {
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
                 &result,
             );
-            result
+            self.closed_if_killed(result)
         })
     }
 
@@ -3132,6 +3223,20 @@ impl Client {
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
                 &result,
             );
+            // A cluster batch carries a command that kill() cut off as an error value, which
+            // `raise_on_error` turns into an extension error, so closed_if_killed sees neither.
+            if self.killed.load(Ordering::Acquire) {
+                let cut_off = match &result {
+                    Ok(Value::Array(values)) => {
+                        values.iter().any(|v| matches!(v, Value::ServerError(_)))
+                    }
+                    Ok(_) => false,
+                    Err(_) => true,
+                };
+                if cut_off {
+                    return Err(client_closed());
+                }
+            }
             result
         })
     }
@@ -4188,8 +4293,7 @@ impl Client {
         // Open the fabric before connecting, or fail fast with the root cause.
         let rdma_fabric = crate::rdma::open(&request.rdma)?;
 
-        // Add buffer to connection_timeout to allow inner connection logic to fully execute before the outer timeout triggers
-        let client_creation_timeout = request.get_connection_timeout() + Duration::from_millis(500);
+        let client_creation_timeout = creation_timeout(&request);
 
         log_info(
             "Connection configuration",
@@ -4232,6 +4336,7 @@ impl Client {
                 Arc::new(RwLock::new(ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request.clone(),
                     push_sender: push_sender.clone(),
+                    last_failure: None,
                     last_error: None,
                 }))));
 
@@ -4332,6 +4437,8 @@ impl Client {
                     iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                     multi_active: Arc::new(AtomicBool::new(false)),
                     is_cluster: request.cluster_mode_enabled,
+                    killed: AtomicBool::new(false),
+                    lazy_connect_failures: AtomicU64::new(0),
                     read_only: request.read_only,
                     search_coordinator: request.search_coordinator,
                     cert_material: cert_material_cell.clone(),
@@ -4385,6 +4492,7 @@ impl Client {
                 ClientWrapper::Lazy(Box::new(LazyClient {
                     config: request,
                     push_sender,
+                    last_failure: None,
                     last_error: None,
                 }))
             } else if request.cluster_mode_enabled {
@@ -4760,6 +4868,7 @@ impl Client {
             ClientWrapper::Lazy(Box::new(LazyClient {
                 config: ConnectionRequest::default(),
                 push_sender: None,
+                last_failure: None,
                 last_error: None,
             }))
         };
@@ -5327,6 +5436,8 @@ impl Client {
                 iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
+                killed: AtomicBool::new(false),
+                lazy_connect_failures: AtomicU64::new(0),
                 read_only: false,
                 search_coordinator: false,
                 cert_material: Arc::default(),
@@ -5378,6 +5489,7 @@ pub fn create_test_glide_client() -> Client {
     let lazy_client = LazyClient {
         config,
         push_sender: None,
+        last_failure: None,
         last_error: None,
     };
 
@@ -5417,6 +5529,8 @@ pub fn create_test_glide_client() -> Client {
             iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             multi_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_cluster: false,
+            killed: AtomicBool::new(false),
+            lazy_connect_failures: AtomicU64::new(0),
             read_only: false,
             search_coordinator: false,
             cert_material: Arc::default(),
@@ -6687,6 +6801,7 @@ mod tests {
         let lazy_client = LazyClient {
             config,
             push_sender: None,
+            last_failure: None,
             last_error: None,
         };
 
@@ -6727,6 +6842,8 @@ mod tests {
                 iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
+                killed: AtomicBool::new(false),
+                lazy_connect_failures: AtomicU64::new(0),
                 read_only: false,
                 search_coordinator: false,
                 cert_material: Arc::default(),
@@ -7072,6 +7189,7 @@ mod tests {
                     name: b"AUTH",
                     received: received.clone(),
                     release: release.clone(),
+                    closed: Arc::new(Notify::new()),
                 }),
                 Some(b"AUTH"),
             ));
@@ -7765,6 +7883,24 @@ mod tests {
         rt.block_on(client.send_command(&mut redis::cmd("MONITOR"), None))
             .expect_err("read-only mode rejects MONITOR");
         rt.block_on(client.reset_connection_state(0)).unwrap();
+    }
+
+    #[test]
+    fn kill_prevents_lazy_client_from_connecting() {
+        // A command queued before close() must not open the lazy connection after kill().
+        // Without the killed flag this would connect to 127.0.0.1:6379 (or fail with a
+        // connection error), never with ClientClosed.
+        let mut client = create_test_client();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            client.kill().await;
+            let mut cmd = redis::cmd("PING");
+            let err = client.send_command(&mut cmd, None).await.unwrap_err();
+            assert!(
+                matches!(err.kind(), redis::ErrorKind::ClientClosed),
+                "expected ClientClosed, got {err}"
+            );
+        });
     }
 
     #[test]
@@ -8542,19 +8678,23 @@ mod tests {
         );
     }
 
-    /// Answer every command the way a standalone primary would, well enough for a
-    /// client to connect and send: `PING` gets `PONG`, `INFO` reports the master
-    /// role, and anything else gets `OK`.
+    /// Answer every command the way a primary would, well enough for a standalone or
+    /// cluster client to connect and send: `PING` gets `PONG`, `INFO` reports the
+    /// master role, `CLUSTER` (SLOTS) maps every slot to this server, and anything
+    /// else gets `OK`.
     async fn serve_as_a_primary(listener: tokio::net::TcpListener) {
         serve_as_a_primary_holding(listener, None).await
     }
 
     /// Lets a test hold one command's reply: the server signals `received` when
-    /// a command named `name` arrives, then waits for `release` before replying.
+    /// a command named `name` arrives (`name` can also be a command and its
+    /// subcommand, such as `CLIENT SETNAME`), then waits for `release` before replying.
+    /// It signals `closed` if the client closes the connection meanwhile.
     struct HeldReply {
         name: &'static [u8],
         received: std::sync::Arc<tokio::sync::Notify>,
         release: std::sync::Arc<tokio::sync::Notify>,
+        closed: std::sync::Arc<tokio::sync::Notify>,
     }
 
     /// [`serve_as_a_primary`], except that the reply to `held`'s command waits
@@ -8601,22 +8741,44 @@ mod tests {
     ) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let held = held.map(std::sync::Arc::new);
+        let port = listener.local_addr().unwrap().port();
+        let slots: std::sync::Arc<[u8]> =
+            format!("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:{port}\r\n")
+                .into_bytes()
+                .into();
         loop {
             let Ok((mut socket, _)) = listener.accept().await else {
                 return;
             };
             let held = held.clone();
+            let slots = slots.clone();
             tokio::spawn(async move {
                 let mut pending = Vec::new();
                 let mut chunk = [0u8; 4096];
                 while let Ok(read @ 1..) = socket.read(&mut chunk).await {
                     pending.extend_from_slice(&chunk[..read]);
-                    while let Some((name, used)) = first_command_name(&pending) {
+                    while let Some((args, used)) = first_command(&pending) {
                         pending.drain(..used);
-                        let upper = name.to_ascii_uppercase();
-                        if let Some(held) = held.as_ref().filter(|h| h.name == upper) {
+                        let upper = args[0].to_ascii_uppercase();
+                        // A held name is a command, or a command and its subcommand.
+                        let words = args[..args.len().min(2)].join(&b' ').to_ascii_uppercase();
+                        if let Some(held) =
+                            held.as_ref().filter(|h| h.name == upper || h.name == words)
+                        {
                             held.received.notify_one();
-                            held.release.notified().await;
+                            // Keep reading while the reply is held, so a close is seen.
+                            loop {
+                                tokio::select! {
+                                    _ = held.release.notified() => break,
+                                    read = socket.read(&mut chunk) => match read {
+                                        Ok(read @ 1..) => pending.extend_from_slice(&chunk[..read]),
+                                        _ => {
+                                            held.closed.notify_one();
+                                            return;
+                                        }
+                                    },
+                                }
+                            }
                         }
                         if upper == b"INFO" {
                             tokio::time::sleep(info_delay).await;
@@ -8625,6 +8787,7 @@ mod tests {
                             name if Some(name) == queued => b"+QUEUED\r\n",
                             b"PING" => b"+PONG\r\n",
                             b"INFO" => info,
+                            b"CLUSTER" => &slots,
                             _ => b"+OK\r\n",
                         };
                         if socket.write_all(reply).await.is_err() {
@@ -8636,9 +8799,9 @@ mod tests {
         }
     }
 
-    /// The name of the first whole RESP command in `bytes`, and how many bytes the
-    /// command takes, or `None` until all of it has arrived.
-    fn first_command_name(bytes: &[u8]) -> Option<(Vec<u8>, usize)> {
+    /// The arguments of the first whole RESP command in `bytes`, and how many bytes
+    /// the command takes, or `None` until all of it has arrived.
+    fn first_command(bytes: &[u8]) -> Option<(Vec<Vec<u8>>, usize)> {
         fn line(bytes: &[u8], at: usize) -> Option<(&[u8], usize)> {
             let end = at + bytes.get(at..)?.windows(2).position(|w| w == b"\r\n")?;
             Some((&bytes[at..end], end + 2))
@@ -8647,17 +8810,17 @@ mod tests {
             std::str::from_utf8(text).unwrap().parse().unwrap()
         }
         let (header, mut at) = line(bytes, 0)?;
-        let mut name = None;
+        let mut args = Vec::new();
         for _ in 0..number(&header[1..]) {
             let (length, start) = line(bytes, at)?;
             let end = start + number(&length[1..]);
             if bytes.len() < end + 2 {
                 return None;
             }
-            name.get_or_insert_with(|| bytes[start..end].to_vec());
+            args.push(bytes[start..end].to_vec());
             at = end + 2;
         }
-        Some((name?, at))
+        (!args.is_empty()).then_some((args, at))
     }
 
     /// A standalone command's in-flight slot is owned by the request future and
@@ -8708,6 +8871,310 @@ mod tests {
         }
     }
 
+    /// A lazy client's first connect is bounded like an eager creation, and the commands
+    /// queued behind it share it: against a server that accepts the connection but never
+    /// answers INFO REPLICATION, or a port nothing listens on, every queued command fails with
+    /// the attempt's error once it gives up, instead of each running an attempt in turn. A
+    /// command sent after that starts a new attempt.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn commands_queued_on_a_lazy_connect_share_its_failure(
+        #[values(true, false)] server_listens: bool,
+    ) {
+        use std::sync::Arc;
+        use std::time::Instant;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if server_listens {
+            tokio::spawn(serve_as_a_primary_holding(
+                listener,
+                Some(HeldReply {
+                    name: b"INFO",
+                    received: Arc::new(Notify::new()),
+                    release: Arc::new(Notify::new()),
+                    closed: Arc::new(Notify::new()),
+                }),
+            ));
+        } else {
+            drop(listener);
+        }
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            ..Default::default()
+        };
+        let bound = super::creation_timeout(&request);
+        let client = Client::new(request, None).await.expect("a lazy client");
+        let ping = |mut client: Client| async move {
+            let started = Instant::now();
+            let reply = client.send_command(&mut redis::cmd("PING"), None).await;
+            (reply.map_err(|err| err.to_string()), started.elapsed())
+        };
+
+        let queued: Vec<_> = (0..3).map(|_| tokio::spawn(ping(client.clone()))).collect();
+        let replies = tokio::time::timeout(bound * 4, futures::future::join_all(queued))
+            .await
+            .expect("the lazy connect gives up");
+        let replies: Vec<_> = replies.into_iter().map(Result::unwrap).collect();
+        let (first, first_elapsed) = &replies[0];
+        assert!(first.is_err(), "PING without a connection: {first:?}");
+        if server_listens {
+            assert!(
+                *first_elapsed >= bound,
+                "gave up after {first_elapsed:?}, before the {bound:?} bound"
+            );
+        }
+        for (reply, elapsed) in &replies {
+            assert_eq!(
+                reply, first,
+                "every queued command fails with the attempt's error"
+            );
+            assert!(
+                *elapsed <= bound + Duration::from_millis(500),
+                "failed after {elapsed:?}, beyond one attempt's {bound:?} bound"
+            );
+        }
+
+        let (reply, elapsed) = ping(client.clone()).await;
+        assert!(reply.is_err(), "PING without a connection: {reply:?}");
+        if server_listens {
+            assert!(
+                elapsed >= bound,
+                "failed after {elapsed:?}: a later command makes its own attempt"
+            );
+        }
+    }
+
+    /// A lazy connect that gives up closes the connection it opened: a server that never
+    /// answers the creation's INFO REPLICATION (standalone), or the cluster connection check's
+    /// PING, READONLY (when reading from replicas), the management connection's CLIENT SETNAME
+    /// or CLUSTER SLOTS, is not left holding a socket per attempt.
+    #[rstest::rstest]
+    #[case(false, &b"INFO"[..])]
+    #[case(true, &b"PING"[..])]
+    #[case(true, &b"READONLY"[..])]
+    #[case(true, &b"CLIENT SETNAME"[..])]
+    #[case(true, &b"CLUSTER"[..])]
+    #[tokio::test]
+    async fn timed_out_lazy_connect_closes_its_connection(
+        #[case] cluster: bool,
+        #[case] unanswered: &'static [u8],
+    ) {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let closed = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: unanswered,
+                received: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                closed: closed.clone(),
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: cluster,
+            lazy_connect: true,
+            // The connection check sends READONLY only when reading from replicas.
+            read_from: (unanswered == b"READONLY").then_some(ReadFrom::PreferReplica),
+            ..Default::default()
+        };
+        let mut client = Client::new(request, None).await.expect("a lazy client");
+
+        let reply = client.send_command(&mut redis::cmd("PING"), None).await;
+        assert!(reply.is_err(), "PING without a connection: {reply:?}");
+        tokio::time::timeout(Duration::from_secs(1), closed.notified())
+            .await
+            .expect("the attempt that gave up closes its connection");
+    }
+
+    /// A creation that gives up closes every node it collected, including one whose first
+    /// connect failed and whose redial waits on its PING probe, so that node's socket and
+    /// reconnect task do not outlive the creation. Nodes are collected in address order, so
+    /// the redialling node is either collected already or still waiting behind the other one.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn creation_that_gives_up_closes_a_redialling_node(
+        #[values(false, true)] redialled_first: bool,
+    ) {
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::sync::Notify;
+        let address = |listener: &tokio::net::TcpListener| NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port: listener.local_addr().unwrap().port(),
+            unix_socket_path: None,
+        };
+        // The first node never answers INFO REPLICATION, so the creation gives up.
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addresses = vec![address(&silent)];
+        tokio::spawn(serve_as_a_primary_holding(
+            silent,
+            Some(HeldReply {
+                name: b"INFO",
+                received: Arc::new(Notify::new()),
+                release: Arc::new(Notify::new()),
+                closed: Arc::new(Notify::new()),
+            }),
+        ));
+        // The second refuses its first two connections, so its first connect fails, and its
+        // redial reaches the third, which never answers the PING probe.
+        let redialled = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut addresses = [addresses, vec![address(&redialled)]].concat();
+        if redialled_first {
+            addresses.reverse();
+        }
+        let (probed, closed) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let held = HeldReply {
+            name: b"PING",
+            received: probed.clone(),
+            release: Arc::new(Notify::new()),
+            closed: closed.clone(),
+        };
+        tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut socket, _) = redialled.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (mut pending, mut chunk) = (Vec::new(), [0u8; 4096]);
+                    while let Ok(read @ 1..) = socket.read(&mut chunk).await {
+                        pending.extend_from_slice(&chunk[..read]);
+                        while let Some((_, used)) = first_command(&pending) {
+                            pending.drain(..used);
+                            let refusal = b"-NOAUTH Authentication required.\r\n";
+                            if socket.write_all(refusal).await.is_err() {
+                                return;
+                            }
+                        }
+                    }
+                });
+            }
+            serve_as_a_primary_holding(redialled, Some(held)).await
+        });
+        let request = ConnectionRequest {
+            addresses,
+            ..Default::default()
+        };
+
+        let creation = tokio::spawn(Client::new(request, None));
+        tokio::time::timeout(Duration::from_secs(5), probed.notified())
+            .await
+            .expect("the redial sends its PING probe");
+        let created = creation.await.expect("the creation does not panic");
+        assert!(created.is_err(), "the creation gives up");
+        tokio::time::timeout(Duration::from_secs(1), closed.notified())
+            .await
+            .expect("the redialling node is closed");
+    }
+
+    /// A request that `kill()` cuts off fails as a closed client on every send path, not
+    /// as a disconnect the client would reconnect from.
+    #[rstest::rstest]
+    #[case(false, "command")]
+    #[case(false, "pipeline")]
+    #[case(false, "transaction")]
+    #[case(false, "script")]
+    #[case(true, "command")]
+    #[case(true, "pipeline")]
+    #[case(true, "transaction")]
+    #[case(true, "script")]
+    #[case(true, "scan")]
+    #[tokio::test]
+    async fn request_cut_off_by_kill_fails_as_client_closed(
+        #[case] cluster: bool,
+        #[case] path: &str,
+    ) {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: match path {
+                    "transaction" => &b"EXEC"[..],
+                    "script" => &b"EVALSHA"[..],
+                    "scan" => &b"SCAN"[..],
+                    _ => &b"SET"[..],
+                },
+                received: received.clone(),
+                release: Arc::new(Notify::new()),
+                closed: Arc::new(Notify::new()),
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: cluster,
+            // Far longer than the test holds the reply, so only the kill ends it.
+            request_timeout: Some(30_000),
+            ..Default::default()
+        };
+        let client = Client::new(request, None).await.expect("connects");
+
+        let mut sender = client.clone();
+        let path = path.to_string();
+        let request = tokio::spawn(async move {
+            let mut set = redis::cmd("SET");
+            set.arg("key").arg("value");
+            let mut batch = redis::pipe();
+            batch.add_command(set.clone());
+            match path.as_str() {
+                "command" => sender.send_command(&mut set, None).await,
+                // Not raising: a cluster batch then returns the cut-off command as a value.
+                "pipeline" => {
+                    sender
+                        .send_pipeline(
+                            &batch,
+                            None,
+                            false,
+                            None,
+                            redis::PipelineRetryStrategy::default(),
+                        )
+                        .await
+                }
+                "transaction" => {
+                    batch.atomic();
+                    sender.send_transaction(&batch, None, None, true).await
+                }
+                "script" => sender.invoke_script("hash", &vec![], &vec![], None).await,
+                _ => {
+                    sender
+                        .cluster_scan(&redis::ScanStateRC::new(), Default::default())
+                        .await
+                }
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the request");
+
+        client.kill().await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), request)
+            .await
+            .expect("the kill ends the request")
+            .expect("the request task does not panic");
+        assert_eq!(
+            reply.map_err(|err| err.kind()),
+            Err(redis::ErrorKind::ClientClosed)
+        );
+    }
+
     /// The standalone request future holds its in-flight slot for as long as the
     /// request is outstanding, not only up to the write: while the server holds
     /// the reply one slot is taken, and it comes back once the reply arrives.
@@ -8725,6 +9192,7 @@ mod tests {
                 name: b"SET",
                 received: received.clone(),
                 release: release.clone(),
+                closed: Arc::new(Notify::new()),
             }),
         ));
         let request = ConnectionRequest {
@@ -8788,6 +9256,7 @@ mod tests {
                 name: b"BLPOP",
                 received: received.clone(),
                 release: release.clone(),
+                closed: Arc::new(Notify::new()),
             }),
         ));
         let address = NodeAddress {

@@ -185,7 +185,7 @@ impl Drop for DropWrapper {
         // `total_clients` to zero after the first command.
         Telemetry::decr_total_clients(1);
         for node in self.nodes.iter() {
-            node.mark_as_dropped();
+            node.kill();
         }
     }
 }
@@ -484,7 +484,7 @@ impl StandaloneClient {
                 let cert_handle = cert_material_handle.clone();
                 let rdma_fabric = first_pass_rdma_fabric.clone();
                 async move {
-                    get_connection_and_replication_info(
+                    let (node, result) = match get_connection_and_replication_info(
                         &address,
                         &retry,
                         &info,
@@ -502,7 +502,16 @@ impl StandaloneClient {
                         rdma_fabric.clone(),
                     )
                     .await
-                    .map_err(|err| (address.endpoint(), err))
+                    {
+                        Ok((node, replication_status)) => (node, Ok(replication_status)),
+                        Err(failed) => {
+                            let (node, err) = *failed;
+                            (node, Err((address.endpoint(), err)))
+                        }
+                    };
+                    // `buffered` holds a finished node until the nodes before it finish, so it
+                    // is killed if the creation gives up meanwhile.
+                    (KillUnlessKept(vec![node]), result)
                 }
             })
             // In order, so that `nodes` follows the configured addresses.
@@ -510,7 +519,29 @@ impl StandaloneClient {
             // mode uses the first one that connected.
             .buffered(node_count);
 
-        let mut nodes = Vec::with_capacity(node_count);
+        // A creation that fails or is cancelled drops the nodes it collected, and a node still
+        // redialling keeps its reconnect task and socket alive, so they are killed unless the
+        // client takes them.
+        struct KillUnlessKept(Vec<ReconnectingConnection>);
+        impl Drop for KillUnlessKept {
+            fn drop(&mut self) {
+                for node in &self.0 {
+                    node.kill();
+                }
+            }
+        }
+        impl std::ops::Deref for KillUnlessKept {
+            type Target = Vec<ReconnectingConnection>;
+            fn deref(&self) -> &Self::Target {
+                &self.0
+            }
+        }
+        impl std::ops::DerefMut for KillUnlessKept {
+            fn deref_mut(&mut self) -> &mut Self::Target {
+                &mut self.0
+            }
+        }
+        let mut nodes = KillUnlessKept(Vec::with_capacity(node_count));
         let mut addresses_and_errors = Vec::with_capacity(node_count);
         let mut primary_index = if read_only || node_discovery_mode == NodeDiscoveryMode::Static {
             Some(0)
@@ -519,10 +550,10 @@ impl StandaloneClient {
         };
         let mut replication_infos: Vec<Option<String>> = Vec::with_capacity(node_count);
 
-        while let Some(result) = stream.next().await {
+        while let Some((mut node, result)) = stream.next().await {
+            nodes.append(&mut node);
             match result {
-                Ok((connection, replication_status)) => {
-                    nodes.push(connection);
+                Ok(replication_status) => {
                     // Parse replication info string and store for potential discovery.
                     // None if STATIC mode or connection error; empty string is handled
                     // gracefully by parsing functions (no matches → no discovery).
@@ -547,9 +578,7 @@ impl StandaloneClient {
                         primary_index = Some(nodes.len().saturating_sub(1));
                     }
                 }
-                Err((address, boxed_err)) => {
-                    let (connection, err) = *boxed_err;
-                    nodes.push(connection);
+                Err((address, err)) => {
                     replication_infos.push(None);
                     addresses_and_errors.push((Some(address), err));
                 }
@@ -829,7 +858,7 @@ impl StandaloneClient {
         Ok(Self {
             inner: Arc::new(DropWrapper {
                 primary_index,
-                nodes,
+                nodes: std::mem::take(&mut nodes.0),
                 read_from,
                 database_sync,
                 read_only,
@@ -1097,9 +1126,14 @@ impl StandaloneClient {
         let result = live.send_packed_command(cmd).await;
         match result {
             Err(err) if err.is_unrecoverable_error() => {
-                log_warn("send request", format!("received disconnect error `{err}`"));
-                reconnecting_connection
-                    .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
+                if reconnecting_connection.is_dropped() {
+                    // Expected when the client was closed while this request was in flight.
+                    log_debug("send request", format!("request cut off by close: `{err}`"));
+                } else {
+                    log_warn("send request", format!("received disconnect error `{err}`"));
+                    reconnecting_connection
+                        .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
+                }
                 Err(err)
             }
             _ => result,
@@ -1314,12 +1348,20 @@ impl StandaloneClient {
             .await;
         match result {
             Err(err) if err.is_unrecoverable_error() => {
-                log_warn(
-                    "pipeline request",
-                    format!("received disconnect error `{err}`"),
-                );
-                reconnecting_connection
-                    .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
+                if reconnecting_connection.is_dropped() {
+                    // Expected when the client was closed while this batch was in flight.
+                    log_debug(
+                        "pipeline request",
+                        format!("batch cut off by close: `{err}`"),
+                    );
+                } else {
+                    log_warn(
+                        "pipeline request",
+                        format!("received disconnect error `{err}`"),
+                    );
+                    reconnecting_connection
+                        .reconnect_if_current(ReconnectReason::ConnectionDropped, &live);
+                }
                 Err(err)
             }
             _ => result,
@@ -1562,10 +1604,23 @@ async fn get_connection_and_replication_info(
         return Ok((reconnecting_connection, None));
     }
 
-    match multiplexed_connection
+    // A creation that times out drops this future while INFO REPLICATION waits; nothing else
+    // owns the connection then, and its driver would keep the socket open for the reply.
+    struct KillIfDropped<'a>(Option<&'a ReconnectingConnection>);
+    impl Drop for KillIfDropped<'_> {
+        fn drop(&mut self) {
+            if let Some(connection) = self.0 {
+                connection.kill();
+            }
+        }
+    }
+    let mut guard = KillIfDropped(Some(&reconnecting_connection));
+    let reply = multiplexed_connection
         .send_packed_command(redis::cmd("INFO").arg("REPLICATION"))
-        .await
-    {
+        .await;
+    guard.0 = None;
+    drop(guard);
+    match reply {
         Ok(replication_status) => Ok((reconnecting_connection, Some(replication_status))),
         Err(err) => Err(Box::new((reconnecting_connection, err))),
     }

@@ -1464,8 +1464,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_closeClient(
             // Schedule async cleanup
             let runtime = get_runtime();
             runtime.spawn(async move {
-                // Drop the client; core will close connections via Drop implementations
-                drop(client);
+                // Close the sockets now: a command in flight holds its own clone of the
+                // client, so dropping this one would leave a blocked command attached.
+                client.kill().await;
             });
         }
         Some(())
