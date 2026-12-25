@@ -1523,6 +1523,36 @@ export interface AdvancedBaseClientConfiguration {
      * ```
      */
     pubsubReconciliationIntervalMs?: number;
+
+    /**
+     * How long, in milliseconds, the oldest request on a node's connection may wait for a
+     * reply before reads stop going to that node.
+     *
+     * A node that stops answering but keeps its connection open (a frozen process or VM, a
+     * half-open network path) otherwise keeps its share of reads, and each of them fails after
+     * the full request timeout until the connection closes. With this set, a `readFrom`
+     * strategy other than `"primary"` skips such a node, as it skips a disconnected one, and
+     * uses it again as soon as it answers. If every candidate node is skipped, the read goes
+     * to the primary. Writes and commands routed to a specific node are not affected.
+     *
+     * If not explicitly set, reads are not moved off a node that stopped answering.
+     *
+     * @remarks
+     * - Must be a positive integer representing milliseconds.
+     * - The request timeout is a good value.
+     *
+     * @example
+     * ```typescript
+     * const config: GlideClusterClientConfiguration = {
+     *   addresses: [{ host: "localhost", port: 6379 }],
+     *   readFrom: "allNodes",
+     *   advancedConfiguration: {
+     *     unresponsiveNodeThresholdMs: 250
+     *   }
+     * };
+     * ```
+     */
+    unresponsiveNodeThresholdMs?: number;
 }
 
 /**
@@ -10348,6 +10378,11 @@ export class BaseClient {
         if (options.pubsubReconciliationIntervalMs !== undefined) {
             request.pubsubReconciliationIntervalMs =
                 options.pubsubReconciliationIntervalMs;
+        }
+
+        if (options.unresponsiveNodeThresholdMs !== undefined) {
+            request.unresponsiveNodeThresholdMs =
+                options.unresponsiveNodeThresholdMs;
         }
 
         if (options.tlsAdvancedConfiguration) {

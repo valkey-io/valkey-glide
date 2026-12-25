@@ -7,6 +7,7 @@ import connection_request.ConnectionRequestOuterClass;
 import glide.api.GlideClient;
 import glide.api.GlideClusterClient;
 import glide.api.models.configuration.AddressResolver;
+import glide.api.models.configuration.AdvancedGlideClusterClientConfiguration;
 import glide.api.models.configuration.BackoffStrategy;
 import glide.api.models.configuration.BaseClientConfiguration;
 import glide.api.models.configuration.ClientCircuitBreakerConfiguration;
@@ -594,6 +595,26 @@ public class ConnectionManagerTest {
                 ConnectionRequestOuterClass.CompressionBackend.LZ4,
                 request.getCompressionConfig().getBackend());
         assertEquals(128, request.getCompressionConfig().getMinCompressionSize());
+    }
+
+    @Test
+    void buildConnectionRequest_setsUnresponsiveNodeThresholdOnlyWhenGiven() {
+        assertFalse(
+                ConnectionManager.buildConnectionRequest(GlideClientConfiguration.builder().build())
+                        .hasUnresponsiveNodeThresholdMs());
+        GlideClusterClientConfiguration clusterConfig =
+                GlideClusterClientConfiguration.builder()
+                        .advancedConfiguration(
+                                AdvancedGlideClusterClientConfiguration.builder()
+                                        .unresponsiveNodeThresholdMs(250)
+                                        .build())
+                        .build();
+        assertEquals(
+                250,
+                ConnectionManager.buildConnectionRequest(clusterConfig).getUnresponsiveNodeThresholdMs());
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> AdvancedGlideClusterClientConfiguration.builder().unresponsiveNodeThresholdMs(0));
     }
 
     @Test
