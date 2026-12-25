@@ -57,7 +57,7 @@ jobs:
             - name: Set up JDK
               uses: actions/setup-java@v4
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
                   java-version: 17
 
             - name: Install shared software dependencies
@@ -133,7 +133,7 @@ jobs:
             - name: Set up JDK
               uses: actions/setup-java@v4
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
                   java-version: 17
 
             - name: Install protoc (protobuf)

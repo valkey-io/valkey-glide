@@ -780,6 +780,9 @@ pub(crate) fn create_rustls_config(
     // 1. Prefer platform verifier (recommended by rustls team for maximum compatibility)
     // 2. Fall back to custom root certificates only when explicitly provided
     // 3. Support client certificate authentication when needed
+    // rustls 0.23.49 deprecates ClientConfig::builder(). It still uses the
+    // process-default provider installed above, so keep it on this branch.
+    #[allow(deprecated)]
     let config = match tls_params {
         Some(tls_params) if tls_params.root_cert_store.is_some() => {
             // Custom root certificates explicitly provided - use them instead of platform verifier
