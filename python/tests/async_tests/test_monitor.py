@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+import contextlib
 import gc
 import warnings
 import weakref
@@ -12,7 +13,7 @@ from glide_shared.commands.core_options import MonitorMsg
 from glide_shared.config import GlideClientConfiguration
 
 from tests.async_tests.conftest import create_client
-from tests.utils.utils import create_client_config, wait_for
+from tests.utils.utils import create_client_config, sync_wait_for, wait_for
 
 
 def _client_list_contains_monitor(client_list: bytes, expected_lib_name: str) -> bool:
@@ -174,12 +175,24 @@ class TestMonitorAsync:
         dropped: Optional["weakref.ReferenceType[MonitorClient]"] = None
         trigger_lines: List[MonitorMsg] = []
 
+        def _collected() -> bool:
+            gc.collect()
+            return dropped is not None and dropped() is None
+
         def _collect_while_dropped_lives(msg: MonitorMsg) -> None:
             trigger_lines.append(msg)
-            # Another callback can hold the dropped client for a moment, so
-            # collect again on each line until it is gone.
+            # The dropped monitor's own callback holds it while it handles this
+            # line, and on trio the _safe_send closure it queues with
+            # run_sync_soon holds it until the event loop runs that closure. So
+            # one collection can miss it: retry on this thread (the loop keeps
+            # running while the test awaits) until the client is gone.
             if dropped is not None and dropped() is not None:
-                gc.collect()
+                with contextlib.suppress(TimeoutError):
+                    sync_wait_for(
+                        _collected,
+                        "The dropped monitor was never collected",
+                        timeout=1.0,
+                    )
 
         async def _trigger_got_a_new_line(seen: int) -> bool:
             await observer.ping()
