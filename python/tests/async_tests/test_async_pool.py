@@ -923,6 +923,34 @@ class TestPoolErrorHandling:
         with pytest.raises(Exception):
             await AsyncClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
 
+    async def test_pool_create_cancelled_mid_probe_closes_pool(self, monkeypatch):
+        """Cancelling create() while the probe connects still closes the pool."""
+        pools = []
+        init = AsyncClientPool.__init__
+
+        def _record(self, *args, **kwargs):
+            pools.append(self)
+            init(self, *args, **kwargs)
+
+        probe_started = asyncio.Event()
+
+        async def _hanging_probe(_config):
+            probe_started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(AsyncClientPool, "__init__", _record)
+        monkeypatch.setattr(GlideClient, "create", _hanging_probe)
+        task = asyncio.ensure_future(
+            AsyncClientPool.create(
+                _get_pool_client_config(False), PoolConfig(max_size=1, min_idle=1)
+            )
+        )
+        await probe_started.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert pools[0].is_closed
+
 
 # ─── Fork safety ──────────────────────────────────────────────────────────────
 
