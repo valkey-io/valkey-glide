@@ -6667,27 +6667,15 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         use tokio::sync::RwLock;
 
-        // A port nothing listens on, so connecting always fails (6379 may be taken).
-        // The socket is bound but never listens, and is leaked so the port stays reserved:
-        // a dropped port could be reused by a test server running in parallel, and connecting
-        // to a bound, non-listening port is refused.
-        let reserved = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)
-            .expect("create a socket");
-        let bind_addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
-        reserved.bind(&bind_addr.into()).expect("bind a free port");
-        let dead_port = reserved
-            .local_addr()
-            .expect("read the bound address")
-            .as_socket()
-            .expect("an IP socket address")
-            .port();
-        std::mem::forget(reserved);
         let config = ConnectionRequest {
             database_id: 0,
             cluster_mode_enabled: false,
             addresses: vec![NodeAddress {
                 host: "127.0.0.1".to_string(),
-                port: dead_port,
+                // Nothing listens on port 1, so connecting always fails. A free port from
+                // bind(0) could be taken by a test server running in parallel; port 1 needs
+                // root to bind and no test port helper or ephemeral range hands it out.
+                port: 1,
                 unix_socket_path: None,
             }],
             lazy_connect: true,
