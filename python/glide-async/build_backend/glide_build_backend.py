@@ -77,9 +77,7 @@ def build_sdist(
         SHARED_DIR.rename(dev_build)
     try:
         # Sources only: a development build leaves native libraries in glide_shared.
-        ignore_built = shutil.ignore_patterns(
-            "*.so", "*.dylib", "*.dll", "*.pyd", "__pycache__"
-        )
+        ignore_built = shutil.ignore_patterns("*.so", "*.dylib", "*.dll", "*.pyd")
         shutil.copytree(shared_source, SHARED_DIR, ignore=ignore_built)
         shutil.rmtree(FFI_SRC, ignore_errors=True)
         # What glide-sync's setup.py and MANIFEST.in leave out of its sdist.
