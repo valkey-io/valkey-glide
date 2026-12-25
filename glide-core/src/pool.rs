@@ -182,8 +182,10 @@ pub struct ClientPool {
     create_retry_at: Option<Instant>,
     /// `total_count` when the last failed create gave its slot back, less the
     /// clients discarded since. While a backoff is pending, `should_create`
-    /// starts a create only up to it, so one retry runs at a time however many
-    /// acquires wait.
+    /// starts a create only up to it, so each wait lets one create start
+    /// however many acquires wait. A create already running when the wait
+    /// began, such as the previous wait's retry, is in the base and does not
+    /// hold that one back.
     create_retry_base: u32,
 }
 
@@ -305,7 +307,7 @@ impl ClientPool {
     }
 
     /// Whether background creation should be triggered: room below max_size,
-    /// and, after a failed create, its backoff over and no retry running yet.
+    /// and, after a failed create, its wait over and no create started since.
     pub fn should_create(&self) -> bool {
         self.state == PoolState::Running
             && self.total_count < self.config.max_size
@@ -450,10 +452,10 @@ impl ClientPool {
     ///
     /// The create behind it failed, so [`should_create`](Self::should_create)
     /// refuses until a backoff passes: 100 ms, doubling with each failed step
-    /// up to 2 s, and then lets one retry run at a time. Creates that fail
-    /// while a backoff is pending (warmup, or creates started before the first
-    /// failure) count as the same step. Without it, a waiting acquire would
-    /// start the next create at once, and a create that fails at once (a
+    /// up to 2 s, and then lets one create start for that step. Creates that
+    /// fail while a backoff is pending (warmup, or creates started before the
+    /// first failure) count as the same step. Without it, a waiting acquire
+    /// would start the next create at once, and a create that fails at once (a
     /// failing credential provider) would repeat for the whole acquire timeout.
     pub fn release_reservation(&mut self) {
         self.total_count = self.total_count.saturating_sub(1);
