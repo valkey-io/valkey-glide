@@ -17,7 +17,6 @@
 # - A `clean` command to remove all generated build artifacts.
 #
 # Environment Variables:
-# - `GLIDE_SYNC_RELEASE=1`: enables release mode and triggers vendoring during sdist creation.
 # - `RELEASE_MODE=1`: builds the native libraries in release mode; the default when
 #   building from the sdist.
 # - `GLIDE_SYNC_RDMA=1`: builds the FFI layer with RDMA support; the default when
