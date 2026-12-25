@@ -5760,6 +5760,29 @@ pub struct ResponseArena {
 
 const MAX_ARENA_POOL_SIZE: usize = 16;
 thread_local! { static ARENA_POOL: std::cell::RefCell<Vec<ResponseArena>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+/// How much stack converting one reply may take before it stops recursing.
+/// [`ResponseArena::count_nodes`] and [`ArenaBuild::build`] recurse as deep as
+/// fits in it and take any aggregate further down from a loop, so they use
+/// about this much stack at most however deep a reply nests: a sync client
+/// converts on the foreign caller's thread, which can be as small as 32 KiB
+/// (Python's minimum).
+const CONVERT_STACK: usize = 16 * 1024;
+
+/// The current stack position: the address of a local. The stack grows down on
+/// every target this builds for, so it falls as calls nest.
+#[inline(always)]
+fn stack_position() -> usize {
+    let here = std::mem::MaybeUninit::<u8>::uninit();
+    here.as_ptr().addr()
+}
+
+fn is_aggregate(value: &Value) -> bool {
+    matches!(
+        value,
+        Value::Array(_) | Value::Map(_) | Value::Set(_) | Value::Push { .. }
+    )
+}
 impl ResponseArena {
     fn from_pool(value: &Value) -> Self {
         let nc = Self::count_nodes(value);
@@ -5801,21 +5824,86 @@ impl ResponseArena {
     /// Count total CommandResponse nodes needed for a Value tree.
     /// Maps use wrapper nodes: 1 wrapper per entry + key nodes + value nodes.
     fn count_nodes(value: &Value) -> usize {
+        if is_aggregate(value) {
+            Self::count_within(value, stack_position().saturating_sub(CONVERT_STACK))
+        } else {
+            1
+        }
+    }
+
+    /// [`Self::count_nodes`], recursing until the stack reaches `limit`.
+    fn count_within(value: &Value, limit: usize) -> usize {
         match value {
-            Value::Array(arr) => 1 + arr.iter().map(Self::count_nodes).sum::<usize>(),
+            Value::Array(_) | Value::Map(_) | Value::Set(_) | Value::Push { .. }
+                if stack_position() < limit =>
+            {
+                Self::count_in_loop(value)
+            }
+            Value::Array(arr) => {
+                1 + arr
+                    .iter()
+                    .map(|v| Self::count_child(v, limit))
+                    .sum::<usize>()
+            }
             Value::Map(map) => {
                 1 + map
                     .iter()
-                    .map(|(k, v)| 1 + Self::count_nodes(k) + Self::count_nodes(v))
+                    .map(|(k, v)| 1 + Self::count_child(k, limit) + Self::count_child(v, limit))
                     .sum::<usize>()
             }
-            Value::Set(arr) => 1 + arr.iter().map(Self::count_nodes).sum::<usize>(),
+            Value::Set(arr) => {
+                1 + arr
+                    .iter()
+                    .map(|v| Self::count_child(v, limit))
+                    .sum::<usize>()
+            }
             Value::Push { data, .. } => {
                 // Encoded as Map with 2 entries: wrapper + "kind"->str, wrapper + "values"->array
-                7 + data.iter().map(Self::count_nodes).sum::<usize>()
+                7 + data
+                    .iter()
+                    .map(|v| Self::count_child(v, limit))
+                    .sum::<usize>()
             }
             _ => 1,
         }
+    }
+
+    /// [`Self::count_within`] for a child: a scalar is one node, counted
+    /// without a call.
+    #[inline(always)]
+    fn count_child(value: &Value, limit: usize) -> usize {
+        if is_aggregate(value) {
+            Self::count_within(value, limit)
+        } else {
+            1
+        }
+    }
+
+    /// [`Self::count_nodes`] without recursion, for an aggregate past the
+    /// stack limit.
+    #[cold]
+    #[inline(never)]
+    fn count_in_loop(value: &Value) -> usize {
+        let mut count = 0;
+        let mut pending = vec![value];
+        while let Some(value) = pending.pop() {
+            count += match value {
+                Value::Array(items) | Value::Set(items) => {
+                    pending.extend(items);
+                    1
+                }
+                Value::Map(map) => {
+                    pending.extend(map.iter().flat_map(|(k, v)| [k, v]));
+                    1 + map.len()
+                }
+                Value::Push { data, .. } => {
+                    pending.extend(data);
+                    7
+                }
+                _ => 1,
+            };
+        }
+        count
     }
 
     /// Allocate a node in the arena, returning its index.
@@ -5843,12 +5931,87 @@ impl ResponseArena {
         self.strings.push(data);
         (ptr, len)
     }
+}
+
+/// An aggregate [`ArenaBuild::build_into`] left for later: its node, its value
+/// and its caller buffer.
+type Deferred = (usize, Value, Option<(*mut u8, usize)>);
+
+/// A reply being built into a [`ResponseArena`], and what bounds the stack
+/// building it takes.
+struct ArenaBuild {
+    arena: ResponseArena,
+    /// Where [`Self::build_into`] stops recursing (see [`CONVERT_STACK`]).
+    stack_limit: usize,
+    /// The aggregates found past `stack_limit`, with their node and caller
+    /// buffer, for [`Self::build`] to build next.
+    deferred: Vec<Deferred>,
+}
+
+impl std::ops::Deref for ArenaBuild {
+    type Target = ResponseArena;
+    fn deref(&self) -> &ResponseArena {
+        &self.arena
+    }
+}
+
+impl std::ops::DerefMut for ArenaBuild {
+    fn deref_mut(&mut self) -> &mut ResponseArena {
+        &mut self.arena
+    }
+}
+
+impl ArenaBuild {
+    fn new(arena: ResponseArena) -> Self {
+        ArenaBuild {
+            arena,
+            stack_limit: stack_position().saturating_sub(CONVERT_STACK),
+            deferred: Vec::new(),
+        }
+    }
 
     /// Build the response tree into the arena. Returns index of the root node.
+    ///
+    /// Recurses until the stack has taken [`CONVERT_STACK`]; the aggregates
+    /// found below that are built here, in turn, from where the root was.
     fn build(&mut self, value: Value, bufs: &[(*mut u8, usize)]) -> RedisResult<usize> {
         let idx = self.alloc_node();
-        self.build_into(idx, value, bufs)?;
+        // The root, the only value with more than one caller buffer, is
+        // never deferred.
+        self.build_into::<false>(idx, value, bufs)?;
+        if !self.deferred.is_empty() {
+            self.build_deferred()?;
+        }
         Ok(idx)
+    }
+
+    /// Build a value into a new node. Returns its index.
+    fn build_node(&mut self, value: Value, bufs: &[(*mut u8, usize)]) -> RedisResult<usize> {
+        let idx = self.alloc_node();
+        self.build_into::<true>(idx, value, bufs)?;
+        Ok(idx)
+    }
+
+    /// Leave an aggregate past the stack limit to [`Self::build_deferred`],
+    /// taking it out of `value` (taken by reference, so the caller's frame
+    /// holds no copy of it).
+    #[cold]
+    #[inline(never)]
+    fn defer(&mut self, idx: usize, value: &mut Value, bufs: &[(*mut u8, usize)]) {
+        let value = std::mem::replace(value, Value::Nil);
+        self.deferred.push((idx, value, bufs.first().copied()));
+    }
+
+    /// Build the deferred aggregates, and those they defer in turn.
+    #[cold]
+    #[inline(never)]
+    fn build_deferred(&mut self) -> RedisResult<()> {
+        while let Some((idx, value, buf)) = self.deferred.pop() {
+            // Not deferred again: this builds its own level, so every pass
+            // makes progress whatever the stack limit.
+            self.build_into::<false>(idx, value, buf.as_slice())?;
+        }
+        Ok(())
     }
 
     /// Build a value into a pre-allocated node at the given index.
@@ -5857,13 +6020,24 @@ impl ResponseArena {
     /// scalar value uses `bufs[0]`; an `Array` distributes `bufs[i]` to child
     /// `i`, enabling zero-copy multi-key reads (e.g. MGET-into-buffers). An
     /// empty slice means "no caller buffer" (normal heap-allocated response).
-    fn build_into(
+    ///
+    /// With `DEFER`, an aggregate past the stack limit is left to
+    /// [`Self::build_deferred`] with its caller buffer (one at most: only the
+    /// root, built without `DEFER`, gets more).
+    fn build_into<const DEFER: bool>(
         &mut self,
         idx: usize,
-        value: Value,
+        mut value: Value,
         bufs: &[(*mut u8, usize)],
     ) -> RedisResult<()> {
         match value {
+            Value::Array(_) | Value::Map(_) | Value::Set(_) | Value::Push { .. }
+                if DEFER && stack_position() < self.stack_limit =>
+            {
+                self.defer(idx, &mut value, bufs);
+                // Nil now: nothing to drop.
+                std::mem::forget(value);
+            }
             Value::Nil => {}
             Value::Okay => {
                 self.nodes[idx].response_type = ResponseType::Ok;
@@ -5936,7 +6110,7 @@ impl ResponseArena {
                 for (i, item) in arr.into_iter().enumerate() {
                     let ci = child_start + i;
                     let child_bufs = bufs.get(i).map(core::slice::from_ref).unwrap_or(&[]);
-                    self.build_into(ci, item, child_bufs)?;
+                    self.build_into::<true>(ci, item, child_bufs)?;
                 }
                 self.nodes[idx].response_type = ResponseType::Array;
                 self.nodes[idx].array_value_len = child_count as i64;
@@ -5952,9 +6126,9 @@ impl ResponseArena {
                 }
                 for (i, (k, v)) in map.into_iter().enumerate() {
                     let ki = self.nodes.len();
-                    self.build(k, &[])?;
+                    self.build_node(k, &[])?;
                     let vi = self.nodes.len();
-                    self.build(v, &[])?;
+                    self.build_node(v, &[])?;
                     // Pointers fixed up in finalize() along with array_value
                     self.nodes[wrapper_start + i].map_key = ki as *mut CommandResponse;
                     self.nodes[wrapper_start + i].map_value = vi as *mut CommandResponse;
@@ -5971,7 +6145,7 @@ impl ResponseArena {
                 }
                 for (i, item) in arr.into_iter().enumerate() {
                     let ci = child_start + i;
-                    self.build_into(ci, item, &[])?;
+                    self.build_into::<true>(ci, item, &[])?;
                 }
                 self.nodes[idx].response_type = ResponseType::Sets;
                 self.nodes[idx].sets_value_len = child_count as i64;
@@ -6024,7 +6198,7 @@ impl ResponseArena {
                 self.nodes[vk].string_value_len = len;
                 // values value (array)
                 let vv = self.nodes.len();
-                self.build(Value::Array(data), &[])?;
+                self.build_node(Value::Array(data), &[])?;
                 self.nodes[w1].map_key = vk as *mut CommandResponse;
                 self.nodes[w1].map_value = vv as *mut CommandResponse;
 
@@ -6036,7 +6210,9 @@ impl ResponseArena {
         }
         Ok(())
     }
+}
 
+impl ResponseArena {
     /// Finalize: convert index-based pointers to real pointers, then leak the arena.
     /// Returns pointer to root CommandResponse and an opaque arena pointer for freeing.
     fn finalize(mut self) -> (*mut CommandResponse, *mut ResponseArena) {
@@ -6079,9 +6255,9 @@ fn valkey_value_to_arena_response(
     value: Value,
     bufs: &[(*mut u8, usize)],
 ) -> RedisResult<(*mut CommandResponse, *mut ResponseArena)> {
-    let mut arena = ResponseArena::from_pool(&value);
-    arena.build(value, bufs)?;
-    Ok(arena.finalize())
+    let mut build = ArenaBuild::new(ResponseArena::from_pool(&value));
+    build.build(value, bufs)?;
+    Ok(build.arena.finalize())
 }
 
 /// Free an arena-allocated response tree in one shot.
@@ -6249,6 +6425,78 @@ mod tests_response_arena {
         let res = valkey_value_to_arena_response(value, &[(small.as_mut_ptr(), small.len())]);
         assert!(res.is_err(), "oversized value must not be copied");
         assert_eq!(&small[..], &[0u8; 4], "no partial write on error");
+    }
+
+    /// Converts a reply nested `levels` deep, in every aggregate, and checks it
+    /// down to its innermost value.
+    fn convert_nested(levels: usize) {
+        let wraps: [fn(Value) -> Value; 4] = [
+            |v| Value::Array(vec![v]),
+            |v| Value::Set(vec![v]),
+            |v| Value::Map(vec![(Value::Okay, v)]),
+            |v| Value::Push {
+                kind: redis::PushKind::Message,
+                data: vec![v],
+            },
+        ];
+        for wrap in wraps {
+            let mut value = Value::Int(7);
+            for _ in 0..levels {
+                value = wrap(value);
+            }
+            let (root, arena_ptr) =
+                valkey_value_to_arena_response(value, &[]).expect("arena build failed");
+            // Follow each aggregate's last child down to the scalar.
+            let mut node = unsafe { &*root };
+            loop {
+                let last = |len: i64| len as usize - 1;
+                node = unsafe {
+                    match node.response_type {
+                        ResponseType::Array => &*node.array_value.add(last(node.array_value_len)),
+                        ResponseType::Sets => &*node.sets_value.add(last(node.sets_value_len)),
+                        ResponseType::Map => {
+                            &*(*node.array_value.add(last(node.array_value_len))).map_value
+                        }
+                        _ => break,
+                    }
+                };
+            }
+            assert!(
+                matches!(node.response_type, ResponseType::Int),
+                "{levels} levels"
+            );
+            assert_eq!(node.int_value, 7, "{levels} levels");
+            unsafe { free_response_arena(arena_ptr) };
+        }
+    }
+
+    /// A reply nested as deep as the codec allows (256 levels) converts on a
+    /// 64 KiB stack: a sync client converts on the caller's thread, and musl
+    /// gives a thread 128 KiB.
+    #[test]
+    fn a_reply_at_the_nesting_limit_converts_on_a_small_stack() {
+        std::thread::Builder::new()
+            .stack_size(64 * 1024)
+            .spawn(|| convert_nested(256))
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A caller buffer gets its value even inside a subtree left for later
+    /// (past the stack limit).
+    #[test]
+    fn a_caller_buffer_gets_a_value_past_the_stack_limit() {
+        let mut value = Value::BulkString(bytes::Bytes::from_static(b"deep"));
+        for _ in 0..256 {
+            value = Value::Array(vec![value]);
+        }
+        let mut buf = [0u8; 4];
+        let (_, arena_ptr) =
+            valkey_value_to_arena_response(value, &[(buf.as_mut_ptr(), buf.len())])
+                .expect("arena build failed");
+        unsafe { free_response_arena(arena_ptr) };
+        assert_eq!(&buf, b"deep");
     }
 
     /// Map-shaped tree: exercises `finalize`'s index->pointer fixups for
