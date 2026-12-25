@@ -312,6 +312,8 @@ where
             connection_timeout: Some(params.connection_timeout),
             connection_retry_strategy: None,
             tcp_nodelay: params.tcp_nodelay,
+            // Reads never use the management connection.
+            track_unanswered: false,
             pubsub_synchronizer: None,
             iam_token_provider: None,
             cert_params_provider: None,
@@ -518,10 +520,12 @@ where
     let response_timeout = params.response_timeout;
     let info = get_connection_info_for_resolved_address(node.as_str(), params)?;
     // management connection does not require notifications or disconnect notifications
-    // or pubsub synchronizer (subscriptions only exist on user connections)
+    // or pubsub synchronizer (subscriptions only exist on user connections), and reads
+    // never use it
     if is_management {
         glide_connection_options.disconnect_notifier = None;
         glide_connection_options.pubsub_synchronizer = None;
+        glide_connection_options.track_unanswered = false;
     }
     C::connect(
         info,

@@ -68,6 +68,10 @@ pub struct ConnectionRequest {
     pub address_resolver: Option<Arc<dyn AddressResolver>>,
     pub client_circuit_breaker: Option<ClientCircuitBreakerConfig>,
     pub search_coordinator: bool,
+    /// Skip a node in the read rotations while the oldest request on its connection
+    /// has waited this long for a reply. See `unresponsive_node_threshold_ms` in
+    /// `ConnectionRequest`.
+    pub unresponsive_node_threshold: Option<Duration>,
 }
 
 /// Default connection timeout used when not specified in the request.
@@ -620,6 +624,10 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
         let pubsub_reconciliation_interval_ms =
             value.pubsub_reconciliation_interval_ms.filter(|&v| v != 0);
         let read_only = value.read_only.unwrap_or(false);
+        let unresponsive_node_threshold = value
+            .unresponsive_node_threshold_ms
+            .filter(|&ms| ms != 0)
+            .map(|ms| Duration::from_millis(ms.into()));
 
         let node_discovery_mode = value
             .node_discovery_mode
@@ -666,6 +674,7 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             pubsub_reconciliation_interval_ms,
             read_only,
             search_coordinator: value.search_coordinator,
+            unresponsive_node_threshold,
             node_discovery_mode,
             // Address resolver is not set from protobuf - it's set programmatically
             address_resolver: None,

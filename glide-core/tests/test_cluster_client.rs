@@ -1389,6 +1389,97 @@ mod cluster_client_tests {
         });
     }
 
+    /// With `unresponsive_node_threshold_ms` set, a replica that holds its reads with
+    /// its connection open leaves the read rotation after one read times out on it,
+    /// and rejoins once it answers.
+    #[rstest]
+    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+    fn test_read_rotation_skips_a_node_that_stopped_answering() {
+        block_on_all(async {
+            let default_timeout = glide_core::client::DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32;
+            let cluster = RedisCluster::new(false, &None, Some(3), Some(1));
+            let config = |read_from| TestConfiguration {
+                shared_server: false,
+                read_from: Some(read_from),
+                request_timeout: Some(default_timeout),
+                unresponsive_node_threshold_ms: Some(default_timeout),
+                ..Default::default()
+            };
+            let mut client =
+                create_cluster_client(Some(&cluster), config(ReadFrom::AllNodes)).await;
+            // Its replica route always reaches the replica.
+            let mut pauser = create_cluster_client(
+                Some(&cluster),
+                TestConfiguration {
+                    request_timeout: None,
+                    unresponsive_node_threshold_ms: None,
+                    ..config(ReadFrom::PreferReplica)
+                },
+            )
+            .await;
+            let key = "key";
+            let replica = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                redis::cluster_topology::get_slot(key.as_bytes()),
+                SlotAddr::ReplicaRequired,
+            )));
+            let mut set = redis::cmd("SET");
+            set.arg(key).arg("value");
+            client.send_command(&mut set, None).await.unwrap();
+            let mut wait = redis::cmd("WAIT");
+            wait.arg(1).arg(2000);
+            client.send_command(&mut wait, None).await.unwrap();
+            // Serial reads: (answered, timed out).
+            let read = |client: &mut Client, count: u32| {
+                let mut client = client.clone();
+                async move {
+                    let mut outcome = (0, 0);
+                    for _ in 0..count {
+                        match send_get(&mut client, key).await {
+                            Ok(_) => outcome.0 += 1,
+                            Err(error) if error.is_timeout() => outcome.1 += 1,
+                            Err(error) => panic!("{error}"),
+                        }
+                    }
+                    outcome
+                }
+            };
+
+            let mut pause = redis::cmd("CLIENT");
+            pause.arg("PAUSE").arg(3000).arg("ALL");
+            pauser
+                .send_command(&mut pause, Some(replica.clone()))
+                .await
+                .unwrap();
+            let (answered, timed_out) = read(&mut client, 20).await;
+            assert!(timed_out <= 1, "{timed_out} of 20 reads timed out");
+            assert_eq!(answered + timed_out, 20);
+
+            wait_for_pauses_to_end(&mut pauser, std::slice::from_ref(&replica)).await;
+            let mut reset = redis::cmd("CONFIG");
+            reset.arg("RESETSTAT");
+            pauser
+                .send_command(&mut reset, Some(replica.clone()))
+                .await
+                .unwrap();
+            assert_eq!(read(&mut client, 20).await, (20, 0));
+            let mut info = redis::cmd("INFO");
+            info.arg("commandstats");
+            let info: String = redis::from_owned_redis_value(
+                pauser.send_command(&mut info, Some(replica)).await.unwrap(),
+            )
+            .unwrap();
+            let replica_reads: u32 = info
+                .lines()
+                .find_map(|line| line.strip_prefix("cmdstat_get:calls="))
+                .and_then(|calls| calls.split(',').next()?.parse().ok())
+                .unwrap_or(0);
+            assert!(
+                replica_reads >= 5,
+                "the replica got {replica_reads} of 20 reads"
+            );
+        });
+    }
+
     #[rstest]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
     fn test_partial_results_keep_replies_when_a_primary_is_slow() {

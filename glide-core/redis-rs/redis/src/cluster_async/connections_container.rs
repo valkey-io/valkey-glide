@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
+use std::time::Duration;
 
 use tracing::debug;
 
@@ -314,6 +315,8 @@ pub(crate) struct ConnectionsContainer<Connection> {
     connection_map: DashMap<String, ClusterNode<Connection>>,
     pub(crate) slot_map: SlotMap,
     read_from_replica_strategy: ReadFromReplicaStrategy,
+    /// See [`crate::cluster::ClusterClientBuilder::unresponsive_node_threshold`].
+    unresponsive_node_threshold: Option<Duration>,
     topology_hash: TopologyHash,
     pub(crate) refresh_conn_state: RefreshConnectionStates,
 }
@@ -331,6 +334,7 @@ impl<Connection> Default for ConnectionsContainer<Connection> {
             connection_map: Default::default(),
             slot_map: Default::default(),
             read_from_replica_strategy: ReadFromReplicaStrategy::AlwaysFromPrimary,
+            unresponsive_node_threshold: None,
             topology_hash: 0,
             refresh_conn_state: Default::default(),
         }
@@ -339,14 +343,35 @@ impl<Connection> Default for ConnectionsContainer<Connection> {
 
 pub(crate) type ConnectionAndAddress<Connection> = (String, Connection);
 
+/// How long the oldest request on a node's user connection has waited for a reply.
+pub(crate) trait UnansweredFor {
+    /// See [`crate::aio::ConnectionLike::unanswered_for`].
+    fn unanswered_for(&self) -> Option<Duration>;
+}
+
+impl<C: crate::aio::ConnectionLike + Clone> UnansweredFor for ConnectionFuture<C> {
+    fn unanswered_for(&self) -> Option<Duration> {
+        // A connection still being made has nothing unanswered.
+        self.peek()?.unanswered_for()
+    }
+}
+
+#[cfg(test)]
+impl UnansweredFor for usize {
+    fn unanswered_for(&self) -> Option<Duration> {
+        None
+    }
+}
+
 impl<Connection> ConnectionsContainer<Connection>
 where
-    Connection: Clone,
+    Connection: Clone + UnansweredFor,
 {
     pub(crate) fn new(
         slot_map: SlotMap,
         connection_map: ConnectionsMap<Connection>,
         read_from_replica_strategy: ReadFromReplicaStrategy,
+        unresponsive_node_threshold: Option<Duration>,
         topology_hash: TopologyHash,
     ) -> Self {
         let connection_map = connection_map.0;
@@ -359,6 +384,7 @@ where
             connection_map,
             slot_map,
             read_from_replica_strategy,
+            unresponsive_node_threshold,
             topology_hash,
             refresh_conn_state: Default::default(),
         }
@@ -424,7 +450,7 @@ where
                 addrs.replicas()[index - 1].clone()
             };
 
-            if let Some(connection) = self.connection_for_address(address.as_str()) {
+            if let Some(connection) = self.connection_for_read(address.as_str()) {
                 let _ = slot_map_value.last_used_node_index.compare_exchange_weak(
                     initial_index,
                     index,
@@ -451,8 +477,7 @@ where
                 return self.connection_for_address(addrs.primary().as_str());
             }
             let index = (initial_index + check_count) % addrs.replicas().len();
-            if let Some(connection) = self.connection_for_address(addrs.replicas()[index].as_str())
-            {
+            if let Some(connection) = self.connection_for_read(addrs.replicas()[index].as_str()) {
                 let _ = slot_map_value.last_used_node_index.compare_exchange_weak(
                     initial_index,
                     index,
@@ -515,7 +540,7 @@ where
 
             // Check if this node's availability zone matches the user's availability zone.
             if let Some((address, connection_details)) =
-                self.connection_details_for_address(node_address.as_str())
+                self.connection_details_for_read(node_address.as_str())
             {
                 if self.az_for_address(&address).as_deref() == Some(client_az) {
                     // Attempt to update `last_used_node_index` with the index of this node.
@@ -558,7 +583,7 @@ where
 
             // Check if this replica’s availability zone matches the user’s availability zone.
             if let Some((address, connection_details)) =
-                self.connection_details_for_address(replica.as_str())
+                self.connection_details_for_read(replica.as_str())
             {
                 if self.az_for_address(&address).as_deref() == Some(client_az) {
                     // Attempt to update `last_used_node_index` with the index of this replica.
@@ -576,7 +601,7 @@ where
         // Step 2: Check if primary is in the same AZ
         if check_primary {
             if let Some((address, connection_details)) =
-                self.connection_details_for_address(addrs.primary().as_str())
+                self.connection_details_for_read(addrs.primary().as_str())
             {
                 if self.az_for_address(&address).as_deref() == Some(client_az) {
                     return Some((address, connection_details.conn));
@@ -849,6 +874,33 @@ where
         })
     }
 
+    /// Whether the read rotations skip a node: its user connection's oldest request has
+    /// waited at least [`Self::unresponsive_node_threshold`] for a reply.
+    fn stopped_answering(&self, connection: &Connection) -> bool {
+        self.unresponsive_node_threshold.is_some_and(|threshold| {
+            connection
+                .unanswered_for()
+                .is_some_and(|waited| waited >= threshold)
+        })
+    }
+
+    /// [`Self::connection_for_address`] for a read rotation: also `None` when the node
+    /// [stopped answering](Self::stopped_answering).
+    fn connection_for_read(&self, address: &str) -> Option<ConnectionAndAddress<Connection>> {
+        self.connection_for_address(address)
+            .filter(|(_, connection)| !self.stopped_answering(connection))
+    }
+
+    /// [`Self::connection_details_for_address`] for a read rotation: also `None` when the
+    /// node [stopped answering](Self::stopped_answering).
+    fn connection_details_for_read(
+        &self,
+        address: &str,
+    ) -> Option<ConnectionAndAddress<ConnectionDetails<Connection>>> {
+        self.connection_details_for_address(address)
+            .filter(|(_, details)| !self.stopped_answering(&details.conn))
+    }
+
     pub(crate) fn random_connections(
         &self,
         amount: usize,
@@ -1068,6 +1120,7 @@ mod tests {
             connection_map,
             read_from_replica_strategy: strategy
                 .unwrap_or(ReadFromReplicaStrategy::AZAffinity("use-1a".to_string())),
+            unresponsive_node_threshold: None,
             topology_hash: 0,
             refresh_conn_state: Default::default(),
         }
@@ -1126,6 +1179,7 @@ mod tests {
             slot_map,
             connection_map,
             read_from_replica_strategy: strategy,
+            unresponsive_node_threshold: None,
             topology_hash: 0,
             refresh_conn_state: Default::default(),
         }
