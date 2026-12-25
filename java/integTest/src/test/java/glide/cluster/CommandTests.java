@@ -3627,7 +3627,7 @@ public class CommandTests {
                     }
                 });
       assertInstanceOf(RequestException.class, exception.getCause());
-      assertTrue(exception.getCause().getMessage().contains("non-covered slots"));
+      assertTrue(exception.getCause().getMessage().contains("not covered"));
 
       Set<String> result = new LinkedHashSet<>();
       ClusterScanCursor cursor = ClusterScanCursor.initialCursor();
