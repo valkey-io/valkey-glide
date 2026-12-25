@@ -430,10 +430,10 @@ def build_sync_client(
     env = activate_venv(no_cache)
     generate_protobuf_files()
     env["GLIDE_VERSION"] = glide_version
-    # Set explicitly: setup.py builds in release mode with RDMA by default when it
-    # builds from an sdist, which is what `--wheel` does.
-    env["RELEASE_MODE"] = "1" if release else "0"
-    env["GLIDE_SYNC_RDMA"] = "1" if ffi_features else "0"
+    # setup.py builds in release mode with RDMA by default when it builds from an
+    # sdist, which is what `--wheel` does, so default both to off here.
+    env["RELEASE_MODE"] = "1" if release else env.get("RELEASE_MODE", "0")
+    env["GLIDE_SYNC_RDMA"] = "1" if ffi_features else env.get("GLIDE_SYNC_RDMA", "0")
 
     # Optionally clean build artifacts
     if no_cache:
