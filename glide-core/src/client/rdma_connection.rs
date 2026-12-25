@@ -240,10 +240,16 @@ mod with_rdma {
             self.inner.is_closed()
         }
 
-        // The three below have defaults on the trait, and a wrapper that does not
+        // The four below have defaults on the trait, and a wrapper that does not
         // delegate them silently answers for the connection it wraps rather than
         // from it: the default `get_az` reports no zone, which reads as "this node
-        // is in no availability zone" and quietly disables affinity routing.
+        // is in no availability zone" and quietly disables affinity routing, and the
+        // default `unanswered_for` keeps a node that stopped answering in the read
+        // rotations.
+        fn unanswered_for(&self) -> Option<Duration> {
+            self.inner.unanswered_for()
+        }
+
         fn get_az(&self) -> Option<String> {
             self.inner.get_az()
         }

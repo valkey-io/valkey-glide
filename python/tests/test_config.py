@@ -458,6 +458,25 @@ def test_connection_timeout_in_protobuf_request():
     assert request.connection_timeout == connection_timeout
 
 
+def test_unresponsive_node_threshold_in_protobuf_request():
+    request = GlideClientConfiguration(
+        [NodeAddress("127.0.0.1")]
+    )._create_a_protobuf_conn_request()
+    assert not request.HasField("unresponsive_node_threshold_ms")
+
+    config = GlideClusterClientConfiguration(
+        [NodeAddress("127.0.0.1")],
+        advanced_config=AdvancedGlideClusterClientConfiguration(
+            unresponsive_node_threshold=250
+        ),
+    )
+    request = config._create_a_protobuf_conn_request(cluster_mode=True)
+    assert request.unresponsive_node_threshold_ms == 250
+
+    with pytest.raises(ValueError, match="unresponsive_node_threshold"):
+        AdvancedGlideClientConfiguration(unresponsive_node_threshold=0)
+
+
 def test_reconnect_strategy_in_protobuf_request():
     reconnect_strategy = BackoffStrategy(7, 69, 3, 18)
     config = GlideClientConfiguration(

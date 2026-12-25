@@ -270,8 +270,20 @@ impl ResponseAggregate {
     }
 }
 
+/// Nanoseconds since a process-wide start, plus one so that 0 can mean "none".
+fn mono_now() -> u64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    START
+        .get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_nanos() as u64
+        + 1
+}
+
 struct InFlight {
     output: PipelineOutput,
+    /// When the request was written ([`mono_now`]), if the connection tracks it.
+    sent_at: u64,
     response_aggregate: ResponseAggregate,
     is_fenced: bool,
     fenced_result: Option<RedisResult<Value>>,
@@ -299,6 +311,18 @@ pub(crate) struct Pipeline<SinkItem> {
     sender: mpsc::Sender<PipelineMessage<SinkItem>>,
     push_manager: Arc<ArcSwap<PushManager>>,
     is_stream_closed: Arc<AtomicBool>,
+    activity: Arc<Activity>,
+    /// Aborts the driver task that owns the socket. See [`Pipeline::kill`].
+    abort_handle: AbortHandle,
+    /// Set once the server tracks keys for the client-side cache on this connection
+    /// (`CLIENT TRACKING ON`). Shared with the `PipelineSink`, which flushes the cache
+    /// when the connection closes.
+    tracking_on: Arc<AtomicBool>,
+}
+
+/// What the writer task records about the connection, for the [`Pipeline`] handles.
+#[derive(Default)]
+struct Activity {
     /// Monotonic liveness counter bumped by the writer task on each unit of
     /// progress: when it drains a message from the channel into the sink (a freed
     /// slot, in `start_send`) and when it receives a server response (in
@@ -307,14 +331,22 @@ pub(crate) struct Pipeline<SinkItem> {
     /// send must wait rather than fail. The `start_send` bump is the load-bearing
     /// one — under sustained backpressure the `Forward` combinator starves
     /// response reading, so a response-only signal would freeze. See
-    /// [`Self::send_recv`].
-    progress: Arc<AtomicU64>,
-    /// Aborts the driver task that owns the socket. See [`Pipeline::kill`].
-    abort_handle: AbortHandle,
-    /// Set once the server tracks keys for the client-side cache on this connection
-    /// (`CLIENT TRACKING ON`). Shared with the `PipelineSink`, which flushes the cache
-    /// when the connection closes.
-    tracking_on: Arc<AtomicBool>,
+    /// [`Pipeline::send_recv`].
+    progress: AtomicU64,
+    /// When the oldest request still waiting for its reply was written ([`mono_now`]),
+    /// or 0 when none is waiting. `None` unless the connection tracks it
+    /// ([`GlideConnectionOptions::track_unanswered`]), which spares the writer a clock
+    /// read per request.
+    oldest_unanswered: Option<AtomicU64>,
+}
+
+impl Activity {
+    fn new(track_unanswered: bool) -> Self {
+        Activity {
+            progress: AtomicU64::new(0),
+            oldest_unanswered: track_unanswered.then(|| AtomicU64::new(0)),
+        }
+    }
 }
 
 impl<SinkItem> Debug for Pipeline<SinkItem>
@@ -358,7 +390,7 @@ pin_project! {
         response_sync_lost: bool,
         cache: Option<Arc<dyn GlideCache>>,
         tracking_on: Arc<AtomicBool>,
-        progress: Arc<AtomicU64>,
+        activity: Arc<Activity>,
     }
 
         impl<T> PinnedDrop for PipelineSink<T> {
@@ -397,7 +429,7 @@ where
         is_stream_closed: Arc<AtomicBool>,
         cache: Option<Arc<dyn GlideCache>>,
         tracking_on: Arc<AtomicBool>,
-        progress: Arc<AtomicU64>,
+        activity: Arc<Activity>,
     ) -> Self
     where
         T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
@@ -412,7 +444,7 @@ where
             response_sync_lost: false,
             cache,
             tracking_on,
-            progress,
+            activity,
         }
     }
 
@@ -455,8 +487,13 @@ where
             };
             // A response (or push) arrived from the server: record liveness so
             // producers blocked on a full channel can tell "slow" from "dead".
-            self.progress.fetch_add(1, Ordering::Relaxed);
+            self.activity.progress.fetch_add(1, Ordering::Relaxed);
             self.as_mut().send_result(item);
+            let this = self.as_mut().project();
+            if let Some(oldest_unanswered) = &this.activity.oldest_unanswered {
+                let front = this.in_flight.front().map_or(0, |entry| entry.sent_at);
+                oldest_unanswered.store(front, Ordering::Relaxed);
+            }
         }
     }
 
@@ -728,6 +765,7 @@ where
         // channel and starves the response-reading path.
         self.as_mut()
             .project()
+            .activity
             .progress
             .fetch_add(1, Ordering::Relaxed);
 
@@ -764,8 +802,14 @@ where
             Ok(()) => {
                 let response_aggregate =
                     ResponseAggregate::new(pipeline_response_count, is_transaction);
+                let sent_at = if self_.activity.oldest_unanswered.is_some() {
+                    mono_now()
+                } else {
+                    0
+                };
                 let entry = InFlight {
                     output,
+                    sent_at,
                     response_aggregate,
                     is_fenced,
                     fenced_result: None,
@@ -776,6 +820,11 @@ where
                 // from shifting every later reply, e.g. by closing the connection when a request
                 // times out.
                 self_.in_flight.push_back(entry);
+                if let Some(oldest_unanswered) = &self_.activity.oldest_unanswered {
+                    if self_.in_flight.len() == 1 {
+                        oldest_unanswered.store(sent_at, Ordering::Relaxed);
+                    }
+                }
                 Ok(())
             }
             Err(err) => {
@@ -854,6 +903,8 @@ where
     /// burst headroom.
     const DEFAULT_BUFFER_SIZE: usize = 50;
 
+    /// A pipeline that doesn't track unanswered requests.
+    #[cfg(test)]
     fn new<T>(
         sink_stream: T,
         disconnect_notifier: Option<Box<dyn DisconnectNotifier>>,
@@ -871,6 +922,7 @@ where
             disconnect_notifier,
             cache,
             Self::DEFAULT_BUFFER_SIZE,
+            false,
         )
     }
 
@@ -883,11 +935,14 @@ where
     /// payloads. A larger capacity raises burst headroom before producers block,
     /// at the cost of more memory held in the channel (≈ capacity × payload size)
     /// and weaker backpressure pacing of the writer task.
+    ///
+    /// `track_unanswered`: see [`GlideConnectionOptions::track_unanswered`].
     fn new_with_buffer_size<T>(
         sink_stream: T,
         disconnect_notifier: Option<Box<dyn DisconnectNotifier>>,
         cache: Option<Arc<dyn GlideCache>>,
         buffer_size: usize,
+        track_unanswered: bool,
     ) -> (Self, impl Future<Output = ()>)
     where
         T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
@@ -900,7 +955,7 @@ where
         let push_manager: Arc<ArcSwap<PushManager>> =
             Arc::new(ArcSwap::new(Arc::new(PushManager::default())));
         let is_stream_closed = Arc::new(AtomicBool::new(false));
-        let progress = Arc::new(AtomicU64::new(0));
+        let activity = Arc::new(Activity::new(track_unanswered));
         let tracking_on = Arc::new(AtomicBool::new(false));
         let sink = PipelineSink::new::<SinkItem>(
             sink_stream,
@@ -909,7 +964,7 @@ where
             is_stream_closed.clone(),
             cache,
             tracking_on.clone(),
-            progress.clone(),
+            activity.clone(),
         );
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         let f = stream::poll_fn(move |cx| receiver.poll_recv(cx))
@@ -921,7 +976,7 @@ where
                 sender,
                 push_manager,
                 is_stream_closed,
-                progress,
+                activity,
                 abort_handle,
                 tracking_on,
             },
@@ -993,7 +1048,7 @@ where
             }
             // Channel full: fall back to the liveness-aware slow path (unchanged).
             Err(mpsc::error::TrySendError::Full(())) => loop {
-                let progress_before = self.progress.load(Ordering::Relaxed);
+                let progress_before = self.activity.progress.load(Ordering::Relaxed);
                 match tokio::time::timeout(liveness_tick, self.sender.reserve()).await {
                     Ok(Ok(permit)) => break permit,
                     Ok(Err(_closed)) => {
@@ -1014,7 +1069,7 @@ where
                             )
                             .into());
                         }
-                        if self.progress.load(Ordering::Relaxed) == progress_before {
+                        if self.activity.progress.load(Ordering::Relaxed) == progress_before {
                             no_progress_ticks += 1;
                             if no_progress_ticks >= DEAD_TICKS {
                                 // No progress across consecutive ticks while the channel
@@ -1104,6 +1159,17 @@ where
         self.is_stream_closed.load(Ordering::Relaxed)
     }
 
+    /// How long the oldest request still waiting for its reply has waited, or `None`
+    /// when none is waiting or the pipeline doesn't track it.
+    fn unanswered_for(&self) -> Option<Duration> {
+        let since = self
+            .activity
+            .oldest_unanswered
+            .as_ref()?
+            .load(Ordering::Relaxed);
+        (since != 0).then(|| Duration::from_nanos(mono_now().saturating_sub(since)))
+    }
+
     /// Tears the connection down immediately by aborting the driver task.
     ///
     /// Dropping all `Pipeline` clones is not enough to close the socket: the driver's
@@ -1176,10 +1242,12 @@ impl MultiplexedConnection {
     where
         C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
     {
-        let (mut pipeline, driver) = Pipeline::new(
+        let (mut pipeline, driver) = Pipeline::new_with_buffer_size(
             codec_over(stream),
             glide_connection_options.disconnect_notifier,
             connection_info.redis.cache.clone(),
+            Pipeline::<crate::cmd::SendBuf>::DEFAULT_BUFFER_SIZE,
+            glide_connection_options.track_unanswered,
         );
         let driver = Box::pin(driver);
         let pm = PushManager::new(
@@ -1540,6 +1608,10 @@ impl ConnectionLike for MultiplexedConnection {
         self.pipeline.is_closed()
     }
 
+    fn unanswered_for(&self) -> Option<Duration> {
+        self.pipeline.unanswered_for()
+    }
+
     /// Get the node's availability zone
     fn get_az(&self) -> Option<String> {
         self.availability_zone.clone()
@@ -1799,7 +1871,7 @@ mod tests {
     }
 
     /// A connection over `ResponseSink`, with the channels that see its writes and feed it
-    /// replies.
+    /// replies. It tracks unanswered requests.
     async fn connection_over_response_sink(
         response_timeout: Duration,
     ) -> (
@@ -1814,7 +1886,13 @@ mod tests {
             command_tx,
             response_rx,
         };
-        let (pipeline, driver) = Pipeline::new(sink, None, None);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(
+            sink,
+            None,
+            None,
+            Pipeline::<crate::cmd::SendBuf>::DEFAULT_BUFFER_SIZE,
+            true,
+        );
         let driver = tokio::spawn(driver);
         let connection = MultiplexedConnection::builder(pipeline)
             .with_response_timeout(response_timeout)
@@ -1995,6 +2073,48 @@ mod tests {
         }
     }
 
+    /// `unanswered_for` is the age of the oldest request still waiting for its reply: it
+    /// grows while the request waits, moves to the next request when the reply arrives,
+    /// and is `None` once every request is answered.
+    #[tokio::test]
+    async fn unanswered_for_follows_the_oldest_unanswered_request() {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+        let send_ping = || {
+            let connection = connection.clone();
+            tokio::spawn(async move { connection.send_packed_command(&crate::cmd("PING")).await })
+        };
+        assert_eq!(connection.unanswered_for(), None);
+
+        let first = send_ping();
+        command_rx
+            .recv()
+            .await
+            .expect("the first PING must be sent");
+        let pause = Duration::from_millis(20);
+        tokio::time::sleep(pause).await;
+        let second = send_ping();
+        command_rx
+            .recv()
+            .await
+            .expect("the second PING must be sent");
+        let first_waited = connection.unanswered_for().expect("the first PING waits");
+        assert!(first_waited >= pause, "{first_waited:?}");
+
+        response_tx.try_send(Ok(Value::Okay)).unwrap();
+        first.await.unwrap().unwrap();
+        let second_waited = connection.unanswered_for().expect("the second PING waits");
+        assert!(
+            second_waited < first_waited,
+            "{second_waited:?} {first_waited:?}"
+        );
+
+        response_tx.try_send(Ok(Value::Okay)).unwrap();
+        second.await.unwrap().unwrap();
+        assert_eq!(connection.unanswered_for(), None);
+        driver.abort();
+    }
+
     /// A connection whose driver exited on a protocol desync reads closed. The
     /// driver is spawned and awaited as a caller would, so this also covers the
     /// drop of the finished driver future.
@@ -2083,7 +2203,7 @@ mod tests {
                 is_stream_closed.clone(),
                 None,
                 Arc::new(AtomicBool::new(false)),
-                Arc::new(AtomicU64::new(0)),
+                Arc::new(Activity::default()),
             ));
             assert!(matches!(
                 sink.as_mut().poll_ready(&mut noop_context()),
@@ -3324,7 +3444,7 @@ mod tests {
             inner_rx: resp_rx,
         };
 
-        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 3);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 3, false);
         std::mem::forget(driver); // never drain, so the channel stays full
 
         // Fill the 3 buffer slots with sends that then park awaiting responses.
@@ -3377,7 +3497,7 @@ mod tests {
         let (sink, server) = MockServerSink::new(Duration::ZERO, usize::MAX);
         let server_handle = tokio::spawn(server);
 
-        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50, false);
         let driver_handle = tokio::spawn(driver);
 
         let mut handles = Vec::new();
@@ -3412,7 +3532,7 @@ mod tests {
         // them with FatalSendError; a liveness-aware send-timeout must not.
         let (sink, server) = MockServerSink::new(Duration::from_millis(10), 2);
         let server_handle = tokio::spawn(server);
-        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50, false);
         let driver_handle = tokio::spawn(driver);
 
         let mut handles = Vec::new();
@@ -3462,7 +3582,7 @@ mod tests {
         // retryable error against the already-overloaded connection.
         let (sink, server) = MockServerSink::new(Duration::from_millis(10), 2);
         let server_handle = tokio::spawn(server);
-        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50, false);
         let driver_handle = tokio::spawn(driver);
 
         let timeout = Duration::from_millis(150);
@@ -3523,7 +3643,7 @@ mod tests {
         // producer's send must fail promptly with FatalSendError rather than spin
         // in the liveness loop waiting for capacity that will never free.
         let (sink, _server) = MockServerSink::new(Duration::ZERO, usize::MAX);
-        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 50, false);
         drop(driver); // writer/receiver gone -> channel closed
 
         let start = std::time::Instant::now();
@@ -3604,7 +3724,7 @@ mod tests {
         let (sink, server) = MockServerSink::new(latency, window);
         let shared = sink.shared.clone();
         let server_handle = tokio::spawn(server);
-        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, buffer);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, buffer, false);
         let driver_handle = tokio::spawn(driver);
 
         // Build the command once (SET k <payload-bytes>); clone the packed bytes
@@ -3797,7 +3917,7 @@ mod tests {
     ) {
         let (resp_tx, resp_rx) = futures_mpsc::channel::<RedisResult<Value>>(64);
         let (pipeline, driver) =
-            Pipeline::new_with_buffer_size(ReadProgressSink { resp_rx }, None, None, 1);
+            Pipeline::new_with_buffer_size(ReadProgressSink { resp_rx }, None, None, 1, false);
         let driver_handle = tokio::spawn(driver);
 
         // buffer_size (1) in the channel + 1 buffered by `Forward` = 2 absorbed.

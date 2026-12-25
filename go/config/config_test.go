@@ -1577,6 +1577,41 @@ func TestClusterConfig_PubSubReconciliationIntervalMs(t *testing.T) {
 	assert.Nil(t, request.PubsubReconciliationIntervalMs)
 }
 
+func TestConfig_UnresponsiveNodeThreshold(t *testing.T) {
+	toProtobuf := map[string]func(*time.Duration) (*protobuf.ConnectionRequest, error){
+		"standalone": func(threshold *time.Duration) (*protobuf.ConnectionRequest, error) {
+			advanced := NewAdvancedClientConfiguration()
+			if threshold != nil {
+				advanced.WithUnresponsiveNodeThreshold(*threshold)
+			}
+			return NewClientConfiguration().WithAdvancedConfiguration(advanced).ToProtobuf()
+		},
+		"cluster": func(threshold *time.Duration) (*protobuf.ConnectionRequest, error) {
+			advanced := NewAdvancedClusterClientConfiguration()
+			if threshold != nil {
+				advanced.WithUnresponsiveNodeThreshold(*threshold)
+			}
+			return NewClusterClientConfiguration().WithAdvancedConfiguration(advanced).ToProtobuf()
+		},
+	}
+	for mode, build := range toProtobuf {
+		t.Run(mode, func(t *testing.T) {
+			request, err := build(nil)
+			assert.NoError(t, err)
+			assert.Nil(t, request.UnresponsiveNodeThresholdMs)
+
+			threshold := 250 * time.Millisecond
+			request, err = build(&threshold)
+			assert.NoError(t, err)
+			assert.Equal(t, uint32(250), request.GetUnresponsiveNodeThresholdMs())
+
+			threshold = 0
+			_, err = build(&threshold)
+			assert.Error(t, err)
+		})
+	}
+}
+
 // ============================================================================
 // Compression Configuration Tests
 // ============================================================================

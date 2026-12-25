@@ -3812,6 +3812,10 @@ async fn create_cluster_client(
 
     builder = builder.search_coordinator(request.search_coordinator);
 
+    if let Some(threshold) = request.unresponsive_node_threshold {
+        builder = builder.unresponsive_node_threshold(threshold);
+    }
+
     // Pass the address resolver to the builder for use during topology refresh
     if let Some(resolver) = address_resolver.clone() {
         builder = builder.address_resolver(resolver);
@@ -8804,6 +8808,7 @@ mod tests {
             false,
             Duration::from_secs(5),
             None,
+            false,
             false,
             None,
             None,

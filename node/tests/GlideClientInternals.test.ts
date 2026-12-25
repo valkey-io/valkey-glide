@@ -263,6 +263,24 @@ describe("Search coordinator configuration", () => {
     });
 });
 
+describe("Unresponsive node threshold configuration", () => {
+    it("maps unresponsiveNodeThresholdMs into the connection request only when set", () => {
+        const addresses = [{ host: "localhost", port: 6379 }];
+        const decode = (options: GlideClusterClientConfiguration) =>
+            connection_request.ConnectionRequest.decode(
+                GlideClusterClient.serializeConfig(options).bytes,
+            ).unresponsiveNodeThresholdMs ?? undefined;
+
+        expect(decode({ addresses })).toBeUndefined();
+        expect(
+            decode({
+                addresses,
+                advancedConfiguration: { unresponsiveNodeThresholdMs: 250 },
+            }),
+        ).toBe(250);
+    });
+});
+
 describe("ReadFrom strategy configuration", () => {
     it.each([
         ["primary", connection_request.ReadFrom.Primary],
