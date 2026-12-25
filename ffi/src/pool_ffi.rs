@@ -390,6 +390,14 @@ unsafe fn pool_create_impl(
                 );
                 return POOL_ERROR_UNSUPPORTED_CONFIG;
             }
+        } else if credential_provider.is_some() {
+            // Bytes that do not parse hold no IAM configuration either.
+            glide_logger::log_error(
+                "pool",
+                "A credential provider was supplied but the pool's connection request \
+                 does not parse.",
+            );
+            return POOL_ERROR_INVALID_CONFIG;
         }
         req.ok()
             .and_then(|r| {
@@ -2070,10 +2078,11 @@ mod pool_credential_provider_tests {
         assert_eq!(result, POOL_ERROR_UNSUPPORTED_CONFIG);
     }
 
-    #[test]
-    fn provider_without_iam_config_is_rejected() {
-        let result = create(&request(false, false, true), 0, PROVIDER_ID);
-        assert_eq!(result, POOL_ERROR_INVALID_CONFIG);
+    #[rstest::rstest]
+    #[case::no_iam_config(request(false, false, true))]
+    #[case::unparsable_request(vec![0xff])]
+    fn provider_without_iam_config_is_rejected(#[case] bytes: Vec<u8>) {
+        assert_eq!(create(&bytes, 0, PROVIDER_ID), POOL_ERROR_INVALID_CONFIG);
     }
 
     #[derive(Debug, Clone, Copy)]
