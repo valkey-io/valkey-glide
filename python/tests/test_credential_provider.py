@@ -3,6 +3,9 @@
 import asyncio
 import gc
 import os
+import subprocess
+import sys
+import textwrap
 import threading
 import warnings
 import weakref
@@ -722,3 +725,52 @@ async def test_async_direct_provider_partial_pipe_setup_failure_releases_ownersh
     finally:
         for fd in {*pipe_read_fds, *fake_lib.pipe_write_fds}:
             os.close(fd)
+
+
+def test_exit_while_native_threads_call_the_provider_does_not_abort():
+    # Before 3.13.8, CPython ends a native thread that calls into it after
+    # finalization starts with pthread_exit, which aborted the process.
+    script = textwrap.dedent("""
+        import threading
+
+        from glide_sync import (
+            GlideClient, GlideClientConfiguration, IamAuthConfig, NodeAddress,
+            ServerCredentials, ServiceType,
+        )
+
+        calls = threading.Semaphore(0)
+
+        def provider():
+            calls.release()
+            raise RuntimeError("credentials unavailable")
+
+        config = GlideClientConfiguration(
+            [NodeAddress("127.0.0.1", 1)],
+            use_tls=True,
+            credentials=ServerCredentials(
+                username="user",
+                iam_config=IamAuthConfig(
+                    "cluster", ServiceType.ELASTICACHE, "us-east-1",
+                    credential_provider=provider,
+                ),
+            ),
+        )
+
+        def create_forever():
+            while True:
+                try:
+                    GlideClient.create(config)
+                except Exception:
+                    pass
+
+        for _ in range(8):
+            threading.Thread(target=create_forever, daemon=True).start()
+        for _ in range(200):
+            assert calls.acquire(timeout=10), "the provider was not called"
+        """)
+
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=60
+    )
+
+    assert result.returncode == 0, (result.returncode, result.stderr[-2000:])
