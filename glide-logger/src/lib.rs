@@ -44,7 +44,6 @@ type FileReload = Handle<
 pub struct Reloads {
     console_reload: RwLock<reload::Handle<InnerFiltered, Registry>>,
     file_reload: RwLock<FileReload>,
-    subscriber_installed: bool,
 }
 
 pub struct InitiateOnce {
@@ -178,17 +177,16 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
         // Use try_init() instead of init() to gracefully handle the case where
         // a tracing subscriber has already been set by the application.
         // This allows applications to control their own logging configuration.
-        let subscriber_installed = tracing_subscriber::registry()
+        tracing_subscriber::registry()
             .with(stdout_layer)
             .with(file_layer)
             .with(targets_filter)
             .try_init()
-            .is_ok(); // An application-owned subscriber remains in control when already set.
+            .ok(); // Ignore the error if subscriber already set
 
         let reloads: Reloads = Reloads {
             console_reload: RwLock::new(stdout_reload),
             file_reload: RwLock::new(file_reload),
-            subscriber_installed,
         };
         reloads
     });
@@ -232,30 +230,19 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
                 }
             };
             let file_appender = OptionalRollingFileAppender(Some(appender));
-
-            if !reloads.subscriber_installed {
-                // A host-owned subscriber cannot be reconfigured through these reload handles.
-                // Keep the existing behavior: let the host receive events without treating a
-                // valid file path as an initialization failure.
-                set_current_max_verbosity(&level);
-                return Ok(level);
-            }
-
-            reloads
+            let _ = reloads
                 .file_reload
                 .write()
                 .expect("error reloading file appender")
                 .modify(|layer| {
                     *layer.filter_mut() = level_filter;
                     *layer.inner_mut().writer_mut() = file_appender;
-                })
-                .map_err(|error| format!("Failed to configure file logger: {error}"))?;
-            reloads
+                });
+            let _ = reloads
                 .console_reload
                 .write()
                 .expect("error reloading stdout")
-                .modify(|layer| *layer.filter_mut() = LevelFilter::OFF)
-                .map_err(|error| format!("Failed to disable console logging: {error}"))?;
+                .modify(|layer| *layer.filter_mut() = LevelFilter::OFF);
         }
     };
     // Publish the effective max verbosity for the cheap lazy-macro gate.
@@ -278,7 +265,7 @@ fn set_current_max_verbosity(level: &Level) {
 }
 
 fn restore_console_after_first_init_failure(reloads: &Reloads, initialized_subscriber: bool) {
-    if !initialized_subscriber || !reloads.subscriber_installed {
+    if !initialized_subscriber {
         return;
     }
     if let Ok(handle) = reloads.console_reload.write() {
