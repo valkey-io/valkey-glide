@@ -148,6 +148,43 @@ impl PoolMutex {
     }
 }
 
+/// Tracks a single acquire across a Rust polling loop. A timeout or a dropped
+/// future must withdraw its demand even if another caller takes the next client.
+pub struct PoolWaiter {
+    pool_id: u64,
+    waiting: bool,
+}
+
+impl PoolWaiter {
+    pub fn new(pool_id: u64) -> Self {
+        Self {
+            pool_id,
+            waiting: false,
+        }
+    }
+
+    /// Call under the lock that produced the acquire result, before reserving.
+    pub fn record(&mut self, pool: &mut ClientPool, result: i64) {
+        pool.update_waiter(self.waiting, result);
+        self.waiting = result == -3;
+    }
+}
+
+impl Drop for PoolWaiter {
+    fn drop(&mut self) {
+        if self.waiting {
+            cancel_wait(self.pool_id);
+        }
+    }
+}
+
+/// Withdraw an acquire that stopped polling after an exhausted result.
+pub fn cancel_wait(pool_id: u64) {
+    if let Some(pool) = get_pool(pool_id) {
+        pool.lock().end_wait();
+    }
+}
+
 /// The client-instance pool. The registry shares it behind a [`PoolMutex`].
 pub struct ClientPool {
     pub config: PoolConfig,
@@ -158,6 +195,10 @@ pub struct ClientPool {
     pub in_use: HashMap<u64, PooledClient>,
     /// Current total count (idle + in_use + creating).
     pub total_count: u32,
+    /// Warmup and on-demand reservations that have not yet settled.
+    creating: u32,
+    /// Acquires waiting for a client, counted once across all their polls.
+    waiting: usize,
     pub state: PoolState,
     /// Condvar notified when a client is returned to idle (for blocking acquire).
     pub release_notify: Arc<(std::sync::Mutex<()>, std::sync::Condvar)>,
@@ -209,6 +250,8 @@ impl ClientPool {
             idle: VecDeque::new(),
             in_use: HashMap::new(),
             total_count: 0,
+            creating: 0,
+            waiting: 0,
             state: PoolState::Running,
             release_notify: Arc::new((std::sync::Mutex::new(()), std::sync::Condvar::new())),
             discarded_ids: Vec::new(),
@@ -284,44 +327,64 @@ impl ClientPool {
         Some(entry)
     }
 
-    /// Whether background creation should be triggered (room below max_size).
+    /// Count only a poll that starts or finishes a wait. A successful caller
+    /// stops contributing demand before another poll can reserve its slot.
+    pub fn update_waiter(&mut self, was_waiting: bool, result: i64) {
+        match (was_waiting, result == -3) {
+            (false, true) => self.waiting += 1,
+            (true, false) => self.end_wait(),
+            _ => {}
+        }
+    }
+
+    fn end_wait(&mut self) {
+        self.waiting = self.waiting.saturating_sub(1);
+    }
+
+    /// One-shot callers do not register a wait, but can still start one create.
     pub fn should_create(&self) -> bool {
-        self.state == PoolState::Running && self.total_count < self.config.max_size
+        self.state == PoolState::Running
+            && self.total_count < self.config.max_size
+            && (self.creating as usize) < self.waiting.max(1)
     }
 
-    /// Add a newly created client to the idle pool. Returns the assigned client_id.
-    /// Increments total_count. Use `add_client_reserved` if the slot was pre-reserved.
-    pub fn add_client(&mut self, client: GlideClient) -> u64 {
-        // Enable the borrow-time IAM reconcile for every pooled client, regardless
-        // of which binding created it (Java/Node call this directly). Marking at the
-        // pool's ownership boundary means no binding can forget to mark.
-        client.mark_pool_managed();
-        let client_id = self.next_id();
-        let flag = Arc::new(AtomicU32::new(0));
-        let entry = PooledClient {
-            client_id,
-            client,
-            created_at: Instant::now(),
-            last_idle_at: Instant::now(),
-            borrowed_at: None,
-            state: ClientState::Idle,
-            is_blocking: flag.clone(),
-        };
-        self.idle.push_back(entry);
+    /// Check demand and reserve capacity together under the pool lock.
+    pub fn reserve_create(&mut self) -> bool {
+        if !self.should_create() {
+            return false;
+        }
         self.total_count += 1;
-        get_blocking_flag_registry().insert(client_id, flag);
+        self.creating += 1;
+        true
+    }
+
+    /// Add a newly created client without a reservation.
+    pub fn add_client(&mut self, client: GlideClient) -> u64 {
+        self.total_count += 1;
+        let client_id = self.next_id();
+        self.seat(client_id, client);
         client_id
     }
 
-    /// Add a newly created client to the idle pool when the caller already
-    /// pre-incremented total_count (e.g., background creation after should_create check).
-    /// Returns the assigned client_id.
+    /// Fill a slot from [`Self::reserve_create`] or [`Self::reserve_warmup_slots`].
     pub fn add_client_reserved(&mut self, client: GlideClient) -> u64 {
-        // See `add_client`: mark at the pool ownership boundary so every binding is covered.
-        client.mark_pool_managed();
         let client_id = self.next_id();
+        self.seat_reserved(client_id, client);
+        client_id
+    }
+
+    /// Complete a reservation using the id allocated before the FFI dial.
+    pub fn seat_reserved(&mut self, client_id: u64, client: GlideClient) {
+        // Older callers reserved by incrementing total_count alone.
+        self.creating = self.creating.saturating_sub(1);
+        self.seat(client_id, client);
+    }
+
+    fn seat(&mut self, client_id: u64, client: GlideClient) {
+        // Enable borrow-time IAM reconciliation for every binding.
+        client.mark_pool_managed();
         let flag = Arc::new(AtomicU32::new(0));
-        let entry = PooledClient {
+        self.idle.push_back(PooledClient {
             client_id,
             client,
             created_at: Instant::now(),
@@ -329,10 +392,8 @@ impl ClientPool {
             borrowed_at: None,
             state: ClientState::Idle,
             is_blocking: flag.clone(),
-        };
-        self.idle.push_back(entry);
+        });
         get_blocking_flag_registry().insert(client_id, flag);
-        client_id
     }
 
     /// Reserve `n` slots against `max_size` up front, before any warmup connection
@@ -347,6 +408,7 @@ impl ClientPool {
     pub fn reserve_warmup_slots(&mut self, n: u32) -> u32 {
         let reserved = self.config.max_size.saturating_sub(self.total_count).min(n);
         self.total_count += reserved;
+        self.creating += reserved;
         reserved
     }
 
@@ -411,6 +473,8 @@ impl ClientPool {
     /// Give back a slot reserved by a binding that never became a client.
     /// No id exists, so there is nothing for a binding to reclaim.
     pub fn release_reservation(&mut self) {
+        // Destroy may already have cleared the counters while the dial ran.
+        self.creating = self.creating.saturating_sub(1);
         self.total_count = self.total_count.saturating_sub(1);
         let (_, condvar) = &*self.release_notify;
         condvar.notify_one();
@@ -457,6 +521,8 @@ impl ClientPool {
         pool.leases.clear();
         pool.client_leases.clear();
         pool.total_count = 0;
+        pool.creating = 0;
+        pool.waiting = 0;
         drop(pool);
 
         if borrowed > 0 {
@@ -2441,8 +2507,9 @@ mod client_pool_marking_tests {
     async fn add_client_reserved_marks_pool_managed() {
         let client = lazy_client().await;
         let mut pool = test_pool();
-        pool.total_count += 1;
+        assert!(pool.reserve_create());
         let id = pool.add_client_reserved(client);
+        assert_eq!(pool.creating, 0);
         let entry = pool
             .idle
             .iter()
@@ -2506,55 +2573,94 @@ mod client_pool_marking_tests {
         assert_eq!(pool.total_count, 4);
     }
 
+    #[tokio::test]
+    async fn pre_counted_slot_does_not_underflow_pending_creates() {
+        let mut pool = warmup_pool(2, 0);
+        pool.total_count += 1;
+        pool.add_client_reserved(lazy_client().await);
+        assert!(pool.try_acquire() >= 0);
+        assert!(pool.reserve_create());
+    }
+
+    #[test]
+    fn repeated_polls_reserve_one_create_per_waiter() {
+        let mut pool = warmup_pool(10, 0);
+        for callers in 1..=10 {
+            for poll in 0..20 {
+                let result = pool.try_acquire_lease();
+                assert_eq!(result, -3);
+                pool.update_waiter(poll != 0, result);
+                assert_eq!(pool.reserve_create(), poll == 0);
+            }
+            assert_eq!(pool.total_count, callers);
+        }
+    }
+
+    #[test]
+    fn failed_creates_restore_capacity_for_parallel_retries() {
+        let mut pool = warmup_pool(4, 0);
+        for _ in 0..2 {
+            pool.update_waiter(false, -3);
+            assert!(pool.reserve_create());
+        }
+        pool.release_reservation();
+        pool.release_reservation();
+        assert_eq!(pool.total_count, 0);
+        assert!(pool.reserve_create());
+        assert!(pool.reserve_create());
+        assert!(!pool.reserve_create());
+    }
+
+    #[test]
+    fn one_shot_acquire_can_start_one_create_and_retry() {
+        let mut pool = warmup_pool(4, 0);
+        assert!(pool.reserve_create());
+        assert!(!pool.reserve_create());
+        pool.release_reservation();
+        assert!(pool.reserve_create());
+        pool.state = super::PoolState::Closed;
+        pool.release_reservation();
+        assert!(!pool.reserve_create());
+    }
+
+    #[tokio::test]
+    async fn acquired_waiter_stops_counting_before_the_next_poll() {
+        let mut pool = warmup_pool(4, 0);
+        for _ in 0..2 {
+            pool.update_waiter(false, -3);
+            assert!(pool.reserve_create());
+        }
+        pool.add_client_reserved(lazy_client().await);
+        let lease = pool.try_acquire_lease();
+        assert!(lease >= 0);
+        pool.update_waiter(true, lease);
+        assert!(
+            !pool.reserve_create(),
+            "the other waiter already has a dial"
+        );
+        pool.release_reservation();
+        assert!(pool.reserve_create(), "the failed dial should be retried");
+    }
+
     /// An acquirer racing the warmup window must not spawn an on-demand client
     /// redundant with a warmup connection still in flight.
-    ///
-    /// The defect is purely in the accounting `should_create()` reads, so this models
-    /// it without the network. `run(reserve)` counts how many on-demand spawns
-    /// `should_create()` authorises during warmup: with `reserve=true` (the fix) the
-    /// pool reads as full and authorises none; with `reserve=false` (pre-fix) it keeps
-    /// returning true and authorises `max_size` surplus spawns. Both arms run here, so
-    /// the A-B lives in the test itself rather than depending on hand-editing the fix.
     #[tokio::test]
     async fn warmup_window_does_not_authorise_surplus_on_demand() {
         let max_size = 4u32;
-
-        /// Returns how many on-demand spawns `should_create()` authorises during
-        /// warmup. With `reserve=true` the slots are reserved up front (fixed path)
-        /// so it authorises none; with `reserve=false` (pre-fix) it over-authorises.
-        // Mirrors the binding's fetch_add so a wrong spawn over-shoots.
-        async fn surplus_spawns_during_warmup(max_size: u32, reserve: bool) -> u32 {
-            let mut pool = warmup_pool(max_size, max_size);
-            if reserve {
-                assert_eq!(pool.reserve_warmup_slots(max_size), max_size);
-            }
-            let mut surplus = 0;
-            for _ in 0..16 {
-                if pool.try_acquire() < 0 && pool.should_create() {
-                    pool.total_count += 1;
-                    surplus += 1;
-                }
-            }
-            surplus
-        }
-
-        // A: pre-fix — warmup slots uncounted, so every racing acquirer over-creates.
-        assert_eq!(
-            surplus_spawns_during_warmup(max_size, false).await,
-            max_size,
-            "pre-fix: unreserved warmup window authorises max_size surplus spawns"
-        );
-
-        // B: fixed — reserved slots make the pool read as full, authorising none.
-        assert_eq!(
-            surplus_spawns_during_warmup(max_size, true).await,
-            0,
-            "no on-demand spawn may be authorised while warmup fills the pool"
-        );
+        let mut pool = warmup_pool(max_size, 2);
+        assert_eq!(pool.reserve_warmup_slots(2), 2);
+        pool.update_waiter(false, -3);
+        assert!(!pool.reserve_create(), "warmup already covers this waiter");
+        pool.update_waiter(false, -3);
+        assert!(!pool.reserve_create());
+        pool.update_waiter(false, -3);
+        assert!(pool.reserve_create(), "only the third waiter needs a dial");
+        assert!(!pool.reserve_create());
 
         // Warmup connections then land on the reserved slots and settle at max_size.
         let mut pool = warmup_pool(max_size, max_size);
         assert_eq!(pool.reserve_warmup_slots(max_size), max_size);
+        assert!(!pool.reserve_create());
         for _ in 0..max_size {
             let client = lazy_client().await;
             pool.add_client_reserved(client);
@@ -6068,8 +6174,7 @@ mod client_pool_tests {
     #[test]
     fn release_reservation_reports_nothing() {
         let mut pool = ClientPool::new(test_pool_config(Duration::from_secs(5))).unwrap();
-        // Bindings reserve a slot with a bare increment before creating the client.
-        pool.total_count += 1;
+        assert!(pool.reserve_create());
 
         pool.release_reservation();
 

@@ -99,8 +99,8 @@ class TestPoolBorrowBackends:
                 def __getattr__(self, name):
                     return getattr(self._lib, name)
 
-                def glide_pool_try_acquire(self, pool_id):
-                    client_id = self._lib.glide_pool_try_acquire(pool_id)
+                def glide_pool_poll_acquire(self, pool_id, waiting):
+                    client_id = self._lib.glide_pool_poll_acquire(pool_id, waiting)
                     if client_id < 0:
                         failed_attempts.append(client_id)
                     return client_id

@@ -541,6 +541,8 @@ class _GlideFFI:
                 const ClientType* client_type
             );
             int64_t glide_pool_try_acquire(uint64_t pool_id);
+            int64_t glide_pool_poll_acquire(uint64_t pool_id, bool waiting);
+            void glide_pool_cancel_wait(uint64_t pool_id);
             int64_t glide_pool_acquire_blocking(uint64_t pool_id, uint64_t timeout_ms);
             int32_t glide_pool_release(uint64_t pool_id, uint64_t lease_id);
             int32_t glide_pool_destroy(uint64_t pool_id);
