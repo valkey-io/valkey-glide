@@ -16924,7 +16924,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: js-sys:0.3.107
+Package: js-sys:0.3.108
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -17382,7 +17382,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: libc:0.2.191
+Package: libc:0.2.192
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -23915,7 +23915,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: proc-macro2:1.0.107
+Package: proc-macro2:1.0.108
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -32334,7 +32334,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: smallvec:1.16.6
+Package: smallvec:1.16.7
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -34688,7 +34688,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: thiserror:2.0.21
+Package: thiserror:2.0.24
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -35146,7 +35146,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: thiserror-impl:2.0.21
+Package: thiserror-impl:2.0.24
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -36329,7 +36329,7 @@ authorization of the copyright holder.
 
 ----
 
-Package: tokio:1.54.2
+Package: tokio:1.55.0
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -39178,7 +39178,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: wasm-bindgen:0.2.130
+Package: wasm-bindgen:0.2.131
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -39407,7 +39407,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: wasm-bindgen-futures:0.4.80
+Package: wasm-bindgen-futures:0.4.81
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -39636,7 +39636,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: wasm-bindgen-macro:0.2.130
+Package: wasm-bindgen-macro:0.2.131
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -39865,7 +39865,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: wasm-bindgen-macro-support:0.2.130
+Package: wasm-bindgen-macro-support:0.2.131
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -40094,7 +40094,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: wasm-bindgen-shared:0.2.130
+Package: wasm-bindgen-shared:0.2.131
 
 The following copyrights and licenses were found in the source code of this package:
 
@@ -40323,7 +40323,7 @@ SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ----
 
-Package: web-sys:0.3.107
+Package: web-sys:0.3.108
 
 The following copyrights and licenses were found in the source code of this package:
 
