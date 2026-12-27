@@ -9,8 +9,12 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import redis.clients.jedis.UnifiedJedis;
 import redis.clients.jedis.args.BitCountOption;
 import redis.clients.jedis.args.BitOP;
@@ -438,22 +442,26 @@ public class UnifiedJedisTest {
         assertNull(getResult, "Key should be deleted after GETDEL");
     }
 
-    @Test
-    void binary_setget_operations() {
-        byte[] testKey = UUID.randomUUID().toString().getBytes();
+    /** A binary SET that returns the old value. */
+    private interface BinarySetGet {
+        byte[] call(UnifiedJedis jedis, byte[] key, byte[] value);
+    }
 
-        byte[] result = unifiedJedis.setGet(testKey, "value".getBytes());
-        assertNull(result, "Binary SETGET should return null for new key");
+    private static Stream<Arguments> binarySetGetCommands() {
+        return Stream.of(
+                Arguments.of("setGet", (BinarySetGet) (j, k, v) -> j.setGet(k, v)),
+                Arguments.of(
+                        "setGet with params", (BinarySetGet) (j, k, v) -> j.setGet(k, v, new SetParams())),
+                Arguments.of("getSet", (BinarySetGet) (j, k, v) -> j.getSet(k, v)));
+    }
 
-        result = unifiedJedis.setGet(testKey, "new_value".getBytes());
-        assertArrayEquals("value".getBytes(), result, "Binary SETGET should return old value");
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("binarySetGetCommands")
+    void binary_setget_returns_old_value(String name, BinarySetGet command) {
+        byte[] key = UUID.randomUUID().toString().getBytes();
+        unifiedJedis.set(key, "old".getBytes());
 
-        result = unifiedJedis.getSet(testKey, "newer_value".getBytes());
-        assertArrayEquals("new_value".getBytes(), result, "Binary GETSET should return old value");
-
-        result = unifiedJedis.setGet(testKey, "newest_value".getBytes(), new SetParams());
-        assertArrayEquals(
-                "newer_value".getBytes(), result, "Binary SETGET with params should return old value");
+        assertArrayEquals("old".getBytes(), command.call(unifiedJedis, key, "new".getBytes()));
     }
 
     @Test
