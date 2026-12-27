@@ -42,7 +42,9 @@ pub(crate) use error::{GraphError, GraphResult, UnsupportedPlace};
 /// hook does. Public only for the shared fixture tests; not a stable API.
 #[doc(hidden)]
 pub use decode::decode_query_reply;
-pub use value::{GRAPH_REPLY_FORMAT_VERSION, GraphReply, GraphStatistics, GraphValue};
+pub use value::{
+    GRAPH_REPLY_FORMAT_VERSION, GraphMap, GraphReply, GraphStatistics, GraphString, GraphValue,
+};
 
 /// Which typed graph query a [`GraphQuery`] runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

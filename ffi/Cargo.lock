@@ -971,6 +971,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sigv4",
  "bytes",
+ "bytes-utils",
  "dashmap",
  "futures",
  "futures-intrusive",

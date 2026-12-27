@@ -188,10 +188,8 @@ impl GraphValue {
         use glide_core::graph::GraphValue as Core;
         Ok(match value {
             Core::Null => GraphValue::Null,
-            // Core checked the UTF-8; this is the one copy into a `String`.
-            Core::String(s) => GraphValue::String(
-                String::from_utf8(Vec::from(s)).map_err(|_| "a graph string is not valid UTF-8")?,
-            ),
+            // The one copy into a `String`.
+            Core::String(s) => GraphValue::String(s.as_str().to_owned()),
             Core::Integer(i) => GraphValue::Integer(i),
             Core::Boolean(b) => GraphValue::Boolean(b),
             Core::Double(d) => GraphValue::Double(d),
@@ -201,8 +199,8 @@ impl GraphValue {
                     .map(GraphValue::from_core)
                     .collect::<Result<_, _>>()?,
             ),
-            Core::Map(entries) => GraphValue::Map(
-                entries
+            Core::Map(map) => GraphValue::Map(
+                map.into_entries()
                     .into_iter()
                     .map(|(k, v)| Ok((k, GraphValue::from_core(v)?)))
                     .collect::<Result<_, &str>>()?,
@@ -236,12 +234,22 @@ const NO_CLIENT_TYPE: &str = "a graph value type this client version has no type
 fn convert_rows(
     rows: Vec<Vec<glide_core::graph::GraphValue>>,
 ) -> ValkeyResult<Vec<Vec<GraphValue>>> {
+    convert_rows_with(rows, GraphValue::from_core)
+}
+
+/// `convert_rows` with the per-cell conversion passed in, so a test can make
+/// a cell fail: since core carries checked strings, no value core sends today
+/// fails `from_core`.
+fn convert_rows_with<T>(
+    rows: Vec<Vec<T>>,
+    convert: impl Fn(T) -> Result<GraphValue, &'static str>,
+) -> ValkeyResult<Vec<Vec<GraphValue>>> {
     rows.into_iter()
         .zip(1..)
         .map(|(row, r)| {
             row.into_iter()
                 .zip(1..)
-                .map(|(value, c)| GraphValue::from_core(value).map_err(|d| undecodable(r, c, d)))
+                .map(|(value, c)| convert(value).map_err(|d| undecodable(r, c, d)))
                 .collect()
         })
         .collect()
@@ -828,26 +836,31 @@ mod tests {
     }
 
     /// A value that doesn't convert fails with core's wording for a reply it
-    /// can't decode (the query ran) and the cell's row and column, from 1;
-    /// a nested value gives its cell's position. Never the value.
+    /// can't decode (the query ran) and the cell's row and column, from 1.
+    /// Never the value.
     #[test]
     fn an_unconvertible_value_names_its_cell_and_says_the_query_ran() {
         use glide_core::graph::GraphValue as Core;
-        let secret = || Core::String(bytes::Bytes::from_static(b"user_secret\xff"));
         let rows = vec![
             vec![Core::Integer(1), Core::Null],
-            vec![Core::Null, Core::List(vec![Core::Integer(2), secret()])],
+            vec![Core::Null, Core::List(vec![Core::Integer(2)])],
         ];
-        let err = convert_rows(rows).unwrap_err();
+        // No value core sends today fails `from_core`, so the list fails here.
+        let err = convert_rows_with(rows, |value| match value {
+            Core::List(_) => Err(NO_CLIENT_TYPE),
+            value => GraphValue::from_core(value),
+        })
+        .unwrap_err();
         let GlideError::Request(text) = &err else {
             panic!("a request error, got {err:?}");
         };
         assert_eq!(
             text,
-            "The graph query ran on the server, but its reply could not be decoded - \
-             TypeError: row 2, column 2: a graph string is not valid UTF-8"
+            &format!(
+                "The graph query ran on the server, but its reply could not be decoded - \
+                 TypeError: row 2, column 2: {NO_CLIENT_TYPE}"
+            )
         );
-        assert!(!text.contains("user_secret"), "{text}");
     }
 
     /// A value type core decodes but this client has no type for reads as
@@ -987,7 +1000,8 @@ mod tests {
             use glide_core::graph::GraphValue as Core;
             match got {
                 Core::List(items) => items.iter().for_each(|v| core_map_keys(v, out)),
-                Core::Map(entries) => {
+                Core::Map(map) => {
+                    let entries = map.entries();
                     out.push(entries.iter().map(|(k, _)| k.clone()).collect());
                     entries.iter().for_each(|(_, v)| core_map_keys(v, out));
                 }

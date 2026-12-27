@@ -1218,6 +1218,7 @@ dependencies = [
  "aws-credential-types",
  "aws-sigv4",
  "bytes",
+ "bytes-utils",
  "criterion",
  "ctor",
  "dashmap",
