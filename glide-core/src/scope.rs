@@ -439,6 +439,12 @@ pub async fn execute_scope_command(
     result.map_err(|error| conn.command_error(error))
 }
 
+fn is_transaction_control(cmd_name: &str) -> bool {
+    ["WATCH", "MULTI", "EXEC", "DISCARD", "UNWATCH"]
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(cmd_name))
+}
+
 /// The read-only gate of a read-only standalone parent, applied to a scope.
 ///
 /// The transaction commands write nothing themselves, so they pass, and each command queued
@@ -462,10 +468,7 @@ async fn reject_write_in_read_only_scope(
     cmd_name: &str,
     cmd: &Cmd,
 ) -> RedisResult<()> {
-    if ["WATCH", "MULTI", "EXEC", "DISCARD", "UNWATCH"]
-        .iter()
-        .any(|name| name.eq_ignore_ascii_case(cmd_name))
-    {
+    if is_transaction_control(cmd_name) {
         return Ok(());
     }
     let Err(rejected) = client.reject_write_in_read_only(cmd) else {
@@ -564,9 +567,8 @@ async fn abort_multi_on_local_refusal(scope_id: u64, client: &Client) {
 
 /// Circuit breaker, in-flight limit, and compression, in that order.
 ///
-/// The first refusal aborts an open scoped MULTI once and returns that check's
-/// original error. The in-flight slot, when one was taken, is released before
-/// the abort: the probe goes out on the scoped connection and does not need a slot.
+/// A refused data command aborts an open MULTI after releasing any in-flight slot.
+/// Refused transaction controls leave the queue intact so the caller can retry.
 async fn admit_scope_command(
     scope_id: u64,
     cmd_name: &str,
@@ -576,7 +578,9 @@ async fn admit_scope_command(
     match scope_admission(cmd_name, args, client) {
         Ok(tracker) => Ok(tracker),
         Err(error) => {
-            abort_multi_on_local_refusal(scope_id, client).await;
+            if !is_transaction_control(cmd_name) {
+                abort_multi_on_local_refusal(scope_id, client).await;
+            }
             Err(error)
         }
     }
@@ -652,10 +656,9 @@ pub(crate) fn is_poisoning_error(e: &RedisError) -> bool {
 /// 4. Command execution via `execute_scope_command`
 /// 5. Latency recording on the parent's tracker
 ///
-/// A refusal from 1–3 never reaches the server. While a MULTI is open that would
-/// let EXEC commit the rest of the queue, so the refusal flags the transaction
-/// once, through the same keyless GET probe a read-only write uses, and the
-/// caller's original error is what comes back.
+/// If steps 1–3 refuse a data command inside MULTI, a keyless GET flags the
+/// transaction so EXEC cannot commit a partial queue. Refused transaction
+/// controls send nothing. Both paths return the original error.
 ///
 /// The watchdog (timeout diagnostics via `tokio::select!`) is NOT included here
 /// because it requires wrapping the future at the call site. Callers should
@@ -678,7 +681,7 @@ pub async fn send_scope_command(
     // A scope must not outlive its parent's borrow once the pool discards it.
     client.reject_if_pool_discarded()?;
 
-    // 1–3. Circuit breaker, in-flight limit, compression. A refusal aborts an open MULTI.
+    // 1–3. Circuit breaker, in-flight limit, compression.
     let _inflight_tracker = admit_scope_command(scope_id, cmd_name, args, client).await?;
 
     // 4. Execute
@@ -4520,7 +4523,53 @@ mod tests {
         }
     }
 
-    /// Inside MULTI every local refusal sends one keyless GET in place of the refused
+    #[tokio::test]
+    async fn refused_transaction_controls_leave_exec_retryable() {
+        let parent = Refusal::InflightLimit.parent().await;
+        let (pool, scope_id, received, shutdown_sender, server) = borrowed_silent_scope(vec![
+            b"+OK\r\n",           // MULTI
+            b"+QUEUED\r\n",       // GET k
+            b"*1\r\n$1\r\nv\r\n", // EXEC
+        ])
+        .await;
+        assert_eq!(
+            super::send_scope_command(scope_id, "MULTI", &mut [], &parent).await,
+            Ok(Value::Okay)
+        );
+        assert_eq!(
+            super::send_scope_command(scope_id, "GET", &mut [b"k".to_vec()], &parent).await,
+            Ok(Value::SimpleString("QUEUED".into()))
+        );
+
+        let slot = parent
+            .reserve_inflight_request()
+            .expect("the single slot is free");
+        for (name, mut args) in [
+            ("WaTcH", vec![b"k".to_vec()]),
+            ("multi", vec![]),
+            ("eXeC", vec![]),
+            ("Discard", vec![]),
+            ("unWATCH", vec![]),
+        ] {
+            let err = super::send_scope_command(scope_id, name, &mut args, &parent)
+                .await
+                .expect_err("the in-flight limit refuses the control");
+            Refusal::InflightLimit.assert_error(&err);
+            assert_eq!(received.lock().unwrap().len(), 2, "{name} sent a probe");
+        }
+        drop(slot);
+
+        assert_eq!(
+            super::send_scope_command(scope_id, "EXEC", &mut [], &parent).await,
+            Ok(Value::Array(vec![Value::BulkString("v".into())]))
+        );
+        assert!(pool.lock().release(scope_id, get_scope_registry()));
+        assert_eq!(pool.lock().idle.len(), 1);
+        shutdown_sender.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    /// Inside MULTI the client sends one keyless GET in place of a refused data
     /// command. A live server answers EXEC with EXECABORT after that arity error; see
     /// `test_scope_local_refusal_aborts_exec` in `tests/test_client.rs`.
     #[rstest::rstest]
