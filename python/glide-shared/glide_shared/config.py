@@ -570,9 +570,12 @@ class AwsCredentials:
 #: Direct async clients accept synchronous and asynchronous providers. Direct
 #: sync clients accept synchronous providers only. The native core admits one
 #: logical fetch at a time per direct client/provider; separate providers have
-#: independent admission. A provider may still be called twice sequentially
-#: within one fetch when a field does not fit in the initial native buffers, so
-#: each invocation must return a complete, coherent set of credentials.
+#: independent admission, within a process-wide limit of 256 provider calls
+#: running at once. A call holds its slot until it returns to the core, so
+#: calls that never return can make other providers' fetches fail. A provider
+#: may still be called twice sequentially within one fetch when a field does
+#: not fit in the initial native buffers, so each invocation must return a
+#: complete, coherent set of credentials.
 #: Providers should return promptly and cooperate with any application
 #: cancellation mechanism. The Python async bridge times out after 9 seconds,
 #: before the Rust core's 10-second outer deadline. These deadlines bound how

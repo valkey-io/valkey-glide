@@ -74,7 +74,9 @@ type AwsCredentials struct {
 // Concurrency: the core admits at most one logical credential fetch per direct client/provider.
 // A large credential may still invoke this callback twice sequentially within that one fetch for
 // FFI buffer negotiation, so implementations must tolerate repeated invocation and must not rely
-// on exactly-once behavior. Separate clients/providers have independent admission.
+// on exactly-once behavior. Separate clients/providers have independent admission, within a
+// process-wide limit of 256 callback invocations running at once. An invocation holds its slot
+// until it returns, so callbacks that never return can make other clients' fetches fail.
 //
 // Promptness: return quickly and cooperate with any application cancellation mechanism. The core
 // stops waiting after 10 seconds, but Go cannot forcibly stop arbitrary synchronous callback code.
