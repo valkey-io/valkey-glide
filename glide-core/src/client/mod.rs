@@ -1093,12 +1093,13 @@ fn needs_post_hook(upper_name: &[u8]) -> bool {
 /// Whether one of `pipeline`'s `needs_post_hook` commands ran on the server,
 /// rather than only being queued by a raw `MULTI`: one opened before the batch
 /// (`multi_open`) or by it. `EXEC` runs what was queued, and `RESET` runs at
-/// once even inside a `MULTI`.
+/// once even inside a `MULTI`. A `MULTI` with arguments is rejected, so it
+/// opens nothing.
 fn batch_state_change_ran(pipeline: &redis::Pipeline, multi_open: bool) -> bool {
     let (mut in_multi, mut queued) = (multi_open, false);
     for cmd in pipeline.cmd_iter() {
         match name_bytes(&CmdName::of(cmd)) {
-            b"MULTI" => in_multi = true,
+            b"MULTI" if cmd.arg_idx(1).is_none() => in_multi = true,
             b"EXEC" if queued => return true,
             b"EXEC" | b"DISCARD" => (in_multi, queued) = (false, false),
             b"RESET" => return true,
@@ -7691,17 +7692,21 @@ mod tests {
     fn batch_state_change_ran_skips_commands_a_raw_multi_queued() {
         let pipe = |cmds: &[&str]| {
             let mut pipeline = redis::pipe();
-            for name in cmds {
-                pipeline.add_command(redis::cmd(name));
+            for words in cmds {
+                let mut words = words.split(' ');
+                let mut cmd = redis::cmd(words.next().unwrap());
+                cmd.arg(words.collect::<Vec<_>>());
+                pipeline.add_command(cmd);
             }
             pipeline
         };
-        let cases: [(&[&str], bool, bool); 8] = [
+        let cases: [(&[&str], bool, bool); 9] = [
             (&["SET"], false, false),
             (&["SELECT"], false, true),
             (&["SELECT"], true, false),
             (&["SELECT", "MULTI"], false, true),
             (&["MULTI", "SELECT", "EXEC"], false, true),
+            (&["MULTI extra", "SELECT"], false, true),
             (&["SELECT", "DISCARD", "EXEC"], true, false),
             (&["DISCARD", "SELECT"], true, true),
             (&["RESET"], true, true),
