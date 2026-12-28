@@ -81,13 +81,23 @@ def test_build_sdist_stages_glide_shared_and_the_ffi_sources(
     assert not backend.SHARED_DIR.exists() and not backend.FFI_SRC.exists()
 
 
-@pytest.mark.parametrize("interrupted", [False, True])
-def test_build_sdist_sets_a_development_build_aside(backend, tmp_path, interrupted):
-    for name in ["__init__.py"] + [f"protobuf/{p}_pb2.py" for p in PROTOS]:
+@pytest.mark.parametrize(
+    "interrupted, dev_build",
+    [
+        (False, {"_fast_response.abi3.so", "removed_module.py"}),
+        (True, {"_fast_response.abi3.so", "removed_module.py"}),
+        # `dev.py build --client async --wheel` copies the whole package.
+        (False, {"__init__.py", "libglide_ffi.so", "removed_module.py"}),
+    ],
+)
+def test_build_sdist_sets_a_development_build_aside(
+    backend, tmp_path, interrupted, dev_build
+):
+    shared_sources = ["__init__.py"] + [f"protobuf/{p}_pb2.py" for p in PROTOS]
+    for name in shared_sources:
         touch(tmp_path / "python" / "glide-shared" / "glide_shared" / name)
     for crate in backend.FFI_CRATES:
         touch(tmp_path / crate / "Cargo.toml")
-    dev_build = {"_fast_response.abi3.so", "removed_module.py"}
     where = backend.SHARED_DIR
     if interrupted:
         # A killed build leaves the development build set aside, with the
@@ -103,7 +113,7 @@ def test_build_sdist_sets_a_development_build_aside(backend, tmp_path, interrupt
 
     backend.build_sdist("dist")
 
-    assert staged["shared"].isdisjoint(dev_build)
+    assert staged["shared"] == set(shared_sources)
     assert files_under(backend.SHARED_DIR) == dev_build
 
 

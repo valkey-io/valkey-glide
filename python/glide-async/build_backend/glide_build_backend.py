@@ -46,6 +46,8 @@ RDMA_BY_DEFAULT = sys.platform in ("linux", "darwin") and (
     platform.machine().lower() in ("x86_64", "amd64", "aarch64", "arm64")
 )
 
+NATIVE_LIBS = ("*.so", "*.dylib", "*.dll", "*.pyd")
+
 LIB_NAMES = {
     "linux": "libglide_ffi.so",
     "darwin": "libglide_ffi.dylib",
@@ -66,21 +68,24 @@ def build_sdist(
     shared_source = REPO / "python" / "glide-shared" / "glide_shared"
     _check_protobuf_modules(shared_source)
     # A development build leaves its own glide_shared here (dev.py's holds
-    # _fast_response). Set it aside, so the sdist gets exactly the shared sources
-    # and the copy below does not stay behind to shadow glide-shared's.
+    # _fast_response, and with --wheel the whole package and the FFI library).
+    # Set it aside, so the sdist gets exactly the shared sources and the copy
+    # below does not stay behind to shadow glide-shared's.
     dev_build = ROOT / "target" / "glide_shared.dev-build"
     if dev_build.exists():  # an interrupted build left the development build here
         shutil.rmtree(SHARED_DIR, ignore_errors=True)
         dev_build.rename(SHARED_DIR)
-    elif (SHARED_DIR / "__init__.py").exists():
-        # A killed build's sources copy: a development build has no __init__.py.
+    elif SHARED_DIR.exists() and not any(
+        lib for pattern in NATIVE_LIBS for lib in SHARED_DIR.glob(pattern)
+    ):
+        # A killed build's sources copy: every development build holds a native library.
         shutil.rmtree(SHARED_DIR)
     if SHARED_DIR.exists():
         dev_build.parent.mkdir(parents=True, exist_ok=True)
         SHARED_DIR.rename(dev_build)
     try:
         # Sources only: a development build leaves native libraries in glide_shared.
-        ignore_built = shutil.ignore_patterns("*.so", "*.dylib", "*.dll", "*.pyd")
+        ignore_built = shutil.ignore_patterns(*NATIVE_LIBS)
         shutil.copytree(shared_source, SHARED_DIR, ignore=ignore_built)
         shutil.rmtree(FFI_SRC, ignore_errors=True)
         # What glide-sync's setup.py and MANIFEST.in leave out of its sdist.
