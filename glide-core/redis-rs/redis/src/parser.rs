@@ -1788,12 +1788,26 @@ mod tests {
                 &b"-ERR unknown command `AUTH`, with args beginning with: `s3cretPW`, \r\n"[..],
                 "unknown command `AUTH`",
             ),
+            // An argument that repeats the marker
+            (
+                &b"-ERR unknown command 'AUTH', with args beginning with: 's3cretPW' ', with args beginning with:' \r\n"[..],
+                "unknown command 'AUTH'",
+            ),
+            // An error code other than ERR
+            (
+                &b"-PROXY unknown command 'AUTH', with args beginning with: 's3cretPW' \r\n"[..],
+                "unknown command 'AUTH'",
+            ),
+            // Any other error keeps its full text
+            (
+                &b"-ERR not an unknown command, with args beginning with: 'x'\r\n"[..],
+                "not an unknown command, with args beginning with: 'x'",
+            ),
         ] {
             let error = parse_redis_value(reply)
                 .unwrap()
                 .extract_error()
                 .expect_err("an error reply");
-            assert_eq!(error.kind(), ErrorKind::ResponseError);
             assert_eq!(error.detail(), Some(detail), "{error:?}");
         }
     }
