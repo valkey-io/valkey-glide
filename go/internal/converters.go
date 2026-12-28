@@ -535,6 +535,16 @@ func ConverterAndTypeChecker(
 	return nil, fmt.Errorf("unexpected return type from Glide: got %v, expected %v", reflect.TypeOf(data), expectedType)
 }
 
+// ConvertInfoResponse converts an INFO reply in a batch. A reply from one node is that node's info string. A reply
+// from several nodes (an unrouted command in a non-atomic cluster batch) is keyed by node address, so it converts to
+// a map[string]string of node address to info string, the same as ClusterClient.Info returns.
+func ConvertInfoResponse(data any) (any, error) {
+	if _, ok := data.(map[string]any); ok {
+		return ConvertMapOf[string](data)
+	}
+	return ConverterAndTypeChecker(data, reflect.String, false, func(res any) (any, error) { return res, nil })
+}
+
 // LMPop, LMPopCount, BLMPop, BLMPopCount
 func ConvertKeyValuesArrayOrNil(data any) ([]models.KeyValues, error) {
 	return keyValuesConverter{canBeNil: true}.convert(data)

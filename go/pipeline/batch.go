@@ -130,6 +130,12 @@ func (b *BaseBatch[T]) addCmdAndConverter(
 	return b.self
 }
 
+// Add a cmd to batch with a response converter that checks the response type itself
+func (b *BaseBatch[T]) addCmdWithOwnChecker(request C.RequestType, args []string, converter func(res any) (any, error)) *T {
+	b.Batch.Commands = append(b.Batch.Commands, internal.MakeCmd(uint32(request), args, converter))
+	return b.self
+}
+
 // Changes the currently selected database.
 //
 // For details see [valkey.io].
