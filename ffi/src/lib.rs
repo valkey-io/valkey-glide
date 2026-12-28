@@ -5946,6 +5946,9 @@ struct ArenaBuild {
     /// The aggregates found past `stack_limit`, with their node and caller
     /// buffer, for [`Self::build`] to build next.
     deferred: Vec<Deferred>,
+    /// Above this, an aggregate that finishes builds the deferred ones at once,
+    /// while their data is still in cache: the upper half of the budget.
+    drain_above: usize,
 }
 
 impl std::ops::Deref for ArenaBuild {
@@ -5963,17 +5966,20 @@ impl std::ops::DerefMut for ArenaBuild {
 
 impl ArenaBuild {
     fn new(arena: ResponseArena) -> Self {
+        let top = stack_position();
         ArenaBuild {
             arena,
-            stack_limit: stack_position().saturating_sub(CONVERT_STACK),
+            stack_limit: top.saturating_sub(CONVERT_STACK),
             deferred: Vec::new(),
+            drain_above: top.saturating_sub(CONVERT_STACK / 2),
         }
     }
 
     /// Build the response tree into the arena. Returns index of the root node.
     ///
     /// Recurses until the stack has taken [`CONVERT_STACK`]; the aggregates
-    /// found below that are built here, in turn, from where the root was.
+    /// found below that are built as soon as the recursion is back in the
+    /// upper half of the budget, and any left at the end are built here.
     fn build(&mut self, value: Value, bufs: &[(*mut u8, usize)]) -> RedisResult<usize> {
         let idx = self.alloc_node();
         // The root, the only value with more than one caller buffer, is
@@ -6002,8 +6008,18 @@ impl ArenaBuild {
         self.deferred.push((idx, value, bufs.first().copied()));
     }
 
+    /// After an aggregate, build the deferred ones if the stack is back in
+    /// the upper half of the budget. Each still stops recursing at the stack
+    /// limit, so the drain stays within the budget too.
+    #[inline(always)]
+    fn drain_if_high<const DEFER: bool>(&mut self) -> RedisResult<()> {
+        if DEFER && !self.deferred.is_empty() && stack_position() > self.drain_above {
+            self.build_deferred()?;
+        }
+        Ok(())
+    }
+
     /// Build the deferred aggregates, and those they defer in turn.
-    #[cold]
     #[inline(never)]
     fn build_deferred(&mut self) -> RedisResult<()> {
         while let Some((idx, value, buf)) = self.deferred.pop() {
@@ -6115,6 +6131,7 @@ impl ArenaBuild {
                 self.nodes[idx].response_type = ResponseType::Array;
                 self.nodes[idx].array_value_len = child_count as i64;
                 self.nodes[idx].array_value = child_start as *mut CommandResponse;
+                self.drain_if_high::<DEFER>()?;
             }
             Value::Map(map) => {
                 let num_entries = map.len();
@@ -6136,6 +6153,7 @@ impl ArenaBuild {
                 self.nodes[idx].response_type = ResponseType::Map;
                 self.nodes[idx].array_value_len = num_entries as i64;
                 self.nodes[idx].array_value = wrapper_start as *mut CommandResponse;
+                self.drain_if_high::<DEFER>()?;
             }
             Value::Set(arr) => {
                 let child_count = arr.len();
@@ -6150,6 +6168,7 @@ impl ArenaBuild {
                 self.nodes[idx].response_type = ResponseType::Sets;
                 self.nodes[idx].sets_value_len = child_count as i64;
                 self.nodes[idx].sets_value = child_start as *mut CommandResponse;
+                self.drain_if_high::<DEFER>()?;
             }
             Value::ServerError(server_error) => {
                 let error = server_error.into();
@@ -6205,6 +6224,7 @@ impl ArenaBuild {
                 self.nodes[idx].response_type = ResponseType::Map;
                 self.nodes[idx].array_value_len = 2; // 2 map entries
                 self.nodes[idx].array_value = wrapper_start as *mut CommandResponse;
+                self.drain_if_high::<DEFER>()?;
             }
             _ => todo!(),
         }
