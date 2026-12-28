@@ -6673,8 +6673,8 @@ mod tests {
             addresses: vec![NodeAddress {
                 host: "127.0.0.1".to_string(),
                 // Nothing listens on port 1, so connecting always fails. A free port from
-                // bind(0) could be taken by a test server running in parallel; port 1 needs
-                // root to bind and no test port helper or ephemeral range hands it out.
+                // bind(0) could be taken by a test server running in parallel; bind(0) and
+                // the test port helpers never hand out port 1.
                 port: 1,
                 unix_socket_path: None,
             }],
