@@ -512,48 +512,24 @@ mod tests {
         FI_ENODATA, HEADER_API_VERSION, SYMBOLS, ensure_loaded, header_api_version,
         version_complaint,
     };
+    #[cfg(unix)]
+    use crate::fabric::tests::{passes_in_forked_child, run_alone};
 
     #[cfg(unix)]
     #[test]
     fn an_incomplete_parent_load_fails_in_the_child() {
-        const ALONE: &str = "GLIDE_RDMA_LOADER_FORK_TEST";
-        if std::env::var_os(ALONE).is_none() {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
-                .args([
-                    "--exact",
-                    "libfabric_dl::tests::an_incomplete_parent_load_fails_in_the_child",
-                    "--test-threads=1",
-                ])
-                .env(ALONE, "1")
-                .output()
-                .expect("runs alone with a fresh loader");
-            assert!(
-                output.status.success()
-                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
-                "{}\n{}\n{}",
-                output.status,
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr),
-            );
+        if !run_alone("libfabric_dl::tests::an_incomplete_parent_load_fails_in_the_child") {
             return;
         }
 
         fn child_reports(expected: &str) -> bool {
-            // SAFETY: the child only checks the loader, then exits without unwinding.
-            let pid = unsafe { libc::fork() };
-            assert!(pid >= 0, "fork failed");
-            if pid == 0 {
-                unsafe { libc::alarm(2) };
-                let correct = matches!(
+            passes_in_forked_child(|| {
+                matches!(
                     super::ensure_loaded(),
                     Err(super::RdmaError::LibfabricUnavailable { detail })
                         if detail.contains(expected)
-                ) && super::glide_fi_version() == 0;
-                unsafe { libc::_exit(if correct { 0 } else { 1 }) };
-            }
-            let mut status = 0;
-            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
-            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0
+                ) && super::glide_fi_version() == 0
+            })
         }
 
         assert!(super::LIBFABRIC.get().is_none());

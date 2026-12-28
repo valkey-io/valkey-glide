@@ -820,9 +820,12 @@ impl Client {
     /// If native close fails, the region refuses new loans, but existing transfers
     /// may still wait for a reply or connection failure.
     ///
-    /// Each variant describes this call. A sibling can revoke the region even
-    /// when this call settles. A recalled outcome includes a failed native close;
-    /// keep the allocation untouched until the registration owner drops.
+    /// Each variant describes this call. After `Settled(Err(_))`, use
+    /// [`glide_rdma::RdmaSharedBuffer::is_closed`] to check whether the region
+    /// still accepts new loans. A sibling can revoke the region after that check.
+    /// If the region is closed or the outcome is `Recalled`, keep the allocation
+    /// untouched until the registration owner drops. `Recalled` can include
+    /// a failed native close.
     ///
     /// Dropping a transfer after lending its window returns no outcome and
     /// queues a revoke on the fabric's closing thread. Leave the entire allocation

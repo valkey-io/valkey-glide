@@ -1173,7 +1173,7 @@ pub(crate) mod tests {
     /// test `name` alone in a fresh copy of this binary, so that no other test's
     /// thread holds a lock inside libfabric when it forks.
     #[cfg(unix)]
-    fn run_alone(name: &str) -> bool {
+    pub(crate) fn run_alone(name: &str) -> bool {
         const ALONE: &str = "GLIDE_RDMA_TEST_ALONE";
         if std::env::var_os(ALONE).is_some() {
             return true;
@@ -1195,7 +1195,7 @@ pub(crate) mod tests {
 
     /// The child is killed after 10 s, so a hang fails the test instead of the suite.
     #[cfg(unix)]
-    fn passes_in_forked_child(child: impl FnOnce() -> bool) -> bool {
+    pub(crate) fn passes_in_forked_child(child: impl FnOnce() -> bool) -> bool {
         // SAFETY: the child runs only `child`, then exits without unwinding.
         let pid = unsafe { libc::fork() };
         assert!(pid >= 0, "fork failed");
@@ -1246,6 +1246,7 @@ pub(crate) mod tests {
         if !run_alone("fabric::tests::a_child_forked_while_the_group_lock_is_held_does_not_hang") {
             return;
         }
+        crate::libfabric_dl::ensure_loaded().expect("loads libfabric in the parent before forking");
         let held = std::sync::Arc::new(std::sync::Barrier::new(2));
         let release = std::sync::Arc::new(std::sync::Barrier::new(2));
         let holder = std::thread::spawn({

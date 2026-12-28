@@ -17,6 +17,7 @@ on:
             - java/client/src/main/java/glide/api/models/commands/json/**
             - java/integTest/src/test/java/glide/modules/**
             - .github/workflows/java-modules.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
@@ -30,6 +31,7 @@ on:
             - java/client/src/main/java/glide/api/models/commands/json/**
             - java/integTest/src/test/java/glide/modules/**
             - .github/workflows/java-modules.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
@@ -73,12 +75,7 @@ jobs:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: "9.0"
                   language: java
-
-            - name: Install protoc (protobuf)
-              uses: ./.github/actions/install-protoc
-              with:
-                  version: "29.1"
-                  github-token: ${{ secrets.GITHUB_TOKEN }}
+                  protoc-version: "29.1"
 
             - name: Start module servers via Docker
               uses: ./.github/actions/start-valkey-docker
@@ -112,6 +109,11 @@ jobs:
                   ./gradlew :integTest:modulesTest \
                     -Dstandalone-endpoints=${{ env.MODULES_STANDALONE_ENDPOINT }} \
                     -Dcluster-endpoints=${{ env.MODULES_CLUSTER_ENDPOINTS }}
+
+            - name: Ensure Java module tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java module tests with Docker
 
             - name: Upload test reports
               if: always()
@@ -161,6 +163,11 @@ jobs:
             - name: Test java wrapper
               working-directory: java
               run: ./gradlew :integTest:modulesTest -Dcluster-endpoints=${{ secrets.MEMDB_MODULES_ENDPOINT }} -Dtls=true
+
+            - name: Ensure Java module tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Java module tests with MemoryDB
 
             - name: Upload test reports
               if: always()

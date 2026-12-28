@@ -231,7 +231,6 @@ impl RefreshTaskStatus {
 // It holds:
 // - `handle`: A `JoinHandle<()>` for the asynchronous reconnection task running in the background.
 // - `status`: The current state of the refresh task.
-#[derive(Debug)]
 pub(crate) struct RefreshTaskState {
     // Unique identity for this refresh task generation.
     pub identity: Arc<()>,
@@ -245,6 +244,8 @@ pub(crate) struct RefreshTaskState {
     pub abandoned_handshake: bool,
     #[cfg(feature = "rdma")]
     pub recheck_connections: bool,
+    // Kills the connection the task holds, which is out of the map until the task ends.
+    pub held_conn_kill: Option<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl RefreshTaskState {
@@ -265,6 +266,7 @@ impl RefreshTaskState {
             abandoned_handshake: false,
             #[cfg(feature = "rdma")]
             recheck_connections: false,
+            held_conn_kill: None,
         }
     }
 

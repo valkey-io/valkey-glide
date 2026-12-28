@@ -1687,7 +1687,6 @@ mod dma_tests {
             periodic_checks: Some(glide_core::client::PeriodicCheck::Disabled),
             recovery_requests_queue_size: Some(recovery_queue),
             inflight_requests_limit: Some(1),
-            request_timeout: Some(60_000),
             rdma: RdmaSetting::Shared {
                 group: group.to_string(),
                 config: FabricConfig::new(Provider::Tcp),

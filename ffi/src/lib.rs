@@ -966,8 +966,8 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 ) -> u8;
 
 /// Nullable custom AWS credential-provider callback accepted by
-/// [`create_client_with_credential_provider`] and [`create_client_from_uri`]. Pass `None`/`NULL`
-/// to use the default AWS credential chain.
+/// [`create_client_with_credential_provider`], [`create_client_from_json`], and
+/// [`create_client_from_uri`]. Pass `None`/`NULL` to use the default AWS credential chain.
 ///
 /// The Rust core invokes the callback whenever it needs fresh credentials to generate an IAM
 /// token, possibly many times while the client is active. All string outputs must be UTF-8. The
@@ -3201,7 +3201,11 @@ fn create_client_internal(
     // current_thread runtime which only polls tasks inside block_on.
     let background_runtime = match &client_type {
         ClientType::SyncClient => Some(
-            worker_runtime("Valkey-GLIDE background", Some(1)).map_err(|err| {
+            worker_runtime(
+                "Valkey-GLIDE background",
+                Some(glide_core::worker_pool::tokio_worker_threads()),
+            )
+            .map_err(|err| {
                 let redis_error: redis::RedisError = err.into();
                 errors::error_message(&redis_error)
             })?,
@@ -3393,7 +3397,7 @@ fn connection_response(
         Err(err) => ConnectionResponse {
             conn_ptr: std::ptr::null(),
             connection_error_message: CString::into_raw(
-                CString::new(err.message).expect("Couldn't convert error message to CString"),
+                CString::new(err.message.replace('\0', "\\0")).expect("NUL bytes already escaped"),
             ),
             connection_error_type: err.error_type,
         },
@@ -3404,6 +3408,29 @@ fn connection_response(
         },
     };
     Box::into_raw(Box::new(response))
+}
+
+#[cfg(test)]
+mod tests_connection_response {
+    use super::*;
+
+    #[test]
+    fn embedded_nuls_in_connection_errors_are_escaped() {
+        let response_ptr = connection_response(Err(CreateClientError::from(
+            "connection error\0details\0".to_owned(),
+        )));
+        assert!(!response_ptr.is_null());
+        let response = unsafe { &*response_ptr };
+        assert!(response.conn_ptr.is_null());
+        assert_eq!(
+            response.connection_error_type,
+            ConnectionErrorType::Unspecified
+        );
+        assert!(!response.connection_error_message.is_null());
+        let message = unsafe { CStr::from_ptr(response.connection_error_message) };
+        assert_eq!(message.to_bytes(), br"connection error\0details\0");
+        unsafe { free_connection_response(response_ptr.cast_mut()) };
+    }
 }
 
 /// Creates a direct client using the stable legacy six-argument C ABI.
@@ -3466,11 +3493,511 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
     }
 }
 
+/// Validates the client-side caching configuration in a connection request.
+///
+/// TODO: Move this validation into the shared `create_client` path so protobuf and ProtoJSON
+/// requests use the same checks.
+fn validate_client_side_caching(
+    request: &connection_request::ConnectionRequest,
+) -> Result<(), String> {
+    if let Some(cache) = request.client_side_cache.as_ref() {
+        if cache.cache_id.is_empty() {
+            return Err("Cache ID must not be empty".to_string());
+        }
+        if cache.max_cache_kb == 0 {
+            return Err("Client-side cache max cache size must be greater than zero".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// Parses a ProtoJSON-encoded `ConnectionRequest`.
+///
+/// Parsing is strict: unknown fields are rejected, so a misspelled or not-yet-supported
+/// field fails loudly instead of being silently dropped. Field names may be either the
+/// original proto snake_case names or the camelCase JSON names.
+fn parse_proto_json_request(
+    connection_request_bytes: &[u8],
+) -> Result<connection_request::ConnectionRequest, String> {
+    let connection_request_json = std::str::from_utf8(connection_request_bytes)
+        .map_err(|err| format!("Invalid UTF-8 in ProtoJSON connection request: {err}"))?;
+    serde_json::from_str::<serde_json::Value>(connection_request_json)
+        .map_err(|err| format!("Invalid ProtoJSON connection request: {err}"))?;
+    let request: connection_request::ConnectionRequest =
+        protobuf_json_mapping::parse_from_str(connection_request_json)
+            .map_err(|err| format!("Invalid ProtoJSON connection request: {err}"))?;
+
+    // TODO: Move this validation into the shared `create_client`.
+    validate_client_side_caching(&request)?;
+
+    Ok(request)
+}
+
+/// Converts a ProtoJSON connection request into serialized protobuf bytes.
+///
+/// # Safety
+/// If non-null, `connection_request_ptr` must point to `connection_request_len` readable bytes
+/// that remain valid for the duration of the call.
+unsafe fn make_connection_request(
+    connection_request_ptr: *const u8,
+    connection_request_len: usize,
+) -> Result<Vec<u8>, CreateClientError> {
+    if connection_request_ptr.is_null() {
+        return Err(CreateClientError {
+            error_type: ConnectionErrorType::Configuration,
+            message: "connection_request_ptr must not be null".to_string(),
+        });
+    }
+    if connection_request_len == 0 {
+        return Err(CreateClientError {
+            error_type: ConnectionErrorType::Configuration,
+            message: "connection_request_len must not be zero".to_string(),
+        });
+    }
+    let connection_request_bytes =
+        unsafe { std::slice::from_raw_parts(connection_request_ptr, connection_request_len) };
+    let request = parse_proto_json_request(connection_request_bytes).map_err(|message| {
+        CreateClientError {
+            error_type: ConnectionErrorType::Configuration,
+            message,
+        }
+    })?;
+    request.write_to_bytes().map_err(|err| CreateClientError {
+        error_type: ConnectionErrorType::Unspecified,
+        message: format!("Failed to serialize connection request: {err}"),
+    })
+}
+
+/// Creates a client from a ProtoJSON-encoded [`ConnectionRequest`].
+///
+/// This function behaves like [`create_client_with_credential_provider`], but accepts the
+/// connection request as JSON instead of serialized protobuf bytes. Unknown connection options
+/// are rejected by the protobuf parser. Field names may be snake_case (`tls_mode`) or
+/// camelCase (`tlsMode`).
+///
+/// Callers must understand the
+/// [`ConnectionRequest`](https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/protobuf/connection_request.proto)
+/// schema and construct JSON that follows it. For details about representing protobuf fields as
+/// JSON, see
+/// [ProtoJSON](https://protobuf.dev/programming-guides/json/).
+///
+/// When you enable `clientSideCache`, supply a nonempty `cacheId` and a positive `maxCacheKb`.
+/// Clients in the same process with the same `cacheId` share one live cache. The cache keeps the
+/// size, TTL, eviction policy, and metrics settings it was created with. Use a unique `cacheId`
+/// per client unless you intend to share a cache.
+///
+/// # Example
+/// ```json
+/// {
+///   "addresses": [
+///     {
+///       "host": "localhost",
+///       "port": 6379
+///     }
+///   ],
+///   "tlsMode": "NoTls",
+///   "clusterModeEnabled": false,
+///   "requestTimeout": 1000,
+///   "protocol": "RESP3"
+/// }
+/// ```
+///
+/// # Usage notes
+///
+/// Encode `bytes` fields such as `clientCert` and `clientKey` as Base64 strings.
+///
+/// The internal JSON parser tries to follow ProtoJSON, but these differences were found:
+///
+/// - Singular fields reject `null`. Repeated and map fields treat `null` as empty.
+/// - Use Unicode characters directly. UTF-16 surrogate escapes such as `\uD83D\uDE00` are not
+///   supported.
+/// - Integer fields reject numbers written with a decimal point or exponent, including `1.0`,
+///   `1e3`, and `1E3`.
+///
+/// # Other notes
+///
+/// - Unknown numeric enum values are accepted but treated as the enum's default value. For example,
+///   `{"tlsMode": 99}` is treated as `NoTls` (`0`).
+/// - Values above `65535` in `addresses[].port` wrap when core converts them to 16 bits.
+///   For example, `120580` becomes `55044`.
+///
+/// Both behaviors are tracked in [#8229](https://github.com/valkey-io/valkey-glide/issues/8229).
+///
+/// # Parameters
+/// * `connection_request_ptr`: A `*const u8` pointing to the UTF-8 ProtoJSON byte buffer. The
+///   buffer does not need to be null-terminated.
+/// * `connection_request_len`: The `usize` length of the ProtoJSON buffer in bytes.
+/// * `client_type`: A `*const ClientType` pointing to the [`ClientType`] configuration that
+///   selects synchronous or asynchronous command execution.
+/// * `pubsub_callback`: A nullable `unsafe extern "C-unwind"` function pointer matching
+///   [`PubSubCallback`]. It receives Pub/Sub push messages. `None` or `NULL` disables callback
+///   delivery.
+/// * `address_resolver`: A nullable `unsafe extern "C-unwind"` function pointer matching
+///   [`AddressResolverCallback`]. It resolves node addresses. `None` or `NULL` uses the built-in
+///   resolver.
+/// * `client_id`: A `usize` identifier passed to `address_resolver` and `credential_provider`.
+///   The async pipe also uses it as its client ID. Allocate it with
+///   [`glide_allocate_client_id`] (cast to `usize`) to avoid collisions with other clients in
+///   the process. `0` disables async pipe routing.
+/// * `credential_provider`: A nullable callback matching [`CredentialProviderCallback`]. A
+///   non-null provider requires IAM configuration in the request.
+///
+/// # Returns
+/// A non-null `*const ConnectionResponse` pointing to a heap-allocated [`ConnectionResponse`]. On
+/// success, `conn_ptr` contains a non-null opaque `*const c_void` client handle and
+/// `connection_error_message` is null. On failure, `conn_ptr` is null,
+/// `connection_error_message` points to a null-terminated C string, and `connection_error_type`
+/// classifies the failure.
+///
+/// # Cleanup
+///
+/// The response and client handle have separate ownership. Save `conn_ptr` before freeing the
+/// response. Call [`free_connection_response`] when the response is no longer needed and
+/// [`close_client`] when the client is no longer needed. Either may be called first.
+///
+/// # Safety
+/// * If non-null, `connection_request_ptr` must point to `connection_request_len` readable bytes
+///   that remain valid for the duration of the call. The buffer is not retained. A null pointer
+///   returns a [`ConnectionErrorType::Configuration`] error, as does a zero length.
+/// * `client_type` must be a valid, aligned pointer to a [`ClientType`].
+/// * The [`create_client`] contract applies to `pubsub_callback` and `address_resolver`.
+/// * The [`create_client_with_credential_provider`] contract applies to `credential_provider`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn create_client_from_json(
+    connection_request_ptr: *const u8,
+    connection_request_len: usize,
+    client_type: *const ClientType,
+    pubsub_callback: PubSubCallback,
+    address_resolver: AddressResolverCallback,
+    client_id: usize,
+    credential_provider: CredentialProviderCallback,
+) -> *const ConnectionResponse {
+    let request_bytes =
+        match unsafe { make_connection_request(connection_request_ptr, connection_request_len) } {
+            Ok(bytes) => bytes,
+            Err(err) => return connection_response(Err(err)),
+        };
+    unsafe {
+        create_client_with_credential_provider(
+            request_bytes.as_ptr(),
+            request_bytes.len(),
+            client_type,
+            pubsub_callback,
+            address_resolver,
+            client_id,
+            credential_provider,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests_parse_proto_json_request {
+    //! Unit tests for `parse_proto_json_request`, scoped to what this crate owns: the UTF-8
+    //! guard, client-side cache validation, and the documented current parser behavior exposed to
+    //! bindings (strict parsing, value types, both naming styles, and one anchor per value
+    //! encoding).
+    //! Library failure modes with no contract attached are not retested here.
+    use super::*;
+
+    /// Representative scalar, enum, bytes, map, nested message, and oneof encodings.
+    const CAMEL_CASE: &str = r#"{
+        "addresses": [
+            {"host": "primary.example.com", "port": 6380},
+            {"host": "replica.example.com", "port": 6381}
+        ],
+        "tlsMode": "SecureTls",
+        "clusterModeEnabled": true,
+        "requestTimeout": 2500,
+        "readFrom": "AZAffinity",
+        "clientAz": "us-east-1a",
+        "connectionRetryStrategy": {
+            "numberOfRetries": 5, "factor": 100, "exponentBase": 2, "jitterPercent": 20
+        },
+        "authenticationInfo": {"username": "user name", "password": "p@ss/wo?rd näï"},
+        "databaseId": 4,
+        "protocol": "RESP2",
+        "clientName": "my-client",
+        "libName": "GlideRuby",
+        "periodicChecksManualInterval": {"durationInSec": 30},
+        "pubsubSubscriptions": {
+            "channelsOrPatternsByType": {"0": {"channelsOrPatterns": ["bmV3cw=="]}}
+        },
+        "inflightRequestsLimit": 500,
+        "connectionTimeout": 800,
+        "lazyConnect": true,
+        "nodeDiscoveryMode": "Static",
+        "rootCerts": ["cm9vdA=="],
+        "clientCert": "Y2VydA==",
+        "clientKey": "a2V5",
+        "clientSideCache": {"cacheId": "mine", "maxCacheKb": 1024, "entryTtlMs": 0}
+    }"#;
+
+    /// Verifies one hand-computed expectation per representative ProtoJSON value encoding.
+    #[test]
+    fn proto_json_parsing() {
+        let camel_case_request = parse_proto_json_request(CAMEL_CASE.as_bytes()).unwrap();
+
+        // Repeated message
+        assert_eq!(camel_case_request.addresses.len(), 2);
+        assert_eq!(
+            &*camel_case_request.addresses[1].host,
+            "replica.example.com"
+        );
+        assert_eq!(camel_case_request.addresses[1].port, 6381);
+        // Scalars
+        assert!(camel_case_request.cluster_mode_enabled);
+        assert_eq!(camel_case_request.request_timeout, 2500);
+        assert_eq!(&*camel_case_request.client_az, "us-east-1a");
+        // Enum by value name
+        assert_eq!(
+            camel_case_request.tls_mode.enum_value_or_default(),
+            connection_request::TlsMode::SecureTls
+        );
+        // Nested message with an optional scalar
+        let retry = camel_case_request
+            .connection_retry_strategy
+            .as_ref()
+            .unwrap();
+        assert_eq!(retry.number_of_retries, 5);
+        assert_eq!(retry.jitter_percent, Some(20));
+        // Oneof arm selection
+        assert!(camel_case_request.has_periodic_checks_manual_interval());
+        assert_eq!(
+            camel_case_request
+                .periodic_checks_manual_interval()
+                .duration_in_sec,
+            30
+        );
+        // Map with stringified integer key, Base64 bytes values
+        let subscriptions = &camel_case_request
+            .pubsub_subscriptions
+            .channels_or_patterns_by_type;
+        assert_eq!(
+            subscriptions.get(&0).unwrap().channels_or_patterns[0].as_ref(),
+            b"news"
+        );
+        // Base64 bytes field
+        assert_eq!(camel_case_request.client_cert.as_ref(), b"cert");
+        // Client-side cache
+        let cache = camel_case_request.client_side_cache.as_ref().unwrap();
+        assert_eq!(&*cache.cache_id, "mine");
+        assert_eq!(cache.max_cache_kb, 1024);
+        assert_eq!(cache.entry_ttl_ms, 0);
+    }
+
+    #[test]
+    fn snake_case_and_camel_case_field_names_are_equivalent() {
+        let camel_case =
+            parse_proto_json_request(br#"{"connectionRetryStrategy":{"numberOfRetries":5}}"#)
+                .unwrap();
+        let snake_case =
+            parse_proto_json_request(br#"{"connection_retry_strategy":{"number_of_retries":5}}"#)
+                .unwrap();
+        assert_eq!(camel_case, snake_case);
+    }
+
+    #[test]
+    fn current_parser_requires_supplementary_characters_as_direct_utf8() {
+        let request = parse_proto_json_request(r#"{"clientName":"😀"}"#.as_bytes()).unwrap();
+        assert_eq!(&*request.client_name, "😀");
+
+        assert!(parse_proto_json_request(br#"{"clientName":"\uD83D\uDE00"}"#).is_err());
+    }
+
+    #[test]
+    fn integer_fields_accept_quoted_decimal_strings() {
+        let request = parse_proto_json_request(br#"{"requestTimeout":"2500"}"#).unwrap();
+
+        assert_eq!(request.request_timeout, 2500);
+    }
+
+    #[test]
+    fn current_parser_rejects_fractional_and_exponent_forms_for_integer_fields() {
+        for json in [r#"{"requestTimeout":2.5}"#, r#"{"requestTimeout":25e2}"#] {
+            assert!(parse_proto_json_request(json.as_bytes()).is_err());
+        }
+    }
+
+    #[test]
+    fn enums_accept_unquoted_numbers() {
+        let request = parse_proto_json_request(br#"{"tlsMode":1}"#).unwrap();
+
+        assert_eq!(
+            request.tls_mode.enum_value_or_default(),
+            connection_request::TlsMode::SecureTls
+        );
+    }
+
+    #[test]
+    fn invalid_base64_for_bytes_field_is_rejected() {
+        assert!(parse_proto_json_request(br#"{"clientCert":"not base64!"}"#).is_err());
+    }
+
+    #[test]
+    fn empty_cache_id_is_rejected() {
+        let err = parse_proto_json_request(
+            r#"{"addresses": [], "clientSideCache": {"cacheId": "", "maxCacheKb": 1024, "entryTtlMs": 0}}"#
+                .as_bytes(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Cache ID must not be empty"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn zero_max_cache_kb_is_rejected() {
+        let err = parse_proto_json_request(
+            r#"{"addresses": [], "clientSideCache": {"cacheId": "mine", "maxCacheKb": 0, "entryTtlMs": 0}}"#
+                .as_bytes(),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Client-side cache max cache size must be greater than zero"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_is_rejected() {
+        let err = parse_proto_json_request(&[0xff, 0xfe, 0x7b]).unwrap_err();
+        assert!(err.contains("UTF-8"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn nonstandard_json_syntax_is_rejected() {
+        for json in [
+            r#"{"clientName":'single quoted'}"#,
+            r#"{"clientName":"joined" "strings"}"#,
+            "{\"clientName\":\"raw\ttab\"}",
+            r#"{"clientName":"invalid\'escape"}"#,
+            r#"{"lazyConnect":true} false"#,
+        ] {
+            let err = parse_proto_json_request(json.as_bytes()).unwrap_err();
+            assert!(
+                err.starts_with("Invalid ProtoJSON connection request:"),
+                "unexpected error for {json:?}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn trailing_whitespace_is_accepted() {
+        let request = parse_proto_json_request(b"{\"lazyConnect\":true}\n\t ").unwrap();
+        assert!(request.lazy_connect);
+    }
+
+    #[test]
+    fn invalid_field_type_is_rejected() {
+        assert!(parse_proto_json_request(br#"{"requestTimeout": true}"#).is_err());
+    }
+
+    #[test]
+    fn unknown_field_is_rejected() {
+        // Strictness is the drift guard: a misspelled or unsupported field must fail
+        // loudly, never be silently dropped.
+        assert!(
+            parse_proto_json_request(r#"{"addresses": [], "notARealField": 1}"#.as_bytes())
+                .is_err()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests_create_client_from_json_errors {
+    //! Tests for the extern `create_client_from_json` error surface: a document that
+    //! fails parsing must come back as a `Configuration` error with a safe C-string message,
+    //! before any connection is attempted — no server needed.
+    use super::*;
+
+    /// Calls the extern with a document that must fail before connecting, asserts the
+    /// error-response invariants, and returns the error type and message with the
+    /// response freed.
+    fn error_response_for(
+        connection_request_ptr: *const u8,
+        connection_request_len: usize,
+    ) -> (ConnectionErrorType, String) {
+        let client_type_ptr = Box::into_raw(Box::new(ClientType::SyncClient));
+        let response_ptr = unsafe {
+            create_client_from_json(
+                connection_request_ptr,
+                connection_request_len,
+                client_type_ptr,
+                None,
+                None,
+                0,
+                None,
+            )
+        };
+        let response = unsafe { &*response_ptr };
+        assert!(response.conn_ptr.is_null());
+        assert!(!response.connection_error_message.is_null());
+        let error_type = response.connection_error_type;
+        let message = unsafe { CStr::from_ptr(response.connection_error_message) }
+            .to_str()
+            .expect("error message must be valid UTF-8")
+            .to_owned();
+        unsafe {
+            free_connection_response(response_ptr as *mut ConnectionResponse);
+            drop(Box::from_raw(client_type_ptr));
+        }
+        (error_type, message)
+    }
+
+    #[test]
+    fn invalid_json_returns_configuration_error() {
+        let json = b"{not json";
+        let (error_type, message) = error_response_for(json.as_ptr(), json.len());
+        assert_eq!(error_type, ConnectionErrorType::Configuration);
+        assert!(
+            message.contains("Invalid ProtoJSON"),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn empty_request_returns_configuration_error() {
+        let json = b"";
+        let (error_type, message) = error_response_for(json.as_ptr(), json.len());
+        assert_eq!(error_type, ConnectionErrorType::Configuration);
+        assert!(
+            message.contains("must not be zero"),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn null_request_returns_configuration_error() {
+        let (error_type, message) = error_response_for(std::ptr::null(), 0);
+        assert_eq!(error_type, ConnectionErrorType::Configuration);
+        assert!(
+            message.contains("must not be null"),
+            "unexpected message: {message}"
+        );
+    }
+
+    #[test]
+    fn nul_byte_in_error_detail_is_escaped() {
+        // The parser echoes the invalid enum value, including its embedded NUL.
+        let json = br#"{"addresses": [], "tlsMode": "Su\u0000per"}"#;
+        let (error_type, message) = error_response_for(json.as_ptr(), json.len());
+        assert_eq!(error_type, ConnectionErrorType::Configuration);
+        assert!(
+            message.contains("\\0"),
+            "NUL byte should be escaped as \\0: {message}"
+        );
+    }
+}
+
 /// Creates a new client from a URI string and optional JSON configuration.
 ///
+/// **Deprecated** in favor of [`create_client_from_json`]: the URI and JSON-options
+/// schema below is a hand-maintained copy of `connection_request.proto` and has drifted
+/// from it (valkey-io/valkey-glide#7157). It is frozen — new connection options are not
+/// added here — and it will be removed once the remaining bindings have migrated.
+///
 /// This is an alternative to [`create_client`] that accepts a connection URI instead of protobuf bytes.
-/// The URI parsing and configuration building happens in Rust, making it easier to add new connection
-/// options without changing FFI signatures across all language bindings.
 ///
 /// # Parameters
 ///
@@ -3613,6 +4140,10 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
 /// * `client_type` must be a valid pointer to a `ClientType`.
 /// * If `pubsub_callback` is non-zero, it must be a valid function pointer that lives while the client is open/active.
 /// * If `credential_provider` is non-null, the [`CredentialProviderCallback`] safety contract applies.
+#[deprecated(
+    since = "2.8.0",
+    note = "use create_client_from_json; the URI/JSON-options schema drifts from connection_request.proto (#7157)"
+)]
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn create_client_from_uri(
     uri_str: *const c_char,
@@ -3835,15 +4366,67 @@ fn create_client_from_uri_internal(
 
 #[cfg(test)]
 mod tests_pipe_client_id {
-    //! Only the protobuf entry points set a nonzero pipe ID.
+    //! Protobuf and ProtoJSON entry points set a nonzero pipe ID; the deprecated URI entry point
+    //! does not.
     use super::*;
     use std::ffi::CString;
+    #[cfg(not(miri))]
+    use std::sync::Mutex;
 
     const CLIENT_ID: usize = 0x1234;
+    #[cfg(not(miri))]
+    const RESOLVER_HOST: &str = "forwarding.example";
+    #[cfg(not(miri))]
+    const RESOLVER_PORT: u16 = 6380;
+    #[cfg(not(miri))]
+    static RESOLUTIONS: Mutex<Vec<(usize, String, u16)>> = Mutex::new(Vec::new());
 
     unsafe extern "C-unwind" fn ignore_success(_: usize, _: *const CommandResponse) {}
 
     unsafe extern "C-unwind" fn ignore_failure(_: usize, _: *const c_char, _: RequestErrorType) {}
+
+    #[cfg(not(miri))]
+    unsafe extern "C-unwind" fn ignore_push(
+        _: usize,
+        _: PushKind,
+        _: *const u8,
+        _: i64,
+        _: *const u8,
+        _: i64,
+        _: *const u8,
+        _: i64,
+    ) {
+    }
+
+    #[cfg(not(miri))]
+    unsafe extern "C-unwind" fn record_address_resolver(
+        client_id: usize,
+        host: *const u8,
+        host_len: usize,
+        port: u16,
+        resolved_host_buf: *mut u8,
+        resolved_host_buf_len: usize,
+        resolved_host_len: *mut usize,
+    ) -> u16 {
+        let host = unsafe { std::slice::from_raw_parts(host, host_len) };
+        RESOLUTIONS.lock().unwrap().push((
+            client_id,
+            String::from_utf8(host.to_vec()).unwrap(),
+            port,
+        ));
+
+        let resolved_host = b"127.0.0.1";
+        assert!(resolved_host_buf_len >= resolved_host.len());
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                resolved_host.as_ptr(),
+                resolved_host_buf,
+                resolved_host.len(),
+            );
+            *resolved_host_len = resolved_host.len();
+        }
+        1
+    }
 
     fn async_client() -> ClientType {
         ClientType::AsyncClient {
@@ -3853,19 +4436,44 @@ mod tests_pipe_client_id {
         }
     }
 
-    /// Returns the pipe ID and push delivery mode of the created client, then closes it.
-    unsafe fn pipe_routing(response: *const ConnectionResponse) -> (u64, AsyncPushDeliveryMode) {
+    #[derive(Debug, Eq, PartialEq)]
+    struct RoutingState {
+        pipe_client_id: u64,
+        async_push_delivery: AsyncPushDeliveryMode,
+        caller_dispatch_configured: bool,
+        pubsub_callback: Option<usize>,
+    }
+
+    unsafe fn require_client(response: &ConnectionResponse) -> &ClientAdapter {
+        let adapter = response.conn_ptr.cast::<ClientAdapter>();
+        if adapter.is_null() {
+            let message = if response.connection_error_message.is_null() {
+                "no error message returned".into()
+            } else {
+                unsafe { CStr::from_ptr(response.connection_error_message) }.to_string_lossy()
+            };
+            panic!("client creation failed: {message}");
+        }
+        unsafe { &*adapter }
+    }
+
+    fn routing_state(adapter: &ClientAdapter) -> RoutingState {
+        RoutingState {
+            pipe_client_id: adapter.pipe_client_id.load(Ordering::Relaxed),
+            async_push_delivery: adapter.async_push_delivery,
+            caller_dispatch_configured: adapter.caller_dispatch.is_some(),
+            pubsub_callback: adapter
+                .pubsub_callback
+                .read()
+                .unwrap()
+                .map(|callback| callback as *const () as usize),
+        }
+    }
+
+    /// Returns the routing state of the created client, then closes it.
+    unsafe fn routing(response: *const ConnectionResponse) -> RoutingState {
         unsafe {
-            let adapter = (*response).conn_ptr as *const ClientAdapter;
-            assert!(
-                !adapter.is_null(),
-                "{:?}",
-                CStr::from_ptr((*response).connection_error_message)
-            );
-            let routing = (
-                (*adapter).pipe_client_id.load(Ordering::Relaxed),
-                (*adapter).async_push_delivery,
-            );
+            let routing = routing_state(require_client(&*response));
             close_client((*response).conn_ptr);
             free_connection_response(response as *mut ConnectionResponse);
             routing
@@ -3873,6 +4481,7 @@ mod tests_pipe_client_id {
     }
 
     #[test]
+    #[allow(deprecated)] // The deprecated entry point stays covered until it is removed.
     fn uri_client_never_uses_the_async_pipe() {
         let uri = CString::new("valkey://127.0.0.1:1").unwrap();
         let options = CString::new(r#"{"lazy_connect": true}"#).unwrap();
@@ -3888,8 +4497,13 @@ mod tests_pipe_client_id {
             )
         };
         assert_eq!(
-            unsafe { pipe_routing(response) },
-            (0, AsyncPushDeliveryMode::Disabled)
+            unsafe { routing(response) },
+            RoutingState {
+                pipe_client_id: 0,
+                async_push_delivery: AsyncPushDeliveryMode::Disabled,
+                caller_dispatch_configured: false,
+                pubsub_callback: None,
+            }
         );
     }
 
@@ -3915,12 +4529,61 @@ mod tests_pipe_client_id {
             )
         };
         assert_eq!(
-            unsafe { pipe_routing(response) },
-            (
-                CLIENT_ID as u64,
-                AsyncPushDeliveryMode::Pipe(CLIENT_ID as u64)
-            )
+            unsafe { routing(response) },
+            RoutingState {
+                pipe_client_id: CLIENT_ID as u64,
+                async_push_delivery: AsyncPushDeliveryMode::Pipe(CLIENT_ID as u64),
+                caller_dispatch_configured: false,
+                pubsub_callback: None,
+            }
         );
+    }
+
+    #[cfg(not(miri))]
+    #[test]
+    fn proto_json_client_forwards_callbacks_resolver_and_client_id() {
+        RESOLUTIONS.lock().unwrap().clear();
+        let request = format!(
+            r#"{{"addresses":[{{"host":"{RESOLVER_HOST}","port":{RESOLVER_PORT}}}],"connectionTimeout":200,"lazyConnect":true}}"#
+        );
+        let client_type = async_client();
+
+        let response = unsafe {
+            create_client_from_json(
+                request.as_ptr(),
+                request.len(),
+                &client_type,
+                Some(ignore_push),
+                Some(record_address_resolver),
+                CLIENT_ID,
+                None,
+            )
+        };
+        unsafe {
+            let adapter = require_client(&*response);
+            assert_eq!(
+                routing_state(adapter),
+                RoutingState {
+                    pipe_client_id: CLIENT_ID as u64,
+                    async_push_delivery: AsyncPushDeliveryMode::Direct,
+                    caller_dispatch_configured: true,
+                    pubsub_callback: Some(ignore_push as *const () as usize),
+                }
+            );
+
+            let mut client = adapter.core.client.clone();
+            let result = adapter
+                .runtime
+                .block_on(client.send_command(&mut redis::cmd("PING"), None));
+            assert!(result.is_err());
+            assert_eq!(
+                *RESOLUTIONS.lock().unwrap(),
+                vec![(CLIENT_ID, RESOLVER_HOST.to_string(), RESOLVER_PORT)]
+            );
+
+            close_client((*response).conn_ptr);
+            free_connection_response(response as *mut ConnectionResponse);
+        }
     }
 }
 
@@ -6314,14 +6977,27 @@ fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<RoutingInfo
                 get_slot_addr(&slot_key_route.slot_type)?,
             )),
         ))),
-        Value::SlotIdRoute(slot_id_route) => Ok(Some(RoutingInfo::SingleNode(
-            SingleNodeRoutingInfo::SpecificNode(Route::new(
-                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
-                // slots.
-                slot_id_route.slot_id as u16,
-                get_slot_addr(&slot_id_route.slot_type)?,
-            )),
-        ))),
+        Value::SlotIdRoute(slot_id_route) => {
+            let slot = match u16::try_from(slot_id_route.slot_id) {
+                Ok(slot) if slot < redis::cluster_topology::SLOT_SIZE => slot,
+                _ => {
+                    return Err(RedisError::from((
+                        ErrorKind::ClientError,
+                        "Invalid route",
+                        format!(
+                            "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                            slot_id_route.slot_id
+                        ),
+                    )));
+                }
+            };
+            Ok(Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    slot,
+                    get_slot_addr(&slot_id_route.slot_type)?,
+                )),
+            )))
+        }
         Value::ByAddressRoute(by_address_route) => match u16::try_from(by_address_route.port) {
             Ok(port) => Ok(Some(RoutingInfo::SingleNode(
                 SingleNodeRoutingInfo::ByAddress {
@@ -6725,6 +7401,7 @@ pub unsafe extern "C-unwind" fn get_cache_metrics(
 /// * `client_adapter_ptr` must be able to be safely casted to a valid [`Arc<ClientAdapter>`] via [`Arc::from_raw`].
 /// * `request_id` must be valid until either `success_callback` or `failure_callback` is finished.
 /// * `hash` must be a valid null-terminated C string.
+/// * The hash, key and arg bytes are copied, so the caller may free them once this function returns.
 /// * `keys` is an optional bytes pointers array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `keys_len` is an optional bytes length array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `keys_count` must be 0 if `keys` and `keys_len` are null.
@@ -6812,6 +7489,11 @@ pub unsafe extern "C-unwind" fn invoke_script(
     };
 
     let mut client = client_adapter.core.client.clone();
+    // Built here, as `execute_command` builds its command: the task below can run after this
+    // function returns, when the caller may already have freed the hash, keys and args (Go on a
+    // cancelled context, Python async on a cancelled task).
+    let hash = hash_str.to_owned();
+    let eval = glide_core::client::eval_cmd(hash_str, &keys_vec, &args_vec);
 
     // Refresh pool activity for batch/script dispatch (same as execute_command)
     #[cfg(feature = "pool-support")]
@@ -6851,9 +7533,7 @@ pub unsafe extern "C-unwind" fn invoke_script(
         let _unmark_guard = unmark_guard;
 
         let routing_info = get_route(route, None)?;
-        let result = client
-            .invoke_script(hash_str, &keys_vec, &args_vec, routing_info)
-            .await;
+        let result = client.invoke_script_cmd(&hash, eval, routing_info).await;
 
         // Refresh activity timestamp so the abandon monitor does not
         // reclaim this client immediately after a long blocking script.
@@ -6906,8 +7586,8 @@ impl From<&SlotType> for SlotAddr {
 /// * `route_type`, `slot_key` and `slot_type`, if route is a Slot key route;
 /// * `route_type`, `hostname` and `port`, if route is a Address route;
 ///
-/// A `slot_key` or `hostname` that is not valid UTF-8 fails the command or batch that uses the
-/// route with an error.
+/// A `slot_id` outside 0 to 16383, or a `slot_key` or `hostname` that is not valid UTF-8, fails
+/// the command or batch that uses the route with an error.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct RouteInfo {
@@ -6935,8 +7615,8 @@ pub struct CmdInfo {
     ///   `Random` route may reuse a node another command in the batch already goes to.
     /// * A non-atomic batch on a standalone client ignores it, as it ignores a batch-level route.
     /// * The batch fails if the route is multi-node, if the batch is atomic, if the batch also has
-    ///   a batch-level route, or if the route's `slot_key` or `hostname` is not valid UTF-8 (use a
-    ///   `SlotId` route for a binary key).
+    ///   a batch-level route, if the route's `slot_id` is outside 0 to 16383, or if its `slot_key`
+    ///   or `hostname` is not valid UTF-8 (use a `SlotId` route for a binary key).
     /// * The whole batch also fails, whatever `raise_on_error` is, if the route selects no
     ///   connection, for example an address that isn't in the topology.
     /// * A `MOVED` or `ASK` reply to the command is followed like any other redirect, so the
@@ -7124,8 +7804,9 @@ unsafe fn ptr_to_str(ptr: *const c_char, field: &str) -> Result<String, String> 
 
 /// Convert route configuration to a corresponding object.
 ///
-/// Returns an error if the route's `slot_key` (for a `SlotKey` route) or `hostname` (for a
-/// `ByAddress` route) is not valid UTF-8.
+/// Returns an error if the route's `slot_id` (for a `SlotId` route) is outside 0 to 16383, or if
+/// its `slot_key` (for a `SlotKey` route) or `hostname` (for a `ByAddress` route) is not valid
+/// UTF-8.
 ///
 /// # Safety
 /// * `route_ptr` could be `null`, but if it is not `null`, it must be a valid pointer to a [`RouteInfo`] struct.
@@ -7152,10 +7833,17 @@ pub(crate) unsafe fn create_route(
                 .and_then(|name| ResponsePolicy::for_command(&name)),
         )),
         RouteType::SlotId => {
+            let slot = match u16::try_from(route.slot_id) {
+                Ok(slot) if slot < redis::cluster_topology::SLOT_SIZE => slot,
+                _ => {
+                    return Err(format!(
+                        "Invalid slot ID: {}. Slot ID must be between 0 and 16383",
+                        route.slot_id
+                    ));
+                }
+            };
             RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
-                // TODO #7681: Use a checked conversion (`u16::try_from`) and reject out-of-range
-                // slots.
-                route.slot_id as u16,
+                slot,
                 (&route.slot_type).into(),
             )))
         }
@@ -7357,7 +8045,7 @@ mod tests_create_pipeline_routes {
     #[test]
     fn slot_id_random_and_address_routes_are_kept() {
         let route = RouteInfo {
-            slot_id: 42,
+            slot_id: 16383,
             slot_type: SlotType::Replica,
             ..route_info(RouteType::SlotId)
         };
@@ -7365,7 +8053,7 @@ mod tests_create_pipeline_routes {
         assert_eq!(
             pipeline.command_route(0),
             Some(&SingleNodeRoutingInfo::SpecificNode(Route::new(
-                42,
+                16383,
                 SlotAddr::ReplicaRequired
             )))
         );
@@ -7390,6 +8078,44 @@ mod tests_create_pipeline_routes {
                 port: 6379
             })
         );
+    }
+
+    #[test]
+    fn out_of_range_slot_ids_are_rejected() {
+        use glide_core::command_request::{SlotIdRoute, routes::Value};
+
+        let protobuf_route = |slot_id| {
+            let mut routes = Routes::new();
+            routes.value = Some(Value::SlotIdRoute(SlotIdRoute {
+                slot_id,
+                slot_type: protobuf::EnumOrUnknown::new(SlotTypes::Primary),
+                ..Default::default()
+            }));
+            get_route(routes, None)
+        };
+        assert_eq!(
+            protobuf_route(16383).expect("last slot"),
+            Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(16383, SlotAddr::Master))
+            ))
+        );
+
+        for slot_id in [-1, 16384, 70000] {
+            let message =
+                format!("Invalid slot ID: {slot_id}. Slot ID must be between 0 and 16383");
+            let route = RouteInfo {
+                slot_id,
+                ..route_info(RouteType::SlotId)
+            };
+            let err = pipeline_with_route(Some(&route)).expect_err("out-of-range C route");
+            assert!(err.contains(&message), "{err}");
+
+            let err = protobuf_route(slot_id).expect_err("out-of-range protobuf route");
+            assert_eq!(
+                err.to_string(),
+                format!("Invalid route - ClientError: {message}")
+            );
+        }
     }
 
     #[test]
@@ -8775,7 +9501,10 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         }));
     }
 
-    let runtime = match worker_runtime("Valkey-GLIDE monitor", None) {
+    let runtime = match worker_runtime(
+        "Valkey-GLIDE monitor",
+        glide_core::worker_pool::tokio_worker_threads_override(),
+    ) {
         Ok(r) => r,
         Err(e) => {
             let err_msg =
