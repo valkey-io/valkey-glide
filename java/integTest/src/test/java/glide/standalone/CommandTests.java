@@ -91,6 +91,8 @@ import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.apache.commons.lang3.ArrayUtils;
@@ -2226,11 +2228,25 @@ public class CommandTests {
                 // Verify initial role is master
                 waitForRole(client, "master");
 
+                // FAILOVER pauses writes until the replica has acknowledged the primary's replication
+                // offset, so start it only once the replica has caught up.
+                waitFor(
+                        () -> {
+                            String info = client.info(new Section[] {Section.REPLICATION}).get();
+                            Matcher replica = Pattern.compile("slave0:.*offset=(\\d+)").matcher(info);
+                            return replica.find()
+                                    && Long.parseLong(replica.group(1))
+                                            == getValueFromInfo(info, "master_repl_offset");
+                        },
+                        "Timed out waiting for the replica to catch up with the primary.");
+
                 // FAILOVER with a timeout should succeed (returns OK immediately)
                 String result = client.failover().get();
                 assertEquals(OK, result);
 
-                waitForRole(client, "slave");
+                // The role change only completes after the replica's offset matches, which can take
+                // longer than the default timeout on busy hosts.
+                waitForRole(client, "slave", 60000);
             }
         }
     }
@@ -2319,9 +2335,15 @@ public class CommandTests {
     }
 
     private static boolean waitForRole(GlideClient client, String role) throws Exception {
+        return waitForRole(client, role, 10000);
+    }
+
+    private static boolean waitForRole(GlideClient client, String role, long timeoutMillis)
+            throws Exception {
         waitFor(
                 () -> client.info(new Section[] {Section.REPLICATION}).get().contains("role:" + role),
-                "Timed out waiting for role change to " + role + " to complete.");
+                "Timed out waiting for role change to " + role + " to complete.",
+                timeoutMillis);
         return true;
     }
 
