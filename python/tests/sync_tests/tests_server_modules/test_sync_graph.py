@@ -2,7 +2,7 @@
 """FalkorDB graph queries. Skipped unless the servers load the graph module, as
 the ones `utils/start-falkordb-docker.sh` starts do:
 
-    IMAGE=falkordb/falkordb:6.4.0 utils/start-falkordb-docker.sh
+    IMAGE=falkordb/falkordb:6.4.1 utils/start-falkordb-docker.sh
     source utils/.falkordb-endpoints.env
     python3 python/dev.py test --args -k graph \\
         --standalone-endpoints=${GRAPH_STANDALONE_ENDPOINTS%%,*} \\
