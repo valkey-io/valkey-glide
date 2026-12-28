@@ -276,12 +276,13 @@ impl ProviderCall {
             return result.clone();
         }
         let running = &mut slot.running;
-        // A result nobody waited for is used only while it is fresh. It leaves the
-        // slot before it is awaited, so a panicked call is reported once.
+        // A result nobody waited for is used only while it is fresh and its
+        // credentials have not expired. It leaves the slot before it is awaited, so
+        // a panicked call is reported once.
         if let Some(kept) = running.take_if(|kept| kept.call.is_finished()) {
             let (finished, result) = kept.call.await.map_err(provider_panicked)?;
             slot.last = Some((finished, result.clone()));
-            if finished.elapsed() <= timeout {
+            if finished.elapsed() <= timeout && !credentials_expired(&result) {
                 return result;
             }
         }
@@ -325,6 +326,10 @@ impl ProviderCall {
         slot.last = Some((finished, result.clone()));
         result
     }
+}
+
+fn credentials_expired(result: &ProviderResult) -> bool {
+    matches!(result, Ok((.., Some(expires_at))) if *expires_at <= SystemTime::now())
 }
 
 fn provider_panicked(error: tokio::task::JoinError) -> GlideIAMError {
@@ -1933,6 +1938,36 @@ mod tests {
         tokio::time::sleep(2 * timeout).await;
         call.run(&provider, timeout).await.unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 2, "a stale result was reused");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_a_provider_result_with_expired_credentials_is_not_reused() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let counter = calls.clone();
+        let provider: CredentialsProvider = Arc::new(move || {
+            // Only the first call waits for the test, and its credentials expire as it returns.
+            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                let _ = released.lock().unwrap().recv();
+                let expires_at = Some(SystemTime::now());
+                return Ok(("key".to_string(), "secret".to_string(), None, expires_at));
+            }
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let call = ProviderCall::default();
+        let timeout = Duration::from_millis(100);
+        assert!(call.run(&provider, timeout).await.is_err());
+        drop(release);
+        wait_until_finished(&call).await;
+        // Young enough to be reused, so only the expiry makes this a new call.
+        call.run(&provider, 100 * timeout).await.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            2,
+            "expired credentials were reused"
+        );
     }
 
     /// Polls until the call kept in the slot has finished.
