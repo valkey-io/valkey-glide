@@ -737,6 +737,35 @@ jobs:
                   python3 -m pip install build
                   python3 -m build --sdist --outdir sdist
 
+            - name: Upload the async source distribution
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: sdist-async
+                  path: python/glide-async/sdist/*.tar.gz
+                  if-no-files-found: error
+
+            ### SYNC CLIENT ###
+
+            - name: Install build and release tools
+              run: |
+                  python3 -m pip install --upgrade pip
+                  python3 -m pip install build
+                  python3 -m pip install -U packaging
+
+            - name: Sync client - Build source distributions
+              working-directory: ./python/glide-sync
+              run: |
+                  python3 -m build --sdist
+
+            - name: Upload the sync source distribution
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: sdist-sync
+                  path: python/glide-sync/dist/*.tar.gz
+                  if-no-files-found: error
+
+            # Upload each sdist before the tests run: they import the clients' runtime dependencies
+            # from PyPI, and nothing they run can change an uploaded artifact.
             - name: Install protoc for the source distribution tests
               uses: ./.github/actions/install-protoc
               with:
@@ -757,19 +786,6 @@ jobs:
                   assert "glide-ffi.cyclonedx.json" in sboms, sboms
                   print("Async sdist installs; FFI library:", LIB_FILE, "SBOMs:", sboms)
                   PYEOF
-
-            ### SYNC CLIENT ###
-
-            - name: Install build and release tools
-              run: |
-                  python3 -m pip install --upgrade pip
-                  python3 -m pip install build
-                  python3 -m pip install -U packaging
-
-            - name: Sync client - Build source distributions
-              working-directory: ./python/glide-sync
-              run: |
-                  python3 -m build --sdist
 
             - name: Sync client - Test the source distribution
               run: |
@@ -821,20 +837,6 @@ jobs:
                     echo "::endgroup::"
                     exit 1
                   fi
-
-            - name: Upload the async source distribution
-              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-              with:
-                  name: sdist-async
-                  path: python/glide-async/sdist/*.tar.gz
-                  if-no-files-found: error
-
-            - name: Upload the sync source distribution
-              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-              with:
-                  name: sdist-sync
-                  path: python/glide-sync/dist/*.tar.gz
-                  if-no-files-found: error
 
     publish-async-to-pypi:
         if: ${{ github.event_name == 'push' || inputs.publish_async == true }}
