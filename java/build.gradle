@@ -114,15 +114,3 @@ spotless {
     }
 }
 // End of Spotless section
-
-// TEMPORARY: log the JVM of every compile and test task (reverted in the next commit).
-allprojects { p ->
-    p.tasks.withType(JavaCompile).configureEach { t ->
-        t.doFirst { def m = t.javaCompiler.get().metadata
-            println "TOOLCHAIN-JVM ${t.path} compile vendor=${m.vendor} version=${m.javaRuntimeVersion} path=${m.installationPath}" }
-    }
-    p.tasks.withType(Test).configureEach { t ->
-        t.doFirst { def m = t.javaLauncher.get().metadata
-            println "TOOLCHAIN-JVM ${t.path} test vendor=${m.vendor} version=${m.javaRuntimeVersion} path=${m.installationPath}" }
-    }
-}
