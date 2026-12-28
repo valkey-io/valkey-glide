@@ -46,7 +46,7 @@ def touch(path: Path) -> None:
 
 
 def files_under(path: Path) -> set:
-    return {str(p.relative_to(path)) for p in path.rglob("*") if p.is_file()}
+    return {p.relative_to(path).as_posix() for p in path.rglob("*") if p.is_file()}
 
 
 def test_build_sdist_stages_glide_shared_and_the_ffi_sources(
