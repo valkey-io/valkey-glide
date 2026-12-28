@@ -110,6 +110,26 @@ class StandaloneClientFactoryTest {
         }
     }
 
+    /** A user whose ACL denies PING still gets the replica: the NOPERM reply came from the server. */
+    @Test
+    void staticClientWhosePingIsDeniedByAclIsReturned() throws Exception {
+        GlideClient replica = mock(GlideClient.class);
+        CompletableFuture<String> denied = new CompletableFuture<>();
+        denied.completeExceptionally(
+                new RequestException("NOPERM User reader has no permissions to run the 'ping' command"));
+        when(replica.ping()).thenReturn(denied);
+        try (MockedStatic<GlideClient> glide = mockStatic(GlideClient.class)) {
+            glide
+                    .when(() -> GlideClient.createClient(any(GlideClientConfiguration.class)))
+                    .thenReturn(failed(NOT_PRIMARY_ERROR))
+                    .thenReturn(CompletableFuture.completedFuture(replica));
+
+            assertSame(replica, createClient());
+
+            verify(replica, never()).close();
+        }
+    }
+
     @Test
     void connectionFailureIsNotRetried() {
         try (MockedStatic<GlideClient> glide = mockStatic(GlideClient.class)) {

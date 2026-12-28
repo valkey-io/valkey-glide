@@ -4,6 +4,7 @@ package redis.clients.jedis;
 import glide.api.GlideClient;
 import glide.api.models.configuration.NodeDiscoveryMode;
 import glide.api.models.exceptions.ClosingException;
+import glide.api.models.exceptions.RequestException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
@@ -20,12 +21,16 @@ import java.util.concurrent.ExecutionException;
  * <p>STATIC discovery keeps a node it could not connect to and reconnects in the background, so a
  * client created that way is checked with a PING before it is returned. A node that stopped
  * answering after the first attempt, or an error that only looked like a replica reply, then still
- * fails here instead of returning a client that cannot connect.
+ * fails here instead of returning a client that cannot connect. A NOPERM reply to the PING is
+ * accepted, since it comes from the server and so shows the connection works.
  */
 final class StandaloneClientFactory {
 
     /** The glide-core error for a node that connected and replied, but is not a primary. */
     static final String NO_PRIMARY_NODE_FOUND = "No primary node found";
+
+    /** The server's error prefix for a command that the user's ACL does not allow. */
+    static final String NO_PERMISSION = "NOPERM";
 
     private StandaloneClientFactory() {}
 
@@ -64,9 +69,14 @@ final class StandaloneClientFactory {
                                         host, port, jedisConfig, jedis5CompatibilityLayer, NodeDiscoveryMode.STATIC)));
         try {
             client.ping().get();
-        } catch (InterruptedException | ExecutionException e) {
+        } catch (InterruptedException e) {
             closeQuietly(client);
             throw e;
+        } catch (ExecutionException e) {
+            if (!isPermissionDenied(e)) {
+                closeQuietly(client);
+                throw e;
+            }
         }
         return client;
     }
@@ -81,6 +91,17 @@ final class StandaloneClientFactory {
         return cause instanceof ClosingException
                 && cause.getMessage() != null
                 && cause.getMessage().contains(NO_PRIMARY_NODE_FOUND);
+    }
+
+    /**
+     * Whether a command was refused by the server's ACL ({@value #NO_PERMISSION}). The server sent
+     * that reply, so the client is connected even though it may not run PING.
+     */
+    static boolean isPermissionDenied(ExecutionException e) {
+        Throwable cause = e.getCause();
+        return cause instanceof RequestException
+                && cause.getMessage() != null
+                && cause.getMessage().contains(NO_PERMISSION);
     }
 
     /** Waits for a client; if interrupted, closes the client once it is created. */

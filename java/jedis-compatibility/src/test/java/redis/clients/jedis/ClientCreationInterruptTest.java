@@ -38,6 +38,26 @@ public class ClientCreationInterruptTest {
     }
 
     @Test
+    public void connectionProviderConstructorKeepsInterruptFlag() {
+        ConnectionProvider provider =
+                new ConnectionProvider() {
+                    @Override
+                    public Connection getConnection() {
+                        return new Connection(new HostAndPort("localhost", 6379));
+                    }
+
+                    @Override
+                    public JedisClientConfig getClientConfig() {
+                        return DefaultJedisClientConfig.builder().build();
+                    }
+
+                    @Override
+                    public void close() {}
+                };
+        assertInterruptKept(() -> new UnifiedJedis(provider));
+    }
+
+    @Test
     public void poolFactoryKeepsInterruptFlag() {
         GlideJedisFactory factory =
                 new GlideJedisFactory("localhost", 6379, DefaultJedisClientConfig.builder().build());
