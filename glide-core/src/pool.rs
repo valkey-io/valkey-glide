@@ -1134,9 +1134,10 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
 ///   server ends the transaction on every EXEC it receives. That covers a reply
 ///   (also one holding a queued command's error), EXECABORT and a cluster redirect.
 ///   The exception is an EXEC the server does not know (renamed or disabled): it
-///   answers "unknown command 'EXEC'" and leaves the MULTI open. An "unknown
-///   command" error inside the reply, which a queued script can return, names
-///   another command, so it still ends both.
+///   answers "unknown command 'EXEC'" and leaves the MULTI open. A queued
+///   script can return an "unknown command" error inside the reply too: one
+///   naming another command ends both, and one naming EXEC keeps both, which
+///   costs the connection on release.
 ///
 /// Any other refusal of UNWATCH or DISCARD (an argument, an ACL denial), or no
 /// reply at all (a timeout, or a command dropped before it was sent), keeps the
@@ -2223,7 +2224,7 @@ mod connection_state_tests {
             ))
         };
         // (command, reply, (watch, multi) before, (watch, multi) after)
-        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 25] = [
+        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 26] = [
             ("UNWATCH", reply("+OK\r\n"), (true, false), (false, false)),
             ("UNWATCH", arity("unwatch"), (true, false), (true, false)),
             ("UNWATCH", timed_out(), (true, false), (true, false)),
@@ -2280,6 +2281,12 @@ mod connection_state_tests {
             (
                 "EXEC",
                 reply("-ERR unknown command 'EXEC', with args beginning with: \r\n"),
+                (true, true),
+                (true, true),
+            ),
+            (
+                "exec",
+                reply("-ERR unknown command `exec`, with args beginning with: \r\n"),
                 (true, true),
                 (true, true),
             ),
