@@ -329,6 +329,7 @@ class TestGlideClients:
             glide_sync_client.custom_command(["ACL", "DELUSER", username])
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.requires_cluster_databases
     def test_sync_select_database_id(self, request, cluster_mode):
         if cluster_mode:
             # Check version using a temporary standalone client
@@ -348,6 +349,7 @@ class TestGlideClients:
         glide_sync_client.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.requires_cluster_databases
     def test_sync_select_database_id_custom_command(self, request, cluster_mode):
         if cluster_mode:
             # Check version using a temporary standalone client
@@ -367,6 +369,7 @@ class TestGlideClients:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_cluster_databases
     def test_sync_select(self, glide_sync_client: GlideClient, cluster_mode):
         if cluster_mode:
             if sync_check_if_server_version_lt(glide_sync_client, "9.0.0"):
@@ -486,6 +489,7 @@ class TestGlideClients:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     def test_sync_connection_timeout_when_client_is_blocked(
         self,
         request,
@@ -1216,6 +1220,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_cluster_databases
     def test_sync_move(self, glide_sync_client: TGlideClient, cluster_mode):
         if cluster_mode:
             if sync_check_if_server_version_lt(glide_sync_client, "9.0.0"):
@@ -5923,6 +5928,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     def test_sync_latency_history(self, glide_sync_client: TGlideClient):
         before_spike = get_unix_seconds_sync(glide_sync_client)
         trigger_latency_spike_sync(glide_sync_client)
@@ -5942,6 +5948,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     def test_sync_latency_latest(self, glide_sync_client: TGlideClient):
         before_spike = get_unix_seconds_sync(glide_sync_client)
         trigger_latency_spike_sync(glide_sync_client)
@@ -5970,6 +5977,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     def test_sync_latency_reset(self, glide_sync_client: TGlideClient):
         # Trigger spike then reset all events.
         trigger_latency_spike_sync(glide_sync_client)
@@ -5992,6 +6000,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     def test_sync_latency_routing(self, glide_sync_client: GlideClusterClient):
         trigger_latency_spike_sync(glide_sync_client)
 
@@ -10131,6 +10140,7 @@ class TestCommands:
     @pytest.mark.skip_if_version_below("9.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_cluster_databases
     def test_sync_cluster_copy_database(self, glide_sync_client: GlideClusterClient):
         source = f"{{testKey}}-{get_random_string(10)}"
         destination = f"{{testKey}}-{get_random_string(10)}"

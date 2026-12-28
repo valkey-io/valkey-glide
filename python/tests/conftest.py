@@ -3,7 +3,7 @@
 import socket
 import sys
 import uuid
-from typing import Iterator, List
+from typing import Dict, Iterator, List, Tuple
 
 import pytest
 from glide_shared.exceptions import RequestError
@@ -54,8 +54,10 @@ def pytest_addoption(parser):
     parser.addoption(
         "--cluster-endpoints",
         action="store",
-        help="""Comma-separated list of cluster endpoints for standalone cluster in the format host1:port1,host2:port2,...
-            Note: The cluster will be flashed between tests.
+        help="""Comma-separated list of cluster mode endpoints in the format host1:port1,host2:port2,...
+            Note: The cluster will be flushed between tests. Tests marked
+            requires_debug_command or requires_cluster_databases skip unless the
+            servers run with --enable-debug-command yes and --cluster-databases 16.
             Example:
                 pytest -v --cluster-endpoints=127.0.0.1:6379
                 pytest -v --cluster-endpoints=127.0.0.1:6379,127.0.0.1:6380
@@ -66,8 +68,10 @@ def pytest_addoption(parser):
     parser.addoption(
         "--standalone-endpoints",
         action="store",
-        help="""Comma-separated list of cluster endpoints for cluster mode cluster in the format host1:port1,host2:port2,...
-            Note: The cluster will be flashed between tests.
+        help="""Comma-separated list of standalone endpoints in the format host1:port1,host2:port2,...
+            Note: The servers will be flushed between tests. Tests marked
+            requires_debug_command skip unless the servers run with
+            --enable-debug-command yes.
             Example:
                 pytest -v --standalone-endpoints=127.0.0.1:6379
                 pytest -v --standalone-endpoints=127.0.0.1:6379,127.0.0.1:6380
@@ -484,6 +488,52 @@ def _apply_requires_search_1_3(request):
                 "exercises a valkey-search 1.3 feature and is skipped with "
                 "an attributed reason rather than silently."
             )
+
+
+# Server settings utils/cluster_manager.py turns on for the servers it starts but
+# a stock server leaves off, so only external endpoints can lack them. Marker ->
+# (probe that needs the setting, error the server gives without it, skip reason).
+_SERVER_SETTINGS = {
+    "requires_debug_command": (
+        ["DEBUG", "SLEEP", "0"],
+        "DEBUG command not allowed",
+        "the server rejects DEBUG; start it with --enable-debug-command yes",
+    ),
+    "requires_cluster_databases": (
+        ["MOVE", "__glide_cluster_databases_probe", "1"],
+        "DB index is out of range",
+        "the cluster has one database; start it with --cluster-databases 16",
+    ),
+}
+_server_setting_present: Dict[Tuple[str, bool], bool] = {}
+
+
+@pytest.fixture(autouse=True)
+def _apply_server_settings(request):
+    if not (
+        request.config.getoption("--cluster-endpoints")
+        or request.config.getoption("--standalone-endpoints")
+    ):
+        return
+    callspec = getattr(request.node, "callspec", None)
+    cluster_mode = bool(callspec and callspec.params.get("cluster_mode"))
+    for marker, (probe, rejection, reason) in _SERVER_SETTINGS.items():
+        if not request.node.get_closest_marker(marker):
+            continue
+        key = (marker, cluster_mode)
+        if key not in _server_setting_present:
+            client = create_sync_client(request, cluster_mode)
+            try:
+                client.custom_command(probe)
+                _server_setting_present[key] = True
+            except RequestError as e:
+                if rejection not in str(e):
+                    raise
+                _server_setting_present[key] = False
+            finally:
+                client.close()
+        if not _server_setting_present[key]:
+            pytest.skip(reason=f"{reason} (external endpoints)")
 
 
 @pytest.fixture(scope="session")
