@@ -56,8 +56,8 @@ def query(client: TGlideClient, graph: TEncodable, query: str) -> GraphResult:
     Runs a Cypher query on `graph` (`GRAPH.QUERY`), on the primary that owns the
     graph's key.
 
-    A `glide_sync.TimeoutError` or `glide_sync.ConnectionError` after a write was sent
-    means its outcome is unknown: check before retrying.
+    A `glide_sync.TimeoutError`, `glide_sync.ConnectionError` or `glide_sync.ClosingError`
+    after a write was sent means its outcome is unknown: check before retrying.
 
     Args:
         client (TGlideClient): The client to execute the command.
