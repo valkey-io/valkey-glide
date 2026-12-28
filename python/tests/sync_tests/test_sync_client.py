@@ -9345,11 +9345,25 @@ class TestCommands:
         code = generate_lua_lib_code(lib_name, {func_name: "return args[1]"}, False)
         assert glide_sync_client.function_load(code, True) == lib_name.encode()
 
-        response = glide_sync_client.function_stats()
-        for node_response in response.values():
-            check_function_stats_response(
-                cast(TFunctionStatsSingleNodeResponse, node_response), [], 1, 1
-            )
+        # FUNCTION LOAD/FLUSH reach replicas asynchronously, so poll until every
+        # node reports the expected counts.
+        def stats_match(lib_count: int, function_count: int) -> bool:
+            try:
+                for node_response in glide_sync_client.function_stats().values():
+                    check_function_stats_response(
+                        cast(TFunctionStatsSingleNodeResponse, node_response),
+                        [],
+                        lib_count,
+                        function_count,
+                    )
+            except AssertionError:
+                return False
+            return True
+
+        sync_wait_for(
+            lambda: stats_match(1, 1),
+            "FUNCTION STATS never reached the expected counts",
+        )
 
         code = generate_lua_lib_code(
             lib_name + "_2",
@@ -9358,19 +9372,17 @@ class TestCommands:
         )
         assert glide_sync_client.function_load(code, True) == (lib_name + "_2").encode()
 
-        response = glide_sync_client.function_stats()
-        for node_response in response.values():
-            check_function_stats_response(
-                cast(TFunctionStatsSingleNodeResponse, node_response), [], 2, 3
-            )
+        sync_wait_for(
+            lambda: stats_match(2, 3),
+            "FUNCTION STATS never reached the expected counts",
+        )
 
         assert glide_sync_client.function_flush(FlushMode.SYNC) == OK
 
-        response = glide_sync_client.function_stats()
-        for node_response in response.values():
-            check_function_stats_response(
-                cast(TFunctionStatsSingleNodeResponse, node_response), [], 0, 0
-            )
+        sync_wait_for(
+            lambda: stats_match(0, 0),
+            "FUNCTION STATS never reached the expected counts",
+        )
 
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [False, True])
