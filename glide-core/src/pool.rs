@@ -1132,7 +1132,9 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
 ///   server ends the transaction on every EXEC it receives. That covers a reply
 ///   (also one holding a queued command's error), EXECABORT and a cluster redirect.
 ///   The exception is an EXEC the server does not know (renamed or disabled): it
-///   answers "unknown command" and leaves the MULTI open.
+///   answers "unknown command 'EXEC'" and leaves the MULTI open. An "unknown
+///   command" error inside the reply, which a queued script can return, names
+///   another command, so it still ends both.
 ///
 /// Any other refusal of UNWATCH or DISCARD (an argument, an ACL denial), or no
 /// reply at all (a timeout, or a command dropped before it was sent), keeps the
@@ -1159,7 +1161,12 @@ pub fn update_state_for_reply(
         Err(e)
             if is("EXEC")
                 && e.is_server_reply()
-                && !e.detail().is_some_and(|d| d.starts_with("unknown command")) =>
+                && !e.detail().is_some_and(|d| {
+                    // Skip the quote: ' on Valkey and Redis 7+, a backtick before.
+                    d.strip_prefix("unknown command ")
+                        .and_then(|name| name.get(1..5))
+                        .is_some_and(|name| name.eq_ignore_ascii_case("EXEC"))
+                }) =>
         {
             state.watch_active = false;
             state.multi_active = false;
@@ -2212,7 +2219,7 @@ mod connection_state_tests {
             ))
         };
         // (command, reply, (watch, multi) before, (watch, multi) after)
-        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 20] = [
+        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 21] = [
             ("UNWATCH", reply("+OK\r\n"), (true, false), (false, false)),
             ("UNWATCH", arity("unwatch"), (true, false), (true, false)),
             ("UNWATCH", timed_out(), (true, false), (true, false)),
@@ -2271,6 +2278,12 @@ mod connection_state_tests {
                 reply("-ERR unknown command 'EXEC', with args beginning with: \r\n"),
                 (true, true),
                 (true, true),
+            ),
+            (
+                "EXEC",
+                reply("*1\r\n-ERR unknown command 'FOO', with args beginning with: \r\n"),
+                (true, true),
+                (false, false),
             ),
             ("EXEC", timed_out(), (true, true), (true, true)),
             (
