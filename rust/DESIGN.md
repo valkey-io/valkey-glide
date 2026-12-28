@@ -34,6 +34,13 @@ what every other wrapper does.
 additionally accepts a `Route` on command variants (via dedicated
 `*_with_route` helpers and `custom_command` routing).
 
+Typed graph queries take a second path, the sealed, doc-hidden `GraphDispatch`
+trait: glide-core builds the `GRAPH.*` command from a `GraphQuery` and decodes
+the compact reply itself (`Client::send_graph_command`), so they don't go
+through `CommandExecutor`. Neither path's types reach the public API: no
+`glide_*` or `redis` type appears in a public signature, and the `public-api`
+job in `rust.yml` fails the build when one does.
+
 ## Command surface
 
 **GLIDE's command API** is source-compatible with redis-rs 1.7.0: `glide::AsyncCommands` (async)
@@ -83,7 +90,7 @@ so code moving over from that crate keeps working.
 
 Commands **beyond** that table live in GLIDE **extension traits**
 (`src/commands/`): the remaining stream commands (`XREADGROUP`,
-`XAUTOCLAIM`, `XTRIM`, …), geo search, JSON, Pub/Sub, scripting/functions,
+`XAUTOCLAIM`, `XTRIM`, …), geo search, JSON, FalkorDB graph, Pub/Sub, scripting/functions,
 server & connection management, plus per-family extras (`LCS`, `SINTERCARD`,
 `ZRANGESTORE`, `BITFIELD`, `SORT`, `DUMP`/`RESTORE`, …). These keep rich
 concrete return types and never collide with unified-trait names, so both can
