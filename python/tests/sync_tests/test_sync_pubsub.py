@@ -2141,8 +2141,9 @@ class TestSyncPubSub:
             result = publishing_client.publish(message, channel)
             if cluster_mode:
                 assert result == 1
-            # Wait for message to propagate
-            wait_for_messages(1, callback_messages, timeout=30.0)
+            # Wait for message to propagate. A 12MB message can take well over
+            # 30s on slow CI runners (e.g. macOS aarch64), so poll up to 90s.
+            wait_for_messages(1, callback_messages, timeout=90.0)
 
             assert len(callback_messages) == 1
 
