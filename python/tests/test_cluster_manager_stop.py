@@ -63,11 +63,15 @@ def running_server(tmp_path):
         "127.0.0.1", None, str(tmp_path), False, [], False
     )
     assert server.pid > 0
-    # start_server returns once the pid is logged, before the node listens.
-    assert check_node_startup(server, f"{node_folder}/server.log") is NodeCheck.READY
-    yield server, node_folder
-    if _running(server.pid):
-        os.kill(server.pid, signal.SIGKILL)
+    try:
+        # start_server returns once the pid is logged, before the node listens.
+        assert (
+            check_node_startup(server, f"{node_folder}/server.log") is NodeCheck.READY
+        )
+        yield server, node_folder
+    finally:
+        if _running(server.pid):
+            os.kill(server.pid, signal.SIGKILL)
 
 
 @pytest.fixture
