@@ -26,11 +26,8 @@ VALIDATORS = {
     "pypi-binary": workflow_step(
         "pypi-cd.yml", "Validate worktree changes from PyPI binary build"
     ),
-    "pypi-async": workflow_step(
-        "pypi-cd.yml", "Validate worktree changes from async PyPI packaging"
-    ),
-    "pypi-sync": workflow_step(
-        "pypi-cd.yml", "Validate worktree changes from sync PyPI packaging"
+    "pypi-sdist": workflow_step(
+        "pypi-cd.yml", "Validate worktree changes from source distribution packaging"
     ),
     "npm-assembly": workflow_step(
         "npm-cd.yml", "Validate npm package assembly changes"
@@ -77,8 +74,7 @@ ALLOWED_TRACKED = {
         "python/glide-async/.gitignore",
         "python/glide-sync/.gitignore",
     ],
-    "pypi-async": ["ffi/.cargo/config.toml", *PYPROJECTS],
-    "pypi-sync": PYPROJECTS,
+    "pypi-sdist": ["ffi/.cargo/config.toml", *PYPROJECTS],
     "npm-assembly": [
         "node/npm/glide/package.json",
         "node/npm/linux-x64-gnu/package.json",
