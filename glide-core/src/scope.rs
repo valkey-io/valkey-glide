@@ -284,7 +284,7 @@ pub async fn execute_scope_command(
     let arg_refs: Vec<&[u8]> = args.iter().map(|a| a.as_slice()).collect();
     // Captured before the update below sets multi_active on MULTI, so the re-AUTH
     // and the cluster slot check see whether a transaction was open when this
-    // command was sent.
+    // command was sent, and a refused MULTI restores it.
     let multi_active_before_command = conn.state.multi_active;
     let subscribed_before_command = conn.state.has_subscriptions();
 
@@ -401,7 +401,12 @@ pub async fn execute_scope_command(
         }
         None => conn.connection.send_packed_command(&cmd).await,
     };
-    update_state_for_reply(&mut conn.state, cmd_name, &result);
+    update_state_for_reply(
+        &mut conn.state,
+        cmd_name,
+        &result,
+        multi_active_before_command,
+    );
 
     // A timeout, IO error, dropped connection, or protocol desync can leave a
     // server-side waiter armed on the connection (or the connection itself in an

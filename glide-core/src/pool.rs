@@ -1083,11 +1083,10 @@ pub enum ScopeSubscription {
 #[allow(clippy::collapsible_if)]
 pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[&[u8]]) {
     match cmd.to_uppercase().as_str() {
-        // Recorded before the command is sent, so release cleans up after one the
-        // server refused too: UNWATCH after a WATCH is harmless, but DISCARD after a
-        // MULTI fails with "DISCARD without MULTI", so the connection is discarded.
-        // What ends a WATCH or MULTI (UNWATCH, DISCARD, EXEC) is settled from the
-        // reply (`update_state_for_reply`).
+        // Recorded before the command is sent, so release cleans up after one that
+        // got no reply too. A WATCH the server refused costs a harmless UNWATCH, and
+        // a refused MULTI is undone from its reply. What ends a WATCH or MULTI
+        // (UNWATCH, DISCARD, EXEC) is settled from the reply (`update_state_for_reply`).
         "WATCH" => state.watch_active = true,
         "MULTI" => state.multi_active = true,
         "SELECT" => {
@@ -1123,7 +1122,10 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
 }
 
 /// Update ConnectionState from the reply to a command already passed to
-/// [`update_state_for_command`], recording only what the server ended:
+/// [`update_state_for_command`], recording only what the server did.
+/// `multi_was_active` is `multi_active` from before that call.
+/// - MULTI the server refused opened nothing, so `multi_active` goes back to
+///   `multi_was_active`: a nested MULTI is refused and the outer one stays open.
 /// - UNWATCH answered `+OK` ends the WATCH.
 /// - DISCARD answered `+OK` ends the MULTI and the WATCH.
 /// - DISCARD or EXEC answered "without MULTI" shows no MULTI is open; the WATCH
@@ -1143,9 +1145,11 @@ pub fn update_state_for_reply(
     state: &mut ConnectionState,
     cmd: &str,
     reply: &redis::RedisResult<redis::Value>,
+    multi_was_active: bool,
 ) {
     let is = |name: &str| cmd.eq_ignore_ascii_case(name);
     match reply {
+        Err(e) if is("MULTI") && e.is_server_reply() => state.multi_active = multi_was_active,
         Ok(redis::Value::Okay) if is("UNWATCH") => state.watch_active = false,
         Ok(redis::Value::Okay) if is("DISCARD") => {
             state.watch_active = false;
@@ -2219,7 +2223,7 @@ mod connection_state_tests {
             ))
         };
         // (command, reply, (watch, multi) before, (watch, multi) after)
-        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 21] = [
+        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 25] = [
             ("UNWATCH", reply("+OK\r\n"), (true, false), (false, false)),
             ("UNWATCH", arity("unwatch"), (true, false), (true, false)),
             ("UNWATCH", timed_out(), (true, false), (true, false)),
@@ -2292,6 +2296,15 @@ mod connection_state_tests {
                 (true, true),
                 (true, true),
             ),
+            ("MULTI", reply("+OK\r\n"), (true, false), (true, true)),
+            ("MULTI", arity("multi"), (true, false), (true, false)),
+            (
+                "MULTI",
+                reply("-ERR MULTI calls can not be nested\r\n"),
+                (true, true),
+                (true, true),
+            ),
+            ("MULTI", timed_out(), (true, false), (true, true)),
             ("PING", reply("+OK\r\n"), (true, true), (true, true)),
         ];
         for (cmd, result, (watch, multi), after) in cases {
@@ -2301,7 +2314,7 @@ mod connection_state_tests {
                 ..Default::default()
             };
             super::update_state_for_command(&mut state, cmd, &[]);
-            super::update_state_for_reply(&mut state, cmd, &result);
+            super::update_state_for_reply(&mut state, cmd, &result, multi);
             assert_eq!(
                 (state.watch_active, state.multi_active),
                 after,

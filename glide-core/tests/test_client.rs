@@ -3573,17 +3573,18 @@ pub(crate) mod shared_client_tests {
     }
 
     /// A DISCARD, EXEC or UNWATCH the server refuses ends nothing: `DISCARD extra`
-    /// leaves the MULTI open, and with no MULTI open (also after a refused MULTI) a
-    /// refused DISCARD, EXEC or UNWATCH leaves the WATCH armed. Release cleans up
-    /// whatever is left. The last two cases end with an EXEC error inside a MULTI,
-    /// which still ends the transaction, so release re-idles the connection with
-    /// nothing to clean.
+    /// leaves the MULTI open, and with no MULTI open a refused DISCARD, EXEC or
+    /// UNWATCH leaves the WATCH armed. A refused MULTI opens nothing. Release cleans
+    /// up whatever is left and lends the same connection again, which a failed
+    /// cleanup would discard. The last two cases end with an EXEC error inside a
+    /// MULTI, which still ends the transaction, so release re-idles the connection
+    /// with nothing to clean.
     #[cfg(feature = "proto")]
     #[rstest]
     #[case::discard_with_an_argument("MULTI", &["DISCARD extra"])]
     #[case::discard_without_multi("WATCH k", &["DISCARD"])]
     #[case::exec_without_multi("WATCH k", &["EXEC"])]
-    #[case::exec_after_a_refused_multi("WATCH k", &["MULTI extra", "EXEC"])]
+    #[case::multi_with_an_argument("WATCH k", &["MULTI extra"])]
     #[case::unwatch_with_an_argument("WATCH k", &["UNWATCH extra"])]
     #[case::exec_with_an_argument("MULTI", &["EXEC extra"])]
     #[case::exec_with_a_failed_queued_command("MULTI", &["SET k v", "LPUSH k x", "EXEC"])]
