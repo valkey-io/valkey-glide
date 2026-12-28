@@ -1966,7 +1966,8 @@ impl Client {
         routing: Option<RoutingInfo>,
     ) -> RedisResult<crate::graph::GraphReply> {
         let cmd_name = CmdName::of(cmd);
-        let reply = self.send_command_ungated(cmd, cmd_name, routing).await?;
+        let reply = self.send_command_ungated(cmd, cmd_name, routing).await;
+        let reply = self.closed_if_discarded(reply)?;
         // The callers' open-MULTI refusal reads client-side tracking, which can
         // miss an open transaction; the server's `QUEUED` is the proof.
         crate::graph::refuse_queued(&reply)?;
@@ -8732,6 +8733,52 @@ mod tests {
             .expect("the send returns once its socket closes")
             .expect("join")
             .expect_err("the re-AUTH was cut off");
+        assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
+    }
+
+    /// A typed graph query the pool cuts off by discarding its client fails as
+    /// closed, like any other send. A-B: it failed with `FatalReceiveError`
+    /// without the discard check in `send_graph_query`.
+    #[tokio::test]
+    async fn discard_fails_an_in_flight_graph_query_as_closed() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = std::sync::Arc::new(tokio::sync::Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"GRAPH.QUERY",
+                received: received.clone(),
+                release: std::sync::Arc::new(tokio::sync::Notify::new()),
+                reply: None,
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            // Above the discard, so the query can't time out first.
+            request_timeout: Some(5_000),
+            ..Default::default()
+        };
+        let client = Client::new(request, None).await.expect("connects");
+        client.mark_pool_managed();
+        let mut sender = client.clone();
+        let query =
+            tokio::spawn(async move { sender.send_command(&mut marked_graph_query(), None).await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the query");
+
+        client.mark_pool_discarded();
+
+        let error = tokio::time::timeout(std::time::Duration::from_secs(2), query)
+            .await
+            .expect("the query returns once its socket closes")
+            .expect("join")
+            .expect_err("the query was cut off");
         assert_eq!(error.kind(), redis::ErrorKind::ClientClosed, "{error:?}");
     }
 
