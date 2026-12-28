@@ -58,7 +58,10 @@ jobs:
               uses: actions/setup-java@v4
               with:
                   distribution: "corretto"
-                  java-version: 17
+                  # 11 is Gradle's compile and test toolchain (java/build.gradle); 17 runs Gradle.
+                  java-version: |
+                      11
+                      17
 
             - name: Install shared software dependencies
               uses: ./.github/workflows/install-shared-dependencies
@@ -134,7 +137,10 @@ jobs:
               uses: actions/setup-java@v4
               with:
                   distribution: "corretto"
-                  java-version: 17
+                  # 11 is Gradle's compile and test toolchain (java/build.gradle); 17 runs Gradle.
+                  java-version: |
+                      11
+                      17
 
             - name: Install protoc (protobuf)
               uses: arduino/setup-protoc@v3
