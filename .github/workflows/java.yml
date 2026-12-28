@@ -254,6 +254,22 @@ jobs:
                       ./gradlew --build-cache spotlessDiagnose | grep 'All formatters are well behaved for all files'
                   fi
 
+            - name: Ensure a Gradle build that starts no server stops none
+              if: matrix.host.OS != 'windows'
+              working-directory: java
+              shell: bash
+              run: |
+                  out=$(python3 ../utils/cluster_manager.py start -r 0)
+                  folder=$(sed -n 's/^CLUSTER_FOLDER=//p' <<<"$out")
+                  port=$(sed -n 's/^CLUSTER_NODES=.*://p' <<<"$out")
+                  trap 'python3 ../utils/cluster_manager.py stop --cluster-folder "$folder" >/dev/null 2>&1' EXIT
+                  ./gradlew --build-cache help
+                  cli=$(command -v valkey-cli || command -v redis-cli)
+                  if [[ $("$cli" -p "$port" PING) != PONG ]]; then
+                      echo "::error::a Gradle build that started no server stopped the server on port $port"
+                      exit 1
+                  fi
+
             - uses: ./.github/actions/test-benchmark
               with:
                   language-flag: -java
