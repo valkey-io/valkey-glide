@@ -73,7 +73,10 @@ public abstract class AbstractGlideJedisFactory<J extends AbstractGlideJedis>
                 jedis.setDataSource(pool);
             }
             return new DefaultPooledObject<>(jedis);
-        } catch (InterruptedException | ExecutionException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new JedisException("Failed to create Jedis connection", e);
+        } catch (ExecutionException e) {
             throw new JedisException("Failed to create Jedis connection", e);
         }
     }

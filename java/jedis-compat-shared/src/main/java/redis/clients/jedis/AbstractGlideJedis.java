@@ -340,7 +340,10 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                             + ". Please check your SSL/TLS certificate configuration or consider using PEM format"
                             + " certificates.",
                     e);
-        } catch (InterruptedException | ExecutionException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new JedisConnectionException("Failed to create GLIDE client", e);
+        } catch (ExecutionException e) {
             throw new JedisConnectionException("Failed to create GLIDE client", e);
         } catch (LinkageError e) {
             throw new JedisConnectionException(

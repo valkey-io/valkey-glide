@@ -255,7 +255,10 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
                             hostAndPort.getHost(), hostAndPort.getPort(), clientConfig, jedis5);
             this.baseClient = this.glideClient; // Set BaseClient reference
             this.resourceId = ResourceLifecycleManager.getInstance().registerResource(this);
-        } catch (InterruptedException | ExecutionException e) {
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new JedisConnectionException("Failed to create GLIDE client", e);
+        } catch (ExecutionException e) {
             throw new JedisConnectionException("Failed to create GLIDE client", e);
         }
     }
@@ -482,7 +485,10 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
                                 hostAndPort.getHost(), hostAndPort.getPort(), config, jedis5);
                 this.baseClient = this.glideClient; // Set BaseClient reference
                 this.resourceId = ResourceLifecycleManager.getInstance().registerResource(this);
-            } catch (InterruptedException | ExecutionException e) {
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new JedisConnectionException("Failed to create GLIDE client", e);
+            } catch (ExecutionException e) {
                 throw new JedisConnectionException("Failed to create GLIDE client", e);
             }
         }
