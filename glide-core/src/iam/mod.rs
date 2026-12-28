@@ -1874,9 +1874,14 @@ mod tests {
     async fn test_a_provider_call_that_panicked_while_nobody_waited_is_cleared() {
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = std::sync::Mutex::new(released);
+        let first_call = std::sync::atomic::AtomicBool::new(true);
         let provider: CredentialsProvider = Arc::new(move || {
-            let _ = released.lock().unwrap().recv();
-            panic!("provider bug");
+            // Only the first call panics, after the test releases it.
+            if first_call.swap(false, Ordering::SeqCst) {
+                let _ = released.lock().unwrap().recv();
+                panic!("provider bug");
+            }
+            Ok(("key".to_string(), "secret".to_string(), None, None))
         });
         let call = ProviderCall::default();
         let timeout = Duration::from_millis(100);
@@ -1886,7 +1891,7 @@ mod tests {
         let error = call.run(&provider, timeout).await.unwrap_err();
         assert!(error.to_string().contains("panicked"), "{error}");
         // The next caller starts a new call instead of polling the finished one.
-        assert!(call.run(&provider, timeout).await.is_err());
+        call.run(&provider, timeout).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
