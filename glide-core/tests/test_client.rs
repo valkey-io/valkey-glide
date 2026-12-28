@@ -9823,4 +9823,58 @@ pub(crate) mod shared_client_tests {
             }
         });
     }
+
+    /// An `EXEC` sent on a scoped connection fails with the error in its reply
+    /// even when its `Cmd` still has the keep-nested-errors flag on, as a
+    /// cancelled `send_command` of a raw `EXEC` can leave it.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_scope_exec_ignores_a_leftover_keep_nested_errors_flag() {
+        block_on_all(async {
+            let test_basics = setup_test_basics(false, TestConfiguration::default()).await;
+            let BackingServer::Standalone(server) = &test_basics.server else {
+                unreachable!("a standalone server")
+            };
+            let addr = server
+                .as_ref()
+                .map_or_else(|| get_shared_server_address(false), |s| s.get_client_addr());
+            let mut connection = redis::Client::open(redis::ConnectionInfo {
+                addr,
+                redis: RedisConnectionInfo::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .expect("a raw connection");
+            let key = format!("str-key-{}", generate_random_string(8));
+            for args in [
+                vec!["MULTI"],
+                vec!["SET", &key, "v"],
+                vec!["LPUSH", &key, "x"],
+            ] {
+                let mut cmd = redis::Cmd::new();
+                for arg in args {
+                    cmd.arg(arg);
+                }
+                connection
+                    .send_packed_command(&cmd)
+                    .await
+                    .expect("the command is accepted");
+            }
+            let mut exec = redis::cmd("EXEC");
+            exec.set_keep_nested_errors(true);
+            let mut auth_generation = glide_core::client::AuthGeneration::NEVER;
+            let reply = test_basics
+                .client
+                .send_command_on_connection(&exec, &mut connection, &mut auth_generation, true)
+                .await;
+            assert!(
+                reply
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("WRONGTYPE")),
+                "expected EXEC to fail with WRONGTYPE, got {reply:?}"
+            );
+        });
+    }
 }

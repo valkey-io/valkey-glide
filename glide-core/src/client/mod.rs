@@ -2577,6 +2577,9 @@ impl Client {
         // waits past its threshold — mirrors the multiplexed path (see
         // `set_is_blocking` above in `send_command`).
         cmd_to_send.set_is_blocking(is_blocking_command(cmd));
+        // `send_command` keeps a raw `EXEC`'s nested errors for itself, and a
+        // send it cancelled can leave the flag on the caller's `Cmd`.
+        cmd_to_send.set_keep_nested_errors(false);
 
         // Send with timeout
         let raw_value = match request_timeout {
