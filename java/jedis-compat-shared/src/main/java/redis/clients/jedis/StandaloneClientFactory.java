@@ -4,6 +4,7 @@ package redis.clients.jedis;
 import glide.api.GlideClient;
 import glide.api.models.configuration.NodeDiscoveryMode;
 import glide.api.models.exceptions.ClosingException;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 
 /**
@@ -15,6 +16,11 @@ import java.util.concurrent.ExecutionException;
  * fail here, as they do in Jedis. Only when the node was reached and reported that it is not a
  * primary is the client created again with {@link NodeDiscoveryMode#STATIC} discovery, which
  * connects to the node as given; writes then get the server's READONLY error, as in Jedis.
+ *
+ * <p>STATIC discovery keeps a node it could not connect to and reconnects in the background, so a
+ * client created that way is checked with a PING before it is returned. A node that stopped
+ * answering after the first attempt, or an error that only looked like a replica reply, then still
+ * fails here instead of returning a client that cannot connect.
  */
 final class StandaloneClientFactory {
 
@@ -31,8 +37,9 @@ final class StandaloneClientFactory {
      * @param jedisConfig the Jedis configuration
      * @param jedis5CompatibilityLayer whether the Jedis 5.x layer is creating the client
      * @return the connected client
-     * @throws ExecutionException if the client cannot be created
-     * @throws InterruptedException if interrupted while waiting for the client
+     * @throws ExecutionException if the client cannot be created or the node does not answer
+     * @throws InterruptedException if interrupted while waiting; a client created in the meantime is
+     *     closed
      * @throws ConfigurationMapper.JedisConfigurationException if the configuration cannot be
      *     converted
      */
@@ -40,19 +47,28 @@ final class StandaloneClientFactory {
             String host, int port, JedisClientConfig jedisConfig, boolean jedis5CompatibilityLayer)
             throws InterruptedException, ExecutionException {
         try {
-            return GlideClient.createClient(
+            return await(
+                    GlideClient.createClient(
                             ConfigurationMapper.mapToGlideConfig(
-                                    host, port, jedisConfig, jedis5CompatibilityLayer))
-                    .get();
+                                    host, port, jedisConfig, jedis5CompatibilityLayer)));
         } catch (ExecutionException e) {
             if (!isNodeNotPrimary(e)) {
                 throw e;
             }
-            return GlideClient.createClient(
-                            ConfigurationMapper.mapToGlideConfig(
-                                    host, port, jedisConfig, jedis5CompatibilityLayer, NodeDiscoveryMode.STATIC))
-                    .get();
         }
+
+        GlideClient client =
+                await(
+                        GlideClient.createClient(
+                                ConfigurationMapper.mapToGlideConfig(
+                                        host, port, jedisConfig, jedis5CompatibilityLayer, NodeDiscoveryMode.STATIC)));
+        try {
+            client.ping().get();
+        } catch (InterruptedException | ExecutionException e) {
+            closeQuietly(client);
+            throw e;
+        }
+        return client;
     }
 
     /**
@@ -65,5 +81,24 @@ final class StandaloneClientFactory {
         return cause instanceof ClosingException
                 && cause.getMessage() != null
                 && cause.getMessage().contains(NO_PRIMARY_NODE_FOUND);
+    }
+
+    /** Waits for a client; if interrupted, closes the client once it is created. */
+    private static GlideClient await(CompletableFuture<GlideClient> pending)
+            throws InterruptedException, ExecutionException {
+        try {
+            return pending.get();
+        } catch (InterruptedException e) {
+            pending.thenAccept(StandaloneClientFactory::closeQuietly);
+            throw e;
+        }
+    }
+
+    private static void closeQuietly(GlideClient client) {
+        try {
+            client.close();
+        } catch (Exception ignored) {
+            // The client is being discarded; a failure to close it has nowhere to be reported.
+        }
     }
 }
