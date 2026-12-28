@@ -19,6 +19,7 @@ from tests import windows_wheel_smoke as smoke
 WORKFLOW = (
     Path(__file__).resolve().parents[2] / ".github" / "workflows" / "python-windows.yml"
 )
+PWSH = shutil.which("pwsh")
 
 
 def windows_step(name):
@@ -31,9 +32,10 @@ def windows_step(name):
 def run_pwsh(tmp_path, script, **env):
     # pwsh rewrites a startup profile in its cache directory on every run, and
     # a concurrent pwsh that reads it mid-write crashes at startup. Give each
-    # test its own cache so parallel test workers never share that file.
+    # test its own cache so parallel test workers never share that file. The
+    # absolute path keeps a relative PATH entry working under cwd=tmp_path.
     return subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
+        [os.path.abspath(PWSH), "-NoProfile", "-NonInteractive", "-File", str(script)],
         cwd=tmp_path,
         env={**os.environ, **env, "XDG_CACHE_HOME": str(tmp_path)},
         capture_output=True,
@@ -42,7 +44,7 @@ def run_pwsh(tmp_path, script, **env):
     )
 
 
-@pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is required")
+@pytest.mark.skipif(PWSH is None, reason="PowerShell is required")
 @pytest.mark.parametrize("failed_command", [0, 1, 2, 3, 4, 5, 6])
 def test_smoke_step_stops_at_each_native_failure(tmp_path, failed_command):
     step = windows_step("Smoke test wheels")
@@ -139,7 +141,7 @@ def test_protobuf_plugin_uses_target_python_scripts(executable):
     assert "throw" in step.split("$mypyPlugin", 2)[2].split("$protoFiles", 1)[0]
 
 
-@pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is required")
+@pytest.mark.skipif(PWSH is None, reason="PowerShell is required")
 @pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch"])
 def test_windows_matrix(tmp_path, event):
     matrix_job = WORKFLOW.read_text().split("    build-windows-wheels:", 1)[0]
