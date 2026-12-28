@@ -2033,6 +2033,30 @@ mod tests {
         }
     }
 
+    /// `is_too_deep_reply` holds for the too-deep error and for the copies a
+    /// cluster batch carries in a reply, one node's and a fan-out command's
+    /// combined one, but not for a server's error reply that quotes the
+    /// description, as `HELLO 3 <option>` does.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn test_is_too_deep_reply_tells_the_parser_error_from_a_server_reply() {
+        use crate::types::{ServerError, ServerErrorKind};
+        use tokio_util::codec::Decoder;
+        let mut bytes = bytes::BytesMut::from(&too_deep_reply(b'*')[..]);
+        let Ok(Some(Err(err))) = ValueCodec::default().decode(&mut bytes) else {
+            panic!("expected a frame error");
+        };
+        assert!(err.is_too_deep_reply());
+        let carried = RedisError::from(ServerError::from(err));
+        assert!(carried.is_too_deep_reply());
+        assert!(RedisError::from(ServerError::from(carried)).is_too_deep_reply());
+        let quoted = RedisError::from(ServerError::KnownError {
+            kind: ServerErrorKind::ResponseError,
+            detail: Some("Syntax error in HELLO option 'Response nested too deeply'".into()),
+        });
+        assert!(!quoted.is_too_deep_reply());
+    }
+
     /// The scan resumes across reads, so a too-deep frame that arrives in
     /// pieces still fails only once it is complete, and only itself, wherever
     /// the reads split it and the next reply.

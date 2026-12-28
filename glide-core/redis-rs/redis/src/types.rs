@@ -1331,11 +1331,19 @@ impl RedisError {
     /// than the parser's limit: the command ran on the server, but its reply
     /// was dropped. Also true for that error carried as a [`ServerError`] in a
     /// reply and converted back, as a cluster batch reports it for each command
-    /// sent to the node whose reply was too deep.
+    /// sent to the node whose reply was too deep. That copy's message starts
+    /// with the description, after the server-error description that a
+    /// fan-out command's combined reply adds. No error reply to a
+    /// connection-state command starts that way, though some quote the
+    /// command's arguments later on.
     pub fn is_too_deep_reply(&self) -> bool {
         match &self.repr {
             ErrorRepr::WithDescriptionAndDetail(ErrorKind::ResponseError, desc, detail) => {
-                *desc == TOO_DEEP_REPLY_DESCRIPTION || detail.contains(TOO_DEEP_REPLY_DESCRIPTION)
+                let message = detail
+                    .strip_prefix(SERVER_ERROR_DESCRIPTION)
+                    .map_or(detail.as_str(), str::trim_start);
+                *desc == TOO_DEEP_REPLY_DESCRIPTION
+                    || message.starts_with(TOO_DEEP_REPLY_DESCRIPTION)
             }
             _ => false,
         }
