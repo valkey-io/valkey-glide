@@ -764,8 +764,10 @@ jobs:
                   path: python/glide-sync/dist/*.tar.gz
                   if-no-files-found: error
 
-            # Upload each sdist before the tests run: they import the clients' runtime dependencies
-            # from PyPI, and nothing they run can change an uploaded artifact.
+            ### TESTS ###
+
+            # Both sdists are uploaded before these tests install and import the clients' runtime
+            # dependencies from PyPI, so rewriting an sdist on disk no longer changes what is published.
             - name: Install protoc for the source distribution tests
               uses: ./.github/actions/install-protoc
               with:
