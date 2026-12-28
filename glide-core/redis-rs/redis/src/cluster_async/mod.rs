@@ -1306,8 +1306,8 @@ pub(crate) enum ConnectionFor<'a> {
     /// A command, or `None` when there is none to decide by.
     Cmd(Option<&'a Cmd>),
     /// A pipeline sent as a whole to one node. It goes where the command
-    /// [`restricting_cmd_in`] picks would go on its own, or, when it picks none, where a key
-    /// command would.
+    /// [`restricting_cmd_in`] picks would go on its own, or, when it picks none, to another node
+    /// only if [`redirected_elsewhere`] holds.
     Pipeline(&'a crate::Pipeline),
 }
 
@@ -1330,6 +1330,19 @@ fn restricting_cmd_in(pipeline: &crate::Pipeline) -> Option<&Cmd> {
         cmd.command().is_some_and(|name| waits_for_owner(&name))
             && RoutingInfo::other_nodes(*cmd) != OtherNodes::Redirect
     })
+}
+
+/// Whether a node that does not own the slot of `pipeline`, sent to it as a whole, runs none of
+/// it and redirects it with MOVED instead. That node runs a command such as FLUSHDB or PING
+/// itself. One command it redirects aborts a whole transaction, but a pipeline that is not
+/// atomic needs every command redirected.
+fn redirected_elsewhere(pipeline: &crate::Pipeline) -> bool {
+    let redirected = |cmd: &Arc<Cmd>| RoutingInfo::other_nodes(&**cmd) == OtherNodes::Redirect;
+    if pipeline.is_atomic() {
+        pipeline.cmd_iter().any(redirected)
+    } else {
+        pipeline.cmd_iter().all(redirected)
+    }
 }
 
 #[derive(Clone, Default)]
@@ -4759,9 +4772,11 @@ where
                     // random node only if that node redirects it with MOVED
                     // (`RoutingInfo::other_nodes`). Any other command fails. A pipeline's commands
                     // are parsed only here.
-                    let cmd = match request {
-                        ConnectionFor::Cmd(cmd) => cmd,
-                        ConnectionFor::Pipeline(pipeline) => restricting_cmd_in(pipeline),
+                    let (cmd, pipeline) = match request {
+                        ConnectionFor::Cmd(cmd) => (cmd, None),
+                        ConnectionFor::Pipeline(pipeline) => {
+                            (restricting_cmd_in(pipeline), Some(pipeline))
+                        }
                     };
                     let routable_cmd = cmd.and_then(|cmd| cmd.command());
                     let not_found = || -> RedisError {
@@ -4822,8 +4837,9 @@ where
 
                     if let Some(found) = conn_option {
                         ConnectionCheck::Found(found)
-                    } else if cmd
+                    } else if (cmd
                         .is_some_and(|cmd| RoutingInfo::other_nodes(cmd) != OtherNodes::Redirect)
+                        || pipeline.is_some_and(|pipeline| !redirected_elsewhere(pipeline)))
                         && !(routable_cmd
                             .as_deref()
                             .is_some_and(RoutingInfo::is_slot_assignment_command)
@@ -4831,7 +4847,8 @@ where
                     {
                         // A random node may answer the command wrongly: a READONLY replica answers
                         // a scan with a cursor it did not issue, and any node answers a slot
-                        // argument command or a script called with no keys from its own data.
+                        // argument command or a script called with no keys from its own data, and
+                        // runs a pipeline it does not redirect, such as one with FLUSHDB.
                         // Failing refreshes the slot map instead. A slot the slot map lists no
                         // owner for is still assigned on any node by ADDSLOTS or SETSLOT.
                         return Err(not_found());
@@ -9618,6 +9635,36 @@ pub(super) mod refresh_task_resolution_tests {
         let mut pipeline = crate::Pipeline::new();
         pipeline.cmd("PING");
         assert!(restricting_cmd_in(&pipeline).is_none());
+    }
+
+    #[tokio::test]
+    async fn specific_node_routing_batch_any_node_runs_waits_for_in_progress_refresh() {
+        use crate::cluster_routing::{Route, SlotAddr};
+        use futures::FutureExt;
+
+        let _guard = gated_test_guard().await;
+        let address = "resolved-node:6381";
+        let route = Route::new(0, SlotAddr::Master);
+        // Any node runs FLUSHDB itself, so a batch with it never goes to a random node, but it
+        // waits for a reconnect to its owner that is in progress, as a batch did before.
+        for atomic in [false, true] {
+            let core = core_with_single_node_slot_map(address);
+            let mut pipeline = crate::Pipeline::new();
+            if atomic {
+                pipeline.atomic();
+            }
+            pipeline.cmd("FLUSHDB");
+            insert_in_progress_refresh(&core, address, false);
+            let mut pending = Box::pin(ClusterConnInner::get_connection(
+                InternalSingleNodeRouting::SpecificNode(route),
+                core.clone(),
+                ConnectionFor::Pipeline(&pipeline),
+            ));
+            assert!((&mut pending).now_or_never().is_none(), "atomic: {atomic}");
+            complete_refresh(&core, address, 6381);
+            let (found_address, _) = pending.await.expect("connection found after refresh");
+            assert_eq!(found_address, address, "atomic: {atomic}");
+        }
     }
 
     #[tokio::test]

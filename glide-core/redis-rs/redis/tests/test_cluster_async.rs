@@ -8696,6 +8696,80 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_route_a_batch_to_a_random_node_only_if_it_redirects_the_batch() {
+        // 6380 refuses every command, so the slot of "key1" has no connected owner. Any node runs
+        // FLUSHDB on its own data, so a batch routed to that slot goes to a random node only if
+        // that node runs none of it: a transaction with a command it redirects, which aborts the
+        // whole transaction. A non-atomic batch would need every command redirected.
+        let route =
+            SingleNodeRoutingInfo::SpecificNode(Route::new(get_slot(b"key1"), SlotAddr::Master));
+        for (name, atomic, with_key, reaches_a_node) in [
+            (
+                "test_async_cluster_dont_route_a_routed_batch_any_node_runs_to_a_random_node",
+                false,
+                false,
+                false,
+            ),
+            (
+                "test_async_cluster_dont_route_an_atomic_batch_any_node_runs_to_a_random_node",
+                true,
+                false,
+                false,
+            ),
+            (
+                "test_async_cluster_dont_route_a_routed_batch_with_a_key_any_node_runs_to_a_random_node",
+                false,
+                true,
+                false,
+            ),
+            (
+                "test_async_cluster_route_an_atomic_batch_with_a_key_to_a_random_node",
+                true,
+                true,
+                true,
+            ),
+        ] {
+            let sent = Arc::new(AtomicU32::new(0));
+            let counter = sent.clone();
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = env_with_slots(name, three_shards(), true, move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Err(Ok(Value::Okay))
+            });
+            let mut batch = redis::pipe();
+            if atomic {
+                batch.atomic();
+            }
+            if with_key {
+                batch.set("key1", "value");
+            }
+            batch.cmd("FLUSHDB");
+            // Offset 0, so the mock answers the batch's commands and counts them.
+            let reply = runtime
+                .block_on(connection.route_pipeline(
+                    &batch,
+                    0,
+                    batch.len(),
+                    Some(route.clone()),
+                    None,
+                ))
+                .map_err(|err| err.kind());
+            if reaches_a_node {
+                assert_eq!(reply, Ok(vec![Value::Okay; batch.len()]), "{name}");
+                assert_eq!(sent.load(Ordering::Relaxed), 2, "{name}");
+            } else {
+                assert_eq!(reply, Err(ErrorKind::ConnectionNotFoundForRoute), "{name}");
+                assert_eq!(sent.load(Ordering::Relaxed), 0, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_route_a_script_with_no_keys_on_a_random_primary_route_to_a_connected_primary(
     ) {
         // 6380 refuses every command. The caller lets any primary run the script, so every call
