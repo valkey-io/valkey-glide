@@ -943,8 +943,18 @@ where
         is_fenced: bool,
         is_blocking: bool,
     ) -> RedisResult<Value> {
-        self.send_recv(item, None, timeout, true, is_fenced, is_blocking, false)
-            .await
+        self.send_recv(
+            item,
+            None,
+            timeout,
+            true,
+            is_fenced,
+            is_blocking,
+            false,
+            #[cfg(feature = "rdma")]
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -959,6 +969,7 @@ where
         is_blocking: bool,
         // The input starts with `ASKING`, whose reply is discarded.
         asking: bool,
+        #[cfg(feature = "rdma")] cluster_caller: Option<&tokio::sync::watch::Sender<()>>,
     ) -> Result<Value, RedisError> {
         let (sender, receiver) = oneshot::channel();
 
@@ -1046,6 +1057,14 @@ where
                 }
             },
         };
+        #[cfg(feature = "rdma")]
+        if cluster_caller.is_some_and(tokio::sync::watch::Sender::is_closed) {
+            return Err(RedisError::from((
+                crate::ErrorKind::ClientError,
+                "Cluster caller dropped before the command was enqueued",
+            ))
+            .with_command_not_sent());
+        }
         permit.send(PipelineMessage {
             input,
             pipeline_response_count,
@@ -1335,6 +1354,8 @@ impl MultiplexedConnection {
                 cmd.is_fenced(),
                 cmd.is_blocking(),
                 cmd.is_asking(),
+                #[cfg(feature = "rdma")]
+                cmd.cluster_caller.as_ref(),
             )
             .await;
         if self.protocol != ProtocolVersion::RESP2 {
@@ -1375,6 +1396,8 @@ impl MultiplexedConnection {
                 false,
                 false,
                 cmd.is_asking(),
+                #[cfg(feature = "rdma")]
+                None,
             )
             .await;
 
@@ -3715,6 +3738,86 @@ mod tests {
             elapsed < Duration::from_millis(100),
             "closed channel must fail immediately, not via the ~200ms no-progress \
              path; took {elapsed:?}"
+        );
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
+    async fn test_rdma_caller_dropped_before_pipeline_enqueue() {
+        for start_full in [true, false] {
+            let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+            let (_response_tx, response_rx) = futures_mpsc::channel(1);
+            let sink = ResponseSink {
+                command_tx,
+                response_rx,
+            };
+            let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+            let connection = MultiplexedConnection::builder(pipeline)
+                .build()
+                .await
+                .unwrap();
+            let mut driver = std::pin::pin!(driver);
+            let occupied = start_full.then(|| connection.pipeline.sender.try_reserve().unwrap());
+            let (caller, caller_guard) = tokio::sync::watch::channel(());
+            let mut cmd = crate::cmd("BLOB.RDMA_GET");
+            cmd.arg("key").arg(1).arg(0).arg(8);
+            cmd.cluster_caller = Some(caller);
+            let mut request = std::pin::pin!(connection.send_packed_command(&cmd));
+            if start_full {
+                assert!(futures::poll!(request.as_mut()).is_pending());
+            }
+
+            drop(caller_guard);
+            drop(occupied);
+            let result = futures::poll!(request.as_mut());
+            assert!(futures::poll!(driver.as_mut()).is_pending());
+            assert!(matches!(
+                command_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            let Poll::Ready(Err(error)) = result else {
+                panic!("cancelled request must fail before enqueue, got {result:?}");
+            };
+            assert_eq!(error.kind(), crate::ErrorKind::ClientError);
+            assert!(error.is_command_not_sent());
+            assert_eq!(connection.pipeline.sender.capacity(), 1);
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
+    async fn test_rdma_caller_dropped_after_pipeline_enqueue() {
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let (mut response_tx, response_rx) = futures_mpsc::channel(1);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .build()
+            .await
+            .unwrap();
+        let mut driver = std::pin::pin!(driver);
+        let (caller, caller_guard) = tokio::sync::watch::channel(());
+        let mut cmd = crate::cmd("BLOB.RDMA_GET");
+        cmd.arg("key").arg(1).arg(0).arg(8);
+        cmd.cluster_caller = Some(caller);
+        let mut request = std::pin::pin!(connection.send_packed_command(&cmd));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        assert_eq!(connection.pipeline.sender.capacity(), 0);
+
+        drop(caller_guard);
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+        assert_eq!(
+            sent_bytes(command_rx.try_recv().unwrap()),
+            cmd.get_packed_command()
+        );
+        response_tx.try_send(Ok(Value::Int(8))).unwrap();
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+        assert_eq!(
+            futures::poll!(request.as_mut()),
+            Poll::Ready(Ok(Value::Int(8)))
         );
     }
 

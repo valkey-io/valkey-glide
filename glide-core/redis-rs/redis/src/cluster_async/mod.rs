@@ -1110,20 +1110,36 @@ where
         f(&self.cluster_params.read()).clone()
     }
 
-    // While replacing an abandoned HELLO, any new connection or the first failed dial can unblock routing.
     #[cfg(feature = "rdma")]
-    async fn connections_for_request(&self) -> parking_lot::RwLockReadGuard<'_, Connections<C>> {
+    async fn connections_for_request(
+        &self,
+        primaries_only: bool,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<parking_lot::RwLockReadGuard<'_, Connections<C>>> {
+        let has_route = |connections: &Connections<C>| {
+            if primaries_only {
+                connections
+                    .connection_map()
+                    .iter()
+                    .any(|entry| connections.slot_map.is_primary(entry.key()))
+            } else {
+                !connections.is_empty()
+            }
+        };
         loop {
             let mut reconnecting = {
                 let connections = self.conn_lock.read();
                 let refreshes = &connections.refresh_conn_state.refresh_address_in_progress;
-                if refreshes.is_empty() || !connections.is_empty() {
-                    return connections;
+                if refreshes.is_empty() || has_route(&connections) {
+                    return Some(connections);
                 }
                 let reconnecting: FuturesUnordered<_> = refreshes
-                    .values()
-                    .filter(|refresh| refresh.abandoned_handshake)
-                    .filter_map(|refresh| match &refresh.status {
+                    .iter()
+                    .filter(|(address, refresh)| {
+                        refresh.abandoned_handshake
+                            && (!primaries_only || connections.slot_map.is_primary(address))
+                    })
+                    .filter_map(|(_, refresh)| match &refresh.status {
                         RefreshTaskStatus::Reconnecting(notifier) => {
                             Some(notifier.get_notifier().notified_owned())
                         }
@@ -1131,7 +1147,7 @@ where
                     })
                     .collect();
                 if reconnecting.is_empty() {
-                    return connections;
+                    return Some(connections);
                 }
                 reconnecting.push(
                     connections
@@ -1141,12 +1157,22 @@ where
                         .notified_owned(),
                 );
                 // Node insertion can share this read lock. Recheck after subscribing.
-                if !connections.is_empty() {
-                    return connections;
+                if has_route(&connections) {
+                    return Some(connections);
                 }
                 reconnecting
             };
-            reconnecting.next().await;
+            if let Some(deadline) = deadline {
+                if tokio::time::timeout_at(deadline, reconnecting.next())
+                    .await
+                    .is_err()
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    return None;
+                }
+            } else {
+                reconnecting.next().await;
+            }
         }
     }
 
@@ -3245,6 +3271,16 @@ where
                 continue;
             }
 
+            #[cfg(feature = "rdma")]
+            if existing_conn == ExistingConnection::AbandonedHandshake
+                && conn_lock
+                    .node_for_address(&address)
+                    .and_then(|node| node.user_connection.conn.now_or_never())
+                    .is_some_and(|conn| !conn.is_closed())
+            {
+                continue;
+            }
+
             let inner_clone = inner.clone();
             let address_clone_for_task = address.clone();
 
@@ -4271,6 +4307,21 @@ where
         slot: u16,
         new_primary: Arc<String>,
     ) -> RedisResult<()> {
+        let _updated = Self::update_slot_map_on_moved(&inner, slot, new_primary)?;
+        #[cfg(feature = "rdma")]
+        if _updated {
+            if let Some(notifier) = inner.conn_lock.read().connection_added.get() {
+                notifier.notify_waiters();
+            }
+        }
+        Ok(())
+    }
+
+    fn update_slot_map_on_moved(
+        inner: &InnerCore<C>,
+        slot: u16,
+        new_primary: Arc<String>,
+    ) -> RedisResult<bool> {
         let curr_shard_addrs = inner.conn_lock.read().slot_map.shard_addrs_for_slot(slot);
         // let curr_shard_addrs = connections_container.slot_map.shard_addrs_for_slot(slot);
         // Check if the new primary is part of the current shard and update if required
@@ -4282,13 +4333,13 @@ where
                     log_info_rate_limited!("moved_error", 10, format!(
                         "Scenario 1 (No Change): slot={}, new_primary={} is already the current slot owner",
                         slot, new_primary));
-                    return Ok(());
+                    return Ok(false);
                 }
                 ShardUpdateResult::Promoted => {
                     log_info_rate_limited!("moved_error", 10, format!(
                         "Scenario 2 (Failover): slot={}, new_primary={} promoted from replica within same shard",
                         slot, new_primary));
-                    return Ok(());
+                    return Ok(true);
                 }
                 // The node was not found in this shard, proceed with further scenarios.
                 ShardUpdateResult::NodeNotFound => {}
@@ -4311,7 +4362,8 @@ where
                     drop(nodes_iter);
                     return wlock_conn_container
                         .slot_map
-                        .update_slot_range(slot, shard_addrs_arc.clone());
+                        .update_slot_range(slot, shard_addrs_arc.clone())
+                        .map(|()| true);
                 } else {
                     // Scenario 4: The MOVED error redirects to `new_primary` which is known as a replica in a shard that doesn’t own `slot`.
                     // Remove the replica from its existing shard and treat it as a new node in a new shard.
@@ -4320,11 +4372,10 @@ where
                         slot, new_primary));
                     shard_addrs_arc.remove_replica(new_primary.clone())?;
                     drop(nodes_iter);
-                    return wlock_conn_container.slot_map.add_new_primary(
-                        slot,
-                        new_primary,
-                        ip_addr,
-                    );
+                    return wlock_conn_container
+                        .slot_map
+                        .add_new_primary(slot, new_primary, ip_addr)
+                        .map(|()| true);
                 }
             }
         }
@@ -4337,6 +4388,7 @@ where
         wlock_conn_container
             .slot_map
             .add_new_primary(slot, new_primary, None)
+            .map(|()| true)
     }
 
     async fn execute_on_multiple_nodes<'a>(
@@ -4403,43 +4455,37 @@ where
         let (receivers, requests): (Vec<_>, Vec<_>);
         {
             #[cfg(feature = "rdma")]
-            let connections_container = match fan_out_deadline.filter(|_| partial_results) {
-                Some(deadline) => {
-                    match tokio::time::timeout_at(deadline.into(), core.connections_for_request())
-                        .await
-                    {
-                        Ok(connections) => connections,
-                        Err(_) => {
-                            let connections = core.conn_lock.read();
-                            let (connected, unconnected) = connections
-                                .connections_and_unconnected_nodes(matches!(
-                                    routing,
-                                    MultipleNodeRoutingInfo::AllMasters
-                                ));
-                            let entries: Vec<_> = connected
-                                .into_iter()
-                                .map(|(address, _)| address)
-                                .chain(unconnected)
-                                .map(|address| {
-                                    (
-                                        Value::BulkString(address.into_bytes().into()),
-                                        Value::ServerError(ServerError::from_error_keeping_kind(
-                                            io::Error::from(io::ErrorKind::TimedOut).into(),
-                                        )),
-                                    )
-                                })
-                                .collect();
-                            if entries.is_empty() {
-                                return Err((
-                                    OperationTarget::FanOut,
-                                    io::Error::from(io::ErrorKind::TimedOut).into(),
-                                ));
-                            }
-                            return Ok(Response::Single(Value::Map(entries)));
+            let connections_container = {
+                let primaries_only = matches!(routing, MultipleNodeRoutingInfo::AllMasters);
+                let deadline = fan_out_deadline.filter(|_| partial_results).map(Into::into);
+                match core.connections_for_request(primaries_only, deadline).await {
+                    Some(connections) => connections,
+                    None => {
+                        let connections = core.conn_lock.read();
+                        let (connected, unconnected) =
+                            connections.connections_and_unconnected_nodes(primaries_only);
+                        let entries: Vec<_> = connected
+                            .into_iter()
+                            .map(|(address, _)| address)
+                            .chain(unconnected)
+                            .map(|address| {
+                                (
+                                    Value::BulkString(address.into_bytes().into()),
+                                    Value::ServerError(ServerError::from_error_keeping_kind(
+                                        io::Error::from(io::ErrorKind::TimedOut).into(),
+                                    )),
+                                )
+                            })
+                            .collect();
+                        if entries.is_empty() {
+                            return Err((
+                                OperationTarget::FanOut,
+                                io::Error::from(io::ErrorKind::TimedOut).into(),
+                            ));
                         }
+                        return Ok(Response::Single(Value::Map(entries)));
                     }
                 }
-                None => core.connections_for_request().await,
             };
             #[cfg(not(feature = "rdma"))]
             let connections_container = core.conn_lock.read();
@@ -5163,7 +5209,10 @@ where
             ConnectionCheck::RandomConnection => {
                 let random_conn = {
                     #[cfg(feature = "rdma")]
-                    let connections = core.connections_for_request().await;
+                    let connections = core
+                        .connections_for_request(false, None)
+                        .await
+                        .expect("no connection lookup deadline");
                     #[cfg(not(feature = "rdma"))]
                     let connections = core.conn_lock.read();
                     connections.random_connections(1, ConnectionType::User)
@@ -5901,7 +5950,19 @@ where
                 } else {
                     ClusterConnInner::fail_pending_requests(&self.inner);
                 }
-                self.refresh_error = Some(err);
+                #[cfg(feature = "rdma")]
+                let only_watched_requests_in_flight = {
+                    let mut requests = self
+                        .in_flight_requests
+                        .iter()
+                        .filter_map(|attempt| attempt.request.as_ref())
+                        .peekable();
+                    requests.peek().is_some()
+                        && requests.all(|request| request.info.cmd.watches_cluster_caller())
+                };
+                #[cfg(not(feature = "rdma"))]
+                let only_watched_requests_in_flight = false;
+                self.refresh_error = (!only_watched_requests_in_flight).then_some(err);
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
@@ -9648,7 +9709,7 @@ pub(super) mod refresh_task_resolution_tests {
                 ExistingConnection::AbandonedHandshake,
             )
             .await;
-            let mut waiting = Box::pin(core.connections_for_request());
+            let mut waiting = Box::pin(core.connections_for_request(false, None));
             assert!(futures::poll!(waiting.as_mut()).is_pending());
             waiting
         };
@@ -9662,7 +9723,7 @@ pub(super) mod refresh_task_resolution_tests {
             .flip_status_to_too_long();
 
         #[cfg(feature = "rdma")]
-        assert!(waiting.now_or_never().unwrap().is_empty());
+        assert!(waiting.now_or_never().unwrap().unwrap().is_empty());
 
         let notifiers = ClusterConnInner::trigger_refresh_connection_tasks(
             core,
@@ -9900,6 +9961,66 @@ pub(super) mod refresh_task_resolution_tests {
             core.clone(),
             None,
         ))
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn abandoned_handshake_preserves_a_healthy_replacement() {
+        for refresh_in_progress in [false, true] {
+            let port = 6390;
+            let address = format!("127.0.0.1:{port}");
+            let node = recording_node(port);
+            let old_user = node.user_connection.conn.clone().await;
+            let core = core_with_single_node(port, node);
+            let (caller, guard) = tokio::sync::watch::channel(());
+            let mut cmd = crate::cmd("BLOB.RDMA_GET");
+            cmd.cluster_caller = Some(caller);
+            let mut attempt = Box::pin(ClusterConnInner::try_cmd_request(
+                Arc::new(cmd),
+                InternalSingleNodeRouting::ByAddress(address.clone()).into(),
+                None,
+                core.clone(),
+            ));
+            assert!(futures::poll!(attempt.as_mut()).is_pending());
+
+            let active_refresh = refresh_in_progress.then(|| {
+                let held = core.conn_lock.write().remove_node(&address).unwrap();
+                (held, insert_in_progress_refresh(&core, &address, true))
+            });
+            let replacement = recording_node(6391);
+            assert!(replacement.user_connection.conn.peek().is_none());
+            core.conn_lock
+                .read()
+                .replace_or_add_connection_for_address(&address, replacement);
+            drop(guard);
+            assert!(attempt.await.unwrap_err().1.is_command_not_sent());
+            assert!(old_user.is_closed());
+
+            let routed = core
+                .conn_lock
+                .read()
+                .node_for_address(&address)
+                .expect("the healthy replacement stays routable");
+            let user = routed.user_connection.conn.await;
+            assert_eq!(user.port, 6391);
+            assert!(!user.is_closed());
+
+            let connections = core.conn_lock.read();
+            let refresh = connections
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .get(&address);
+            if let Some((_held_node, identity)) = active_refresh {
+                let refresh = refresh.expect("the active refresh is retained");
+                assert!(refresh.is_same_generation(&identity));
+                assert!(
+                    refresh.recheck_connections,
+                    "the active refresh must recheck the killed socket"
+                );
+            } else {
+                assert!(refresh.is_none());
+            }
+        }
     }
 
     #[cfg(feature = "rdma")]
@@ -10322,13 +10443,109 @@ pub(super) mod refresh_task_resolution_tests {
 
     #[cfg(feature = "rdma")]
     #[tokio::test(start_paused = true)]
+    async fn ping_waits_for_the_abandoned_primary_when_a_replica_connects_first() {
+        let primary = format!("127.0.0.1:{HANGING_CONNECT_PORT}");
+        let replica = "127.0.0.1:6391";
+        let core = core_with_slots(
+            vec![Slot::new(0, 16383, primary.clone(), vec![replica.into()])],
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        complete_refresh(&core, &primary, 6379);
+        let (caller, guard) = tokio::sync::watch::channel(());
+        let mut transfer = crate::cmd("BLOB.RDMA_GET");
+        transfer.cluster_caller = Some(caller);
+        let mut attempt = Box::pin(ClusterConnInner::try_cmd_request(
+            Arc::new(transfer),
+            InternalSingleNodeRouting::ByAddress(primary.clone()).into(),
+            None,
+            core.clone(),
+        ));
+        assert!(futures::poll!(attempt.as_mut()).is_pending());
+        drop(guard);
+        assert!(attempt.await.unwrap_err().1.is_command_not_sent());
+
+        let (sender, mut messages) = mpsc::channel(1);
+        let mut client = ClusterConnection {
+            sender,
+            inner_core: core.clone(),
+        };
+        let mut driver = Disposable::new(connection_inner(
+            core.clone(),
+            ConnectionState::PollComplete,
+        ));
+        let cmd = crate::cmd("PING");
+        let routing = cluster_routing::RoutingInfo::for_routable(&cmd).unwrap();
+        let mut ping = Box::pin(tokio::time::timeout(
+            Duration::from_millis(250),
+            client.route_command(&cmd, routing),
+        ));
+        assert!(futures::poll!(ping.as_mut()).is_pending());
+        driver.feed(messages.try_recv().unwrap()).await.unwrap();
+        assert!(futures::poll!(driver.flush()).is_pending());
+
+        complete_refresh(&core, replica, 6391);
+        assert!(futures::poll!(driver.flush()).is_pending());
+        assert!(
+            futures::poll!(ping.as_mut()).is_pending(),
+            "PING still needs a primary"
+        );
+        assert!(matches!(driver.state, ConnectionState::PollComplete));
+
+        tokio::time::advance(Duration::from_millis(100)).await;
+        complete_refresh(&core, &primary, 6379);
+        let (result, ()) = tokio::join!(ping, async { driver.flush().await.unwrap() });
+        assert_eq!(result.unwrap().unwrap(), Value::Okay);
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
+    async fn primary_wait_observes_replica_promotion() {
+        let primary = "127.0.0.1:6390";
+        let replica = "127.0.0.1:6391";
+        for replica_connected in [true, false] {
+            let core = core_with_slots(
+                vec![Slot::new(0, 16383, primary.into(), vec![replica.into()])],
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+            );
+            insert_in_progress_refresh(&core, primary, false);
+            core.conn_lock
+                .write()
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .get_mut(primary)
+                .unwrap()
+                .abandoned_handshake = true;
+            if replica_connected {
+                complete_refresh(&core, replica, 6391);
+            }
+            let mut waiting = std::pin::pin!(core.connections_for_request(true, None));
+            assert!(futures::poll!(waiting.as_mut()).is_pending());
+
+            ClusterConnInner::update_upon_moved_error(core.clone(), 0, Arc::new(replica.into()))
+                .await
+                .unwrap();
+            let Poll::Ready(Some(connections)) = futures::poll!(waiting.as_mut()) else {
+                panic!("an abandoned replica no longer blocks a primary lookup");
+            };
+            assert!(connections.slot_map.is_primary(&replica.into()));
+            assert_eq!(
+                connections.all_primary_connections().next().is_some(),
+                replica_connected
+            );
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
     async fn partial_fanout_deadline_bounds_empty_map_reconnect_wait() {
         let address = "127.0.0.1:6390";
         let replica = "127.0.0.1:6391";
-        for (routing, with_topology) in [
-            (MultipleNodeRoutingInfo::AllNodes, true),
-            (MultipleNodeRoutingInfo::AllMasters, true),
-            (MultipleNodeRoutingInfo::AllNodes, false),
+        for (routing, with_topology, late_connection) in [
+            (MultipleNodeRoutingInfo::AllNodes, true, None),
+            (MultipleNodeRoutingInfo::AllMasters, true, None),
+            (MultipleNodeRoutingInfo::AllMasters, true, Some(replica)),
+            (MultipleNodeRoutingInfo::AllMasters, true, Some(address)),
+            (MultipleNodeRoutingInfo::AllNodes, false, None),
         ] {
             let core = core_with_single_node_slot_map(address);
             core.conn_lock.write().slot_map = SlotMap::new(
@@ -10359,6 +10576,11 @@ pub(super) mod refresh_task_resolution_tests {
             ));
             assert!(futures::poll!(fanout.as_mut()).is_pending());
             tokio::time::advance(Duration::from_millis(101)).await;
+            if let Some(late_address) = late_connection {
+                core.conn_lock
+                    .read()
+                    .replace_or_add_connection_for_address(late_address, recording_node(6391));
+            }
 
             let result = fanout
                 .now_or_never()
@@ -11298,6 +11520,95 @@ pub(super) mod refresh_task_resolution_tests {
             "nothing is re-sent"
         );
         assert!(matches!(connection.state, ConnectionState::PollComplete));
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn refresh_error_does_not_reach_a_later_rdma_request() {
+        for (ordinary, watched) in [(true, false), (true, true), (false, false), (false, true)] {
+            let core = core_with_node("127.0.0.1:7001", TopologyConnection, Vec::new());
+            let mut driver = Disposable::new(connection_inner(
+                core.clone(),
+                ConnectionState::PollComplete,
+            ));
+            let (caller, _caller_guard) = tokio::sync::watch::channel(());
+            let watched_cmd = || {
+                let mut cmd = crate::cmd("BLOB.RDMA_GET");
+                cmd.arg("key").arg(1).arg(0).arg(8);
+                cmd.cluster_caller = Some(caller.clone());
+                CmdArg::Cmd {
+                    cmd: Arc::new(cmd),
+                    routing: InternalSingleNodeRouting::Random.into(),
+                    fan_out_deadline: None,
+                }
+            };
+            let mut held = Vec::new();
+            for (present, watch, cmd) in
+                [(watched, true, watched_cmd()), (ordinary, false, get_cmd())]
+            {
+                if present {
+                    let (request, reply) = pending_request(cmd);
+                    driver.in_flight_requests.push(Request {
+                        retry_params: RetryParams::default(),
+                        request: Some(request),
+                        core: core.clone(),
+                        future: RequestState::Future {
+                            future: futures::future::pending().boxed(),
+                        },
+                    });
+                    held.push((watch, reply));
+                }
+            }
+
+            driver.enter_recovery(RecoverFuture::RefreshingSlots(tokio::spawn(async {
+                Err((ErrorKind::AllConnectionsUnavailable, "slot refresh failed").into())
+            })));
+            tokio::time::timeout(Duration::from_secs(1), async {
+                loop {
+                    let _ = futures::poll!(driver.flush());
+                    match &driver.state {
+                        ConnectionState::Recover(RecoverFuture::ReconnectToInitialNodes(task)) => {
+                            task.abort();
+                        }
+                        ConnectionState::PollComplete => break,
+                        _ => {}
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("recovery finishes");
+
+            for (watch, mut reply) in held {
+                if watch {
+                    assert!(matches!(
+                        reply.try_recv(),
+                        Err(oneshot::error::TryRecvError::Empty)
+                    ));
+                } else {
+                    assert_eq!(
+                        reply.try_recv().unwrap().unwrap_err().kind(),
+                        ErrorKind::AllConnectionsUnavailable
+                    );
+                }
+            }
+
+            let (later, mut reply) = pending_request(watched_cmd());
+            assert!(core.pending_requests_tx.send(later).is_ok());
+            let _ = futures::poll!(driver.flush());
+            let result = reply.try_recv().expect("the later request is answered");
+            if ordinary || watched {
+                assert!(
+                    matches!(&result, Ok(Response::Single(Value::Okay))),
+                    "{result:?}"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    ErrorKind::AllConnectionsUnavailable
+                );
+            }
+        }
     }
 
     #[cfg(feature = "rdma")]
