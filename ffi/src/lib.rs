@@ -5944,7 +5944,7 @@ struct ArenaBuild {
     /// Where [`Self::build_into`] stops recursing (see [`CONVERT_STACK`]).
     stack_limit: usize,
     /// The aggregates found past `stack_limit`, with their node and caller
-    /// buffer, for [`Self::build`] to build next.
+    /// buffer, for [`Self::build_deferred`] to build.
     deferred: Vec<Deferred>,
     /// Above this, an aggregate that finishes builds the deferred ones at once,
     /// while their data is still in cache: the upper half of the budget.
