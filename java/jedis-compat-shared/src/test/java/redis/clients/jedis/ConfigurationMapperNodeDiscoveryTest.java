@@ -10,31 +10,29 @@ import org.junit.jupiter.api.Test;
 class ConfigurationMapperNodeDiscoveryTest {
 
     /**
-     * Jedis connects to the given node whatever its role, so the mapped configuration must skip the
-     * primary check; otherwise connecting to a replica fails with "No primary node found".
+     * Connections start with STANDARD discovery, so a node that cannot be connected to still fails
+     * client creation.
      */
     @Test
-    void mappedConfigUsesStaticNodeDiscovery() {
+    void mappedConfigUsesStandardNodeDiscoveryByDefault() {
         GlideClientConfiguration cfg =
                 ConfigurationMapper.mapToGlideConfig(
                         "localhost", 6379, DefaultJedisClientConfig.builder().build(), true);
-        assertEquals(NodeDiscoveryMode.STATIC, cfg.getNodeDiscoveryMode());
+        assertEquals(NodeDiscoveryMode.STANDARD, cfg.getNodeDiscoveryMode());
     }
 
-    /** The Jedis 4.x layer maps connections the same way. */
+    /** The requested discovery mode is applied, for both the Jedis 5.x and 4.x layers. */
     @Test
-    void jedis4MappedConfigUsesStaticNodeDiscovery() {
-        GlideClientConfiguration cfg =
-                ConfigurationMapper.mapToGlideConfig(
-                        "localhost", 6379, DefaultJedisClientConfig.builder().build(), false);
-        assertEquals(NodeDiscoveryMode.STATIC, cfg.getNodeDiscoveryMode());
-    }
-
-    /** The default configuration helper must match the mapped configuration. */
-    @Test
-    void defaultConfigUsesStaticNodeDiscovery() {
-        GlideClientConfiguration cfg =
-                ConfigurationMapper.createDefaultConfig("localhost", 6379, false);
-        assertEquals(NodeDiscoveryMode.STATIC, cfg.getNodeDiscoveryMode());
+    void mappedConfigUsesRequestedNodeDiscovery() {
+        for (boolean jedis5 : new boolean[] {true, false}) {
+            GlideClientConfiguration cfg =
+                    ConfigurationMapper.mapToGlideConfig(
+                            "localhost",
+                            6379,
+                            DefaultJedisClientConfig.builder().build(),
+                            jedis5,
+                            NodeDiscoveryMode.STATIC);
+            assertEquals(NodeDiscoveryMode.STATIC, cfg.getNodeDiscoveryMode());
+        }
     }
 }

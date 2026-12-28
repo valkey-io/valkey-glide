@@ -37,6 +37,31 @@ public class ConfigurationMapper {
      */
     public static GlideClientConfiguration mapToGlideConfig(
             String host, int port, JedisClientConfig jedisConfig, boolean jedis5CompatibilityLayer) {
+        return mapToGlideConfig(
+                host, port, jedisConfig, jedis5CompatibilityLayer, NodeDiscoveryMode.STANDARD);
+    }
+
+    /**
+     * Convert Jedis client configuration to GLIDE client configuration, using the given node
+     * discovery mode.
+     *
+     * @param host the server host
+     * @param port the server port
+     * @param jedisConfig the Jedis configuration
+     * @param jedis5CompatibilityLayer when {@code true}, honor {@link
+     *     JedisClientConfig#getRedisProtocol()} when mapping to GLIDE; when {@code false} (Jedis 4.x
+     *     layer), always use RESP2.
+     * @param nodeDiscoveryMode how GLIDE checks the node's role; see {@link StandaloneClientFactory}
+     *     for when {@link NodeDiscoveryMode#STATIC} is used
+     * @return corresponding GLIDE configuration
+     * @throws JedisConfigurationException if configuration cannot be converted
+     */
+    static GlideClientConfiguration mapToGlideConfig(
+            String host,
+            int port,
+            JedisClientConfig jedisConfig,
+            boolean jedis5CompatibilityLayer,
+            NodeDiscoveryMode nodeDiscoveryMode) {
 
         // Check for unsupported features early
         if (jedisConfig.getAuthXManager() != null) {
@@ -49,6 +74,7 @@ public class ConfigurationMapper {
 
         // Map basic connection settings
         mapConnectionSettings(jedisConfig, host, port, builder, jedis5CompatibilityLayer);
+        builder.nodeDiscoveryMode(nodeDiscoveryMode);
 
         // Map authentication and SSL/TLS settings
         mapCredentialsAndSsl(jedisConfig, builder);
@@ -72,10 +98,6 @@ public class ConfigurationMapper {
 
         // Address mapping
         builder.address(NodeAddress.builder().host(host).port(port).build());
-
-        // Jedis connects to the given node whatever its role, so skip GLIDE's INFO REPLICATION
-        // primary check. Otherwise connecting to a replica fails with "No primary node found".
-        builder.nodeDiscoveryMode(NodeDiscoveryMode.STATIC);
 
         // Database selection (standalone only); cluster configurations are rejected in
         // ClusterConfigurationMapper, where only database 0 exists.
@@ -359,7 +381,6 @@ public class ConfigurationMapper {
             String host, int port, boolean useSsl) {
         return GlideClientConfiguration.builder()
                 .address(NodeAddress.builder().host(host).port(port).build())
-                .nodeDiscoveryMode(NodeDiscoveryMode.STATIC)
                 .useTLS(useSsl)
                 .requestTimeout(DefaultJedisClientConfig.DEFAULT_TIMEOUT_MILLIS)
                 .build();

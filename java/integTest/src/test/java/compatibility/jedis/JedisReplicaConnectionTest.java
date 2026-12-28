@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import glide.api.models.configuration.NodeAddress;
 import glide.cluster.ValkeyCluster;
+import java.io.IOException;
+import java.net.ServerSocket;
 import java.util.List;
 import java.util.Locale;
 import java.util.UUID;
@@ -14,8 +16,12 @@ import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import redis.clients.jedis.DefaultJedisClientConfig;
+import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.Jedis;
+import redis.clients.jedis.JedisClientConfig;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.exceptions.JedisConnectionException;
 import redis.clients.jedis.exceptions.JedisException;
 
 /**
@@ -89,6 +95,39 @@ public class JedisReplicaConnectionTest {
         try (JedisPool pool = new JedisPool(replica.getHost(), replica.getPort());
                 Jedis reader = pool.getResource()) {
             assertEquals("PONG", reader.ping());
+        }
+    }
+
+    @Test
+    void jedisToUnreachableNodeFailsAtConnect() throws IOException {
+        try (Jedis jedis = new Jedis(primary.getHost(), unusedPort())) {
+            assertThrows(JedisConnectionException.class, jedis::ping);
+        }
+    }
+
+    @Test
+    void jedisWithBadCredentialsFailsAtConnect() {
+        JedisClientConfig badCredentials =
+                DefaultJedisClientConfig.builder().user("no_such_user").password("wrong").build();
+        for (NodeAddress node : new NodeAddress[] {primary, replica}) {
+            try (Jedis jedis =
+                    new Jedis(new HostAndPort(node.getHost(), node.getPort()), badCredentials)) {
+                assertThrows(JedisConnectionException.class, jedis::ping, "node " + node.getPort());
+            }
+        }
+    }
+
+    @Test
+    void jedisPoolToUnreachableNodeFailsToGetResource() throws IOException {
+        try (JedisPool pool = new JedisPool(primary.getHost(), unusedPort())) {
+            assertThrows(JedisException.class, pool::getResource);
+        }
+    }
+
+    /** A local port with nothing listening on it. */
+    private static int unusedPort() throws IOException {
+        try (ServerSocket socket = new ServerSocket(0)) {
+            return socket.getLocalPort();
         }
     }
 

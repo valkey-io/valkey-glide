@@ -73,7 +73,6 @@ import glide.api.models.commands.stream.StreamRange;
 import glide.api.models.commands.stream.StreamReadGroupOptions;
 import glide.api.models.commands.stream.StreamReadOptions;
 import glide.api.models.commands.stream.StreamTrimOptions;
-import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.RequestException;
@@ -322,12 +321,10 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         }
         int i = 0;
         try {
-            // Map Jedis config to GLIDE config
-
-            GlideClientConfiguration glideConfig =
-                    ConfigurationMapper.mapToGlideConfig(host, port, config, isJedis5CompatibilityLayer());
+            // Map Jedis config to GLIDE config and create the client
             i++;
-            GlideClient client = GlideClient.createClient(glideConfig).get();
+            GlideClient client =
+                    StandaloneClientFactory.createClient(host, port, config, isJedis5CompatibilityLayer());
             i++;
             String id = ResourceLifecycleManager.getInstance().registerResource(this);
             i++;

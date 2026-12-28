@@ -3,7 +3,6 @@ package redis.clients.jedis;
 
 import glide.api.GlideClient;
 import glide.api.logging.Logger;
-import glide.api.models.configuration.GlideClientConfiguration;
 import java.util.concurrent.ExecutionException;
 import org.apache.commons.pool2.PooledObject;
 import org.apache.commons.pool2.PooledObjectFactory;
@@ -66,10 +65,9 @@ public abstract class AbstractGlideJedisFactory<J extends AbstractGlideJedis>
     @Override
     public PooledObject<J> makeObject() throws Exception {
         try {
-            GlideClientConfiguration glideConfig =
-                    ConfigurationMapper.mapToGlideConfig(
+            GlideClient glideClient =
+                    StandaloneClientFactory.createClient(
                             host, port, clientConfig, isJedis5CompatibilityLayer());
-            GlideClient glideClient = GlideClient.createClient(glideConfig).get();
             J jedis = createJedis(glideClient, clientConfig);
             if (pool != null) {
                 jedis.setDataSource(pool);
