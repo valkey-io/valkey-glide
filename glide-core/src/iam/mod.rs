@@ -1893,21 +1893,26 @@ mod tests {
     #[serial]
     async fn test_a_caller_queued_behind_a_provider_call_gets_its_result() {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
         let counter = calls.clone();
         let provider: CredentialsProvider = Arc::new(move || {
             counter.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(300));
+            let _ = released.lock().unwrap().recv();
             Ok(("key".to_string(), "secret".to_string(), None, None))
         });
         let call = ProviderCall::default();
-        let timeout = Duration::from_secs(1);
-        let first = tokio::spawn({
-            let (call, provider) = (call.clone(), provider.clone());
-            async move { call.run(&provider, timeout).await }
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        call.run(&provider, timeout).await.unwrap();
-        first.await.unwrap().unwrap();
+        let timeout = Duration::from_secs(5);
+        let first = call.run(&provider, timeout);
+        let queued = call.run(&provider, timeout);
+        tokio::pin!(first, queued);
+        // One poll each starts the call and queues the second caller behind it.
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        drop(release);
+        let (first, queued) = tokio::join!(first, queued);
+        first.unwrap();
+        queued.unwrap();
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
