@@ -21,16 +21,20 @@ import java.util.concurrent.ExecutionException;
  * <p>STATIC discovery keeps a node it could not connect to and reconnects in the background, so a
  * client created that way is checked with a PING before it is returned. A node that stopped
  * answering after the first attempt, or an error that only looked like a replica reply, then still
- * fails here instead of returning a client that cannot connect. A NOPERM reply to the PING is
- * accepted, since it comes from the server and so shows the connection works.
+ * fails here instead of returning a client that cannot connect. A permission-denied (NOPERM) reply
+ * to the PING is accepted, since it comes from the server and so shows the connection works.
  */
 final class StandaloneClientFactory {
 
     /** The glide-core error for a node that connected and replied, but is not a primary. */
     static final String NO_PRIMARY_NODE_FOUND = "No primary node found";
 
-    /** The server's error prefix for a command that the user's ACL does not allow. */
-    static final String NO_PERMISSION = "NOPERM";
+    /**
+     * How GLIDE reports the server's NOPERM reply for a command that the user's ACL does not allow,
+     * for example "An error was signalled by the server: - PermissionDenied: User reader has no
+     * permissions to run the 'ping' command".
+     */
+    static final String PERMISSION_DENIED = "PermissionDenied";
 
     private StandaloneClientFactory() {}
 
@@ -94,14 +98,14 @@ final class StandaloneClientFactory {
     }
 
     /**
-     * Whether a command was refused by the server's ACL ({@value #NO_PERMISSION}). The server sent
-     * that reply, so the client is connected even though it may not run PING.
+     * Whether a command was refused by the server's ACL ({@value #PERMISSION_DENIED}). The server
+     * sent that reply, so the client is connected even though it may not run PING.
      */
     static boolean isPermissionDenied(ExecutionException e) {
         Throwable cause = e.getCause();
         return cause instanceof RequestException
                 && cause.getMessage() != null
-                && cause.getMessage().contains(NO_PERMISSION);
+                && cause.getMessage().contains(PERMISSION_DENIED);
     }
 
     /** Waits for a client; if interrupted, closes the client once it is created. */

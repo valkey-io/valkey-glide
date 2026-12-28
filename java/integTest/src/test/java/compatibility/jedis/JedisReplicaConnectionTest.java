@@ -105,6 +105,31 @@ public class JedisReplicaConnectionTest {
         }
     }
 
+    /** A user whose ACL denies PING can still connect to a replica, as with real Jedis. */
+    @Test
+    void jedisUserWithoutPingPermissionConnectsToReplica() {
+        String user = "jedis_no_ping_" + UUID.randomUUID().toString().replace("-", "");
+        String password = "pw_" + UUID.randomUUID();
+        try (Jedis admin = new Jedis(replica.getHost(), replica.getPort())) {
+            admin.aclSetUser(user, "on", ">" + password, "~*", "&*", "+@all", "-ping");
+            try {
+                JedisClientConfig config =
+                        DefaultJedisClientConfig.builder().user(user).password(password).build();
+                try (Jedis reader =
+                        new Jedis(new HostAndPort(replica.getHost(), replica.getPort()), config)) {
+                    reader.connect();
+                    assertEquals(null, reader.get("jedis_no_ping_missing_key"));
+                    JedisException denied = assertThrows(JedisException.class, reader::ping);
+                    assertTrue(
+                            messageChain(denied).toLowerCase(Locale.ROOT).contains("permission"),
+                            "Expected the server's NOPERM error, got: " + messageChain(denied));
+                }
+            } finally {
+                admin.aclDelUser(user);
+            }
+        }
+    }
+
     @Test
     void jedisWithBadCredentialsFailsAtConnect() {
         JedisClientConfig badCredentials =

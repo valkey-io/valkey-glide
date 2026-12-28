@@ -116,7 +116,9 @@ class StandaloneClientFactoryTest {
         GlideClient replica = mock(GlideClient.class);
         CompletableFuture<String> denied = new CompletableFuture<>();
         denied.completeExceptionally(
-                new RequestException("NOPERM User reader has no permissions to run the 'ping' command"));
+                new RequestException(
+                        "An error was signalled by the server: - PermissionDenied: User reader has no"
+                                + " permissions to run the 'ping' command"));
         when(replica.ping()).thenReturn(denied);
         try (MockedStatic<GlideClient> glide = mockStatic(GlideClient.class)) {
             glide
