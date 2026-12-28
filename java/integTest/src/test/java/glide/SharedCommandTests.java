@@ -979,6 +979,21 @@ public class SharedCommandTests {
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
+    public void get_large_value_starting_with_aggregate_marker(BaseClient client) {
+        // A string reply over 16 KB that starts with `*` or `%` must come back as that string, not
+        // as an array or map.
+        for (String marker : new String[] {"*", "%"}) {
+            String key = UUID.randomUUID().toString();
+            String value = marker + Java8Utils.repeat("x", 16 * 1024);
+            assertEquals(OK, client.set(key, value).get());
+            assertEquals(value, client.get(key).get());
+            assertEquals(gs(value), client.get(gs(key)).get());
+        }
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
     public void incr_commands_existing_key(BaseClient client) {
         String key = UUID.randomUUID().toString();
 

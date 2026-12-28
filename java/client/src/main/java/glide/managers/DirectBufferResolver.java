@@ -12,7 +12,9 @@ import java.util.LinkedHashMap;
 /**
  * Decodes the {@link ByteBuffer} the native layer hands back for responses above the 16 KB
  * threshold (a heap buffer over a {@code byte[]} copy of the bytes). Every response path shares
- * this one decoder so no two of them can drift apart.
+ * this one decoder so no two of them can drift apart. The first byte names the type: {@code '$'}
+ * before the bytes of a string, {@code '*'} for a serialized array and {@code '%'} for a serialized
+ * map.
  */
 public final class DirectBufferResolver {
 
@@ -22,23 +24,25 @@ public final class DirectBufferResolver {
      * Decode the buffer into the same object a smaller response would have produced: a {@link String}
      * or {@link GlideString} for a bulk value, an {@code Object[]} for an array, or a {@link
      * LinkedHashMap} for a map.
+     *
+     * @throws IllegalArgumentException if the buffer is empty or its first byte is not {@code '$'},
+     *     {@code '*'} or {@code '%'}
      */
     public static Object normalizeDirectBuffer(ByteBuffer buffer, boolean expectUtf8Response) {
         ByteBuffer dup = buffer.duplicate();
         dup.order(ByteOrder.BIG_ENDIAN);
         dup.rewind();
-        if (dup.remaining() == 0) {
-            return expectUtf8Response ? "" : GlideString.gs(new byte[0]);
-        }
+        requireBufferBytes(dup, 1, "type marker");
         byte marker = dup.get();
-        dup.rewind();
         if (marker == '*') {
             // Serialized array/map (custom wire format)
             return deserializeByteBufferArray(dup, expectUtf8Response);
         } else if (marker == '%') {
             return deserializeByteBufferMap(dup, expectUtf8Response);
+        } else if (marker != '$') {
+            throw new IllegalArgumentException("Unknown response buffer marker: " + (char) marker);
         }
-        // Bulk string bytes
+        // Bulk string bytes, after the '$' tag
         if (expectUtf8Response) {
             if (dup.hasArray()) {
                 return new String(
@@ -50,12 +54,6 @@ public final class DirectBufferResolver {
             // Decode UTF-8 directly from buffer
             return BufferUtils.decodeUtf8(dup);
         } else {
-            if (dup.hasArray()
-                    && dup.arrayOffset() == 0
-                    && dup.position() == 0
-                    && dup.remaining() == dup.array().length) {
-                return GlideString.gs(dup.array());
-            }
             byte[] bytes = new byte[dup.remaining()];
             dup.get(bytes);
             return GlideString.gs(bytes);

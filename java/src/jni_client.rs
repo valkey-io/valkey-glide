@@ -10,7 +10,7 @@ use jni::JNIEnv;
 use jni::JavaVM;
 use jni::objects::{GlobalRef, JClass, JObject, JStaticMethodID, JValue};
 use jni::signature;
-use jni::sys::{JNI_VERSION_1_8, jint, jlong, jstring};
+use jni::sys::{JNI_VERSION_1_8, jbyte, jint, jlong, jsize, jstring};
 use parking_lot::Mutex;
 use redis::{RedisError as ServerError, Value as ServerValue};
 use std::ffi::c_void;
@@ -712,34 +712,44 @@ fn estimate_value_size(value: &ServerValue) -> usize {
 ///
 /// The bytes are copied into a Java `byte[]` and wrapped, so the GC owns them and Rust frees its
 /// buffer right away. For arrays and maps that adds one heap copy over a native-backed
-/// `DirectByteBuffer` (bulk strings decode directly from the wrapped `byte[]`), which is the right
-/// trade against keeping Rust allocations alive until a GC cleaner runs — under ZGC the cleaner
-/// did not keep up with allocation and native memory grew without bound (#7891).
+/// `DirectByteBuffer` (UTF-8 bulk strings decode directly from the wrapped `byte[]`, and binary
+/// ones come back as a plain `byte[]`), which is the right trade against keeping Rust allocations
+/// alive until a GC cleaner runs — under ZGC the cleaner did not keep up with allocation and
+/// native memory grew without bound (#7891).
 fn create_heap_byte_buffer<'local>(
     env: &mut JNIEnv<'local>,
     value: ServerValue,
     encoding_utf8: bool,
 ) -> Result<JObject<'local>, crate::errors::FFIError> {
     let bytes = match value {
-        redis::Value::BulkString(data) => return wrap_in_byte_buffer(env, &data),
+        // The `$` tag marks the bytes as a string, so one that starts with `*` or `%` is not
+        // decoded as an array or map.
+        redis::Value::BulkString(data) if encoding_utf8 => {
+            return wrap_in_byte_buffer(env, b"$", &data);
+        }
         redis::Value::Array(arr) => serialize_array_to_bytes(arr, encoding_utf8)?,
         redis::Value::Map(map) => serialize_map_vec_to_bytes(map, encoding_utf8)?,
-        // Fall back to regular conversion for other large types
+        // Binary bulk strings come back as the `byte[]` smaller ones use; other large types also
+        // take the regular conversion.
         other => return crate::resp_value_to_java(env, other, encoding_utf8),
     };
-    wrap_in_byte_buffer(env, &bytes)
+    wrap_in_byte_buffer(env, b"", &bytes)
 }
 
-/// `java.nio.ByteBuffer.wrap(byte[])` over a copy of `bytes`.
+/// `java.nio.ByteBuffer.wrap(byte[])` over a copy of `tag` followed by `bytes`.
 fn wrap_in_byte_buffer<'local>(
     env: &mut JNIEnv<'local>,
+    tag: &[u8],
     bytes: &[u8],
 ) -> Result<JObject<'local>, crate::errors::FFIError> {
     let cache = get_method_cache(env).map_err(|_e| {
         // Map to a representative JNI error variant
         jni::errors::Error::JNIEnvMethodNotFound("ByteBuffer.wrap")
     })?;
-    let array = JObject::from(env.byte_array_from_slice(bytes)?);
+    let array = env.new_byte_array((tag.len() + bytes.len()) as jsize)?;
+    env.set_byte_array_region(&array, 0, as_jbytes(tag))?;
+    env.set_byte_array_region(&array, tag.len() as jsize, as_jbytes(bytes))?;
+    let array = JObject::from(array);
     let buffer = unsafe {
         env.call_static_method_unchecked(
             &cache.byte_buffer_class,
@@ -749,6 +759,12 @@ fn wrap_in_byte_buffer<'local>(
         )?
     };
     Ok(buffer.l()?)
+}
+
+/// `bytes` as the `jbyte` (`i8`) slice that JNI array writes take.
+fn as_jbytes(bytes: &[u8]) -> &[jbyte] {
+    // SAFETY: `u8` and `i8` have the same size and alignment, and every bit pattern is valid.
+    unsafe { std::slice::from_raw_parts(bytes.as_ptr().cast::<jbyte>(), bytes.len()) }
 }
 
 /// Serialize array to bytes for the large-response ByteBuffer (simplified binary format)

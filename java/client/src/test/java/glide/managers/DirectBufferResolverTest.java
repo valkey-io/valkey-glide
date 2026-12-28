@@ -261,7 +261,7 @@ public class DirectBufferResolverTest {
     @Test
     void normalizeDirectBuffer_decodesWrappedBulkStringUtf8AndBinary() {
         byte[] payload = "hello-valkey-🔥".getBytes(StandardCharsets.UTF_8);
-        ByteBuffer wrapped = ByteBuffer.wrap(payload);
+        ByteBuffer wrapped = ByteBuffer.wrap("$hello-valkey-🔥".getBytes(StandardCharsets.UTF_8));
 
         Object utf8 = DirectBufferResolver.normalizeDirectBuffer(wrapped, true);
         assertEquals("hello-valkey-🔥", utf8);
@@ -273,8 +273,8 @@ public class DirectBufferResolverTest {
 
     @Test
     void normalizeDirectBuffer_decodesSlicedHeapAndDirectBulkBuffers() {
-        byte[] backing = "prefix-slice-suffix".getBytes(StandardCharsets.UTF_8);
-        ByteBuffer slice = ByteBuffer.wrap(backing, 7, 5).slice();
+        byte[] backing = "prefix-$slice-suffix".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer slice = ByteBuffer.wrap(backing, 7, 6).slice();
         assertEquals("slice", DirectBufferResolver.normalizeDirectBuffer(slice, true));
         GlideString sliceGs =
                 assertInstanceOf(
@@ -282,13 +282,23 @@ public class DirectBufferResolverTest {
         assertArrayEquals("slice".getBytes(StandardCharsets.UTF_8), sliceGs.getBytes());
 
         byte[] directBytes = "direct-payload".getBytes(StandardCharsets.UTF_8);
-        ByteBuffer direct = ByteBuffer.allocateDirect(directBytes.length);
-        direct.put(directBytes).flip();
+        ByteBuffer direct = ByteBuffer.allocateDirect(1 + directBytes.length);
+        direct.put((byte) '$').put(directBytes).flip();
         assertEquals("direct-payload", DirectBufferResolver.normalizeDirectBuffer(direct, true));
         GlideString directGs =
                 assertInstanceOf(
                         GlideString.class, DirectBufferResolver.normalizeDirectBuffer(direct, false));
         assertArrayEquals(directBytes, directGs.getBytes());
+    }
+
+    @Test
+    void normalizeDirectBuffer_rejectsUntaggedBuffer() {
+        ByteBuffer untagged = ByteBuffer.wrap("plain".getBytes(StandardCharsets.UTF_8));
+        IllegalArgumentException ex =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> DirectBufferResolver.normalizeDirectBuffer(untagged, true));
+        assertTrue(ex.getMessage().contains("Unknown response buffer marker"));
     }
 
     @Test
