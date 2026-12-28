@@ -1,11 +1,14 @@
 /** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
 package glide.managers;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import glide.api.models.GlideString;
 import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.math.BigInteger;
@@ -251,6 +254,100 @@ public class DirectBufferResolverTest {
         assertEquals(2, map.size());
         assertEquals("val1", map.get("key1"));
         assertEquals("val2", map.get("key2"));
+    }
+
+    // ==================== Heap ByteBuffer.wrap() Normalization Tests ====================
+
+    @Test
+    void normalizeDirectBuffer_decodesWrappedBulkStringUtf8AndBinary() {
+        byte[] payload = "hello-valkey-🔥".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer wrapped = ByteBuffer.wrap(payload);
+
+        Object utf8 = DirectBufferResolver.normalizeDirectBuffer(wrapped, true);
+        assertEquals("hello-valkey-🔥", utf8);
+
+        Object binary = DirectBufferResolver.normalizeDirectBuffer(wrapped, false);
+        GlideString gs = assertInstanceOf(GlideString.class, binary);
+        assertArrayEquals(payload, gs.getBytes());
+    }
+
+    @Test
+    void normalizeDirectBuffer_decodesSlicedHeapAndDirectBulkBuffers() {
+        byte[] backing = "prefix-slice-suffix".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer slice = ByteBuffer.wrap(backing, 7, 5).slice();
+        assertEquals("slice", DirectBufferResolver.normalizeDirectBuffer(slice, true));
+        GlideString sliceGs =
+                assertInstanceOf(
+                        GlideString.class, DirectBufferResolver.normalizeDirectBuffer(slice, false));
+        assertArrayEquals("slice".getBytes(StandardCharsets.UTF_8), sliceGs.getBytes());
+
+        byte[] directBytes = "direct-payload".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer direct = ByteBuffer.allocateDirect(directBytes.length);
+        direct.put(directBytes).flip();
+        assertEquals("direct-payload", DirectBufferResolver.normalizeDirectBuffer(direct, true));
+        GlideString directGs =
+                assertInstanceOf(
+                        GlideString.class, DirectBufferResolver.normalizeDirectBuffer(direct, false));
+        assertArrayEquals(directBytes, directGs.getBytes());
+    }
+
+    @Test
+    void normalizeDirectBuffer_decodesWrappedSerializedArray() {
+        byte[] itemBytes = "elem".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer staging =
+                ByteBuffer.allocate(1 + 4 + (1 + 4 + itemBytes.length) + (1 + 8))
+                        .order(ByteOrder.BIG_ENDIAN);
+        staging.put((byte) '*');
+        staging.putInt(2);
+        staging.put((byte) '$');
+        staging.putInt(itemBytes.length);
+        staging.put(itemBytes);
+        staging.put((byte) ':');
+        staging.putLong(42L);
+
+        ByteBuffer wrapped = ByteBuffer.wrap(staging.array());
+        Object[] utf8 =
+                assertInstanceOf(Object[].class, DirectBufferResolver.normalizeDirectBuffer(wrapped, true));
+        assertEquals(2, utf8.length);
+        assertEquals("elem", utf8[0]);
+        assertEquals(42L, utf8[1]);
+
+        Object[] binary =
+                assertInstanceOf(
+                        Object[].class, DirectBufferResolver.normalizeDirectBuffer(wrapped, false));
+        assertEquals(2, binary.length);
+        assertArrayEquals(itemBytes, assertInstanceOf(GlideString.class, binary[0]).getBytes());
+        assertEquals(42L, binary[1]);
+    }
+
+    @Test
+    void normalizeDirectBuffer_decodesWrappedSerializedMap() {
+        byte[] keyBytes = "k1".getBytes(StandardCharsets.UTF_8);
+        byte[] valBytes = "v1".getBytes(StandardCharsets.UTF_8);
+        ByteBuffer staging =
+                ByteBuffer.allocate(1 + 4 + 4 + keyBytes.length + 4 + valBytes.length)
+                        .order(ByteOrder.BIG_ENDIAN);
+        staging.put((byte) '%');
+        staging.putInt(1);
+        staging.putInt(keyBytes.length);
+        staging.put(keyBytes);
+        staging.putInt(valBytes.length);
+        staging.put(valBytes);
+
+        ByteBuffer wrapped = ByteBuffer.wrap(staging.array());
+        @SuppressWarnings("unchecked")
+        LinkedHashMap<Object, Object> utf8 =
+                assertInstanceOf(
+                        LinkedHashMap.class, DirectBufferResolver.normalizeDirectBuffer(wrapped, true));
+        assertEquals(1, utf8.size());
+        assertEquals("v1", utf8.get("k1"));
+
+        @SuppressWarnings("unchecked")
+        LinkedHashMap<Object, Object> binary =
+                assertInstanceOf(
+                        LinkedHashMap.class, DirectBufferResolver.normalizeDirectBuffer(wrapped, false));
+        assertEquals(1, binary.size());
+        assertEquals(GlideString.gs(valBytes), binary.get(GlideString.gs(keyBytes)));
     }
 
     // ==================== Helper Methods ====================

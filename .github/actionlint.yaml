@@ -3,3 +3,8 @@ self-hosted-runner:
     # Custom labels used by GLIDE's self-hosted runners.
     labels:
         - persistent
+paths:
+    .github/workflows/npm-cd.yml:
+        ignore:
+            # actionlint does not know concurrency.queue yet: https://github.com/rhysd/actionlint/issues/654
+            - 'unexpected key "queue" for "concurrency" section'

@@ -95,6 +95,14 @@ def cargo_target_dir(crate_dir: Path) -> Path:
     return crate_dir / override if override else crate_dir / "target"
 
 
+def cargo_output_dir(crate_dir: Path, profile: str) -> Path:
+    """Where cargo writes `profile` artifacts. CARGO_BUILD_TARGET (a cross build,
+    e.g. x86_64-apple-darwin on an arm64 runner) nests them under the triple."""
+    triple = os.environ.get("CARGO_BUILD_TARGET")
+    base = cargo_target_dir(crate_dir)
+    return base / triple / profile if triple else base / profile
+
+
 # Helper to safely remove files, directories, or symlinks
 def remove_existing(path: Path):
     if path.is_symlink():
@@ -112,14 +120,17 @@ def vendor_dependencies():
     """Copy vendored dependencies into local package structure."""
     print("[INFO] Vendoring Rust and Python shared dependencies")
 
-    def ignore_dirs(_, names):
-        return [n for n in names if n in {"target", "tests"}]
+    # Skip local native builds (e.g. the FFI library copied in by dev.py);
+    # build_ext builds its own and the client loads glide_shared's copy first.
+    ignore = shutil.ignore_patterns(
+        "target", "tests", "*.so", "*.dylib", "*.dll", "*.pyd"
+    )
 
     for _name, folder in VENDORED_DEPENDENCIES.items():
         if folder.dist.exists():
             remove_existing(folder.dist)
         print(f"[INFO] Copying {folder.source} -> {folder.dist}")
-        shutil.copytree(folder.source, folder.dist, ignore=ignore_dirs)
+        shutil.copytree(folder.source, folder.dist, ignore=ignore)
 
     # Vendor only the Rust build files for glide-shared (Cargo.toml, Cargo.lock
     # + src/); --locked needs the lockfile present in the vendored copy.
@@ -242,7 +253,7 @@ class build_ext(build_ext_orig):
         target_dir = "release" if release else "debug"
         lib_name = rust_cdylib_filename("glide_ffi", sys.platform)
 
-        built_lib = cargo_target_dir(ffi_path) / target_dir / lib_name
+        built_lib = cargo_output_dir(ffi_path, target_dir) / lib_name
         dest_dir = Path(self.build_lib) / "glide_sync"
         dest_dir.mkdir(parents=True, exist_ok=True)
         print(f"[INFO] Copying {built_lib} -> {dest_dir / lib_name}")
@@ -273,10 +284,8 @@ class build_ext(build_ext_orig):
         ext_suffix = sysconfig.get_config_var(
             "EXT_SUFFIX"
         )  # e.g. .cpython-311-darwin.so
-        src_lib = (
-            cargo_target_dir(glide_shared_rs)
-            / target_dir
-            / rust_cdylib_filename("_fast_response", sys.platform)
+        src_lib = cargo_output_dir(glide_shared_rs, target_dir) / rust_cdylib_filename(
+            "_fast_response", sys.platform
         )
         dest_shared = Path(self.build_lib) / "glide_shared"
         dest_shared.mkdir(parents=True, exist_ok=True)

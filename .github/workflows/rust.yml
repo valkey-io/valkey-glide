@@ -31,6 +31,8 @@ on:
             - .github/actions/lint-rust/action.yml
 
             - utils/cluster_manager.py
+            - utils/start-falkordb-docker.sh
+            - .github/actions/start-falkordb-docker/action.yml
 
             # Exclusions
             - "!**/*.md"
@@ -61,6 +63,8 @@ on:
             - .github/actions/lint-rust/action.yml
 
             - utils/cluster_manager.py
+            - utils/start-falkordb-docker.sh
+            - .github/actions/start-falkordb-docker/action.yml
 
             # Exclusions
             - "!**/*.md"
@@ -93,6 +97,115 @@ jobs:
                   cargo-toml-folder: rust
                   github-token: ${{ secrets.GITHUB_TOKEN }}
               name: lint rust client
+
+    # valkey-glide follows SemVer and glide-core is an internal 0.x crate, so no
+    # glide-core or redis-rs type may appear in the client's public API. cargo-public-api
+    # reads rustdoc JSON, which needs a nightly toolchain; both are pinned, and
+    # bumped together in a reviewed PR.
+    public-api:
+        name: Public API - Rust client
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        env:
+            NIGHTLY: nightly-2026-06-29
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: ./.github/actions/install-rust
+
+            - uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Install the nightly toolchain
+              run: rustup toolchain install "$NIGHTLY" --profile minimal
+
+            - name: Cache cargo-public-api
+              id: public-api-tool
+              uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: ~/.cargo/bin/cargo-public-api
+                  key: cargo-public-api-0.53.0-${{ runner.os }}
+
+            - name: Install cargo-public-api
+              if: steps.public-api-tool.outputs.cache-hit != 'true'
+              run: cargo install cargo-public-api --locked --version 0.53.0
+
+            - name: Cache the rustdoc build
+              uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+              with:
+                  key: ${{ env.NIGHTLY }}
+                  workspaces: ./rust
+
+            - name: No glide-core type in the public API
+              working-directory: ./rust
+              run: |
+                  cargo +"$NIGHTLY" public-api --simplified > "$RUNNER_TEMP/public-api.txt"
+                  # An empty or partial listing would pass the check below, so
+                  # first require an item the API is known to have.
+                  if ! grep -q 'trait .*GraphCommands' "$RUNNER_TEMP/public-api.txt"; then
+                      echo "::error::cargo public-api listed no GraphCommands trait; the check below would prove nothing"
+                      exit 1
+                  fi
+                  # `redis` is the lib name of glide-core's redis-rs fork; the
+                  # glide_ crates are glide-core, glide-logger and glide-telemetry.
+                  if grep -nE '(\bglide_[a-z_]+|\bredis)::' "$RUNNER_TEMP/public-api.txt"; then
+                      echo "::error::glide-core or redis-rs types appear in valkey-glide's public API (listed above)"
+                      exit 1
+                  fi
+
+    # The Rust client's typed graph queries against FalkorDB. glide-core's own
+    # graph job tests the decoding (and Valkey 7.2-9.0 on nightly runs); this
+    # one checks the client's side on the pinned image.
+    test-graph:
+        name: Graph - Rust client (FalkorDB ${{ matrix.falkordb }})
+        runs-on: ubuntu-24.04
+        timeout-minutes: 30
+        strategy:
+            matrix:
+                # Pinned by version, as in glide-core.yml's graph job; bump both
+                # together in a reviewed PR.
+                falkordb: ["6.4.0"]
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - uses: ./.github/actions/install-rust
+
+            - uses: ./.github/actions/install-protoc
+              with:
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: Cache dependencies
+              uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
+              with:
+                  cache-on-failure: true
+                  workspaces: ./rust
+
+            - uses: ./.github/actions/start-falkordb-docker
+              with:
+                  image: falkordb/falkordb:${{ matrix.falkordb }}
+
+            - name: Run Rust client graph tests
+              working-directory: ./rust
+              run: cargo test --locked --test it_graph -- --ignored
+
+            - name: Ensure Rust client graph tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Rust client graph tests
+
+            - name: Server logs
+              if: failure()
+              run: |
+                  for name in $(docker ps -a --format '{{.Names}}' | grep '^glide-falkordb-'); do
+                      echo "::group::${name}"
+                      docker logs "$name" 2>&1 | tail -50
+                      echo "::endgroup::"
+                  done
 
     tests:
         name: Test - ${{ matrix.engine.type }} ${{ matrix.engine.version }}, ${{ matrix.host.arch }}

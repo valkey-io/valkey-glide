@@ -245,11 +245,12 @@ jobs:
               working-directory: ./glide-core
               run: cargo clean -p glide-core -p glide-core-engine -p glide-logger -p glide-telemetry -p glide-rdma -p glide-libfabric-sys
 
-    # Routing of raw FalkorDB GRAPH.* commands, against real FalkorDB servers.
+    # FalkorDB graph commands against real FalkorDB servers: routing of raw
+    # GRAPH.* commands, and typed graph queries.
     # A full-matrix run (nightly or requested) also runs the FalkorDB module on
     # Valkey 7.2, 8.0, 8.1 and 9.0; otherwise only on the image's own Valkey 9.2.
     test-graph:
-        name: Graph routing (${{ matrix.falkordb }} on Valkey${{ matrix.valkey != 'bundled' && format(' {0}', matrix.valkey) || '' }})
+        name: Graph (${{ matrix.falkordb }} on Valkey${{ matrix.valkey != 'bundled' && format(' {0}', matrix.valkey) || '' }})
         runs-on: ubuntu-24.04
         timeout-minutes: 30
         strategy:
@@ -258,7 +259,7 @@ jobs:
                 # The FalkorDB image tag, here so the job name and FALKORDB_IMAGE
                 # share it. Only FalkorDB 6.x on Valkey is supported; 4.x (a Redis
                 # module) is not tested. Pinned by version; bump it in a reviewed PR.
-                falkordb: ["6.2.1"]
+                falkordb: ["6.4.0"]
                 # "bundled" is the Valkey that the FalkorDB image ships (9.2). The
                 # others are pinned by patch version; bump them in a reviewed PR.
                 valkey: ${{ fromJSON((inputs.full-matrix == true || github.event_name == 'schedule') && '["7.2.16", "8.0.13", "8.1.12", "9.0.8", "bundled"]' || '["bundled"]') }}
@@ -291,9 +292,9 @@ jobs:
                   image: ${{ env.FALKORDB_IMAGE }}
                   valkey-image: ${{ matrix.valkey != 'bundled' && format('valkey/valkey:{0}', matrix.valkey) || '' }}
 
-            - name: Run graph routing tests
+            - name: Run graph tests
               working-directory: ./glide-core
-              run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat" --test test_graph_routing -- --ignored
+              run: cargo test --locked --features "proto,socket-layer,standalone_heartbeat" --test test_graph_routing --test test_graph_query -- --ignored
 
             - name: Ensure graph routing tests leave the worktree clean
               uses: ./.github/actions/ensure-clean-tree
