@@ -1925,59 +1925,41 @@ mod tests {
         );
     }
 
+    /// A result that finished while nobody waited is reused only while it is
+    /// younger than the caller's timeout and its credentials have not expired.
+    #[rstest::rstest]
+    #[case::young(false, Duration::ZERO, Duration::from_secs(10), 1)]
+    #[case::old(false, Duration::from_millis(200), Duration::from_millis(100), 2)]
+    #[case::expired(true, Duration::ZERO, Duration::from_secs(10), 2)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
-    async fn test_a_provider_result_nobody_waited_for_expires() {
+    async fn test_a_provider_result_nobody_waited_for_expires(
+        #[case] credentials_expire: bool,
+        #[case] age: Duration,
+        #[case] timeout: Duration,
+        #[case] calls_made: usize,
+    ) {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let (release, released) = std::sync::mpsc::channel::<()>();
         let released = std::sync::Mutex::new(released);
         let counter = calls.clone();
         let provider: CredentialsProvider = Arc::new(move || {
-            // Only the first call waits for the test.
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+            // Only the first call waits for the test, and its credentials can expire as it returns.
+            let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+            if first {
                 let _ = released.lock().unwrap().recv();
             }
-            Ok(("key".to_string(), "secret".to_string(), None, None))
+            let expires_at = (first && credentials_expire).then(SystemTime::now);
+            Ok(("key".to_string(), "secret".to_string(), None, expires_at))
         });
         let call = ProviderCall::default();
-        let timeout = Duration::from_millis(100);
-        assert!(call.run(&provider, timeout).await.is_err());
+        let gave_up = call.run(&provider, Duration::from_millis(100)).await;
+        assert!(gave_up.is_err());
         drop(release);
         wait_until_finished(&call).await;
-        // Older than the timeout by the time anyone asks again.
-        tokio::time::sleep(2 * timeout).await;
+        tokio::time::sleep(age).await;
         call.run(&provider, timeout).await.unwrap();
-        assert_eq!(calls.load(Ordering::SeqCst), 2, "a stale result was reused");
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    #[serial]
-    async fn test_a_provider_result_with_expired_credentials_is_not_reused() {
-        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (release, released) = std::sync::mpsc::channel::<()>();
-        let released = std::sync::Mutex::new(released);
-        let counter = calls.clone();
-        let provider: CredentialsProvider = Arc::new(move || {
-            // Only the first call waits for the test, and its credentials expire as it returns.
-            if counter.fetch_add(1, Ordering::SeqCst) == 0 {
-                let _ = released.lock().unwrap().recv();
-                let expires_at = Some(SystemTime::now());
-                return Ok(("key".to_string(), "secret".to_string(), None, expires_at));
-            }
-            Ok(("key".to_string(), "secret".to_string(), None, None))
-        });
-        let call = ProviderCall::default();
-        let timeout = Duration::from_millis(100);
-        assert!(call.run(&provider, timeout).await.is_err());
-        drop(release);
-        wait_until_finished(&call).await;
-        // Young enough to be reused, so only the expiry makes this a new call.
-        call.run(&provider, 100 * timeout).await.unwrap();
-        assert_eq!(
-            calls.load(Ordering::SeqCst),
-            2,
-            "expired credentials were reused"
-        );
+        assert_eq!(calls.load(Ordering::SeqCst), calls_made);
     }
 
     /// Polls until the call kept in the slot has finished.
