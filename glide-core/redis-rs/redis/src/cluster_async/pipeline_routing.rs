@@ -1,7 +1,7 @@
 use crate::aio::ConnectionLike;
 use crate::cluster::ReadyToDialAddress;
-use crate::cluster_async::ClusterConnInner;
 use crate::cluster_async::Connect;
+use crate::cluster_async::{ClusterConnInner, ConnectionFor};
 use crate::cluster_routing::SlotAddr;
 use crate::cluster_routing::{
     command_for_multi_slot_indices, MultipleNodeRoutingInfo, Redirect, ResponsePolicy,
@@ -192,13 +192,10 @@ where
         // Only a non-atomic pipeline is mapped here. `ASKING` in the same write would cover only
         // its first command, so a route that requires it gets a standalone `ASKING`, as before.
         let asking = route.requires_asking();
-        let (addr, mut conn) = ClusterConnInner::get_connection(
-            route,
-            core,
-            ClusterConnInner::<C>::cursor_cmd_in(pipeline),
-        )
-        .await
-        .map_err(|err| (OperationTarget::NotFound, err))?;
+        let (addr, mut conn) =
+            ClusterConnInner::get_connection(route, core, ConnectionFor::Pipeline(pipeline))
+                .await
+                .map_err(|err| (OperationTarget::NotFound, err))?;
         if asking {
             let _ = conn.req_packed_command(&crate::cmd::cmd("ASKING")).await;
         }
@@ -381,7 +378,7 @@ impl BatchRouting<'_> {
         let (mut address, mut conn) = ClusterConnInner::get_connection(
             InternalSingleNodeRouting::SpecificNode(route),
             core.clone(),
-            Some(cmd.clone()),
+            ConnectionFor::Cmd(Some(&**cmd)),
         )
         .await
         .map_err(|err| (OperationTarget::NotFound, err))?;
@@ -503,9 +500,10 @@ where
         }
     }
 
-    let (address, conn) = ClusterConnInner::get_connection(routing, core, Some(cmd.clone()))
-        .await
-        .map_err(|err| (OperationTarget::NotFound, err))?;
+    let (address, conn) =
+        ClusterConnInner::get_connection(routing, core, ConnectionFor::Cmd(Some(&*cmd)))
+            .await
+            .map_err(|err| (OperationTarget::NotFound, err))?;
 
     add_command_to_node_pipeline_map(pipeline_map, address, conn, cmd, index, None, false, false);
     Ok(())
@@ -1375,8 +1373,12 @@ where
             // Retrieve the original command and attempt to get a new connection.
             match get_original_cmd(pipeline, index, inner_index, Some(response_policies)) {
                 Ok(cmd) => {
-                    match ClusterConnInner::get_connection(routing, core.clone(), Some(cmd.clone()))
-                        .await
+                    match ClusterConnInner::get_connection(
+                        routing,
+                        core.clone(),
+                        ConnectionFor::Cmd(Some(&*cmd)),
+                    )
+                    .await
                     {
                         Ok((address, conn)) => {
                             // Add the command to the node pipeline map to retry.
@@ -1483,7 +1485,8 @@ where
         };
 
         let routing = InternalSingleNodeRouting::ByAddress(address.clone());
-        let connection = ClusterConnInner::get_connection(routing, core.clone(), None).await;
+        let connection =
+            ClusterConnInner::get_connection(routing, core.clone(), ConnectionFor::Cmd(None)).await;
 
         // Add the command to the node pipeline map for retry. Otherwise, append the error.
         match connection {

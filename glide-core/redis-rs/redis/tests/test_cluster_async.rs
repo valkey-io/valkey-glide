@@ -8620,6 +8620,82 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    fn test_async_cluster_route_a_batch_like_its_cmd_any_node_answers() {
+        // 6380 refuses every command, so slot 6000 has no connected owner, and the slot map lists
+        // no owner for slot 12182. An atomic or routed batch goes to one node as a whole, so one
+        // that holds a command routed by a slot argument, or a script called with no keys, fails
+        // as that command does on its own instead of going to a random node, and one that
+        // assigns a slot with no owner still reaches a node.
+        let slot_route =
+            |slot| SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master));
+        let cluster = |args: &[&str]| redis::cmd("CLUSTER").arg(args).clone();
+        for (name, cmd, atomic, route, reaches_a_node) in [
+            // With no route, an atomic batch goes where its command's slot argument sends it.
+            (
+                "test_async_cluster_dont_route_an_atomic_slot_argument_cmd_to_a_random_node",
+                cluster(&["COUNTKEYSINSLOT", "6000"]),
+                true,
+                None,
+                false,
+            ),
+            (
+                "test_async_cluster_dont_route_a_routed_script_with_no_keys_to_a_random_node",
+                redis::cmd("EVALSHA").arg("sha").arg(0).clone(),
+                false,
+                Some(slot_route(6000)),
+                false,
+            ),
+            (
+                "test_async_cluster_route_a_routed_slot_assignment_for_a_slot_with_no_owner",
+                cluster(&["SETSLOT", "12182", "NODE", "id"]),
+                false,
+                Some(slot_route(12182)),
+                true,
+            ),
+        ] {
+            let sent = Arc::new(AtomicU32::new(0));
+            let counter = sent.clone();
+            let mut slots = three_shards();
+            slots.pop();
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = env_with_slots(name, slots, true, move |_, _| {
+                counter.fetch_add(1, Ordering::Relaxed);
+                Err(Ok(Value::Int(0)))
+            });
+            let mut batch = redis::pipe();
+            if atomic {
+                batch.atomic();
+            }
+            batch.add_command(cmd);
+            // Offset 0, so the mock answers the batch's commands and counts them.
+            let reply = runtime
+                .block_on(async {
+                    match route {
+                        Some(route) => {
+                            connection
+                                .route_pipeline(&batch, 0, 1, Some(route), None)
+                                .await
+                        }
+                        None => connection.req_packed_commands(&batch, 0, 1, None).await,
+                    }
+                })
+                .map_err(|err| err.kind());
+            if reaches_a_node {
+                assert_eq!(reply, Ok(vec![Value::Int(0)]), "{name}");
+                assert_eq!(sent.load(Ordering::Relaxed), 1, "{name}");
+            } else {
+                assert_eq!(reply, Err(ErrorKind::ConnectionNotFoundForRoute), "{name}");
+                assert_eq!(sent.load(Ordering::Relaxed), 0, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_route_a_script_with_no_keys_on_a_random_primary_route_to_a_connected_primary(
     ) {
         // 6380 refuses every command. The caller lets any primary run the script, so every call
@@ -8816,7 +8892,7 @@ mod cluster_async {
                         "{name}: {res_err:?}"
                     );
                 }
-                // A pipeline reaches the connection lookup without a command name.
+                // In an atomic or routed batch the scan keeps the batch off a random node too.
                 let route = SingleNodeRoutingInfo::SpecificNode(Route::new(
                     get_slot(b"foo"),
                     SlotAddr::Master,
