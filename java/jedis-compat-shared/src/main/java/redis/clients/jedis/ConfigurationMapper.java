@@ -4,6 +4,7 @@ package redis.clients.jedis;
 import glide.api.models.configuration.AdvancedGlideClientConfiguration;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.NodeAddress;
+import glide.api.models.configuration.NodeDiscoveryMode;
 import glide.api.models.configuration.ProtocolVersion;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.configuration.TlsAdvancedConfiguration;
@@ -71,6 +72,10 @@ public class ConfigurationMapper {
 
         // Address mapping
         builder.address(NodeAddress.builder().host(host).port(port).build());
+
+        // Jedis connects to the given node whatever its role, so skip GLIDE's INFO REPLICATION
+        // primary check. Otherwise connecting to a replica fails with "No primary node found".
+        builder.nodeDiscoveryMode(NodeDiscoveryMode.STATIC);
 
         // Database selection (standalone only); cluster configurations are rejected in
         // ClusterConfigurationMapper, where only database 0 exists.
@@ -354,6 +359,7 @@ public class ConfigurationMapper {
             String host, int port, boolean useSsl) {
         return GlideClientConfiguration.builder()
                 .address(NodeAddress.builder().host(host).port(port).build())
+                .nodeDiscoveryMode(NodeDiscoveryMode.STATIC)
                 .useTLS(useSsl)
                 .requestTimeout(DefaultJedisClientConfig.DEFAULT_TIMEOUT_MILLIS)
                 .build();
