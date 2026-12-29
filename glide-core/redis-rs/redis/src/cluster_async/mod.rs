@@ -8315,20 +8315,19 @@ pub(super) mod refresh_task_resolution_tests {
 
     #[tokio::test(start_paused = true)]
     async fn replacing_connections_replaces_a_node_a_refresh_put_back_meanwhile() {
-        // A health-check refresh holds the node outside the map.
         let addr = "127.0.0.1:6379";
         // A slot refresh may then keep the node's connections under its hostname.
         for put_back in [addr, "localhost:6379"] {
             let core = core_with_single_node(6379, user_only_node(1234));
-            let held = core.conn_lock.read().remove_node(&addr.to_owned()).unwrap();
-            insert_in_progress_refresh(&core, addr, true);
-            core.conn_lock
-                .write()
-                .refresh_conn_state
-                .refresh_address_in_progress
-                .get_mut(addr)
-                .unwrap()
-                .held_user_conn = Some(Box::new(held.user_connection.conn.clone()));
+            // A health-check refresh holds the node outside the map. The single-threaded runtime
+            // runs it only once the swap below waits for the slot refresh.
+            ClusterConnInner::trigger_refresh_connection_tasks(
+                core.clone(),
+                HashSet::from([ClusterAddress::ReadyToDial(addr.to_owned())]),
+                RefreshConnectionType::AllConnections,
+                ExistingConnection::HealthCheck,
+            )
+            .await;
             let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
             let replace = ClusterConnInner::replace_all_connections(&core);
             tokio::pin!(replace);
@@ -8337,14 +8336,11 @@ pub(super) mod refresh_task_resolution_tests {
                 .is_err());
 
             // The refresh keeps the old connections and finishes before the swap.
+            let held = core.conn_lock.read().remove_node(&addr.to_owned()).unwrap();
+            assert_eq!(held.user_connection.conn.clone().await.port, 1234);
             core.conn_lock
                 .read()
                 .replace_or_add_connection_for_address(put_back, held);
-            core.conn_lock
-                .write()
-                .refresh_conn_state
-                .refresh_address_in_progress
-                .remove(addr);
             drop(slot_refresh);
             replace.await;
             let refreshed = core
