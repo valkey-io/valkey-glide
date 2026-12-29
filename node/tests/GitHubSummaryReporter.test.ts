@@ -70,4 +70,15 @@ new Reporter({ rootDir: ${JSON.stringify(rootDir)} }).onRunComplete([], ${JSON.s
             rmSync(dir, { recursive: true, force: true });
         }
     });
+
+    it("gets TypeScript line numbers from stack frames", () => {
+        // The links use stack-frame lines, which match the source only with "sourceMap": true in tests/tsconfig.json.
+        const frame = new Error().stack?.split("\n")[1] ?? "";
+        const line =
+            readFileSync(__filename, "utf8")
+                .split("\n")
+                .findIndex((text) => text.includes("new Error().stack")) + 1;
+
+        expect(frame).toContain(`${__filename}:${line}:`);
+    });
 });

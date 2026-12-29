@@ -8,7 +8,7 @@
         "noEmit": true,
         "declaration": false,
         "declarationMap": false,
-        "sourceMap": false,
+        "sourceMap": true,
         "lib": ["ESNext"],
         "esModuleInterop": true,
         "skipLibCheck": true,
