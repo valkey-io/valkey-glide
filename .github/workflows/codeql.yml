@@ -43,19 +43,31 @@ jobs:
                       actions:
                           - "**"
                       c-cpp:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
                           - "**/*.{c,h,cc,cpp,cxx,hpp,hh}"
                       go:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
                           - "**/*.go"
                           - "**/go.{mod,sum}"
                       java-kotlin:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
                           - "**/*.{java,kt,kts,gradle}"
                           - "**/pom.xml"
                       javascript-typescript:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
                           - "**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts,html,vue}"
                           - "**/package.json"
                       python:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
                           - "**/*.{py,pyi}"
                       rust:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
                           - "**/*.rs"
                           - "**/Cargo.toml"
 

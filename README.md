@@ -151,5 +151,3 @@ We encourage you to join our community to support, share feedback, and ask quest
 
 ## License
 * [Apache License 2.0](./LICENSE)
-
-<!-- CodeQL language gate test (docs-only); reverted before merge -->
