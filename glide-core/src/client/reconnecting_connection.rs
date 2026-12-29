@@ -5,7 +5,7 @@ use super::{NodeAddress, TlsMode};
 use arc_swap::ArcSwapOption;
 use async_trait::async_trait;
 use futures_intrusive::sync::ManualResetEvent;
-use glide_logger::{log_debug, log_error, log_trace, log_warn};
+use glide_logger::{log_debug, log_error, log_trace, log_with_fields};
 use glide_telemetry::Telemetry;
 use redis::aio::{DisconnectNotifier, MultiplexedConnection};
 use redis::{
@@ -393,15 +393,17 @@ async fn create_connection(
                 Ok(Err(e)) => e,
                 _ => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
             };
-            log_warn(
+            let address = connection_backend
+                .get_backend_client()
+                .get_connection_info()
+                .addr
+                .to_string();
+            log_with_fields!(
+                WARN,
                 "connection creation",
-                format!(
-                    "Failed connecting to {}, due to {err}",
-                    connection_backend
-                        .get_backend_client()
-                        .get_connection_info()
-                        .addr
-                ),
+                format!("Failed connecting to {address}, due to {err}"),
+                address = address.as_str(),
+                error_kind = ?err.kind()
             );
             let connection = ReconnectingConnection {
                 inner: Arc::new(InnerReconnectingConnection::new(
