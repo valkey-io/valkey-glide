@@ -19,6 +19,12 @@ import (
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 )
 
+// goStringN copies the n bytes at p into a Go string. C.GoStringN takes a C int, so a
+// 64-bit FFI length of 2 GiB or more would wrap: a fatal out-of-memory or a truncated string.
+func goStringN(p unsafe.Pointer, n C.int64_t) string {
+	return string(unsafe.Slice((*byte)(p), int(n)))
+}
+
 // responseTypeName returns the name of a ResponseType, for error messages only.
 func responseTypeName(responseType uint32) string {
 	switch responseType {
@@ -80,10 +86,10 @@ func convertCharArrayToString(response *C.struct_CommandResponse, isNilable bool
 	if response.string_value == nil {
 		return models.CreateNilStringResult(), nil
 	}
-	// GoStringN copies once and preserves interior NULs.
-	return models.CreateStringResult(C.GoStringN(
-		response.string_value,
-		C.int(response.string_value_len),
+	// goStringN copies once and preserves interior NULs.
+	return models.CreateStringResult(goStringN(
+		unsafe.Pointer(response.string_value),
+		response.string_value_len,
 	)), nil
 }
 
@@ -183,10 +189,10 @@ func parseString(response *C.struct_CommandResponse) (any, error) {
 	if response.string_value == nil {
 		return nil, nil
 	}
-	// GoStringN copies once and preserves interior NULs.
-	return C.GoStringN(
-		response.string_value,
-		C.int(response.string_value_len),
+	// goStringN copies once and preserves interior NULs.
+	return goStringN(
+		unsafe.Pointer(response.string_value),
+		response.string_value_len,
 	), nil
 }
 
@@ -1388,9 +1394,9 @@ func handleNodeResultMapResponse(response *C.struct_CommandResponse) (map[string
 	entries := unsafe.Slice(response.array_value, response.array_value_len)
 	result := make(map[string]models.NodeResult, len(entries))
 	for _, entry := range entries {
-		address := C.GoStringN(entry.map_key.string_value, C.int(entry.map_key.string_value_len))
+		address := goStringN(unsafe.Pointer(entry.map_key.string_value), entry.map_key.string_value_len)
 		value := entry.map_value
-		text := C.GoStringN(value.string_value, C.int(value.string_value_len))
+		text := goStringN(unsafe.Pointer(value.string_value), value.string_value_len)
 		switch value.response_type {
 		case C.String:
 			result[address] = models.NodeResult{Reply: text}

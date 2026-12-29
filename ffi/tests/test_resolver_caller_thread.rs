@@ -101,7 +101,7 @@ fn create(
 
 fn send(client: &Client, request_type: RequestType, args: &[&str]) -> Result<(), String> {
     let ptrs: Vec<usize> = args.iter().map(|arg| arg.as_ptr() as usize).collect();
-    let lens: Vec<std::ffi::c_ulong> = args.iter().map(|arg| arg.len() as _).collect();
+    let lens: Vec<usize> = args.iter().map(|arg| arg.len()).collect();
     unsafe {
         let result = command(
             client.0,

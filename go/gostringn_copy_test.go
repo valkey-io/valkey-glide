@@ -4,6 +4,7 @@ package glide
 
 import (
 	"fmt"
+	"math"
 	"testing"
 	"unsafe"
 )
@@ -39,6 +40,24 @@ func TestGoStringNMatchesGoBytesString(t *testing.T) {
 			}
 		})
 	}
+}
+
+// A reply of 2 GiB or more has a length that does not fit in a C int.
+func TestStringReplyOver2GiBKeepsEveryByte(t *testing.T) {
+	if testing.Short() {
+		t.Skip("allocates 2 GiB")
+	}
+	n := math.MaxInt32 + 2
+	withCZeros(n, 'z', func(p unsafe.Pointer) {
+		got, err := stringReply(p, n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		value := got.Value()
+		if len(value) != n || value[n-1] != 'z' {
+			t.Fatalf("got %d bytes, want %d ending in 'z'", len(value), n)
+		}
+	})
 }
 
 var stringFromCSizes = []int{64, 1024, 65536, 1 << 20}

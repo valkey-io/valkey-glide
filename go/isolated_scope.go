@@ -208,7 +208,7 @@ func parseScopeResponse(resp *C.struct_CommandResponse) string {
 		if resp.string_value == nil {
 			return ""
 		}
-		return C.GoStringN(resp.string_value, C.int(resp.string_value_len))
+		return goStringN(unsafe.Pointer(resp.string_value), resp.string_value_len)
 	case 5: // Array
 		if resp.array_value == nil || resp.array_value_len == 0 {
 			return ""

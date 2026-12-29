@@ -694,7 +694,7 @@ func (client *ClusterClient) clusterScan(
 	}
 
 	var cArgsPtr *C.uintptr_t
-	var argLengthsPtr *C.ulong
+	var argLengthsPtr *C.uintptr_t
 	if len(args) > 0 {
 		cArgs, argLengths := toCStrings(args)
 		cArgsPtr = &cArgs[0]
@@ -720,7 +720,7 @@ func (client *ClusterClient) clusterScan(
 		client.coreClient,
 		C.uintptr_t(requestID),
 		cCursor,
-		C.size_t(len(args)),
+		C.uintptr_t(len(args)),
 		cArgsPtr,
 		argLengthsPtr,
 	)

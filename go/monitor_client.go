@@ -75,15 +75,15 @@ func monitorCallback(
 
 	args := []string{}
 	if argsJsonLen > 0 && argsJson != nil {
-		jsonBytes := C.GoBytes(argsJson, C.int(argsJsonLen))
+		jsonBytes := unsafe.Slice((*byte)(argsJson), int(argsJsonLen))
 		_ = json.Unmarshal(jsonBytes, &args)
 	}
 
 	line := MonitorLine{
 		Timestamp:  float64(timestamp),
 		DB:         int64(db),
-		ClientAddr: C.GoStringN((*C.char)(clientAddr), C.int(clientAddrLen)),
-		Command:    C.GoStringN((*C.char)(command), C.int(commandLen)),
+		ClientAddr: goStringN(clientAddr, clientAddrLen),
+		Command:    goStringN(command, commandLen),
 		Args:       args,
 	}
 

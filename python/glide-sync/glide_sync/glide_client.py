@@ -1304,7 +1304,7 @@ class BaseClient(CoreCommands):
         # Return C-compatible arrays and keep buffers alive
         return (
             self._ffi.new("size_t[]", c_strings),
-            self._ffi.new("unsigned long[]", string_lengths),
+            self._ffi.new("size_t[]", string_lengths),
             buffers,  # Ensure buffers stay alive
         )
 

@@ -18,7 +18,7 @@ use miri_tests::{
     drop_otel_span,
 };
 use protobuf::Message;
-use std::ffi::{CStr, CString, c_char, c_ulong, c_void};
+use std::ffi::{CStr, CString, c_char, c_void};
 use std::ptr;
 use std::sync::Mutex;
 
@@ -113,13 +113,13 @@ impl TestClient {
                 }
             })
             .collect();
-        let lengths: Vec<c_ulong> = args.iter().map(|arg| arg.len() as c_ulong).collect();
+        let lengths: Vec<usize> = args.iter().map(|arg| arg.len()).collect();
         unsafe {
             command(
                 self.conn_ptr,
                 request_id,
                 RequestType::CustomCommand,
-                args.len() as c_ulong,
+                args.len(),
                 addresses.as_ptr(),
                 lengths.as_ptr(),
                 ptr::null(),

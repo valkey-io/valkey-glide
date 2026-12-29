@@ -422,7 +422,7 @@ func (client *baseClient) executeCommandWithOptions(
 		defer otelInstance.dropSpan(spanPtr)
 	}
 	var cArgsPtr *C.uintptr_t = nil
-	var argLengthsPtr *C.ulong = nil
+	var argLengthsPtr *C.uintptr_t = nil
 	if len(args) > 0 {
 		cArgs, argLengths := toCStrings(args)
 		cArgsPtr = &cArgs[0]
@@ -459,7 +459,7 @@ func (client *baseClient) executeCommandWithOptions(
 			client.coreClient,
 			C.uintptr_t(requestID),
 			uint32(requestType),
-			C.size_t(len(args)),
+			C.uintptr_t(len(args)),
 			cArgsPtr,
 			argLengthsPtr,
 			routeBytesPtr,
@@ -471,7 +471,7 @@ func (client *baseClient) executeCommandWithOptions(
 			client.coreClient,
 			C.uintptr_t(requestID),
 			uint32(requestType),
-			C.size_t(len(args)),
+			C.uintptr_t(len(args)),
 			cArgsPtr,
 			argLengthsPtr,
 			routeBytesPtr,
@@ -492,9 +492,9 @@ func (client *baseClient) executeCommandWithOptions(
 }
 
 // Zero copying conversion from go's []string into C pointers
-func toCStrings(args []string) ([]C.uintptr_t, []C.ulong) {
+func toCStrings(args []string) ([]C.uintptr_t, []C.uintptr_t) {
 	cStrings := make([]C.uintptr_t, len(args))
-	stringLengths := make([]C.ulong, len(args))
+	stringLengths := make([]C.uintptr_t, len(args))
 	for i, str := range args {
 		bytes := utils.StringToBytes(str)
 		var ptr uintptr
@@ -502,7 +502,7 @@ func toCStrings(args []string) ([]C.uintptr_t, []C.ulong) {
 			ptr = uintptr(unsafe.Pointer(&bytes[0]))
 		}
 		cStrings[i] = C.uintptr_t(ptr)
-		stringLengths[i] = C.size_t(len(str))
+		stringLengths[i] = C.uintptr_t(len(str))
 	}
 	return cStrings, stringLengths
 }
@@ -642,7 +642,7 @@ func createBatchInfo(pinner *pinner, batch internal.Batch) C.BatchInfo {
 	numCommands := len(batch.Commands)
 	info := C.BatchInfo{}
 	info.is_atomic = C._Bool(batch.IsAtomic)
-	info.cmd_count = C.ulong(numCommands)
+	info.cmd_count = C.uintptr_t(numCommands)
 
 	cmdPtrs := make([]*C.CmdInfo, numCommands)
 
@@ -663,17 +663,17 @@ func createCmdInfo(pinner *pinner, cmd internal.Cmd) C.CmdInfo {
 	info := C.CmdInfo{}
 	info.request_type = cmd.RequestType
 	cArgsPtr := make([]*C.uchar, numArgs)
-	argLengthsPtr := make([]C.ulong, numArgs)
+	argLengthsPtr := make([]C.uintptr_t, numArgs)
 	for i, str := range cmd.Args {
 		// TODO do we need to pin there too?
 		// cArgsPtr[i] = (*C.uchar)(pinner.Pin(unsafe.Pointer(unsafe.StringData((str)))))
 		cArgsPtr[i] = (*C.uchar)(unsafe.Pointer(unsafe.StringData(str)))
-		argLengthsPtr[i] = C.size_t(len(str))
+		argLengthsPtr[i] = C.uintptr_t(len(str))
 	}
-	info.arg_count = C.ulong(numArgs)
+	info.arg_count = C.uintptr_t(numArgs)
 	if numArgs > 0 {
 		info.args = (**C.uchar)(pinner.Pin(unsafe.Pointer(&cArgsPtr[0])))
-		info.args_len = (*C.ulong)(pinner.Pin(unsafe.Pointer(&argLengthsPtr[0])))
+		info.args_len = (*C.uintptr_t)(pinner.Pin(unsafe.Pointer(&argLengthsPtr[0])))
 	}
 	// No per-command route
 	info.route_info = nil
@@ -9909,7 +9909,7 @@ func (client *baseClient) executeScriptWithRoute(
 		// Continue with execution
 	}
 	var cKeysPtr *C.uintptr_t = nil
-	var keysLengthsPtr *C.ulong = nil
+	var keysLengthsPtr *C.uintptr_t = nil
 	if len(keys) > 0 {
 		cKeys, keysLengths := toCStrings(keys)
 		cKeysPtr = &cKeys[0]
@@ -9917,7 +9917,7 @@ func (client *baseClient) executeScriptWithRoute(
 	}
 
 	var cArgsPtr *C.uintptr_t = nil
-	var argsLengthsPtr *C.ulong = nil
+	var argsLengthsPtr *C.uintptr_t = nil
 	if len(args) > 0 {
 		cArgs, argsLengths := toCStrings(args)
 		cArgsPtr = &cArgs[0]
@@ -9967,10 +9967,10 @@ func (client *baseClient) executeScriptWithRoute(
 		client.coreClient,
 		C.uintptr_t(requestID),
 		hash_cstring,
-		C.size_t(len(keys)),
+		C.uintptr_t(len(keys)),
 		cKeysPtr,
 		keysLengthsPtr,
-		C.size_t(len(args)),
+		C.uintptr_t(len(args)),
 		cArgsPtr,
 		argsLengthsPtr,
 		routeBytesPtr,
