@@ -150,7 +150,7 @@ To backport a fix, cherry-pick its commit on `main` onto a branch from the relea
 ```bash
 git remote add upstream https://github.com/valkey-io/valkey-glide.git  # once
 git fetch upstream
-git switch -c backport-<PR number>-release-X.Y upstream/release-X.Y
+git checkout -b backport-<PR number>-release-X.Y upstream/release-X.Y
 git cherry-pick -x -s <commit on main>
 ```
 
