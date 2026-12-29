@@ -325,6 +325,7 @@ If `-vss-test` is not passed, the FT example functions return immediately withou
 
 Alongside terminal output, test reports are generated in `reports` folder.
 Each integration pass writes its own `reports/<name>.log` and `reports/<name>.html` (for example `integ-tests`, `tls-integ-tests`, `modules-integ-tests`), so several passes can run in one `make` call without overwriting each other.
+In CI, failed `GlideTestSuite` tests are also listed on the workflow run's Summary page, linked to the line that declares each test; their messages are in `reports/<name>.log` and `reports/<name>.html`.
 
 An example of what the report looks like when an error occurs:
 
