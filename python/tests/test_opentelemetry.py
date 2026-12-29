@@ -193,7 +193,6 @@ class TestOpenTelemetryGlide:
         # Test that spans are not exported before OpenTelemetry is initialized
         await test_span_not_exported_before_init_otel(request)
 
-    @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.fixture(autouse=True)
     async def setup_test(self, request, cluster_mode):
         # Initialize OpenTelemetry with 100% sampling for tests
