@@ -357,7 +357,8 @@ create_log!(log_error, ERROR);
 /// Logs `identifier - message` with typed fields, in tracing's field syntax
 /// (`key = value`, `key = %display`, `key = ?debug`). The level is `TRACE`, `DEBUG`, `INFO`, `WARN`
 /// or `ERROR`. JSON log lines (`GLIDE_LOG_FORMAT=json`) and an application's own tracing subscriber
-/// get each field as its own value. Nothing is evaluated when the level is disabled.
+/// get each field as its own value. For `INFO`, `DEBUG` and `TRACE`, nothing is evaluated while
+/// GLIDE's level is below them. `WARN` and `ERROR` skip that check, as `log_warn` and `log_error` do.
 ///
 /// Usage:
 /// ```ignore
@@ -367,10 +368,12 @@ create_log!(log_error, ERROR);
 macro_rules! log_with_fields {
     ($level:ident, $identifier:expr, $message:expr, $($fields:tt)+) => {{
         $crate::init_if_needed();
-        // The target of the `log_*` functions' events, so the same filter applies from any crate.
-        if $crate::level_may_be_enabled($crate::tracing::Level::$level)
-            && $crate::tracing::event_enabled!(target: "glide_logger", $crate::tracing::Level::$level)
+        // WARN and ERROR skip the level cache, which holds GLIDE's own level, so an application's
+        // own subscriber still gets them. `event!` asks the subscriber with the event's own fields.
+        if $crate::tracing::Level::$level <= $crate::tracing::Level::WARN
+            || $crate::level_may_be_enabled($crate::tracing::Level::$level)
         {
+            // The target of the `log_*` functions' events, so the same filter applies from any crate.
             $crate::tracing::event!(
                 target: "glide_logger",
                 $crate::tracing::Level::$level,
