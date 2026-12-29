@@ -16,6 +16,7 @@ from tests.utils.cluster_skip_guard import (
     reset_unexpected_cluster_skips,
 )
 from tests.utils.ft_test_helpers import parse_emulate_release_level
+from tests.utils.github_summary import write_failed_tests_summary
 from tests.utils.utils import sync_check_if_server_version_lt
 
 
@@ -253,6 +254,10 @@ def pytest_sessionstart(session):
 
 def pytest_runtest_logreport(report):
     record_cluster_skip_report(report)
+
+
+def pytest_terminal_summary(terminalreporter):
+    write_failed_tests_summary(terminalreporter)
 
 
 def pytest_sessionfinish(session, exitstatus):
