@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/valkey-io/valkey-glide/go/v2/internal"
 	"github.com/valkey-io/valkey-glide/go/v2/models"
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 )
@@ -86,24 +87,15 @@ func toMapResult(result any, err error) (map[string]any, error) {
 	return models.FlatArrayToMap(arr), nil
 }
 
-// parseFtSearchResponse parses the generic response from FT.SEARCH into an FtSearchResult.
-// Go maps lose insertion order, so sortDocuments is called to restore the expected order
-// when SORTBY or WITHSORTKEYS is used.
-func parseFtSearchResponse(
-	result any,
-	err error,
-	withSortKeys bool,
-	opts *options.FtSearchOptions,
-	query string,
-) (models.FtSearchResult, error) {
+// parseFtSearchResponse parses the FT.SEARCH reply into an FtSearchResult. The documents keep
+// the server's order because FtSearch asks the client for ordered maps (internal.WithOrderedMaps).
+func parseFtSearchResponse(result any, err error, opts *options.FtSearchOptions) (models.FtSearchResult, error) {
 	if err != nil {
 		return models.FtSearchResult{}, err
 	}
 	if result == nil {
 		return models.FtSearchResult{}, nil
 	}
-
-	withScores := opts != nil && opts.WithScores
 
 	arr, ok := result.([]any)
 	if !ok {
@@ -124,34 +116,56 @@ func parseFtSearchResponse(
 		return models.FtSearchResult{TotalResults: count}, nil
 	}
 
-	// Element [1]: documents map
-	docsMap, ok := arr[1].(map[string]any)
+	// Element [1]: documents, in server order
+	entries, ok := orderedEntries(arr[1])
 	if !ok {
-		return models.FtSearchResult{}, fmt.Errorf("unexpected FT.SEARCH documents type: %T, expected map[string]any", arr[1])
+		return models.FtSearchResult{}, fmt.Errorf("unexpected FT.SEARCH documents type: %T, expected a map", arr[1])
 	}
 
-	docs := make([]models.FtSearchDocument, 0, len(docsMap))
-	for key, val := range docsMap {
-		doc, err := parseFtSearchDocumentValue(key, val, withScores, withSortKeys)
+	withScores := opts != nil && opts.WithScores
+	withSortKeys := opts != nil && opts.WithSortKeys
+	docs := make([]models.FtSearchDocument, 0, len(entries))
+	for _, entry := range entries {
+		doc, err := parseFtSearchDocumentValue(entry.Key, entry.Value, withScores, withSortKeys)
 		if err != nil {
 			return models.FtSearchResult{}, err
 		}
 		docs = append(docs, doc)
 	}
-
-	sortDocuments(docs, opts, withSortKeys, query)
 	return models.FtSearchResult{TotalResults: count, Documents: docs}, nil
+}
+
+// orderedEntries returns the entries of a map reply. A map[string]any (from a client that
+// ignored internal.WithOrderedMaps) has no server order left, so its entries come in map order.
+func orderedEntries(v any) ([]internal.MapEntry, bool) {
+	switch m := v.(type) {
+	case []internal.MapEntry:
+		return m, true
+	case map[string]any:
+		entries := make([]internal.MapEntry, 0, len(m))
+		for k, val := range m {
+			entries = append(entries, internal.MapEntry{Key: k, Value: val})
+		}
+		return entries, true
+	}
+	return nil, false
+}
+
+// fieldMap returns a document's fields as a map, or an empty map when it has none.
+func fieldMap(v any) map[string]any {
+	entries, _ := orderedEntries(v)
+	fields := make(map[string]any, len(entries))
+	for _, entry := range entries {
+		fields[entry.Key] = entry.Value
+	}
+	return fields
 }
 
 func parseFtSearchDocumentValue(key string, val any, withScores, withSortKeys bool) (models.FtSearchDocument, error) {
 	doc := models.FtSearchDocument{Key: key}
 
 	if !withScores && !withSortKeys {
-		if fm, ok := val.(map[string]any); ok {
-			doc.Fields = fm
-		} else {
-			doc.Fields = map[string]any{}
-		}
+		doc.Fields = fieldMap(val)
 		return doc, nil
 	}
 
@@ -174,11 +188,7 @@ func parseFtSearchDocumentValue(key string, val any, withScores, withSortKeys bo
 		} else if sk, ok := tuple[0].(string); ok {
 			doc.SortKey = sk
 		}
-		if fm, ok := tuple[1].(map[string]any); ok {
-			doc.Fields = fm
-		} else {
-			doc.Fields = map[string]any{}
-		}
+		doc.Fields = fieldMap(tuple[1])
 	case 3:
 		score, err := parseFtScore(key, tuple[0])
 		if err != nil {
@@ -188,11 +198,7 @@ func parseFtSearchDocumentValue(key string, val any, withScores, withSortKeys bo
 		if sk, ok := tuple[1].(string); ok {
 			doc.SortKey = sk
 		}
-		if fm, ok := tuple[2].(map[string]any); ok {
-			doc.Fields = fm
-		} else {
-			doc.Fields = map[string]any{}
-		}
+		doc.Fields = fieldMap(tuple[2])
 	default:
 		return models.FtSearchDocument{}, fmt.Errorf(
 			"unexpected tuple length %d for doc %q (WithScores=%v, WithSortKeys=%v)",

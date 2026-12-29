@@ -220,7 +220,7 @@ func (client *ClusterClient) CustomCommand(ctx context.Context, args []string) (
 	if err != nil {
 		return models.CreateEmptyClusterValue[any](), err
 	}
-	data, err := handleInterfaceResponse(res)
+	data, err := handleCustomCommandResponse(ctx, res)
 	if err != nil {
 		return models.CreateEmptyClusterValue[any](), err
 	}
@@ -386,7 +386,7 @@ func (client *ClusterClient) CustomCommandWithRoute(ctx context.Context,
 	if err != nil {
 		return models.CreateEmptyClusterValue[any](), err
 	}
-	data, err := handleInterfaceResponse(res)
+	data, err := handleCustomCommandResponse(ctx, res)
 	if err != nil {
 		return models.CreateEmptyClusterValue[any](), err
 	}

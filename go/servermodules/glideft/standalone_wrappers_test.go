@@ -9,18 +9,42 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/valkey-io/valkey-glide/go/v2/internal"
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 )
 
 type fakeStandaloneClient struct {
-	lastArgs []string
-	reply    any
-	err      error
+	lastArgs    []string
+	orderedMaps bool
+	reply       any
+	err         error
 }
 
 func (f *fakeStandaloneClient) CustomCommand(ctx context.Context, args []string) (any, error) {
 	f.lastArgs = args
+	f.orderedMaps = internal.OrderedMaps(ctx)
 	return f.reply, f.err
+}
+
+func TestFtSearch_KeepsServerOrder(t *testing.T) {
+	// Sort keys "#9" < "#10" < "#100" numerically, but not as strings.
+	fake := &fakeStandaloneClient{reply: []any{int64(3), []internal.MapEntry{
+		{Key: "doc:b", Value: []any{"#9", []internal.MapEntry{{Key: "price", Value: "9"}}}},
+		{Key: "doc:a", Value: []any{"#10", []internal.MapEntry{{Key: "price", Value: "10"}}}},
+		{Key: "doc:c", Value: []any{"#100", []internal.MapEntry{{Key: "price", Value: "100"}}}},
+	}}}
+	opts := &options.FtSearchOptions{SortBy: "price", WithSortKeys: true}
+
+	result, err := FtSearch(context.Background(), fake, "idx", "*", opts)
+	require.NoError(t, err)
+	assert.True(t, fake.orderedMaps, "FtSearch must ask the client for ordered maps")
+	keys := make([]string, 0, len(result.Documents))
+	for _, doc := range result.Documents {
+		keys = append(keys, doc.Key)
+	}
+	assert.Equal(t, []string{"doc:b", "doc:a", "doc:c"}, keys)
+	assert.Equal(t, "#9", result.Documents[0].SortKey)
+	assert.Equal(t, map[string]any{"price": "9"}, result.Documents[0].Fields)
 }
 
 func TestFtHybrid_Standalone(t *testing.T) {

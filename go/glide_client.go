@@ -160,7 +160,7 @@ func (client *Client) CustomCommand(ctx context.Context, args []string) (any, er
 	if err != nil {
 		return nil, err
 	}
-	return handleInterfaceResponse(res)
+	return handleCustomCommandResponse(ctx, res)
 }
 
 // Sets configuration parameters to the specified values.

@@ -6,6 +6,7 @@ package glide
 import "C"
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"reflect"
@@ -368,6 +369,50 @@ func handleInterfaceResponse(response *C.struct_CommandResponse) (any, error) {
 	defer C.free_command_response(response)
 
 	return parseInterface(response)
+}
+
+// handleCustomCommandResponse decodes a CustomCommand reply. When ctx comes from
+// internal.WithOrderedMaps, every map is decoded as []internal.MapEntry in server order.
+func handleCustomCommandResponse(ctx context.Context, response *C.struct_CommandResponse) (any, error) {
+	if !internal.OrderedMaps(ctx) {
+		return handleInterfaceResponse(response)
+	}
+	defer C.free_command_response(response)
+
+	return parseInterfaceOrdered(response)
+}
+
+// parseInterfaceOrdered is parseInterface, except that maps keep their server order.
+func parseInterfaceOrdered(response *C.struct_CommandResponse) (any, error) {
+	if response == nil || response.array_value == nil ||
+		(response.response_type != C.Array && response.response_type != C.Map) {
+		return parseInterface(response)
+	}
+	elements := unsafe.Slice(response.array_value, response.array_value_len)
+	if response.response_type == C.Array {
+		slice := make([]any, 0, len(elements))
+		for i := range elements {
+			value, err := parseInterfaceOrdered(&elements[i])
+			if err != nil {
+				return nil, err
+			}
+			slice = append(slice, value)
+		}
+		return slice, nil
+	}
+	entries := make([]internal.MapEntry, 0, len(elements))
+	for i := range elements {
+		key, err := parseString(elements[i].map_key)
+		if err != nil {
+			return nil, err
+		}
+		value, err := parseInterfaceOrdered(elements[i].map_value)
+		if err != nil {
+			return nil, err
+		}
+		entries = append(entries, internal.MapEntry{Key: key.(string), Value: value})
+	}
+	return entries, nil
 }
 
 func handleStringResponse(response *C.struct_CommandResponse) (string, error) {
