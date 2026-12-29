@@ -1,3 +1,10 @@
+## 2.0.2
+
+#### Fixes
+
+* Python: Add missing dependency `sniffio` ([#5018](https://github.com/valkey-io/valkey-glide/pull/5018))
+* Python: Upgrade pyo3 to 0.29 for [RUSTSEC-2026-0176](https://rustsec.org/advisories/RUSTSEC-2026-0176) and [RUSTSEC-2026-0177](https://rustsec.org/advisories/RUSTSEC-2026-0177) ([#8454](https://github.com/valkey-io/valkey-glide/pull/8454))
+
 #### Changes
 
 * Java: fix addReturnField method in FT module ([#4084]https://github.com/valkey-io/valkey-glide/pull/4084)

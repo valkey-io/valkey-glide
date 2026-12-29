@@ -105,7 +105,7 @@ def test_wrong_opentelemetry_config():
     # Negative sample percentage
     # TODO: This should be a ValueError: Trace sample percentage must be between 0 and 100
     with pytest.raises(
-        OverflowError, match=r".*out of range integral type conversion attempted*"
+        OverflowError, match=r".*number too small to fit in target type.*"
     ):
         OpenTelemetry.init(
             OpenTelemetryConfig(
@@ -193,7 +193,6 @@ class TestOpenTelemetryGlide:
         # Test that spans are not exported before OpenTelemetry is initialized
         await test_span_not_exported_before_init_otel(request)
 
-    @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.fixture(autouse=True)
     async def setup_test(self, request, cluster_mode):
         # Initialize OpenTelemetry with 100% sampling for tests

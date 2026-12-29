@@ -55,7 +55,13 @@ subprojects {
     java {
         toolchain {
             languageVersion.set(JavaLanguageVersion.of(11))
-            vendor = JvmVendorSpec.ADOPTIUM // Temurin
+            if (System.getenv("GITHUB_ACTIONS") == "true") {
+                // CI installs Corretto. Without this pin, Gradle would pick the runner image's
+                // preinstalled Temurin, or download Temurin through foojay.
+                vendor = JvmVendorSpec.AMAZON
+            } else {
+                vendor = JvmVendorSpec.ADOPTIUM // Temurin
+            }
         }
     }
     tasks.withType(Test) {

@@ -471,9 +471,7 @@ export type ReturnTypeXinfoStream = Record<
  * See {@link ReturnTypeXinfoStream}.
  */
 export type StreamEntries =
-    | GlideString
-    | number
-    | (GlideString | number | GlideString[])[][];
+    GlideString | number | (GlideString | number | GlideString[])[][];
 
 /**
  * @internal
@@ -882,8 +880,7 @@ export interface PubSubMsg {
  */
 type BaseOptions = RouteOption & DecoderOption;
 type WritePromiseOptions =
-    | BaseOptions
-    | (BaseOptions & (ClusterBatchOptions | BatchOptions));
+    BaseOptions | (BaseOptions & (ClusterBatchOptions | BatchOptions));
 
 /**
  * Base client interface for GLIDE
@@ -8398,8 +8395,7 @@ export class BaseClient {
                   }
                 : undefined;
         const protocol = options.protocol as
-            | connection_request.ProtocolVersion
-            | undefined;
+            connection_request.ProtocolVersion | undefined;
 
         return {
             protocol,
