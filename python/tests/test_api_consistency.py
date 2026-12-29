@@ -171,6 +171,8 @@ EXCLUDED_TESTS = {
         "test_sync_mget_buffers_length_mismatch_raises",
         "test_sync_mget_into_buffers_non_byte_format",
         "test_sync_mget_into_buffers_cross_slot",
+        # Sync FFI result path only; the async paths never wrote failed commands to stderr
+        "test_sync_failed_command_writes_nothing_to_stderr",
         # Pool blocking test nested helper functions (sync-only threading pattern)
         "blocking_worker",
         "fast_worker",
