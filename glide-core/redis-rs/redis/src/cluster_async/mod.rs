@@ -8177,6 +8177,34 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn replacing_connections_skips_a_held_node_a_slot_refresh_dropped() {
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        core.conn_lock.read().remove_node(&addr.to_owned());
+        insert_in_progress_refresh(&core, addr, true);
+        let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
+        let replace = ClusterConnInner::replace_all_connections(&core);
+        tokio::pin!(replace);
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut replace)
+            .await
+            .is_err());
+        // The slot refresh drops the node from the topology, and its refresh with it.
+        core.conn_lock
+            .write()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .remove(addr);
+        drop(slot_refresh);
+        replace.await;
+        let connections = core.conn_lock.read();
+        assert!(connections.node_for_address(addr).is_none());
+        assert!(connections
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn replacing_connections_does_not_wait_for_a_topology_query() {
         let addr = "127.0.0.1:6379";
         let core = core_with_single_node(6379, user_only_node(1234));
