@@ -3668,7 +3668,8 @@ export class BaseBatch<T extends BaseBatch<T>> {
      * @see {@link https://valkey.io/commands/wait/|valkey.io} for more details.
      *
      * @param numreplicas - The number of replicas to reach.
-     * @param timeout - The timeout value specified in milliseconds. A value of 0 will block indefinitely.
+     * @param timeout - The timeout value specified in milliseconds. A value of 0 sets no limit of its own, so in
+     *     a non-atomic batch the batch timeout still applies.
      *
      * Command Response - The number of replicas reached by all the writes performed in the context of the
      *     current connection.
