@@ -8351,8 +8351,14 @@ pub(super) mod refresh_task_resolution_tests {
         core.conn_lock
             .read()
             .replace_or_add_connection_for_address(hostname, node);
+        // A node the slot refresh added keeps its connections.
+        let other = "127.0.0.1:6380";
+        core.conn_lock
+            .read()
+            .replace_or_add_connection_for_address(other, user_only_node(1235));
         drop(slot_refresh);
         replace.await;
+        assert_eq!(user_connection_port(&core, other).await, Some(1235));
         let refreshed = core
             .conn_lock
             .read()
