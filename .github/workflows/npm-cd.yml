@@ -553,7 +553,19 @@ jobs:
             - name: Run utils/node Tests
               working-directory: utils/release-candidate-testing/node
               run: |
-                  npm install @valkey/valkey-glide@${{ needs.get-build-parameters.outputs.npm_tag }} --save
+                  # npm can take minutes to serve a new version or tag: its CDN caches package documents for up to
+                  # 5 minutes, and npm skips an optional platform package it cannot see yet. Retry the install until
+                  # the native module loads, for at most 15 minutes; on timeout the tests below fail with the error.
+                  NPM_TAG="${{ needs.get-build-parameters.outputs.npm_tag }}"
+                  deadline=$(( $(date +%s) + 900 ))
+                  until npm install "@valkey/valkey-glide@${NPM_TAG}" --save --prefer-online && node -e "require('@valkey/valkey-glide')"; do
+                    if [ "$(date +%s)" -ge "$deadline" ]; then
+                      echo "::warning::@valkey/valkey-glide@${NPM_TAG} still does not install after 15 minutes"; break
+                    fi
+                    echo "npm does not serve @valkey/valkey-glide@${NPM_TAG} with its native module yet, retrying in 15 seconds"
+                    rm -rf node_modules package-lock.json
+                    sleep 15
+                  done
                   npm run build:utils
                   npm test
 
