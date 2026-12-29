@@ -67,7 +67,10 @@ public class Response<T> {
                 if (data instanceof JedisDataException) {
                     throw (JedisDataException) data;
                 }
-                if (data instanceof RequestException || data instanceof GlideException) {
+                if (data instanceof RequestException) {
+                    throw CommandErrors.translate("Command failed", (RequestException) data);
+                }
+                if (data instanceof GlideException) {
                     throw new JedisDataException(data.toString(), (Throwable) data);
                 }
                 if (builder == null) {

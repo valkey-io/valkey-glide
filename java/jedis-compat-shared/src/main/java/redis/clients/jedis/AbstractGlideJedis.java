@@ -901,10 +901,10 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
             markBrokenIfSelectOutcomeUnknown(e);
-            throw new JedisException("SELECT failed", e);
+            throw CommandErrors.translate("SELECT failed", e);
         } catch (ExecutionException e) {
             markBrokenIfSelectOutcomeUnknown(e.getCause());
-            throw new JedisException("SELECT failed", e);
+            throw CommandErrors.translate("SELECT failed", e);
         }
     }
 
@@ -1494,7 +1494,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         } catch (ExecutionException e) {
             markBrokenIfPooledConnectionFailure(e);
             Throwable cause = e.getCause() != null ? e.getCause() : e;
-            throw new JedisException(operationName + " operation failed", cause);
+            throw CommandErrors.translate(operationName + " operation failed", cause);
         }
     }
 
@@ -1694,7 +1694,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                 return new HashSet<>();
             }
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("KEYS operation failed", e);
+            throw CommandErrors.translate("KEYS operation failed", e);
         }
     }
 
@@ -1738,7 +1738,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                 return new GlideStringSetWrapper(new HashSet<>());
             }
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("KEYS operation failed", e);
+            throw CommandErrors.translate("KEYS operation failed", e);
         }
     }
 
@@ -2084,7 +2084,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(new String[] {"SET", key, value, "GET"}).get();
             return result != null ? result.toString() : null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("SETGET operation failed", e);
+            throw CommandErrors.translate("SETGET operation failed", e);
         }
     }
 
@@ -2114,7 +2114,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                             .get();
             return result != null ? result.toString().getBytes(StandardCharsets.UTF_8) : null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("SETGET operation failed", e);
+            throw CommandErrors.translate("SETGET operation failed", e);
         }
     }
 
@@ -2415,7 +2415,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                         try {
                             result = callLcsIdxWithParams(keyA, keyB, params);
                         } catch (Exception e) {
-                            throw new JedisException("LCS IDX execution failed", e);
+                            throw CommandErrors.translate("LCS IDX execution failed", e);
                         }
                         return convertLcsIdxResultToMatchResult(result);
                     } else {
@@ -2454,7 +2454,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                         try {
                             result = callLcsIdxWithParams(keyAGs, keyBGs, params);
                         } catch (Exception e) {
-                            throw new JedisException("LCS IDX execution failed", e);
+                            throw CommandErrors.translate("LCS IDX execution failed", e);
                         }
                         return convertLcsIdxResultToMatchResult(result);
                     } else {
@@ -3323,7 +3323,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                 return Arrays.asList(result);
             }
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("SORT operation failed", e);
+            throw CommandErrors.translate("SORT operation failed", e);
         }
     }
 
@@ -3445,7 +3445,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                             .get();
             return result != null ? result.toString() : "OK";
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("MIGRATE operation failed", e);
+            throw CommandErrors.translate("MIGRATE operation failed", e);
         }
     }
 
@@ -3615,7 +3615,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return new ScanResult<>("0", Collections.emptyList());
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("SCAN operation failed", e);
+            throw CommandErrors.translate("SCAN operation failed", e);
         }
     }
 
@@ -3646,7 +3646,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return new ScanResult<>("0", Collections.emptyList());
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("SCAN operation failed", e);
+            throw CommandErrors.translate("SCAN operation failed", e);
         }
     }
 
@@ -3695,7 +3695,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object[] result = glideClient.scan(cursor, options).get();
             return convertToScanResult(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("SCAN operation failed", e);
+            throw CommandErrors.translate("SCAN operation failed", e);
         }
     }
 
@@ -3745,7 +3745,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return new ScanResult<>("0", Collections.emptyList());
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("SCAN operation failed", e);
+            throw CommandErrors.translate("SCAN operation failed", e);
         }
     }
 
@@ -3842,7 +3842,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                 return "1".equals(result.toString());
             }
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("COPY operation failed", e);
+            throw CommandErrors.translate("COPY operation failed", e);
         }
     }
 
@@ -3888,7 +3888,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                 return "1".equals(result.toString());
             }
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("COPY operation failed", e);
+            throw CommandErrors.translate("COPY operation failed", e);
         }
     }
 
@@ -4099,7 +4099,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                 return glideClient.bitpos(key, bitValue).get();
             }
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BITPOS operation failed", e);
+            throw CommandErrors.translate("BITPOS operation failed", e);
         }
     }
 
@@ -4132,7 +4132,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                 return glideClient.bitpos(glideKey, bitValue).get();
             }
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BITPOS operation failed", e);
+            throw CommandErrors.translate("BITPOS operation failed", e);
         }
     }
 
@@ -4174,7 +4174,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return glideClient.bitop(operation, destKey, srcKeys).get();
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BITOP operation failed", e);
+            throw CommandErrors.translate("BITOP operation failed", e);
         }
     }
 
@@ -4222,7 +4222,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                     .bitop(operation, new String(destKey, StandardCharsets.UTF_8), stringSrcKeys)
                     .get();
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BITOP operation failed", e);
+            throw CommandErrors.translate("BITOP operation failed", e);
         }
     }
 
@@ -4246,7 +4246,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Long[] result = glideClient.bitfield(key, subCommands).get();
             return Arrays.asList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BITFIELD operation failed", e);
+            throw CommandErrors.translate("BITFIELD operation failed", e);
         }
     }
 
@@ -4276,7 +4276,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Long[] result = glideClient.bitfield(GlideString.of(key), subCommands).get();
             return Arrays.asList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BITFIELD operation failed", e);
+            throw CommandErrors.translate("BITFIELD operation failed", e);
         }
     }
 
@@ -4300,7 +4300,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Long[] result = glideClient.bitfieldReadOnly(key, subCommands).get();
             return Arrays.asList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BITFIELD_RO operation failed", e);
+            throw CommandErrors.translate("BITFIELD_RO operation failed", e);
         }
     }
 
@@ -4330,7 +4330,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Long[] result = glideClient.bitfieldReadOnly(GlideString.of(key), subCommands).get();
             return Arrays.asList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BITFIELD_RO operation failed", e);
+            throw CommandErrors.translate("BITFIELD_RO operation failed", e);
         }
     }
 
@@ -4690,7 +4690,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return glideClient.pfcount(stringKeys).get();
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("PFCOUNT operation failed", e);
+            throw CommandErrors.translate("PFCOUNT operation failed", e);
         }
     }
 
@@ -4714,7 +4714,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
                     .pfmerge(new String(destKey, StandardCharsets.UTF_8), stringSourceKeys)
                     .get();
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("PFMERGE operation failed", e);
+            throw CommandErrors.translate("PFMERGE operation failed", e);
         }
     }
 
@@ -4745,7 +4745,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             try {
                 return executeProtocolCommandWithByteArgs(command.name(), args);
             } catch (Exception e) {
-                throw new JedisException("Command execution failed: " + command.name(), e);
+                throw CommandErrors.translate("Command execution failed: " + command.name(), e);
             }
         }
 
@@ -4778,7 +4778,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             try {
                 return executeProtocolCommandWithStringArgs(command.name(), args);
             } catch (Exception e) {
-                throw new JedisException("Command execution failed: " + command.name(), e);
+                throw CommandErrors.translate("Command execution failed: " + command.name(), e);
             }
         }
 
@@ -4825,7 +4825,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         try {
             return glideClient.customCommand(stringArgs).get();
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("Command " + commandName + " execution failed", e);
+            throw CommandErrors.translate("Command " + commandName + " execution failed", e);
         }
     }
 
@@ -4855,7 +4855,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return result;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("Command " + commandName + " execution failed", e);
+            throw CommandErrors.translate("Command " + commandName + " execution failed", e);
         }
     }
 
@@ -4928,7 +4928,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return glideClient.hset(GlideString.of(key), glideHash).get();
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HSET operation failed", e);
+            throw CommandErrors.translate("HSET operation failed", e);
         }
     }
 
@@ -4985,7 +4985,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return result != null ? result.toString() : null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HMSET operation failed", e);
+            throw CommandErrors.translate("HMSET operation failed", e);
         }
     }
 
@@ -5013,7 +5013,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return result != null ? result.toString() : null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HMSET operation failed", e);
+            throw CommandErrors.translate("HMSET operation failed", e);
         }
     }
 
@@ -5055,7 +5055,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return byteResult;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HMGET operation failed", e);
+            throw CommandErrors.translate("HMGET operation failed", e);
         }
     }
 
@@ -5088,7 +5088,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return byteResult;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HGETALL operation failed", e);
+            throw CommandErrors.translate("HGETALL operation failed", e);
         }
     }
 
@@ -5198,7 +5198,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return new GlideStringSetWrapper(glideSet);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HKEYS operation failed", e);
+            throw CommandErrors.translate("HKEYS operation failed", e);
         }
     }
 
@@ -5234,7 +5234,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return byteValues;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HVALS operation failed", e);
+            throw CommandErrors.translate("HVALS operation failed", e);
         }
     }
 
@@ -5429,7 +5429,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return byteFields;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HRANDFIELD operation failed", e);
+            throw CommandErrors.translate("HRANDFIELD operation failed", e);
         }
     }
 
@@ -5465,7 +5465,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return entries;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HRANDFIELD operation failed", e);
+            throw CommandErrors.translate("HRANDFIELD operation failed", e);
         }
     }
 
@@ -5491,7 +5491,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return entries;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HRANDFIELD operation failed", e);
+            throw CommandErrors.translate("HRANDFIELD operation failed", e);
         }
     }
 
@@ -5543,7 +5543,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return result instanceof Long ? (Long) result : Long.parseLong(result.toString());
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HSETEX operation failed", e);
+            throw CommandErrors.translate("HSETEX operation failed", e);
         }
     }
 
@@ -5596,7 +5596,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return result instanceof Long ? (Long) result : Long.parseLong(result.toString());
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HSETEX operation failed", e);
+            throw CommandErrors.translate("HSETEX operation failed", e);
         }
     }
 
@@ -5644,7 +5644,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return Arrays.asList(result != null ? result.toString() : null);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HGETEX operation failed", e);
+            throw CommandErrors.translate("HGETEX operation failed", e);
         }
     }
 
@@ -5677,7 +5677,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return Arrays.asList(result != null ? result.toString() : null);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HGETDEL operation failed", e);
+            throw CommandErrors.translate("HGETDEL operation failed", e);
         }
     }
 
@@ -5729,7 +5729,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new GlideString[0])).get();
             return result instanceof Long ? (Long) result : Long.parseLong(result.toString());
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HSETEX operation failed", e);
+            throw CommandErrors.translate("HSETEX operation failed", e);
         }
     }
 
@@ -5782,7 +5782,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new GlideString[0])).get();
             return result instanceof Long ? (Long) result : Long.parseLong(result.toString());
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HSETEX operation failed", e);
+            throw CommandErrors.translate("HSETEX operation failed", e);
         }
     }
 
@@ -5832,7 +5832,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return Arrays.asList(result != null ? result.toString().getBytes() : null);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HGETEX operation failed", e);
+            throw CommandErrors.translate("HGETEX operation failed", e);
         }
     }
 
@@ -5867,7 +5867,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return Arrays.asList(result != null ? result.toString().getBytes() : null);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HGETDEL operation failed", e);
+            throw CommandErrors.translate("HGETDEL operation failed", e);
         }
     }
 
@@ -5921,7 +5921,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
             return new ScanResult<>(nextCursor, entries);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HSCAN operation failed", e);
+            throw CommandErrors.translate("HSCAN operation failed", e);
         }
     }
 
@@ -5954,7 +5954,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
             return new ScanResult<>(nextCursor.getBytes(), entries);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HSCAN operation failed", e);
+            throw CommandErrors.translate("HSCAN operation failed", e);
         }
     }
 
@@ -6005,7 +6005,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
             return new ScanResult<>(nextCursor, fields);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HSCAN operation failed", e);
+            throw CommandErrors.translate("HSCAN operation failed", e);
         }
     }
 
@@ -6037,7 +6037,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
             return new ScanResult<>(nextCursor.getBytes(), fields);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HSCAN operation failed", e);
+            throw CommandErrors.translate("HSCAN operation failed", e);
         }
     }
 
@@ -6453,7 +6453,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HEXPIRE operation failed", e);
+            throw CommandErrors.translate("HEXPIRE operation failed", e);
         }
     }
 
@@ -6489,7 +6489,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HEXPIRE operation failed", e);
+            throw CommandErrors.translate("HEXPIRE operation failed", e);
         }
     }
 
@@ -6522,7 +6522,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HPEXPIRE operation failed", e);
+            throw CommandErrors.translate("HPEXPIRE operation failed", e);
         }
     }
 
@@ -6559,7 +6559,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HPEXPIRE operation failed", e);
+            throw CommandErrors.translate("HPEXPIRE operation failed", e);
         }
     }
 
@@ -6592,7 +6592,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HEXPIREAT operation failed", e);
+            throw CommandErrors.translate("HEXPIREAT operation failed", e);
         }
     }
 
@@ -6629,7 +6629,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HEXPIREAT operation failed", e);
+            throw CommandErrors.translate("HEXPIREAT operation failed", e);
         }
     }
 
@@ -6662,7 +6662,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HPEXPIREAT operation failed", e);
+            throw CommandErrors.translate("HPEXPIREAT operation failed", e);
         }
     }
 
@@ -6699,7 +6699,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HPEXPIREAT operation failed", e);
+            throw CommandErrors.translate("HPEXPIREAT operation failed", e);
         }
     }
 
@@ -6730,7 +6730,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HEXPIRETIME operation failed", e);
+            throw CommandErrors.translate("HEXPIRETIME operation failed", e);
         }
     }
 
@@ -6762,7 +6762,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HPEXPIRETIME operation failed", e);
+            throw CommandErrors.translate("HPEXPIRETIME operation failed", e);
         }
     }
 
@@ -6793,7 +6793,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HTTL operation failed", e);
+            throw CommandErrors.translate("HTTL operation failed", e);
         }
     }
 
@@ -6824,7 +6824,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HPTTL operation failed", e);
+            throw CommandErrors.translate("HPTTL operation failed", e);
         }
     }
 
@@ -6855,7 +6855,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             Object result = glideClient.customCommand(args.toArray(new String[0])).get();
             return convertToLongList(result);
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("HPERSIST operation failed", e);
+            throw CommandErrors.translate("HPERSIST operation failed", e);
         }
     }
 
@@ -8035,7 +8035,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return byteResult;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("LPOP operation failed", e);
+            throw CommandErrors.translate("LPOP operation failed", e);
         }
     }
 
@@ -8102,7 +8102,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return byteResult;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("RPOP operation failed", e);
+            throw CommandErrors.translate("RPOP operation failed", e);
         }
     }
 
@@ -8165,7 +8165,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return byteResult;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("LRANGE operation failed", e);
+            throw CommandErrors.translate("LRANGE operation failed", e);
         }
     }
 
@@ -8410,7 +8410,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BLPOP operation failed", e);
+            throw CommandErrors.translate("BLPOP operation failed", e);
         }
     }
 
@@ -8436,7 +8436,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BLPOP operation failed", e);
+            throw CommandErrors.translate("BLPOP operation failed", e);
         }
     }
 
@@ -8459,7 +8459,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BLPOP operation failed", e);
+            throw CommandErrors.translate("BLPOP operation failed", e);
         }
     }
 
@@ -8497,7 +8497,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BRPOP operation failed", e);
+            throw CommandErrors.translate("BRPOP operation failed", e);
         }
     }
 
@@ -8523,7 +8523,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BRPOP operation failed", e);
+            throw CommandErrors.translate("BRPOP operation failed", e);
         }
     }
 
@@ -8546,7 +8546,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BRPOP operation failed", e);
+            throw CommandErrors.translate("BRPOP operation failed", e);
         }
     }
 
@@ -8808,7 +8808,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("LMPOP operation failed", e);
+            throw CommandErrors.translate("LMPOP operation failed", e);
         }
     }
 
@@ -8835,7 +8835,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("LMPOP operation failed", e);
+            throw CommandErrors.translate("LMPOP operation failed", e);
         }
     }
 
@@ -8866,7 +8866,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("LMPOP operation failed", e);
+            throw CommandErrors.translate("LMPOP operation failed", e);
         }
     }
 
@@ -8899,7 +8899,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("LMPOP operation failed", e);
+            throw CommandErrors.translate("LMPOP operation failed", e);
         }
     }
 
@@ -8926,7 +8926,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BLMPOP operation failed", e);
+            throw CommandErrors.translate("BLMPOP operation failed", e);
         }
     }
 
@@ -8954,7 +8954,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BLMPOP operation failed", e);
+            throw CommandErrors.translate("BLMPOP operation failed", e);
         }
     }
 
@@ -8988,7 +8988,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BLMPOP operation failed", e);
+            throw CommandErrors.translate("BLMPOP operation failed", e);
         }
     }
 
@@ -9023,7 +9023,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
             }
             return null;
         } catch (InterruptedException | ExecutionException e) {
-            throw new JedisException("BLMPOP operation failed", e);
+            throw CommandErrors.translate("BLMPOP operation failed", e);
         }
     }
 
