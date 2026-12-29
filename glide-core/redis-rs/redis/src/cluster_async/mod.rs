@@ -684,12 +684,13 @@ where
     /// connection map keeps serving on its old connections until its new ones
     /// are up, so requests routed to it meanwhile, or to a random node, don't
     /// fail. A node that can't be dialed now, or that a refresh already took
-    /// out of the map, gets a refresh that replaces its connections instead of
-    /// reusing them, and stays out of the map until that refresh connects.
-    /// Returns after one connection attempt per node, each bounded by the
-    /// connection timeout, and after a slot refresh
-    /// that is rebuilding the connection map at that moment. Requests already
-    /// sent on the old connections still get their replies.
+    /// out of the map (even if it puts the node back meanwhile), gets a
+    /// refresh that replaces its connections instead of reusing them, and
+    /// stays out of the map until that refresh connects. Returns after one
+    /// connection attempt per node in the map, each bounded by the connection
+    /// timeout, and after a slot refresh that is rebuilding the connection map
+    /// at that moment. Requests already sent on the old connections still get
+    /// their replies.
     pub async fn replace_all_connections(&self) {
         ClusterConnInner::replace_all_connections(&self.inner_core).await
     }
@@ -2961,19 +2962,20 @@ where
         Self::refresh_iam_token_in_cluster_params(inner).await;
         Self::refresh_cert_params_in_cluster_params(inner).await;
         let params = inner.get_cluster_param(|params| params.clone());
-        let addresses: HashSet<String> = {
+        let (addresses, held): (Vec<String>, Vec<String>) = {
             let connections = inner.conn_lock.read();
-            // A refresh may put a node it holds back in the map before the swap.
-            let refreshing = connections
-                .refresh_conn_state
-                .refresh_address_in_progress
-                .keys()
-                .cloned();
-            connections
-                .all_node_connections()
-                .map(|(address, _)| address)
-                .chain(refreshing)
-                .collect()
+            (
+                connections
+                    .all_node_connections()
+                    .map(|(address, _)| address)
+                    .collect(),
+                connections
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .keys()
+                    .cloned()
+                    .collect(),
+            )
         };
         let deadline = refresh_deadline(tokio::time::Instant::now(), params.connection_timeout);
         let dialed = future::join_all(addresses.into_iter().map(|address| {
@@ -3004,6 +3006,11 @@ where
             // A refresh in progress may keep a node's old connections.
             let refreshing = &connections.refresh_conn_state.refresh_address_in_progress;
             let mut to_refresh: Vec<String> = refreshing.keys().cloned().collect();
+            // A refresh may have put a node it held back in the map on its old connections.
+            to_refresh.extend(
+                held.into_iter()
+                    .filter(|address| connections.node_for_address(address).is_some()),
+            );
             for (address, node) in dialed {
                 // A node that left the topology stays out.
                 // A killed client gets no new connections.
@@ -8268,6 +8275,15 @@ pub(super) mod refresh_task_resolution_tests {
             .remove(addr);
         drop(slot_refresh);
         replace.await;
+        let refreshed = core
+            .conn_lock
+            .read()
+            .notifier_for_address(addr)
+            .expect("a refresh that replaces the old connections")
+            .notified_owned();
+        tokio::time::timeout(Duration::from_secs(1), refreshed)
+            .await
+            .expect("the refresh connects");
         assert_eq!(user_connection_port(&core, addr).await, Some(6379));
     }
 
