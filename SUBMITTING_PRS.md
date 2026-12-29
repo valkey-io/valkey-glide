@@ -142,7 +142,7 @@ When opening your PR, make sure you select the correct merge strategy. Most cont
 After opening your PR, automated CI checks will run. Before requesting a review:
 
 1. Monitor the CI status on your PR page.
-2. If any checks fail, investigate and fix the failures promptly.
+2. If any checks fail, investigate and fix the failures promptly. The workflow run's Summary page lists each failed Python, Node, Java or Go integration test, linked to its source line, with its error message (Go lists only `GlideTestSuite` tests, without the message).
 3. All CI checks must pass before a maintainer will review your PR.
 
 Stay involved in the PR conversation — respond to automated CI feedback and reviewer comments promptly.
