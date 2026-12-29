@@ -19,7 +19,7 @@
     },
     "dependencies": {
         "child_process": "^1",
-        "semver": "^7",
+        "semver": "^7.8.6",
         "typescript": "^5"
     }
 }
