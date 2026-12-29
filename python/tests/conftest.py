@@ -2,6 +2,12 @@
 
 import socket
 import sys
+
+# pytest's unraisable-exception hook imports tracemalloc lazily. The first
+# finalizer warning can run that import on a plain `del`; a garbage collection
+# that starts while the import is still executing can finalize another unclosed
+# client, and that nested hook call gets the half-imported module, so pytest
+# fails the test with "Failed to process unraisable exception".
 import tracemalloc  # noqa: F401
 import uuid
 from typing import Iterator, List
@@ -18,11 +24,6 @@ from tests.utils.cluster_skip_guard import (
 )
 from tests.utils.ft_test_helpers import parse_emulate_release_level
 from tests.utils.utils import sync_check_if_server_version_lt
-
-# Import tracemalloc eagerly. pytest's unraisable-exception hook imports it lazily
-# when a finalizer (e.g. GlideClient's ResourceWarning) fires during GC; if that
-# import is already in progress, the hook sees a partially initialized module and
-# fails with "Failed to process unraisable exception".
 
 
 def pytest_addoption(parser):
