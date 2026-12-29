@@ -1366,6 +1366,37 @@ class ClusterCommands(CoreCommands):
             await self._execute_command(RequestType.Lolwut, args, route),
         )
 
+    async def keys(
+        self, pattern: TEncodable, route: Optional[Route] = None
+    ) -> List[bytes]:
+        """
+        Returns all key names that match `pattern`.
+
+        Warning:
+            ``KEYS`` walks the whole keyspace in a single call and blocks the server while it runs.
+            Use it for debugging and keyspace inspection only. In production code, use ``scan`` instead.
+
+        See [valkey.io](https://valkey.io/commands/keys) for more details.
+
+        Args:
+            pattern (TEncodable): The glob-style pattern to match key names against, for example ``"user:*"``.
+            route (Optional[Route]): The command will be routed to all primary nodes, unless `route` is provided,
+                in which case the client will route the command to the nodes defined by `route`.
+                The key names from every node the command runs on are returned as one list, so a route that
+                includes replicas returns a key once per node that holds it.
+
+        Returns:
+            List[bytes]: The matching key names, or an empty list if no key matches.
+
+        Examples:
+            >>> await client.keys("user:*")
+                [b"user:1", b"user:2"]
+        """
+        return cast(
+            List[bytes],
+            await self._execute_command(RequestType.Keys, [pattern], route),
+        )
+
     async def random_key(self, route: Optional[Route] = None) -> Optional[bytes]:
         """
         Returns a random existing key name.
