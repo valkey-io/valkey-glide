@@ -18,6 +18,7 @@ from typing import (
     Mapping,
     Optional,
     Set,
+    Tuple,
     TypeVar,
     Union,
     cast,
@@ -131,12 +132,16 @@ version_str = ""
 
 
 @contextmanager
-def caught_unraisable() -> Iterator[List[type]]:
-    """Collects the exception types that reach sys.unraisablehook in the block,
-    such as a warning a finalizer raises under an "error" warnings filter."""
-    caught: List[type] = []
+def caught_unraisable() -> Iterator[List[Tuple[type, str]]]:
+    """Collects the type and message of each exception that reaches
+    sys.unraisablehook in the block, such as a warning a finalizer raises under
+    an "error" warnings filter. It keeps the message rather than the exception,
+    which would create a reference cycle."""
+    caught: List[Tuple[type, str]] = []
     previous = sys.unraisablehook
-    sys.unraisablehook = lambda unraisable: caught.append(unraisable.exc_type)
+    sys.unraisablehook = lambda unraisable: caught.append(
+        (unraisable.exc_type, str(unraisable.exc_value))
+    )
     try:
         yield caught
     finally:

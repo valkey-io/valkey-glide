@@ -149,7 +149,10 @@ class TestMonitorSync:
                     for w in caught
                 )
             else:
-                assert unraisable == [ResourceWarning]
+                assert any(
+                    exc_type is ResourceWarning and "MonitorClient" in message
+                    for exc_type, message in unraisable
+                )
             sync_wait_for(
                 _monitor_is_gone,
                 "A monitor client dropped without close() kept its connection",

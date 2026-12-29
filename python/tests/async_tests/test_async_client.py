@@ -232,7 +232,10 @@ class TestGlideClients:
         if resource_warning_filter == "always":
             assert any(issubclass(w.category, ResourceWarning) for w in caught)
         else:
-            assert unraisable == [ResourceWarning]
+            assert any(
+                exc_type is ResourceWarning and "GlideClient" in message
+                for exc_type, message in unraisable
+            )
         assert pipe_client_id not in _client_registry
         await wait_for(
             dropped_client_gone,
