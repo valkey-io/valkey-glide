@@ -9877,4 +9877,76 @@ pub(crate) mod shared_client_tests {
             );
         });
     }
+
+    /// A raw transaction's queued `SELECT` isn't matched to a later
+    /// transaction's reply when the calls in between are cancelled: the `EXEC`
+    /// and the next `MULTI` dropped before their replies, and one queued
+    /// command too, so the next `EXEC`'s reply count matches what core counted.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cancelled_exec_leaves_no_queued_select_for_the_next_transaction() {
+        block_on_all(async {
+            let test_basics = setup_test_basics(false, TestConfiguration::default()).await;
+            let BackingServer::Standalone(server) = &test_basics.server else {
+                unreachable!("a standalone server")
+            };
+            let addr = server
+                .as_ref()
+                .map_or_else(|| get_shared_server_address(false), |s| s.get_client_addr());
+            let observer = redis::Client::open(redis::ConnectionInfo {
+                addr,
+                redis: RedisConnectionInfo::default(),
+            })
+            .unwrap()
+            .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+            .await
+            .expect("an observer connection");
+            let client = test_basics.client.clone();
+            let send = |args: &'static [&'static str]| {
+                let mut cmd = redis::Cmd::new();
+                for arg in args {
+                    cmd.arg(*arg);
+                }
+                let mut client = client.clone();
+                async move { client.send_command(&mut cmd, None).await }
+            };
+            // A paused call is dropped before its reply, and the server runs it
+            // once the pause ends, which is when the observer's PING returns.
+            let dropped = std::time::Duration::from_millis(50);
+            let paused = |args: &'static [&'static [&'static str]]| {
+                let observer = observer.clone();
+                let send = &send;
+                async move {
+                    let pause = redis::cmd("CLIENT")
+                        .arg("PAUSE")
+                        .arg(300)
+                        .arg("ALL")
+                        .to_owned();
+                    observer
+                        .send_packed_command(&pause)
+                        .await
+                        .expect("CLIENT PAUSE");
+                    for args in args {
+                        let call = tokio::time::timeout(dropped, send(args));
+                        assert!(call.await.is_err(), "{args:?} is dropped");
+                    }
+                    observer
+                        .send_packed_command(&redis::cmd("PING"))
+                        .await
+                        .expect("PING");
+                }
+            };
+            assert_eq!(send(&["MULTI"]).await, Ok(Value::Okay));
+            send(&["SELECT", "99"]).await.expect("SELECT 99 is queued");
+            paused(&[&["EXEC"]]).await;
+            paused(&[&["MULTI"], &["SET", "{k}1", "v"]]).await;
+            send(&["SET", "{k}2", "v"])
+                .await
+                .expect("the SET is queued");
+            let exec = send(&["EXEC"]).await;
+            assert_eq!(exec, Ok(Value::Array(vec![Value::Okay, Value::Okay])));
+            assert_eq!(test_basics.client.current_database(), 0);
+        });
+    }
 }
