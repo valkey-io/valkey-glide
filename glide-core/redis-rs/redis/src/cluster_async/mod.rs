@@ -10055,7 +10055,7 @@ pub(super) mod refresh_task_resolution_tests {
         ] {
             let (pending, receiver) = pending_request(cmd);
             let future = ClusterConnInner::try_request(pending.info.clone(), core.clone()).boxed();
-            let mut request = Box::pin(Request {
+            let mut request = std::pin::pin!(Request {
                 retry_params: RetryParams::default(),
                 request: Some(pending),
                 core: core.clone(),
