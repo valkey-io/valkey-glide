@@ -95,6 +95,18 @@ async def glide_client_scoped(
 class TestScan:
     # Cluster scan tests
     @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_cluster_scan_reply_unpacks_into_typed_names(
+        self, glide_client: GlideClusterClient
+    ):
+        # The documented loop needs no casts; mypy checks these assignments in CI.
+        cursor = ClusterScanCursor()
+        keys: List[bytes]
+        cursor, keys = await glide_client.scan(cursor, match=get_random_string(10))
+        assert isinstance(cursor, ClusterScanCursor)
+        assert keys == []
+
+    @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_cluster_scan_simple(self, glide_client: GlideClusterClient):
         # Full-keyspace scan compared for set equality: start from an empty keyspace.
@@ -413,6 +425,24 @@ class TestScan:
         assert set(keys) == set(results)
 
     # Standalone scan tests
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_standalone_scan_replies_unpack_into_typed_names(
+        self, glide_client: GlideClient
+    ):
+        # The documented loop needs no casts; mypy checks these assignments in CI.
+        key = get_random_string(10)
+        cursor: bytes
+        items: List[bytes]
+        cursor, items = await glide_client.scan("0", match=key)
+        assert isinstance(cursor, bytes)
+        cursor, items = await glide_client.sscan(key, "0")
+        assert (cursor, items) == (b"0", [])
+        cursor, items = await glide_client.hscan(key, "0")
+        assert (cursor, items) == (b"0", [])
+        cursor, items = await glide_client.zscan(key, "0")
+        assert (cursor, items) == (b"0", [])
+
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_standalone_scan_simple(self, glide_client: GlideClient):

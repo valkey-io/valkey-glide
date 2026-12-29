@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 from typing import (
+    Any,
     Dict,
     List,
     Mapping,
@@ -7140,7 +7141,7 @@ class CoreCommands(Protocol):
         cursor: TEncodable,
         match: Optional[TEncodable] = None,
         count: Optional[int] = None,
-    ) -> List[Union[bytes, List[bytes]]]:
+    ) -> List[Any]:
         """
         Iterates incrementally over a set.
 
@@ -7160,7 +7161,7 @@ class CoreCommands(Protocol):
                 as compact single-allocation packed encoding.
 
         Returns:
-            List[Union[bytes, List[bytes]]]: An `Array` of the `cursor` and the subset of the set held by `key`.
+            List[Any]: An `Array` of the `cursor` (`bytes`) and the subset of the set held by `key` (`List[bytes]`).
             The first element is always the `cursor` for the next iteration of results. `0` will be the `cursor`
             returned on the last iteration of the set. The second element is always an `Array` of the subset of the
             set held in `key`.
@@ -7191,7 +7192,7 @@ class CoreCommands(Protocol):
             args += ["COUNT", str(count)]
 
         return cast(
-            List[Union[bytes, List[bytes]]],
+            List[Any],
             self._execute_command(RequestType.SScan, args),
         )
 
@@ -7202,7 +7203,7 @@ class CoreCommands(Protocol):
         match: Optional[TEncodable] = None,
         count: Optional[int] = None,
         no_scores: bool = False,
-    ) -> List[Union[bytes, List[bytes]]]:
+    ) -> List[Any]:
         """
         Iterates incrementally over a sorted set.
 
@@ -7223,7 +7224,8 @@ class CoreCommands(Protocol):
             no_scores (bool): If `True`, the command will not return scores associated with the members. Since Valkey "8.0.0".
 
         Returns:
-            List[Union[bytes, List[bytes]]]: An `Array` of the `cursor` and the subset of the sorted set held by `key`.
+            List[Any]: An `Array` of the `cursor` (`bytes`) and the subset of the sorted set held by `key`
+            (`List[bytes]`).
             The first element is always the `cursor` for the next iteration of results. `0` will be the `cursor`
             returned on the last iteration of the sorted set. The second element is always an `Array` of the subset
             of the sorted set held in `key`. The `Array` in the second element is a flattened series of
@@ -7277,7 +7279,7 @@ class CoreCommands(Protocol):
             args.append("NOSCORES")
 
         return cast(
-            List[Union[bytes, List[bytes]]],
+            List[Any],
             self._execute_command(RequestType.ZScan, args),
         )
 
@@ -7288,7 +7290,7 @@ class CoreCommands(Protocol):
         match: Optional[TEncodable] = None,
         count: Optional[int] = None,
         no_values: bool = False,
-    ) -> List[Union[bytes, List[bytes]]]:
+    ) -> List[Any]:
         """
         Iterates incrementally over a hash.
 
@@ -7309,7 +7311,7 @@ class CoreCommands(Protocol):
             no_values (bool): If `True`, the command will not return values the fields in the hash. Since Valkey "8.0.0".
 
         Returns:
-            List[Union[bytes, List[bytes]]]: An `Array` of the `cursor` and the subset of the hash held by `key`.
+            List[Any]: An `Array` of the `cursor` (`bytes`) and the subset of the hash held by `key` (`List[bytes]`).
             The first element is always the `cursor` for the next iteration of results. `0` will be the `cursor`
             returned on the last iteration of the hash. The second element is always an `Array` of the subset of the
             hash held in `key`. The `Array` in the second element is a flattened series of `String` pairs,
@@ -7363,7 +7365,7 @@ class CoreCommands(Protocol):
             args.append("NOVALUES")
 
         return cast(
-            List[Union[bytes, List[bytes]]],
+            List[Any],
             self._execute_command(RequestType.HScan, args),
         )
 
