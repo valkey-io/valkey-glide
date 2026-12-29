@@ -622,9 +622,9 @@ func createRouteInfo(pinner *pinner, route config.Route) *C.RouteInfo {
 			// enum variants have the same ordinals
 			routeInfo.slot_type = uint32(r.SlotType)
 		case *config.SlotKeyRoute:
-			routeInfo.route_type = C.SlotKey
-			// when converting string to []byte, it is converted to an UTF8 string (not a binary string)
-			routeInfo.hostname = (*C.char)(pinner.Pin(unsafe.Pointer(&[]byte(r.SlotKey)[0])))
+			// A RouteInfo slot key is a NUL-terminated UTF-8 string, so send the key's slot instead.
+			routeInfo.route_type = C.SlotId
+			routeInfo.slot_id = C.int(slotForKey([]byte(r.SlotKey)))
 			// enum variants have the same ordinals
 			routeInfo.slot_type = uint32(r.SlotType)
 		case *config.ByAddressRoute:

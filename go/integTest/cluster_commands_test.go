@@ -392,7 +392,7 @@ func (suite *GlideTestSuite) TestClusterCustomCommandWithRoute_AllNodes() {
 	assert.Equal(suite.T(), "PONG", result.SingleValue())
 }
 
-func (suite *GlideTestSuite) TestClusterCustomCommandWithRoute_BinarySlotKey() {
+func (suite *GlideTestSuite) TestClusterRouteByBinarySlotKey() {
 	client := suite.defaultClusterClient()
 	// Not valid UTF-8 and holds a NUL byte.
 	key := string([]byte{0xff, 0xfe, 0x00}) + "binary-1"
@@ -401,11 +401,20 @@ func (suite *GlideTestSuite) TestClusterCustomCommandWithRoute_BinarySlotKey() {
 	ownerID, err := client.CustomCommandWithRoute(context.Background(), []string{"CLUSTER", "MYID"},
 		config.NewSlotIdRoute(config.SlotTypePrimary, int32(slot.SingleValue().(int64))))
 	suite.NoError(err)
+	route := config.NewSlotKeyRoute(config.SlotTypePrimary, key)
 
-	result, err := client.CustomCommandWithRoute(context.Background(), []string{"CLUSTER", "MYID"},
-		config.NewSlotKeyRoute(config.SlotTypePrimary, key))
-	suite.NoError(err)
-	assert.Equal(suite.T(), ownerID.SingleValue(), result.SingleValue())
+	suite.Run("command", func() {
+		result, err := client.CustomCommandWithRoute(context.Background(), []string{"CLUSTER", "MYID"}, route)
+		suite.NoError(err)
+		assert.Equal(suite.T(), ownerID.SingleValue(), result.SingleValue())
+	})
+	suite.Run("batch", func() {
+		batch := pipeline.NewClusterBatch(false).CustomCommand([]string{"CLUSTER", "MYID"})
+		result, err := client.ExecWithOptions(context.Background(), *batch, true,
+			*pipeline.NewClusterBatchOptions().WithRoute(route))
+		suite.NoError(err)
+		assert.Equal(suite.T(), []any{ownerID.SingleValue()}, result)
+	})
 }
 
 func (suite *GlideTestSuite) TestPingWithOptions_NoRoute() {
