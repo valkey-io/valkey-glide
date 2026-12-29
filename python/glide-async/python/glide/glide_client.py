@@ -1273,22 +1273,21 @@ class BaseClient(CoreCommands):
         # Register after conversion, as in _execute_command.
         self._register_future(callback_id, fut)
         try:
-            self._lib.batch(
-                self._core_client,
-                callback_id,
-                batch_info,
-                raise_on_error,
-                batch_options,
-                span,
-            )
-
+            try:
+                self._lib.batch(
+                    self._core_client,
+                    callback_id,
+                    batch_info,
+                    raise_on_error,
+                    batch_options,
+                    span,
+                )
+            except Exception:
+                # cffi rejects a non-bool raise_on_error before the native call
+                # runs, so no reply will remove this entry.
+                self._replace_pending_future(callback_id, fut, None)
+                raise
             return await fut
-        except Exception:
-            # cffi rejects a non-bool raise_on_error before the native call
-            # runs, so no reply will remove this entry. A reply that failed was
-            # already popped, which makes this a no-op for it.
-            self._replace_pending_future(callback_id, fut, None)
-            raise
         finally:
             if span != 0:
                 self._lib.drop_otel_span(span)
