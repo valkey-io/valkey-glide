@@ -1,7 +1,6 @@
 /** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
 package glide;
 
-import static glide.TestConfiguration.AZ_CLUSTER_HOSTS;
 import static glide.TestConfiguration.CLUSTER_HOSTS;
 import static glide.TestConfiguration.SERVER_VERSION;
 import static glide.TestConfiguration.STANDALONE_HOSTS;
@@ -334,25 +333,6 @@ public class TestUtilities {
                 GlideClusterClientConfiguration.builder();
         for (String host : CLUSTER_HOSTS) {
             String[] parts = host.split(":");
-            builder.address(
-                    NodeAddress.builder().host(parts[0]).port(Integer.parseInt(parts[1])).build());
-        }
-        return builder.useTLS(TLS);
-    }
-
-    public static GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder<?, ?>
-            azClusterClientConfig() {
-        GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder<?, ?> builder =
-                GlideClusterClientConfiguration.builder();
-        for (String host : AZ_CLUSTER_HOSTS) {
-            if (host.isEmpty()) {
-                continue;
-            }
-            String[] parts = host.split(":");
-            if (parts.length < 2) {
-                throw new IllegalArgumentException(
-                        "Invalid host format: " + host + ". Expected format: host:port");
-            }
             builder.address(
                     NodeAddress.builder().host(parts[0]).port(Integer.parseInt(parts[1])).build());
         }

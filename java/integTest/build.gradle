@@ -61,7 +61,6 @@ def standaloneHosts = ''
 def standaloneTlsHosts = ''
 def clusterHosts = ''
 def clusterTlsHosts = ''
-def azClusterHosts = ''
 
 ext {
     extractAddressesFromClusterManagerOutput = { String output ->
@@ -121,11 +120,9 @@ tasks.register('startCluster') {
                     workingDir "${project.rootDir}/../utils"
                     def args = ['python3', 'cluster_manager.py', 'start', '--cluster-mode']
                     if (System.getProperty("tls") == 'true') args.add(2, '--tls')
-                    // Use no replicas for Windows to avoid replica sync issues in CI
-                    if (isWindows) {
-                        args.add('-r')
-                        args.add('0')
-                    }
+                    // Two replicas per shard, so the AZ affinity tests have replicas to choose
+                    // between. No replicas on Windows to avoid replica sync issues in CI.
+                    args.addAll(['-r', isWindows ? '0' : '2'])
                     commandLine getClusterCommand(args)
                     standardOutput = os
                 }
@@ -133,31 +130,6 @@ tasks.register('startCluster') {
             }
         } else {
             clusterHosts = System.getProperty("cluster-endpoints")
-        }
-    }
-}
-
-tasks.register('startClusterForAz') {
-    doLast {
-        if (System.getProperty("cluster-endpoints") == null) {
-            new ByteArrayOutputStream().withStream { os ->
-                exec {
-                    workingDir "${project.rootDir}/../utils"
-                    def args = ['python3', 'cluster_manager.py', 'start', '--cluster-mode']
-                    // Use different replica counts based on environment
-                    if (isWindows) {
-                        args.addAll(['-r', '0'])  // No replicas for Windows CI
-                    } else {
-                        args.addAll(['-r', '4'])  // 4 replicas for other environments
-                    }
-                    if (System.getProperty("tls") == 'true') args.add(2, '--tls')
-                    commandLine getClusterCommand(args)
-                    standardOutput = os
-                }
-                azClusterHosts = extractAddressesFromClusterManagerOutput(os.toString())
-            }
-        } else {
-            azClusterHosts = System.getProperty("cluster-endpoints")
         }
     }
 }
@@ -221,7 +193,6 @@ clearDirs.finalizedBy 'startStandalone'
 clearDirs.finalizedBy 'startStandaloneTls'
 clearDirs.finalizedBy 'startCluster'
 clearDirs.finalizedBy 'startClusterTls'
-clearDirs.finalizedBy 'startClusterForAz'
 // Run comprehensive cleanup after entire build finishes
 gradle.buildFinished {
     // Skip pkill when servers are managed by Docker (e.g. test-modules-linux CI job)
@@ -294,7 +265,6 @@ tasks.withType(Test) {
         systemProperty 'test.server.standalone.tls', standaloneTlsHosts
         systemProperty 'test.server.cluster', clusterHosts
         systemProperty 'test.server.cluster.tls', clusterTlsHosts
-        systemProperty 'test.server.azcluster', azClusterHosts
         systemProperty 'test.server.tls', System.getProperty("tls")
         // Opt-in flag for the (disabled-by-default) shutdown-hook IT; see ShutdownHookIntegrationTest.
         if (System.getProperty("RUN_SHUTDOWN_HOOK_IT") != null) {
