@@ -4858,6 +4858,32 @@ public class JedisTest {
     }
 
     @Test
+    void direct_commands_are_blocked_until_transaction_ends() {
+        assumeTrue(SERVER_VERSION.isGreaterThanOrEqualTo("6.2.0"));
+        String key = "tx_key_" + UUID.randomUUID();
+        try {
+            try (Transaction transaction = jedis.multi()) {
+                IllegalStateException error =
+                        assertThrows(IllegalStateException.class, () -> jedis.set(key, "outside"));
+                assertEquals(
+                        "Cannot use Jedis when in Multi. Please use Transaction or reset jedis state.",
+                        error.getMessage());
+                transaction.discard();
+            }
+            assertNull(jedis.get(key));
+
+            try (Transaction transaction = jedis.multi()) {
+                transaction.set(key, "queued");
+                assertThrows(IllegalStateException.class, () -> jedis.get(key));
+                transaction.exec();
+            }
+            assertEquals("queued", jedis.get(key));
+        } finally {
+            jedis.del(key);
+        }
+    }
+
+    @Test
     void multi_exec_transaction() {
         assumeTrue(
                 SERVER_VERSION.isGreaterThanOrEqualTo("6.2.0"),
