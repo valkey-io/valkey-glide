@@ -2,6 +2,7 @@
 
 import socket
 import sys
+import tracemalloc  # noqa: F401
 import uuid
 from typing import Iterator, List
 
@@ -17,6 +18,11 @@ from tests.utils.cluster_skip_guard import (
 )
 from tests.utils.ft_test_helpers import parse_emulate_release_level
 from tests.utils.utils import sync_check_if_server_version_lt
+
+# Import tracemalloc eagerly. pytest's unraisable-exception hook imports it lazily
+# when a finalizer (e.g. GlideClient's ResourceWarning) fires during GC; if that
+# import is already in progress, the hook sees a partially initialized module and
+# fails with "Failed to process unraisable exception".
 
 
 def pytest_addoption(parser):
