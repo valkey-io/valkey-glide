@@ -71,3 +71,4 @@ def stop_servers(folder: str) -> str:
         raise Exception(f"Failed to stop the cluster. Executed: {p}:\n{err}")
     print("Servers stopped successfully")
     return output
+# CodeQL language gate test (one language); reverted before merge
