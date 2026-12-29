@@ -184,7 +184,10 @@ mod types {
         Arc::<[i32]>::from_redis_value(
             &Value::BulkString("just a string".into())
         ).unwrap_err().to_string(),
-        "Response was of incompatible type - TypeError: \"Conversion to alloc::sync::Arc<[i32]> failed.\" (response was bulk-string('\"just a string\"'))",
+        format!(
+            "Response was of incompatible type - TypeError: \"Conversion to {} failed.\" (response was bulk-string('\"just a string\"'))",
+            std::any::type_name::<Arc<[i32]>>()
+        ),
     );
         }
     }
