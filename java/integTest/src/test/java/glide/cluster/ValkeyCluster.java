@@ -99,6 +99,33 @@ public class ValkeyCluster implements AutoCloseable {
             List<List<String>> addresses,
             boolean tlsAuthClients)
             throws IOException, InterruptedException {
+        this(tls, clusterMode, shardCount, replicaCount, loadModule, addresses, tlsAuthClients, null);
+    }
+
+    /**
+     * Creates a new ValkeyCluster instance whose nodes listen on and announce the given host.
+     *
+     * @param tls Whether to use TLS
+     * @param clusterMode Whether to use cluster mode
+     * @param shardCount Number of shards (default 3)
+     * @param replicaCount Number of replicas (default 1)
+     * @param loadModule Optional list of module paths to load
+     * @param addresses Optional list of existing cluster addresses
+     * @param tlsAuthClients Passes --tls-auth-clients to cluster_manager.py so the server rejects TLS
+     *     connections that do not present a valid client certificate.
+     * @param host Host passed to cluster_manager.py, for example {@code "::1"}, or {@code null} for
+     *     its default
+     */
+    public ValkeyCluster(
+            boolean tls,
+            boolean clusterMode,
+            int shardCount,
+            int replicaCount,
+            List<String> loadModule,
+            List<List<String>> addresses,
+            boolean tlsAuthClients,
+            String host)
+            throws IOException, InterruptedException {
 
         if (addresses != null && !addresses.isEmpty()) {
             initFromExistingCluster(addresses);
@@ -113,6 +140,11 @@ public class ValkeyCluster implements AutoCloseable {
 
             if (tls) {
                 command.add("--tls");
+            }
+
+            if (host != null) {
+                command.add("--host");
+                command.add(host);
             }
 
             command.add("start");
@@ -195,12 +227,16 @@ public class ValkeyCluster implements AutoCloseable {
                 }
 
                 for (String addr : addresses) {
-                    String[] hostPort = addr.split(":");
-                    if (hostPort.length != 2) {
+                    // The port follows the last colon, because an IPv6 host has colons of its own.
+                    int colon = addr.lastIndexOf(':');
+                    if (colon <= 0) {
                         throw new IllegalArgumentException("Invalid node address format: " + addr);
                     }
                     this.nodesAddr.add(
-                            NodeAddress.builder().host(hostPort[0]).port(Integer.parseInt(hostPort[1])).build());
+                            NodeAddress.builder()
+                                    .host(addr.substring(0, colon))
+                                    .port(Integer.parseInt(addr.substring(colon + 1)))
+                                    .build());
                 }
             }
         }

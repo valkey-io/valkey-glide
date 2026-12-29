@@ -108,7 +108,7 @@ public class RequestRoutingConfiguration {
          * @param slotKey The request will be sent to nodes managing this key.
          * @param slotType Defines the type of the node being addressed.
          */
-        public SlotKeyRoute(String slotKey, SlotType slotType) {
+        public SlotKeyRoute(@NonNull String slotKey, SlotType slotType) {
             this.slotKey = slotKey;
             this.slotType = slotType;
         }
