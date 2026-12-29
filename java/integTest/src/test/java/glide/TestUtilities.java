@@ -41,8 +41,9 @@ import glide.api.models.exceptions.RequestException;
 import glide.cluster.ValkeyCluster;
 import java.io.ByteArrayInputStream;
 import java.io.FileOutputStream;
+import java.net.BindException;
 import java.net.InetSocketAddress;
-import java.net.Socket;
+import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -67,7 +68,6 @@ import java.util.Random;
 import java.util.Set;
 import java.util.concurrent.Callable;
 import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutionException;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
@@ -1130,21 +1130,25 @@ public class TestUtilities {
         return Long.parseLong(((GlideClient) client).time().get()[0]);
     }
 
-    /** Sockets bound to ports handed out by {@link #getFreePort()}, kept open to reserve the ports. */
-    private static final List<Socket> RESERVED_PORT_SOCKETS = new CopyOnWriteArrayList<>();
-
     /**
-     * Returns a local port with no listener. The port is bound but never listened on, and the socket
-     * is kept open for the lifetime of the JVM. This prevents the OS from handing the port to a
-     * server started concurrently (e.g. another test's cluster node), while connections to it are
-     * still refused.
+     * Returns a local port with nothing listening on it, so connections to it are refused at once.
+     * The port is below 6379, the lowest port {@code utils/cluster_manager.py} hands out, and below
+     * the OS ephemeral range, so no server started by another test can take it before the caller
+     * connects. The check binds with {@code SO_REUSEADDR} off, because with it on, macOS lets the
+     * bind through even when a server listens on that port at {@code 127.0.0.1}.
      */
     @SneakyThrows
     public static int getFreePort() {
-        Socket socket = new Socket();
-        socket.bind(new InetSocketAddress(0));
-        RESERVED_PORT_SOCKETS.add(socket);
-        return socket.getLocalPort();
+        for (int port = 1024; port < 6379; port++) {
+            try (ServerSocket socket = new ServerSocket()) {
+                socket.setReuseAddress(false);
+                socket.bind(new InetSocketAddress(port));
+                return port;
+            } catch (BindException e) {
+                // In use, try the next port.
+            }
+        }
+        throw new IllegalStateException("No free local port below 6379");
     }
 
     /**
