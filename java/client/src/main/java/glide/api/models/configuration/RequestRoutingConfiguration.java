@@ -108,6 +108,9 @@ public class RequestRoutingConfiguration {
          * @param slotKey The request will be sent to nodes managing this key.
          * @param slotType Defines the type of the node being addressed.
          */
+        @SuppressFBWarnings(
+                value = "CT_CONSTRUCTOR_THROW",
+                justification = "Constructor rejects a null slot key before the route is used")
         public SlotKeyRoute(@NonNull String slotKey, SlotType slotType) {
             this.slotKey = slotKey;
             this.slotType = slotType;
