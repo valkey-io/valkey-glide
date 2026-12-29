@@ -159,7 +159,12 @@ class _CompatFuture:
     def __await__(self):
         yield from self._is_done.wait().__await__()
         if self._exception:
-            raise self._exception
+            try:
+                raise self._exception
+            finally:
+                # The traceback keeps this frame; without `self` it cannot
+                # hold the future that holds the exception.
+                del self
         return self._result
 
     def result(self) -> Any:
@@ -1123,7 +1128,10 @@ class BaseClient(CoreCommands):
         with self._pubsub_lock:
             self._pubsub_futures.append(fut)
             self._complete_pubsub_futures_safe()
-        return await fut
+        try:
+            return await fut
+        finally:
+            del fut  # see _execute_command
 
     def try_get_pubsub_message(self) -> Optional[PubSubMsg]:
         if self._is_closed:
@@ -1240,6 +1248,9 @@ class BaseClient(CoreCommands):
 
             return await fut
         finally:
+            # A raised error's traceback keeps this frame, and `fut` keeps the
+            # error: clear it so refcounting frees a failed request at once.
+            del fut
             if span:
                 self._lib.drop_otel_span(span)
 
@@ -1293,6 +1304,7 @@ class BaseClient(CoreCommands):
 
             return await fut
         finally:
+            del fut  # see _execute_command
             if span != 0:
                 self._lib.drop_otel_span(span)
 
@@ -1353,6 +1365,7 @@ class BaseClient(CoreCommands):
             )
             return await fut
         finally:
+            del fut  # see _execute_command
             if span != 0:
                 self._lib.drop_otel_span(span)
 
@@ -1411,7 +1424,10 @@ class BaseClient(CoreCommands):
             immediate_auth,
         )
 
-        result = await fut
+        try:
+            result = await fut
+        finally:
+            del fut  # see _execute_command
         if result is OK:
             if self.config.credentials is None:
                 self.config.credentials = ServerCredentials(password=password or "")
@@ -1433,7 +1449,10 @@ class BaseClient(CoreCommands):
             callback_id,
         )
 
-        return await fut
+        try:
+            return await fut
+        finally:
+            del fut  # see _execute_command
 
     async def get_statistics(self) -> dict:
         stats = self._lib.get_statistics()
@@ -1630,6 +1649,8 @@ class BaseClient(CoreCommands):
         except BaseException:
             response._abandon()
             raise
+        finally:
+            del fut, response  # see _execute_command; response holds fut too
 
         return AsyncIsolatedScope(
             scope_id,
@@ -1739,7 +1760,10 @@ class GlideClusterClient(BaseClient, ClusterCommands):
             args_len_array,
         )
 
-        response_data = await fut
+        try:
+            response_data = await fut
+        finally:
+            del fut  # see _execute_command
 
         if not isinstance(response_data, list) or len(response_data) != 2:
             raise RequestError("Unexpected cluster scan response format")

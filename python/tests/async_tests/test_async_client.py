@@ -11,6 +11,7 @@ import re
 import sys
 import time
 import warnings
+import weakref
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Union, cast, get_type_hints
 
@@ -233,6 +234,51 @@ class TestGlideClients:
             "the dropped client's connection was not closed",
         )
         await observer.close()
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "fail",
+        [
+            lambda client, key: client.incr(key),
+            lambda client, key: client.exec(
+                Batch(is_atomic=False).incr(key), raise_on_error=True
+            ),
+            lambda client, key: client.invoke_script(
+                Script("return redis.call('INCR', KEYS[1])"), keys=[key]
+            ),
+            lambda client, key: client.update_connection_password(
+                None, immediate_auth=True
+            ),
+            lambda client, key: client.refresh_iam_token(),
+        ],
+        ids=["command", "batch", "script", "password", "iam_refresh"],
+    )
+    async def test_failed_request_is_freed_without_gc(
+        self, glide_client: TGlideClient, fail, monkeypatch
+    ):
+        """A failed request leaves no reference cycle, so refcounting frees its
+        error, frames and arguments without waiting for the cyclic GC."""
+        # Free-threaded builds build the error on a response worker thread, which
+        # can drop its last reference after the caller resumes. Handle replies on
+        # the event loop thread so the check sees only the request's references.
+        monkeypatch.setattr("glide.glide_client._FREE_THREADED", False)
+        key = get_random_string(10)
+        await glide_client.set(key, "not_an_integer")
+        gc.disable()
+        try:
+            try:
+                await fail(glide_client, key)
+            except RequestError as e:
+                error = weakref.ref(e)
+            else:
+                pytest.fail("the request did not fail")
+            # asyncio's running wakeup handle still holds the future until
+            # this step yields.
+            await anyio.sleep(0)
+            assert error() is None, "the failed request is only freed by the GC"
+        finally:
+            gc.enable()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
