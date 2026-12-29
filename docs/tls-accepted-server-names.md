@@ -30,13 +30,14 @@ not name:
 | DR repoint (#6706, later comment) | The alias is moved to a cluster in another region during disaster recovery, so applications follow it without a config change | Same error for the alias. A config that names only the primary endpoint also fails after the move, because the DR certificate names a different cluster |
 | SSH tunnel (#2379) | The client dials `localhost:<port>`, forwarded to a remote node | Same error for `localhost` |
 
-Cluster clients report the name error shown in the table. Standalone clients
-do not: with default settings they retry until `connection_timeout` and then
-fail with ``Received error for address `<alias>:<port>`: timed out``, because
-the TLS cause is dropped (#7692). With valkey-glide-sync 2.7.0, dialing
-`localhost` against a certificate issued only for `primary.valkey.example`
-failed that way after 2.01 s, while insecure TLS and dialing
-`primary.valkey.example` both connected.
+Cluster clients report the name error shown in the table at creation.
+Standalone clients do too since #8350. Before it, they retried until
+`connection_timeout` and then failed with
+``Received error for address `<alias>:<port>`: timed out``: with
+valkey-glide-sync 2.7.0, dialing `localhost` against a certificate issued only
+for `primary.valkey.example` failed that way after 2.01 s, while insecure TLS
+and dialing `primary.valkey.example` both connected. On `main` the same
+standalone client fails in 4 ms with the name error.
 
 The TLS mode has three values (`NoTls`, `SecureTls`, `InsecureTls`) and no name
 setting, so the only way to connect is insecure TLS. Insecure TLS installs a
@@ -332,10 +333,10 @@ certificates a lazy parent hands out scopes only after its first command.
 A connection that matches no name fails with the dial-host
 `NotValidForNameContext` error, which lists the names the certificate does
 cover. With the configured names in the startup log, that is enough to spot
-the mismatch. Until #7692 is fixed, a standalone client hides this error
-behind `timed out`, both at creation (section 1) and during reconnects, and a
-cluster client hides it behind `Connection in recovery` during reconnects, as
-the DR tests in section 9 show.
+the mismatch. Client creation reports it in both modes (section 1). During
+reconnects, until #7692 is fixed, a standalone client still hides it behind
+`timed out` and a cluster client behind `Connection in recovery`, as the DR
+tests in section 9 show.
 
 ### 5.6 MonitorClient
 
