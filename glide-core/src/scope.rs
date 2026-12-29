@@ -3754,47 +3754,12 @@ mod tests {
     }
 
     async fn compression_test_parent() -> Client {
-        compression_test_parent_with_timeout(5000).await
-    }
-
-    async fn compression_test_parent_with_timeout(request_timeout_ms: u32) -> Client {
         use crate::compression::{CompressionBackendType, CompressionConfig};
 
-        Client::new(
-            ClientRequest {
-                addresses: vec![ClientAddress {
-                    host: "127.0.0.1".into(),
-                    port: 1,
-                    unix_socket_path: None,
-                }],
-                lazy_connect: true,
-                request_timeout: Some(request_timeout_ms),
-                compression_config: Some(CompressionConfig::new(CompressionBackendType::Zstd)),
-                ..Default::default()
-            },
-            None,
-        )
+        scoped_parent(|request| {
+            request.compression_config = Some(CompressionConfig::new(CompressionBackendType::Zstd));
+        })
         .await
-        .unwrap()
-    }
-
-    async fn read_only_test_parent(request_timeout_ms: u32) -> Client {
-        Client::new(
-            ClientRequest {
-                addresses: vec![ClientAddress {
-                    host: "127.0.0.1".into(),
-                    port: 1,
-                    unix_socket_path: None,
-                }],
-                lazy_connect: true,
-                read_only: true,
-                request_timeout: Some(request_timeout_ms),
-                ..Default::default()
-            },
-            None,
-        )
-        .await
-        .unwrap()
     }
 
     async fn scoped_parent(configure: impl FnOnce(&mut ClientRequest)) -> Client {
@@ -3830,7 +3795,11 @@ mod tests {
         #[case] request_timeout_ms: u32,
         #[case] hangs: bool,
     ) {
-        let parent = read_only_test_parent(request_timeout_ms).await;
+        let parent = scoped_parent(|request| {
+            request.read_only = true;
+            request.request_timeout = Some(request_timeout_ms);
+        })
+        .await;
         let registry = get_scope_registry();
         let (pool, scope_id, _received, shutdown_sender, server) =
             borrowed_silent_scope(replies).await;
@@ -3931,7 +3900,7 @@ mod tests {
         async fn parent(self) -> Client {
             match self {
                 Self::ReadOnlyWrite | Self::RdmaOnReadOnlyParent => {
-                    read_only_test_parent(5000).await
+                    scoped_parent(|request| request.read_only = true).await
                 }
                 Self::Compression => compression_test_parent().await,
                 Self::Rdma | Self::InvalidBlockingTimeout => scoped_parent(|_| {}).await,
