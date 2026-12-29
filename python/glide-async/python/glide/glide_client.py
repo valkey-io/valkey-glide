@@ -1283,6 +1283,12 @@ class BaseClient(CoreCommands):
             )
 
             return await fut
+        except Exception:
+            # cffi rejects a non-bool raise_on_error before the native call
+            # runs, so no reply will remove this entry. A reply that failed was
+            # already popped, which makes this a no-op for it.
+            self._replace_pending_future(callback_id, fut, None)
+            raise
         finally:
             if span != 0:
                 self._lib.drop_otel_span(span)
@@ -1394,12 +1400,17 @@ class BaseClient(CoreCommands):
         )
 
         self._register_future(callback_id, fut)
-        self._lib.update_connection_password(
-            self._core_client,
-            callback_id,
-            c_password,
-            immediate_auth,
-        )
+        try:
+            self._lib.update_connection_password(
+                self._core_client,
+                callback_id,
+                c_password,
+                immediate_auth,
+            )
+        except Exception:
+            # cffi rejects a non-bool immediate_auth before the native call runs.
+            self._replace_pending_future(callback_id, fut, None)
+            raise
 
         result = await fut
         if result is OK:
@@ -1598,19 +1609,24 @@ class BaseClient(CoreCommands):
         self._register_future(callback_id, response)
 
         buf = self._ffi.from_buffer(conn_req_bytes)
-        rc = self._lib.glide_scope_acquire_pipe(
-            client_id,
-            self._ffi.cast("const uint8_t*", buf),
-            len(conn_req_bytes),
-            has_routing_slot,
-            routing_slot,
-            # uint64_t on the FFI side: a negative value would raise
-            # OverflowError instead of the documented TimeoutError.
-            # Negative means no wait.
-            max(0, int(timeout * 1000)),
-            callback_id,
-            self._pipe_client_id,
-        )
+        try:
+            rc = self._lib.glide_scope_acquire_pipe(
+                client_id,
+                self._ffi.cast("const uint8_t*", buf),
+                len(conn_req_bytes),
+                has_routing_slot,
+                routing_slot,
+                # uint64_t on the FFI side: a negative value would raise
+                # OverflowError instead of the documented TimeoutError.
+                # Negative means no wait.
+                max(0, int(timeout * 1000)),
+                callback_id,
+                self._pipe_client_id,
+            )
+        except Exception:
+            # A timeout that does not convert fails before the native call runs.
+            self._replace_pending_future(callback_id, response, None)
+            raise
         if rc != 0:
             self._replace_pending_future(callback_id, response, None)
             raise RuntimeError(f"Failed to queue scope acquire: error code {rc}")

@@ -13716,11 +13716,15 @@ class TestClientLifecycle:
         """A call whose arguments fail to convert must not stay pending until close()."""
         batch = ClusterBatch(is_atomic=False)
         batch.get(123)  # type: ignore[arg-type]
+        good_batch = ClusterBatch(is_atomic=False).get("key")
         bad_calls = {
             "command": lambda: glide_client.get(123),  # type: ignore[arg-type]
             "batch": lambda: glide_client.exec(batch, raise_on_error=True),
+            "batch flag": lambda: glide_client.exec(good_batch, raise_on_error=None),  # type: ignore[arg-type]
             "script": lambda: glide_client.invoke_script(Script("return 1"), keys=[123]),  # type: ignore[list-item]
             "password": lambda: glide_client.update_connection_password(123),  # type: ignore[arg-type]
+            "password flag": lambda: glide_client.update_connection_password(None, immediate_auth=None),  # type: ignore[arg-type]
+            "scope": lambda: glide_client.scoped_connection(timeout=None),  # type: ignore[arg-type]
             "scan": lambda: glide_client.scan(ClusterScanCursor(), match=123),  # type: ignore[arg-type]
         }
         for name, call in bad_calls.items():
