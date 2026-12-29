@@ -2,24 +2,23 @@
  * Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
  */
 use once_cell::sync::OnceCell;
-use serde_json::{Map as JsonMap, Value as JsonValue};
 use std::{
     fmt,
     path::{Path, PathBuf},
     sync::RwLock,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use tracing::{
-    self, Event, Subscriber, event,
-    field::{Field, Visit},
-};
+// Lets `log_with_fields!` callers use tracing without depending on it.
+#[doc(hidden)]
+pub use tracing;
+use tracing::{Event, Subscriber, event};
 use tracing_appender::rolling::{RollingFileAppender, RollingWriter, Rotation};
 use tracing_subscriber::{
     Registry,
     filter::Filtered,
     fmt::{
         FmtContext, FormatEvent, FormatFields, Layer,
-        format::{DefaultFields, Format, Writer},
+        format::{DefaultFields, Format, Json, Writer},
     },
     layer::Layered,
     registry::LookupSpan,
@@ -85,12 +84,30 @@ pub fn level_may_be_enabled(level: tracing::Level) -> bool {
 
 const FILE_DIRECTORY: &str = "glide-logs";
 const ENV_GLIDE_LOG_DIR: &str = "GLIDE_LOG_DIR";
-const STRUCTURED_PAYLOAD_FIELD: &str = "glide_structured_payload";
+/// Set to `json` to write every log line as one JSON object; read by every [init] call.
+const ENV_GLIDE_LOG_FORMAT: &str = "GLIDE_LOG_FORMAT";
 
-#[derive(Default)]
-/// Formats structured events as JSON and delegates all other events to the text formatter.
+/// Whether log lines are JSON, as the last [init] call read it from `GLIDE_LOG_FORMAT`.
+static JSON_FORMAT: AtomicBool = AtomicBool::new(false);
+
+/// Writes each log line as text, or as one JSON object while [JSON_FORMAT] is set.
 struct GlideLogFormat {
     text_format: Format,
+    json_format: Format<Json>,
+}
+
+impl Default for GlideLogFormat {
+    fn default() -> Self {
+        GlideLogFormat {
+            text_format: Format::default(),
+            // GLIDE opens no spans. Leaving them out also keeps the JSON formatter from parsing
+            // span fields that `DefaultFields` wrote as text, which panics in debug builds.
+            json_format: Format::default()
+                .json()
+                .with_current_span(false)
+                .with_span_list(false),
+        }
+    }
 }
 
 impl<S, N> FormatEvent<S, N> for GlideLogFormat
@@ -98,43 +115,16 @@ where
     S: Subscriber + for<'span> LookupSpan<'span>,
     N: for<'writer> FormatFields<'writer> + 'static,
 {
-    /// Writes a structured payload as one JSON line or uses the existing text format.
     fn format_event(
         &self,
         ctx: &FmtContext<'_, S, N>,
-        mut writer: Writer<'_>,
+        writer: Writer<'_>,
         event: &Event<'_>,
     ) -> fmt::Result {
-        let mut visitor = StructuredPayloadVisitor::default();
-        event.record(&mut visitor);
-
-        if let Some(payload) = visitor.payload {
-            writeln!(writer, "{payload}")?;
-            return Ok(());
-        }
-
-        self.text_format.format_event(ctx, writer, event)
-    }
-}
-
-#[derive(Default)]
-/// Extracts the private structured payload field from a tracing event.
-struct StructuredPayloadVisitor {
-    payload: Option<String>,
-}
-
-impl Visit for StructuredPayloadVisitor {
-    /// Records the structured payload when tracing provides it as a string field.
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if field.name() == STRUCTURED_PAYLOAD_FIELD {
-            self.payload = Some(value.to_string());
-        }
-    }
-
-    /// Records the structured payload when tracing provides it through debug formatting.
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if field.name() == STRUCTURED_PAYLOAD_FIELD {
-            self.payload = Some(format!("{value:?}"));
+        if JSON_FORMAT.load(Ordering::Relaxed) {
+            self.json_format.format_event(ctx, writer, event)
+        } else {
+            self.text_format.format_event(ctx, writer, event)
         }
     }
 }
@@ -187,55 +177,6 @@ pub enum Level {
     Trace = 4,
     Off = 5,
 }
-
-#[derive(Debug, Clone)]
-/// A typed key-value field included in a structured log event.
-pub struct StructuredField {
-    key: &'static str,
-    value: JsonValue,
-}
-
-/// Creates a structured field from a JSON-compatible value.
-pub fn structured_field<Value: Into<JsonValue>>(
-    key: &'static str,
-    value: Value,
-) -> StructuredField {
-    StructuredField {
-        key,
-        value: value.into(),
-    }
-}
-
-/// Creates a borrowed collection of typed fields for [`log_structured`].
-#[macro_export]
-macro_rules! structured_fields {
-    ($($key:literal => $value:expr),* $(,)?) => {
-        &[$($crate::structured_field($key, $value)),*]
-    };
-}
-
-/// Builds the single-line JSON payload written for a structured event.
-fn structured_payload(
-    log_level: &Level,
-    log_identifier: &str,
-    fields: &[StructuredField],
-) -> String {
-    let mut payload = JsonMap::with_capacity(fields.len() + 3);
-    for field in fields {
-        payload.insert(field.key.to_string(), field.value.clone());
-    }
-    payload.insert("glide_structured".to_string(), JsonValue::Bool(true));
-    payload.insert(
-        "glide_event".to_string(),
-        JsonValue::String(log_identifier.to_string()),
-    );
-    payload.insert(
-        "level".to_string(),
-        JsonValue::String(log_level.as_str().to_string()),
-    );
-    JsonValue::Object(payload).to_string()
-}
-
 impl Level {
     fn to_filter(&self) -> filter::LevelFilter {
         match self {
@@ -245,18 +186,6 @@ impl Level {
             Level::Warn => LevelFilter::WARN,
             Level::Error => LevelFilter::ERROR,
             Level::Off => LevelFilter::OFF,
-        }
-    }
-
-    /// Returns the lowercase level name stored in structured events.
-    fn as_str(&self) -> &'static str {
-        match self {
-            Level::Error => "error",
-            Level::Warn => "warn",
-            Level::Info => "info",
-            Level::Debug => "debug",
-            Level::Trace => "trace",
-            Level::Off => "off",
         }
     }
 }
@@ -280,9 +209,14 @@ pub fn create_directory_from_env(envname: &str) -> Option<String> {
 // In any of the calls to the function, including the first - resetting the existence loggers to the new setting
 // provided by using the global reloadable handle
 // The logger will save only logs of the given level or above.
+// Every call also reads `GLIDE_LOG_FORMAT`: `json` writes each line as one JSON object, anything else as text.
 pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
     let level = minimal_level.unwrap_or(Level::Warn);
     let level_filter = level.to_filter();
+    JSON_FORMAT.store(
+        std::env::var(ENV_GLIDE_LOG_FORMAT).is_ok_and(|format| format.eq_ignore_ascii_case("json")),
+        Ordering::Relaxed,
+    );
     let reloads = INITIATE_ONCE.init_once.get_or_init(|| {
         let stdout_fmt = tracing_subscriber::fmt::layer()
             .event_format(GlideLogFormat::default())
@@ -388,15 +322,22 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
     level
 }
 
+/// Initializes the logger at the default level if nothing has initialized it yet.
+#[doc(hidden)]
+#[inline]
+pub fn init_if_needed() {
+    if INITIATE_ONCE.init_once.get().is_none() {
+        init(Some(Level::Warn), None);
+    }
+}
+
 macro_rules! create_log {
     ($name:ident, $uppercase_level:tt) => {
         pub fn $name<Message: AsRef<str>, Identifier: AsRef<str>>(
             log_identifier: Identifier,
             message: Message,
         ) {
-            if INITIATE_ONCE.init_once.get().is_none() {
-                init(Some(Level::Warn), None);
-            };
+            init_if_needed();
             let message_ref = message.as_ref();
             let identifier_ref = log_identifier.as_ref();
             event!(
@@ -413,39 +354,33 @@ create_log!(log_info, INFO);
 create_log!(log_warn, WARN);
 create_log!(log_error, ERROR);
 
-/// Emits a structured event as exactly one JSON line.
-pub fn log_structured<Identifier: AsRef<str>>(
-    log_level: Level,
-    log_identifier: Identifier,
-    fields: &[StructuredField],
-) {
-    if INITIATE_ONCE.init_once.get().is_none() {
-        init(Some(Level::Warn), None);
-    };
-    let payload = structured_payload(&log_level, log_identifier.as_ref(), fields);
-    match log_level {
-        Level::Debug => event!(
-            tracing::Level::DEBUG,
-            glide_structured_payload = payload.as_str()
-        ),
-        Level::Trace => event!(
-            tracing::Level::TRACE,
-            glide_structured_payload = payload.as_str()
-        ),
-        Level::Info => event!(
-            tracing::Level::INFO,
-            glide_structured_payload = payload.as_str()
-        ),
-        Level::Warn => event!(
-            tracing::Level::WARN,
-            glide_structured_payload = payload.as_str()
-        ),
-        Level::Error => event!(
-            tracing::Level::ERROR,
-            glide_structured_payload = payload.as_str()
-        ),
-        Level::Off => (),
-    }
+/// Logs `identifier - message` with typed fields, in tracing's field syntax
+/// (`key = value`, `key = %display`, `key = ?debug`). The level is `TRACE`, `DEBUG`, `INFO`, `WARN`
+/// or `ERROR`. JSON log lines (`GLIDE_LOG_FORMAT=json`) and an application's own tracing subscriber
+/// get each field as its own value. Nothing is evaluated when the level is disabled.
+///
+/// Usage:
+/// ```ignore
+/// log_with_fields!(WARN, "connection creation", "Failed connecting", address = %address, retries = 3);
+/// ```
+#[macro_export]
+macro_rules! log_with_fields {
+    ($level:ident, $identifier:expr, $message:expr, $($fields:tt)+) => {{
+        $crate::init_if_needed();
+        // The target of the `log_*` functions' events, so the same filter applies from any crate.
+        if $crate::level_may_be_enabled($crate::tracing::Level::$level)
+            && $crate::tracing::event_enabled!(target: "glide_logger", $crate::tracing::Level::$level)
+        {
+            $crate::tracing::event!(
+                target: "glide_logger",
+                $crate::tracing::Level::$level,
+                { $($fields)+ },
+                "{} - {}",
+                $identifier,
+                $message
+            );
+        }
+    }};
 }
 
 /// Lazy logging macros that only evaluate the message expression if the log level is enabled.

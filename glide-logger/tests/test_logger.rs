@@ -7,7 +7,7 @@ use test_env_helpers::*;
 #[after_all]
 #[before_all]
 mod tests {
-    use glide_logger::{init, log_debug, log_structured, log_trace, structured_fields};
+    use glide_logger::{init, log_debug, log_trace, log_with_fields};
     use rand::{Rng, distributions::Alphanumeric};
     use serde_json::Value;
     use std::{
@@ -85,31 +85,31 @@ mod tests {
     }
 
     #[test]
-    fn structured_log_to_file_is_json_line() {
+    fn log_with_fields_writes_typed_json_fields() {
         let identifier = generate_random_string(10);
+        // SAFETY: the suite runs on one thread (`--test-threads=1`), and only `init` reads the variable.
+        unsafe { std::env::set_var("GLIDE_LOG_FORMAT", "json") };
         init(Some(glide_logger::Level::Debug), Some(identifier.as_str()));
+        unsafe { std::env::remove_var("GLIDE_LOG_FORMAT") };
 
-        log_structured(
-            glide_logger::Level::Debug,
-            "resp_decode_error",
-            structured_fields!(
-                "parser_phase" => "frame_scan",
-                "buffer_len" => 512_usize,
-                "recoverable" => false,
-            ),
+        log_with_fields!(
+            DEBUG,
+            identifier.as_str(),
+            "decode failed",
+            buffer_len = 512_u64,
+            recoverable = false
         );
 
         let contents = get_file_contents(identifier.as_str());
-        let lines: Vec<&str> = contents.lines().collect();
-        assert_eq!(lines.len(), 1, "Contents: {contents}");
-
-        let event: Value = serde_json::from_str(lines[0]).unwrap();
-        assert_eq!(event["glide_structured"], true);
-        assert_eq!(event["glide_event"], "resp_decode_error");
-        assert_eq!(event["level"], "debug");
-        assert_eq!(event["parser_phase"], "frame_scan");
-        assert_eq!(event["buffer_len"], 512);
-        assert_eq!(event["recoverable"], false);
+        let line: Value = serde_json::from_str(contents.trim_end()).expect(&contents);
+        assert!(line["timestamp"].is_string(), "Contents: {contents}");
+        assert_eq!(line["level"], "DEBUG");
+        assert_eq!(
+            line["fields"]["message"],
+            format!("{identifier} - decode failed")
+        );
+        assert_eq!(line["fields"]["buffer_len"], 512);
+        assert_eq!(line["fields"]["recoverable"], false);
     }
 
     #[test]
