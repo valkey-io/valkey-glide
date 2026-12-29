@@ -2216,6 +2216,7 @@ func (suite *GlideTestSuite) TestFunctionStatsWithoutRoute() {
 	suite.Equal(libName, result)
 
 	// Check stats after loading first function
+	suite.waitForFunctionStats(client, 1, 1)
 	stats, err := client.FunctionStats(context.Background())
 	suite.NoError(err)
 	for _, nodeStats := range stats {
@@ -2236,6 +2237,7 @@ func (suite *GlideTestSuite) TestFunctionStatsWithoutRoute() {
 	suite.Equal(libName2, result)
 
 	// Check stats after loading second function
+	suite.waitForFunctionStats(client, 2, 3)
 	stats, err = client.FunctionStats(context.Background())
 	suite.NoError(err)
 	for _, nodeStats := range stats {
@@ -2249,6 +2251,7 @@ func (suite *GlideTestSuite) TestFunctionStatsWithoutRoute() {
 	suite.verifyOK(result, err)
 
 	// Check stats after flushing
+	suite.waitForFunctionStats(client, 0, 0)
 	stats, err = client.FunctionStats(context.Background())
 	suite.NoError(err)
 	for _, nodeStats := range stats {

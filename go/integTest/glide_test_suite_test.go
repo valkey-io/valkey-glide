@@ -677,6 +677,27 @@ func (suite *GlideTestSuite) waitForSaveNotInProgress(client interfaces.BaseClie
 	}, "Timed out waiting for save to complete")
 }
 
+// waitForFunctionStats waits until FUNCTION STATS reports the given library and function counts on every
+// cluster node. Unrouted FUNCTION LOAD and FUNCTION FLUSH run on the primaries and reach the replicas through
+// asynchronous replication, but unrouted FUNCTION STATS reads every node, replicas included.
+func (suite *GlideTestSuite) waitForFunctionStats(client *glide.ClusterClient, libCount, functionCount int64) {
+	t := suite.T()
+	t.Helper()
+	suite.waitFor(func() bool {
+		stats, err := client.FunctionStats(context.Background())
+		require.NoError(t, err)
+		for _, nodeStats := range stats {
+			lua := nodeStats.Engines["LUA"]
+			if lua.LibraryCount != libCount || lua.FunctionCount != functionCount {
+				return false
+			}
+		}
+		return true
+	}, fmt.Sprintf(
+		"FUNCTION STATS never reported %d libraries and %d functions on every node", libCount, functionCount,
+	))
+}
+
 func (suite *GlideTestSuite) GenerateLargeUuid() string {
 	wantedLength := math.Pow(2, 16)
 	id := uuid.New().String()

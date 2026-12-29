@@ -60,6 +60,7 @@ import {
     socketDrainDelay,
     validateBatchResponse,
     waitFor,
+    waitForFunctionStats,
     waitForNotBusy,
 } from "./TestUtilities";
 // This timeout is used for tests like transactions and copy with DB, it should not be used for other tests
@@ -1320,6 +1321,7 @@ describe("GlideClient", () => {
                     ),
                 ).toEqual(Buffer.from("one"));
 
+                await waitForFunctionStats(client, 1, 1);
                 let functionStats = await client.functionStats();
 
                 for (const response of Object.values(functionStats)) {
@@ -1390,6 +1392,7 @@ describe("GlideClient", () => {
                     newCode,
                 );
 
+                await waitForFunctionStats(client, 1, 2);
                 functionStats = await client.functionStats({
                     decoder: Decoder.Bytes,
                 });
@@ -1406,6 +1409,7 @@ describe("GlideClient", () => {
                 ).toEqual(2);
             } finally {
                 expect(await client.functionFlush()).toEqual("OK");
+                await waitForFunctionStats(client, 0, 0);
                 const functionStats = await client.functionStats();
 
                 for (const response of Object.values(functionStats)) {
