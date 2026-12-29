@@ -4883,7 +4883,8 @@ func (b *BaseBatch[T]) GetBit(key string, offset int64) *T {
 // Parameters:
 //
 //	numberOfReplicas - The number of replicas to reach.
-//	timeout - The timeout value. A value of `0` sets no limit of its own, so in a non-atomic batch the batch timeout still applies.
+//	timeout - The timeout value. A value of `0` sets no limit of its own, so in a non-atomic batch the
+//	          batch timeout still applies.
 //
 // Command Response:
 //
