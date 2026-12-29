@@ -94,10 +94,63 @@ subprojects {
         failedTests = []
     }
 
-    tasks.withType(Test) {
+    tasks.withType(Test) { Test task ->
+        def summaryFailures = []
+        def testSources = sourceSets.test.java
         afterTest { TestDescriptor descriptor, TestResult result ->
             if (result.resultType == TestResult.ResultType.FAILURE) {
                 failedTests << "${descriptor.className}.${descriptor.name}"
+                summaryFailures << [descriptor, result.exception]
+            }
+        }
+        // List this task's failed tests in the GitHub Actions job summary, each linked to its source line.
+        afterSuite { TestDescriptor suite, TestResult result ->
+            def env = System.getenv()
+            if (suite.parent != null || !env.GITHUB_STEP_SUMMARY || summaryFailures.empty) {
+                return
+            }
+            def escape = { s -> s.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('"', '&quot;') }
+            def link = { TestDescriptor d, Throwable e ->
+                if (!env.GITHUB_REPOSITORY || !env.GITHUB_SHA || !env.GITHUB_WORKSPACE || !d.className) {
+                    return null
+                }
+                def outer = d.className.split('\\$')[0]
+                def source = testSources.srcDirs
+                    .collect { new File(it, outer.replace('.', '/') + '.java') }.find { it.exists() }
+                if (source == null) {
+                    return null
+                }
+                def workspace = new File(env.GITHUB_WORKSPACE).canonicalFile.toPath()
+                def file = source.canonicalFile.toPath()
+                if (!file.startsWith(workspace)) {
+                    return null
+                }
+                def path = workspace.relativize(file)
+                def frame = e?.stackTrace?.find { it.className.split('\\$')[0] == outer && it.lineNumber > 0 }
+                def server = env.GITHUB_SERVER_URL ?: 'https://github.com'
+                return "${server}/${env.GITHUB_REPOSITORY}/blob/${env.GITHUB_SHA}/${path.toString().replace('\\', '/')}" +
+                    (frame ? "#L${frame.lineNumber}" : '')
+            }
+            // Cap the list so a run where every test fails stays readable; a step summary holds at most 1 MiB.
+            def maxListed = 50
+            def maxMessageChars = 2000
+            // A summary problem must never replace the task's own test failure.
+            try {
+                def lines = ["### ${summaryFailures.size()} failed Java tests in `${task.path}`\n"]
+                summaryFailures.take(maxListed).each { d, e ->
+                    def name = escape("${d.className}.${d.name}")
+                    def url = link(d, e)
+                    def title = url ? "<a href=\"${escape(url)}\">${name}</a>" : name
+                    def message = escape((e?.toString() ?: 'unknown failure').take(maxMessageChars))
+                    // The blank line ends the <h4> HTML block, so a blank line in the message cannot end the <pre>.
+                    lines << "<h4>${title}</h4>\n\n<pre>${message}</pre>\n"
+                }
+                if (summaryFailures.size() > maxListed) {
+                    lines << "...and ${summaryFailures.size() - maxListed} more, see the job log.\n"
+                }
+                new File(env.GITHUB_STEP_SUMMARY).append(lines.join('\n') + '\n', 'UTF-8')
+            } catch (Exception error) {
+                logger.warn("cannot write the GitHub job summary: ${error}")
             }
         }
     }
