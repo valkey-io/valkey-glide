@@ -758,6 +758,8 @@ impl ActualConnection {
     }
 }
 
+// rustls 0.23.49 deprecates `ClientConfig::builder()`; it still uses the process default provider, as before.
+#[allow(deprecated)]
 pub(crate) fn create_rustls_config(
     insecure: bool,
     tls_params: Option<TlsConnParams>,
