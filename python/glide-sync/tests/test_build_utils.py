@@ -63,6 +63,41 @@ def test_sdist_manifest_includes_build_helper_and_rdma_sources(
     assert set(command.filelist.files) == set(sources)
 
 
+def test_vendor_dependencies_leaves_out_local_native_builds(
+    monkeypatch, tmp_path, setup_module
+) -> None:
+    source = tmp_path / "glide_shared"
+    sources = ["__init__.py", str(Path("protobuf") / "command_request_pb2.py")]
+    native_builds = [
+        "libglide_ffi.so",
+        "libglide_ffi.dylib",
+        "glide_ffi.dll",
+        "_fast_response.cpython-313-x86_64-linux-gnu.so",
+        "_fast_response.cp313-win_amd64.pyd",
+    ]
+    for name in sources + native_builds:
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.touch()
+    shared_rs = tmp_path / "glide-shared"
+    (shared_rs / "src").mkdir(parents=True)
+    for build_file in ("Cargo.toml", "Cargo.lock"):
+        (shared_rs / build_file).touch()
+    dist = tmp_path / "vendored"
+    monkeypatch.setattr(
+        setup_module,
+        "VENDORED_DEPENDENCIES",
+        {"glide_shared": setup_module.VendorFolder(source=source, dist=dist)},
+    )
+    monkeypatch.setattr(setup_module, "GLIDE_SHARED_RS_SOURCE", shared_rs)
+    monkeypatch.setattr(setup_module, "GLIDE_SHARED_RS_DIST", tmp_path / "rs-dist")
+
+    setup_module.vendor_dependencies()
+
+    vendored = {str(p.relative_to(dist)) for p in dist.rglob("*") if p.is_file()}
+    assert vendored == set(sources)
+
+
 @pytest.fixture
 def setup_module(monkeypatch):
     setup_path = BUILD_UTILS_PATH.with_name("setup.py")
