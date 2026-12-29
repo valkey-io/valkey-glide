@@ -242,6 +242,9 @@ pub(crate) struct RefreshTaskState {
     pub may_keep_existing_conn: bool,
     // Kills the connection the task holds, which is out of the map until the task ends.
     pub held_conn_kill: Option<Box<dyn Fn() + Send + Sync>>,
+    // The user connection (a `ConnectionFuture`) of the node the task holds, so that node can
+    // be found by identity if the task puts it back and a slot refresh moves it to another address.
+    pub held_user_conn: Option<Box<dyn std::any::Any + Send + Sync>>,
 }
 
 impl RefreshTaskState {
@@ -259,6 +262,7 @@ impl RefreshTaskState {
             status: RefreshTaskStatus::with_notifier(notifier),
             may_keep_existing_conn,
             held_conn_kill: None,
+            held_user_conn: None,
         }
     }
 

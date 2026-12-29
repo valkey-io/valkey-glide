@@ -2963,15 +2963,22 @@ where
         Self::refresh_iam_token_in_cluster_params(inner).await;
         Self::refresh_cert_params_in_cluster_params(inner).await;
         let params = inner.get_cluster_param(|params| params.clone());
-        let (nodes, held): (Vec<_>, Vec<String>) = {
+        let (nodes, held): (Vec<_>, Vec<_>) = {
             let connections = inner.conn_lock.read();
             (
                 connections.all_node_connections().collect(),
                 connections
                     .refresh_conn_state
                     .refresh_address_in_progress
-                    .keys()
-                    .cloned()
+                    .iter()
+                    .map(|(address, state)| {
+                        let old = state
+                            .held_user_conn
+                            .as_ref()
+                            .and_then(|conn| conn.downcast_ref::<ConnectionFuture<C>>())
+                            .cloned();
+                        (address.clone(), old)
+                    })
                     .collect(),
             )
         };
@@ -3004,11 +3011,23 @@ where
             // A refresh in progress may keep a node's old connections.
             let refreshing = &connections.refresh_conn_state.refresh_address_in_progress;
             let mut to_refresh: Vec<String> = refreshing.keys().cloned().collect();
-            // A refresh may have put a node it held back in the map on its old connections.
-            to_refresh.extend(
-                held.into_iter()
-                    .filter(|address| connections.node_for_address(address).is_some()),
-            );
+            // The nodes still on the old user connection `old`, at any address.
+            let holders = |old: &ConnectionFuture<C>| -> Vec<String> {
+                connections
+                    .all_node_connections()
+                    .filter(|(_, conn)| conn.ptr_eq(old))
+                    .map(|(address, _)| address)
+                    .collect()
+            };
+            for (address, old) in held {
+                // A refresh may have put a node it held back in the map on its old connections,
+                // and a slot refresh may have moved them to the node's hostname.
+                if connections.node_for_address(&address).is_some() {
+                    to_refresh.push(address);
+                } else if let Some(old) = old {
+                    to_refresh.extend(holders(&old));
+                }
+            }
             for (address, old, node) in dialed {
                 // A killed client gets no new connections.
                 if connections.closed || refreshing.contains_key(&address) {
@@ -3017,12 +3036,7 @@ where
                 if connections.node_for_address(&address).is_none() {
                     // A slot refresh may have kept the old connections under the node's
                     // hostname; a node that left the topology stays out.
-                    to_refresh.extend(
-                        connections
-                            .all_node_connections()
-                            .filter(|(_, conn)| conn.ptr_eq(&old))
-                            .map(|(address, _)| address),
-                    );
+                    to_refresh.extend(holders(&old));
                     continue;
                 }
                 match node {
@@ -3301,6 +3315,8 @@ where
             let mut refresh_task_state =
                 RefreshTaskState::new(handle, notifier, task_identity, may_keep_existing_conn);
             if let Some(node) = held_node {
+                refresh_task_state.held_user_conn =
+                    Some(Box::new(node.user_connection.conn.clone()));
                 refresh_task_state.held_conn_kill = Some(Box::new(move || kill_node(&node)));
             }
 
@@ -8301,37 +8317,47 @@ pub(super) mod refresh_task_resolution_tests {
     async fn replacing_connections_replaces_a_node_a_refresh_put_back_meanwhile() {
         // A health-check refresh holds the node outside the map.
         let addr = "127.0.0.1:6379";
-        let core = core_with_single_node(6379, user_only_node(1234));
-        let held = core.conn_lock.read().remove_node(&addr.to_owned()).unwrap();
-        insert_in_progress_refresh(&core, addr, true);
-        let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
-        let replace = ClusterConnInner::replace_all_connections(&core);
-        tokio::pin!(replace);
-        assert!(tokio::time::timeout(Duration::from_secs(1), &mut replace)
-            .await
-            .is_err());
+        // A slot refresh may then keep the node's connections under its hostname.
+        for put_back in [addr, "localhost:6379"] {
+            let core = core_with_single_node(6379, user_only_node(1234));
+            let held = core.conn_lock.read().remove_node(&addr.to_owned()).unwrap();
+            insert_in_progress_refresh(&core, addr, true);
+            core.conn_lock
+                .write()
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .get_mut(addr)
+                .unwrap()
+                .held_user_conn = Some(Box::new(held.user_connection.conn.clone()));
+            let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
+            let replace = ClusterConnInner::replace_all_connections(&core);
+            tokio::pin!(replace);
+            assert!(tokio::time::timeout(Duration::from_secs(1), &mut replace)
+                .await
+                .is_err());
 
-        // The refresh keeps the old connections and finishes before the swap.
-        core.conn_lock
-            .read()
-            .replace_or_add_connection_for_address(addr, held);
-        core.conn_lock
-            .write()
-            .refresh_conn_state
-            .refresh_address_in_progress
-            .remove(addr);
-        drop(slot_refresh);
-        replace.await;
-        let refreshed = core
-            .conn_lock
-            .read()
-            .notifier_for_address(addr)
-            .expect("a refresh that replaces the old connections")
-            .notified_owned();
-        tokio::time::timeout(Duration::from_secs(1), refreshed)
-            .await
-            .expect("the refresh connects");
-        assert_eq!(user_connection_port(&core, addr).await, Some(6379));
+            // The refresh keeps the old connections and finishes before the swap.
+            core.conn_lock
+                .read()
+                .replace_or_add_connection_for_address(put_back, held);
+            core.conn_lock
+                .write()
+                .refresh_conn_state
+                .refresh_address_in_progress
+                .remove(addr);
+            drop(slot_refresh);
+            replace.await;
+            let refreshed = core
+                .conn_lock
+                .read()
+                .notifier_for_address(put_back)
+                .expect("a refresh that replaces the old connections")
+                .notified_owned();
+            tokio::time::timeout(Duration::from_secs(1), refreshed)
+                .await
+                .expect("the refresh connects");
+            assert_eq!(user_connection_port(&core, put_back).await, Some(6379));
+        }
     }
 
     #[tokio::test(start_paused = true)]
