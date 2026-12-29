@@ -29,16 +29,14 @@ def test_failed_test_is_listed_once_under_xdist(pytester, monkeypatch):
     monkeypatch.setenv("GITHUB_WORKSPACE", str(pytester.path))
     pytester.makepyfile(github_summary=_SUMMARY_SRC)
     pytester.makeconftest(_CONFTEST)
-    pytester.makepyfile(
-        test_sample="""
+    pytester.makepyfile(test_sample="""
 def test_passes():
     pass
 
 
 def test_fails():
     assert "<a>" == "b"
-"""
-    )
+""")
 
     result = pytester.runpytest_subprocess("-n", "2")
 
