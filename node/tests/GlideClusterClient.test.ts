@@ -2724,6 +2724,37 @@ describe("GlideClusterClient", () => {
         TIMEOUT,
     );
 
+    it(
+        "invokeScriptReadonly runs on a replica, which has to load the script first",
+        async () => {
+            if (cluster.checkIfServerVersionLessThan("7.0.0")) return;
+
+            const roClient = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                    { readFrom: "preferReplica" },
+                ),
+            );
+            const key = getRandomKey();
+            // A body no node has cached, so the call gets NOSCRIPT and reloads it.
+            const script = new Script(
+                `-- ${key}\nreturn redis.call('INFO', 'replication')`,
+            );
+
+            try {
+                const info = await roClient.invokeScriptReadonly(script, {
+                    keys: [key],
+                });
+                expect(String(info)).toContain("role:slave");
+            } finally {
+                script.release();
+                roClient.close();
+            }
+        },
+        TIMEOUT,
+    );
+
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
         "unwatch test_%p",
         async (protocol) => {

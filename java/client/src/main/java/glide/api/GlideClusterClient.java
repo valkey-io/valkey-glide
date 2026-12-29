@@ -147,6 +147,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -1538,6 +1539,39 @@ public class GlideClusterClient extends BaseClient
                 script,
                 options.getArgs(),
                 route,
+                script.getBinaryOutput()
+                        ? this::handleBinaryObjectOrNullResponse
+                        : this::handleObjectOrNullResponse);
+    }
+
+    @Override
+    public CompletableFuture<Object> invokeScriptReadOnly(
+            @NonNull Script script, @NonNull Route route) {
+        return invokeScriptReadOnly(script, Collections.emptyList(), route);
+    }
+
+    @Override
+    public CompletableFuture<Object> invokeScriptReadOnly(
+            @NonNull Script script, @NonNull ScriptArgOptions options, @NonNull Route route) {
+        return invokeScriptReadOnly(
+                script,
+                options.getArgs().stream().map(GlideString::gs).collect(Collectors.toList()),
+                route);
+    }
+
+    @Override
+    public CompletableFuture<Object> invokeScriptReadOnly(
+            @NonNull Script script, @NonNull ScriptArgOptionsGlideString options, @NonNull Route route) {
+        return invokeScriptReadOnly(script, options.getArgs(), route);
+    }
+
+    private CompletableFuture<Object> invokeScriptReadOnly(
+            Script script, List<GlideString> args, Route route) {
+        return commandManager.submitScript(
+                script,
+                args,
+                route,
+                true,
                 script.getBinaryOutput()
                         ? this::handleBinaryObjectOrNullResponse
                         : this::handleObjectOrNullResponse);

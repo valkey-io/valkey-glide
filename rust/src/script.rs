@@ -8,6 +8,10 @@
 //! let script = Script::new("return tonumber(ARGV[1]) + tonumber(ARGV[2])");
 //! let sum: i64 = script.arg(1).arg(2).invoke_async(&mut client).await?;
 //! assert_eq!(sum, 3);
+//!
+//! // A read-only script can run on a replica when the client reads from replicas.
+//! let get = Script::new("return redis.call('GET', KEYS[1])");
+//! let value: Option<String> = get.key("k").invoke_ro_async(&mut client).await?;
 //! # Ok(()) }
 //! ```
 //!
@@ -35,6 +39,7 @@ pub trait ScriptInvoke {
         hash: &'a str,
         keys: &'a [Vec<u8>],
         args: &'a [Vec<u8>],
+        read_only: bool,
     ) -> ValkeyFuture<'a, ValkeyValue>;
 }
 
@@ -50,6 +55,7 @@ pub trait ScriptInvokeSync {
         hash: &str,
         keys: &[Vec<u8>],
         args: &[Vec<u8>],
+        read_only: bool,
     ) -> ValkeyResult<ValkeyValue>;
 }
 
@@ -119,6 +125,22 @@ impl Script {
         self.prepare_invoke().invoke(con)
     }
 
+    /// Invoke the read-only script without keys or args.
+    /// See [`ScriptInvocation::invoke_ro_async`].
+    pub async fn invoke_ro_async<C: ScriptInvoke, T: FromValkeyValue>(
+        &self,
+        con: &C,
+    ) -> ValkeyResult<T> {
+        self.prepare_invoke().invoke_ro_async(con).await
+    }
+
+    /// Invoke the read-only script without keys or args on a **blocking** connection.
+    /// See [`ScriptInvocation::invoke_ro`].
+    #[cfg(feature = "sync")]
+    pub fn invoke_ro<C: ScriptInvokeSync, T: FromValkeyValue>(&self, con: &C) -> ValkeyResult<T> {
+        self.prepare_invoke().invoke_ro(con)
+    }
+
     /// Load the script into the server's script cache (`SCRIPT LOAD`) without
     /// running it; returns the SHA-1 hash.
     pub async fn load_async<C: AsyncCommands>(&self, con: &C) -> ValkeyResult<String> {
@@ -185,7 +207,25 @@ impl ScriptInvocation<'_> {
         con: &C,
     ) -> ValkeyResult<T> {
         let value = con
-            .glide_invoke_script(&self.script.hash, &self.keys, &self.args)
+            .glide_invoke_script(&self.script.hash, &self.keys, &self.args, false)
+            .await?;
+        T::from_owned_valkey_value(value)
+    }
+
+    /// Executes a read-only script using [`EVALSHA_RO`], so the client's
+    /// [`ReadFrom`](crate::ReadFrom) strategy can route a call with keys to a replica, and the
+    /// server rejects any write the script attempts. If the node does not have the script
+    /// cached yet, it is loaded with [`SCRIPT LOAD`] and invoked again. In cluster mode a call
+    /// without keys goes to a random node. Needs Valkey 7.0 or later.
+    ///
+    /// [`EVALSHA_RO`]: https://valkey.io/commands/evalsha_ro/
+    /// [`SCRIPT LOAD`]: https://valkey.io/commands/script-load/
+    pub async fn invoke_ro_async<C: ScriptInvoke, T: FromValkeyValue>(
+        &self,
+        con: &C,
+    ) -> ValkeyResult<T> {
+        let value = con
+            .glide_invoke_script(&self.script.hash, &self.keys, &self.args, true)
             .await?;
         T::from_owned_valkey_value(value)
     }
@@ -197,7 +237,14 @@ impl ScriptInvocation<'_> {
     /// [`EVAL`]: https://valkey.io/commands/eval/
     #[cfg(feature = "sync")]
     pub fn invoke<C: ScriptInvokeSync, T: FromValkeyValue>(&self, con: &C) -> ValkeyResult<T> {
-        let value = con.glide_invoke_script(&self.script.hash, &self.keys, &self.args)?;
+        let value = con.glide_invoke_script(&self.script.hash, &self.keys, &self.args, false)?;
+        T::from_owned_valkey_value(value)
+    }
+
+    /// [`Self::invoke_ro_async`] on a **blocking** connection.
+    #[cfg(feature = "sync")]
+    pub fn invoke_ro<C: ScriptInvokeSync, T: FromValkeyValue>(&self, con: &C) -> ValkeyResult<T> {
+        let value = con.glide_invoke_script(&self.script.hash, &self.keys, &self.args, true)?;
         T::from_owned_valkey_value(value)
     }
 }

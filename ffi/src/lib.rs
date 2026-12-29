@@ -9,7 +9,8 @@ use glide_core::connection_request;
 use glide_core::errors::RequestErrorType;
 use glide_core::errors::{self, error_message};
 use glide_core::otel_db_semantics::{
-    set_db_attributes, set_db_batch_attributes, set_db_script_attributes,
+    set_db_attributes, set_db_batch_attributes, set_db_read_only_script_attributes,
+    set_db_script_attributes,
 };
 use glide_core::request_type::RequestType;
 use glide_core::scripts_container;
@@ -7426,6 +7427,87 @@ pub unsafe extern "C-unwind" fn invoke_script(
     route_bytes_len: usize,
     span_ptr: u64,
 ) -> *mut CommandResult {
+    unsafe {
+        invoke_script_with(
+            client_adapter_ptr,
+            request_id,
+            hash,
+            keys_count,
+            keys,
+            keys_len,
+            args_count,
+            args,
+            args_len,
+            route_bytes,
+            route_bytes_len,
+            span_ptr,
+            false,
+        )
+    }
+}
+
+/// Executes a read-only Lua script: [`invoke_script`] with `EVALSHA_RO` in place of `EVALSHA`,
+/// so with no route the client's read-from strategy can send a keyed call to a replica, and the
+/// server refuses a write in the script. Needs Valkey 7.0 or later.
+///
+/// # Safety
+///
+/// The same as [`invoke_script`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn invoke_script_read_only(
+    client_adapter_ptr: *const c_void,
+    request_id: usize,
+    hash: *const c_char,
+    keys_count: c_ulong,
+    keys: *const usize,
+    keys_len: *const c_ulong,
+    args_count: c_ulong,
+    args: *const usize,
+    args_len: *const c_ulong,
+    route_bytes: *const u8,
+    route_bytes_len: usize,
+    span_ptr: u64,
+) -> *mut CommandResult {
+    unsafe {
+        invoke_script_with(
+            client_adapter_ptr,
+            request_id,
+            hash,
+            keys_count,
+            keys,
+            keys_len,
+            args_count,
+            args,
+            args_len,
+            route_bytes,
+            route_bytes_len,
+            span_ptr,
+            true,
+        )
+    }
+}
+
+/// The body of [`invoke_script`] and [`invoke_script_read_only`]; `read_only` picks the command.
+///
+/// # Safety
+///
+/// The same as [`invoke_script`].
+#[allow(clippy::too_many_arguments)]
+unsafe fn invoke_script_with(
+    client_adapter_ptr: *const c_void,
+    request_id: usize,
+    hash: *const c_char,
+    keys_count: c_ulong,
+    keys: *const usize,
+    keys_len: *const c_ulong,
+    args_count: c_ulong,
+    args: *const usize,
+    args_len: *const c_ulong,
+    route_bytes: *const u8,
+    route_bytes_len: usize,
+    span_ptr: u64,
+    read_only: bool,
+) -> *mut CommandResult {
     let client_adapter = unsafe {
         // we increment the strong count to ensure that the client is not dropped just because we turned it into an Arc.
         Arc::increment_strong_count(client_adapter_ptr);
@@ -7457,7 +7539,12 @@ pub unsafe extern "C-unwind" fn invoke_script(
     if span_ptr != 0
         && let Some(span) = unsafe { get_unsafe_span_from_ptr(Some(span_ptr)) }
     {
-        set_db_script_attributes(
+        let set_attributes = if read_only {
+            set_db_read_only_script_attributes
+        } else {
+            set_db_script_attributes
+        };
+        set_attributes(
             &span,
             hash_str,
             &keys_vec,
@@ -7489,7 +7576,11 @@ pub unsafe extern "C-unwind" fn invoke_script(
     // function returns, when the caller may already have freed the hash, keys and args (Go on a
     // cancelled context, Python async on a cancelled task).
     let hash = hash_str.to_owned();
-    let eval = glide_core::client::eval_cmd(hash_str, &keys_vec, &args_vec);
+    let eval = if read_only {
+        glide_core::client::eval_ro_cmd(hash_str, &keys_vec, &args_vec)
+    } else {
+        glide_core::client::eval_cmd(hash_str, &keys_vec, &args_vec)
+    };
 
     // Refresh pool activity for batch/script dispatch (same as execute_command)
     #[cfg(feature = "pool-support")]

@@ -95,6 +95,7 @@ else:
 # call. Every async client uses `_ASYNC_FFI`, so this buffer is safe to share
 # across clients.
 _EVALSHA_SPAN_NAME = _ASYNC_FFI.ffi.new("char[]", b"EVALSHA")
+_EVALSHA_RO_SPAN_NAME = _ASYNC_FFI.ffi.new("char[]", b"EVALSHA_RO")
 
 
 # ==================== Framework-Agnostic Future ====================
@@ -1302,6 +1303,7 @@ class BaseClient(CoreCommands):
         keys: Optional[List[TEncodable]] = None,
         args: Optional[List[TEncodable]] = None,
         route: Optional[Route] = None,
+        read_only: bool = False,
     ) -> TResult:
         if self._is_closed:
             raise ClosingError(
@@ -1328,16 +1330,19 @@ class BaseClient(CoreCommands):
         route_ptr, route_len, route_bytes = self._to_c_route_ptr_and_len(route)
 
         # OTel span creation only when initialized (rare). The core attaches the
-        # EVALSHA DB semantic convention attributes to the span via invoke_script.
+        # EVALSHA (or EVALSHA_RO) DB semantic convention attributes to the span via
+        # invoke_script (or invoke_script_read_only).
         span = 0
         if OpenTelemetry.is_tracing_enabled() and OpenTelemetry.should_sample():
             parent_ctx = OpenTelemetry._get_parent_span_context()
-            span = _create_command_span(
-                self._ffi, self._lib, _EVALSHA_SPAN_NAME, parent_ctx
-            )
+            span_name = _EVALSHA_RO_SPAN_NAME if read_only else _EVALSHA_SPAN_NAME
+            span = _create_command_span(self._ffi, self._lib, span_name, parent_ctx)
 
+        invoke = (
+            self._lib.invoke_script_read_only if read_only else self._lib.invoke_script
+        )
         try:
-            self._lib.invoke_script(
+            invoke(
                 self._core_client,
                 callback_id,
                 hash_buffer,

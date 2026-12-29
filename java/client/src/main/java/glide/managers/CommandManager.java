@@ -363,6 +363,19 @@ public class CommandManager {
             List<GlideString> keys,
             List<GlideString> args,
             GlideExceptionCheckedFunction<Response, T> responseHandler) {
+        return submitScript(script, keys, args, false, responseHandler);
+    }
+
+    /**
+     * Build a Script (by hash) request to send to Valkey, as <code>EVALSHA_RO</code> when <code>
+     * readOnly</code> is set.
+     */
+    public <T> CompletableFuture<T> submitScript(
+            Script script,
+            List<GlideString> keys,
+            List<GlideString> args,
+            boolean readOnly,
+            GlideExceptionCheckedFunction<Response, T> responseHandler) {
         if (!coreClient.isConnected()) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
             errorFuture.completeExceptionally(
@@ -385,7 +398,8 @@ public class CommandManager {
                             false, /* routeType */
                             0, /* routeParam */
                             null,
-                            expectUtf8Response);
+                            expectUtf8Response,
+                            readOnly);
 
             return jniFuture
                     .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))
@@ -403,6 +417,19 @@ public class CommandManager {
             Script script,
             List<GlideString> args,
             Route route,
+            GlideExceptionCheckedFunction<Response, T> responseHandler) {
+        return submitScript(script, args, route, false, responseHandler);
+    }
+
+    /**
+     * Build a Script (by hash) request with route to send to Valkey, as <code>EVALSHA_RO</code> when
+     * <code>readOnly</code> is set.
+     */
+    public <T> CompletableFuture<T> submitScript(
+            Script script,
+            List<GlideString> args,
+            Route route,
+            boolean readOnly,
             GlideExceptionCheckedFunction<Response, T> responseHandler) {
         if (!coreClient.isConnected()) {
             CompletableFuture<T> errorFuture = new CompletableFuture<T>();
@@ -428,7 +455,8 @@ public class CommandManager {
                             routeArgs.hasRoute,
                             routeArgs.routeType,
                             routeArgs.routeParam,
-                            expectUtf8Response);
+                            expectUtf8Response,
+                            readOnly);
 
             return jniFuture
                     .thenApply(result -> buildResponseFromJniResult(result, expectUtf8Response))

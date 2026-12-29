@@ -16,6 +16,15 @@ pub fn set_db_script_attributes(
 ) {
 }
 
+pub fn set_db_read_only_script_attributes(
+    _span: &GlideSpan,
+    _hash: &str,
+    _keys: &[&[u8]],
+    _args: &[&[u8]],
+    _client: &Client,
+) {
+}
+
 pub fn set_db_batch_attributes<T: Borrow<Cmd>>(
     _span: &GlideSpan,
     _cmds: &[T],

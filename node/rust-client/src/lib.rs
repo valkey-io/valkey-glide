@@ -364,6 +364,8 @@ struct ScriptInvocationMessage {
     keys: Vec<Bytes>,
     args: Vec<Bytes>,
     routing: Option<RoutingInfo>,
+    /// Sends `EVALSHA_RO` instead of `EVALSHA`.
+    read_only: bool,
     /// Pool client_id for blocking protection during script execution.
     pool_ids: Option<u64>,
 }
@@ -1206,9 +1208,15 @@ fn run_worker_message(
                     .map(|(cid, arc)| UnmarkOnDrop(Some(arc), Some(cid)));
                 let keys: Vec<&[u8]> = script_msg.keys.iter().map(|k| k.as_ref()).collect();
                 let args: Vec<&[u8]> = script_msg.args.iter().map(|a| a.as_ref()).collect();
-                let result = client_clone
-                    .invoke_script(&script_msg.hash, &keys, &args, script_msg.routing)
-                    .await;
+                let result = if script_msg.read_only {
+                    client_clone
+                        .invoke_script_read_only(&script_msg.hash, &keys, &args, script_msg.routing)
+                        .await
+                } else {
+                    client_clone
+                        .invoke_script(&script_msg.hash, &keys, &args, script_msg.routing)
+                        .await
+                };
                 let response = build_response(callback_idx, result, None);
                 // Clear before delivering (see the command task).
                 drop(unmark_guard);
@@ -2161,7 +2169,7 @@ impl GlideClientHandle {
         Ok(true)
     }
 
-    /// Invokes a Lua script using EVALSHA with automatic LOAD fallback.
+    /// Invokes a Lua script using EVALSHA (EVALSHA_RO when `read_only`) with automatic LOAD fallback.
     #[napi]
     #[allow(clippy::too_many_arguments)]
     pub fn invoke_script(
@@ -2173,6 +2181,7 @@ impl GlideClientHandle {
         args_pointer_high: u32,
         args_pointer_low: u32,
         route_bytes: Option<Uint8Array>,
+        read_only: bool,
     ) -> Result<bool> {
         // Reconstruct keys pointer
         // IMPORTANT: Reclaim pointers BEFORE the inflight check to avoid leaking
@@ -2236,6 +2245,7 @@ impl GlideClientHandle {
             keys,
             args,
             routing,
+            read_only,
             pool_ids,
         });
 

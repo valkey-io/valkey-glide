@@ -9829,7 +9829,7 @@ func (client *baseClient) PubSubNumSub(ctx context.Context, channels ...string) 
 // [LOAD]: https://valkey.io/commands/script-load/
 // [EVALSHA]: https://valkey.io/commands/evalsha/
 func (client *baseClient) InvokeScript(ctx context.Context, script options.Script) (any, error) {
-	response, err := client.executeScriptWithRoute(ctx, script.GetHash(), []string{}, []string{}, nil)
+	response, err := client.executeScriptWithRoute(ctx, script.GetHash(), []string{}, []string{}, nil, false)
 	if err != nil {
 		return nil, err
 	}
@@ -9873,7 +9873,91 @@ func (client *baseClient) InvokeScriptWithOptions(
 	keys := scriptOptions.Keys
 	args := scriptOptions.Args
 
-	response, err := client.executeScriptWithRoute(ctx, script.GetHash(), keys, args, nil)
+	response, err := client.executeScriptWithRoute(ctx, script.GetHash(), keys, args, nil, false)
+	if err != nil {
+		return nil, err
+	}
+
+	return handleAnyResponse(response)
+}
+
+// Executes a read-only Lua script on the server.
+//
+// Works like [Client.InvokeScript] and [ClusterClient.InvokeScript], but sends `EVALSHA_RO`, so
+// the server rejects any write the script attempts. If the node does not have the script cached
+// yet, it is loaded with `SCRIPT LOAD` and invoked again. In cluster mode the call goes to a
+// random node.
+//
+// Since:
+//
+//	Valkey 7.0.0.
+//
+// See [LOAD] and [EVALSHA_RO] for details.
+//
+// Parameters:
+//
+//	ctx - The context for controlling the command execution.
+//	script - The Lua script to execute.
+//
+// Return value:
+//
+//	The result of the script execution.
+//
+// [LOAD]: https://valkey.io/commands/script-load/
+// [EVALSHA_RO]: https://valkey.io/commands/evalsha_ro/
+func (client *baseClient) InvokeScriptReadOnly(ctx context.Context, script options.Script) (any, error) {
+	response, err := client.executeScriptWithRoute(ctx, script.GetHash(), []string{}, []string{}, nil, true)
+	if err != nil {
+		return nil, err
+	}
+
+	return handleAnyResponse(response)
+}
+
+// Executes a read-only Lua script on the server with additional options.
+//
+// Works like [Client.InvokeScriptWithOptions] and [ClusterClient.InvokeScriptWithOptions], but
+// sends `EVALSHA_RO`, so the client's ReadFrom strategy can route a call with keys to a replica,
+// and the server rejects any write the script attempts. If the node does not have the script
+// cached yet, it is loaded with `SCRIPT LOAD` and invoked again.
+//
+// Note:
+//
+//	When in cluster mode:
+//	- all `keys` in `scriptOptions` must map to the same hash slot.
+//	- if no `keys` are given, the command will be routed to a random node.
+//
+// Since:
+//
+//	Valkey 7.0.0.
+//
+// See [LOAD] and [EVALSHA_RO] for details.
+//
+// Parameters:
+//
+//	ctx - The context for controlling the command execution.
+//	script - The Lua script to execute.
+//	scriptOptions - Options for script execution including keys and arguments.
+//
+// Return value:
+//
+//	The result of the script execution.
+//
+// [LOAD]: https://valkey.io/commands/script-load/
+// [EVALSHA_RO]: https://valkey.io/commands/evalsha_ro/
+func (client *baseClient) InvokeScriptReadOnlyWithOptions(
+	ctx context.Context,
+	script options.Script,
+	scriptOptions options.ScriptOptions,
+) (any, error) {
+	response, err := client.executeScriptWithRoute(
+		ctx,
+		script.GetHash(),
+		scriptOptions.Keys,
+		scriptOptions.Args,
+		nil,
+		true,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -9890,6 +9974,7 @@ func (client *baseClient) InvokeScriptWithOptions(
 //	keys - The keys that the script will access.
 //	args - The arguments to pass to the script.
 //	route - Optional routing information for the script execution.
+//	readOnly - Whether to send `EVALSHA_RO` instead of `EVALSHA`.
 //
 // Return value:
 //
@@ -9900,6 +9985,7 @@ func (client *baseClient) executeScriptWithRoute(
 	keys []string,
 	args []string,
 	route config.Route,
+	readOnly bool,
 ) (*C.struct_CommandResponse, error) {
 	// Check if context is already done
 	select {
@@ -9949,7 +10035,11 @@ func (client *baseClient) executeScriptWithRoute(
 	var spanPtr uint64
 	otelInstance := GetOtelInstance()
 	if otelInstance != nil && otelInstance.shouldSample() {
-		spanPtr, _ = otelInstance.CreateSpan("EVALSHA")
+		spanName := "EVALSHA"
+		if readOnly {
+			spanName = "EVALSHA_RO"
+		}
+		spanPtr, _ = otelInstance.CreateSpan(spanName)
 		if spanPtr != 0 {
 			defer otelInstance.dropSpan(spanPtr)
 		}
@@ -9963,20 +10053,37 @@ func (client *baseClient) executeScriptWithRoute(
 	requestID := client.beginRequest(resultChannel)
 	hash_cstring := C.CString(hash)
 	defer C.free(unsafe.Pointer(hash_cstring))
-	C.invoke_script(
-		client.coreClient,
-		C.uintptr_t(requestID),
-		hash_cstring,
-		C.size_t(len(keys)),
-		cKeysPtr,
-		keysLengthsPtr,
-		C.size_t(len(args)),
-		cArgsPtr,
-		argsLengthsPtr,
-		routeBytesPtr,
-		routeBytesCount,
-		C.uint64_t(spanPtr),
-	)
+	if readOnly {
+		C.invoke_script_read_only(
+			client.coreClient,
+			C.uintptr_t(requestID),
+			hash_cstring,
+			C.size_t(len(keys)),
+			cKeysPtr,
+			keysLengthsPtr,
+			C.size_t(len(args)),
+			cArgsPtr,
+			argsLengthsPtr,
+			routeBytesPtr,
+			routeBytesCount,
+			C.uint64_t(spanPtr),
+		)
+	} else {
+		C.invoke_script(
+			client.coreClient,
+			C.uintptr_t(requestID),
+			hash_cstring,
+			C.size_t(len(keys)),
+			cKeysPtr,
+			keysLengthsPtr,
+			C.size_t(len(args)),
+			cArgsPtr,
+			argsLengthsPtr,
+			routeBytesPtr,
+			routeBytesCount,
+			C.uint64_t(spanPtr),
+		)
+	}
 	client.mu.Unlock()
 
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)

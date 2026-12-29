@@ -203,11 +203,16 @@ pub fn set_db_attributes(span: &GlideSpan, cmd: &Cmd, client: &Client) {
     }
 }
 
-/// Build `db.query.text` for an EVALSHA script invocation.
+/// Build `db.query.text` for a script invocation sent as `command` (`EVALSHA` or `EVALSHA_RO`).
 /// Keys are shown; args are masked as they may contain sensitive values.
-fn serialize_script_query_text(hash: &str, keys: &[&[u8]], args: &[&[u8]]) -> String {
+fn serialize_script_query_text(
+    command: &str,
+    hash: &str,
+    keys: &[&[u8]],
+    args: &[&[u8]],
+) -> String {
     let mut parts: Vec<String> = Vec::with_capacity(3 + keys.len() + args.len());
-    parts.push("EVALSHA".to_string());
+    parts.push(command.to_string());
     parts.push(hash.to_string());
     parts.push(keys.len().to_string());
     for key in keys {
@@ -227,11 +232,33 @@ pub fn set_db_script_attributes(
     args: &[&[u8]],
     client: &Client,
 ) {
+    set_script_attributes(span, "EVALSHA", hash, keys, args, client);
+}
+
+/// [`set_db_script_attributes`] for an EVALSHA_RO (read-only script) span.
+pub fn set_db_read_only_script_attributes(
+    span: &GlideSpan,
+    hash: &str,
+    keys: &[&[u8]],
+    args: &[&[u8]],
+    client: &Client,
+) {
+    set_script_attributes(span, "EVALSHA_RO", hash, keys, args, client);
+}
+
+fn set_script_attributes(
+    span: &GlideSpan,
+    command: &'static str,
+    hash: &str,
+    keys: &[&[u8]],
+    args: &[&[u8]],
+    client: &Client,
+) {
     set_db_connection_attributes(span, client);
-    span.set_attribute("db.operation.name", "EVALSHA");
+    span.set_attribute("db.operation.name", command);
     span.set_attribute(
         "db.query.text",
-        serialize_script_query_text(hash, keys, args),
+        serialize_script_query_text(command, hash, keys, args),
     );
 }
 
@@ -675,6 +702,7 @@ mod tests {
     #[test]
     fn test_serialize_script_query_text_with_keys_and_args() {
         let result = serialize_script_query_text(
+            "EVALSHA",
             "abc123def456",
             &[b"user:1", b"user:2"],
             &[b"secret-val1", b"secret-val2"],
@@ -684,19 +712,20 @@ mod tests {
 
     #[test]
     fn test_serialize_script_query_text_keys_only() {
-        let result = serialize_script_query_text("sha1hash", &[b"mykey"], &[]);
+        let result = serialize_script_query_text("EVALSHA", "sha1hash", &[b"mykey"], &[]);
         assert_eq!(result, "EVALSHA sha1hash 1 mykey");
     }
 
     #[test]
     fn test_serialize_script_query_text_no_keys_no_args() {
-        let result = serialize_script_query_text("emptyscript", &[], &[]);
+        let result = serialize_script_query_text("EVALSHA", "emptyscript", &[], &[]);
         assert_eq!(result, "EVALSHA emptyscript 0");
     }
 
     #[test]
     fn test_serialize_script_query_text_args_only() {
-        let result = serialize_script_query_text("argsonly", &[], &[b"arg1", b"arg2", b"arg3"]);
+        let result =
+            serialize_script_query_text("EVALSHA", "argsonly", &[], &[b"arg1", b"arg2", b"arg3"]);
         assert_eq!(result, "EVALSHA argsonly 0 ? ? ?");
     }
 }

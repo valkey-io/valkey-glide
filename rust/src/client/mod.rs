@@ -605,15 +605,20 @@ macro_rules! impl_script_invoke {
                 hash: &'a str,
                 keys: &'a [Vec<u8>],
                 args: &'a [Vec<u8>],
+                read_only: bool,
             ) -> ValkeyFuture<'a, ValkeyValue> {
                 let mut client = self.inner.clone();
                 Box::pin(async move {
                     let key_refs: Vec<&[u8]> = keys.iter().map(Vec::as_slice).collect();
                     let arg_refs: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
-                    let value = client
-                        .invoke_script(hash, &key_refs, &arg_refs, None)
-                        .await
-                        .map_err(GlideError::from_redis_error)?;
+                    let value = if read_only {
+                        client
+                            .invoke_script_read_only(hash, &key_refs, &arg_refs, None)
+                            .await
+                    } else {
+                        client.invoke_script(hash, &key_refs, &arg_refs, None).await
+                    }
+                    .map_err(GlideError::from_redis_error)?;
                     ValkeyValue::from_redis(value)
                 })
             }

@@ -2479,6 +2479,47 @@ export class GlideClusterClient extends BaseClient {
         script: Script,
         options?: { args?: GlideString[] } & DecoderOption & RouteOption,
     ): Promise<ClusterResponse<GlideReturnType>> {
+        return this.invokeScriptWithRouteAs(script, options, false);
+    }
+
+    /**
+     * Invokes a read-only Lua script with arguments.
+     * Works like {@link invokeScriptWithRoute}, but sends `EVALSHA_RO`, so the server rejects any write the script attempts.
+     * If the node does not have the script cached yet, it is loaded with `SCRIPT LOAD` and invoked again.
+     *
+     * The command will be routed to a random node, unless `route` is provided.
+     *
+     * @see {@link https://valkey.io/commands/script-load/|SCRIPT LOAD} and {@link https://valkey.io/commands/evalsha_ro/|EVALSHA_RO} on valkey.io for details.
+     * @since Valkey 7.0.0.
+     *
+     * @param script - The Lua script to execute.
+     * @param options - (Optional) Additional parameters:
+     * - (Optional) `args`: the arguments for the script.
+     * - (Optional) `decoder`: see {@link DecoderOption}.
+     * - (Optional) `route`: see {@link RouteOption}.
+     * @returns A value that depends on the script that was executed.
+     *
+     * @example
+     * ```typescript
+     * const luaScript = new Script("return { ARGV[1] }");
+     * const result = await client.invokeScriptReadonlyWithRoute(luaScript, { args: ["bar"] });
+     * console.log(result); // Output: ['bar']
+     * ```
+     */
+    public async invokeScriptReadonlyWithRoute(
+        script: Script,
+        options?: { args?: GlideString[] } & DecoderOption & RouteOption,
+    ): Promise<ClusterResponse<GlideReturnType>> {
+        return this.invokeScriptWithRouteAs(script, options, true);
+    }
+
+    private async invokeScriptWithRouteAs(
+        script: Script,
+        options:
+            | ({ args?: GlideString[] } & DecoderOption & RouteOption)
+            | undefined,
+        readOnly: boolean,
+    ): Promise<ClusterResponse<GlideReturnType>> {
         const scriptInvocation = command_request.ScriptInvocation.create({
             hash: script.getHash(),
             keys: [],
@@ -2486,18 +2527,11 @@ export class GlideClusterClient extends BaseClient {
                 typeof arg === "string" ? Buffer.from(arg) : arg,
             ),
         });
-        return this.createScriptInvocationWithRoutePromise<
+        return this.createScriptInvocationPromise<
             ClusterGlideRecord<GlideReturnType>
-        >(scriptInvocation, options).then((res) =>
+        >(scriptInvocation, options, readOnly).then((res) =>
             convertClusterGlideRecord(res, true, options?.route),
         );
-    }
-
-    private async createScriptInvocationWithRoutePromise<T = GlideString>(
-        command: command_request.ScriptInvocation,
-        options?: { args?: GlideString[] } & DecoderOption & RouteOption,
-    ): Promise<T> {
-        return this.createScriptInvocationPromise<T>(command, options);
     }
 
     /**

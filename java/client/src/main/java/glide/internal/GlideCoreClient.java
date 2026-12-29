@@ -458,7 +458,8 @@ public class GlideCoreClient implements AutoCloseable {
             boolean hasRoute,
             int routeType,
             String routeParam,
-            boolean expectUtf8Response) {
+            boolean expectUtf8Response,
+            boolean readOnly) {
         try {
             long handle = nativeClientHandle.get();
             if (handle == 0) {
@@ -492,7 +493,8 @@ public class GlideCoreClient implements AutoCloseable {
                     hasRoute,
                     routeType,
                     routeParam,
-                    expectUtf8Response);
+                    expectUtf8Response,
+                    readOnly);
 
             return future;
 

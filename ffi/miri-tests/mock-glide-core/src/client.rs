@@ -211,3 +211,7 @@ impl MonitorClient {
 pub fn eval_cmd(_hash: &str, _keys: &Vec<&[u8]>, _args: &Vec<&[u8]>) -> Cmd {
     todo!()
 }
+
+pub fn eval_ro_cmd(_hash: &str, _keys: &Vec<&[u8]>, _args: &Vec<&[u8]>) -> Cmd {
+    todo!()
+}

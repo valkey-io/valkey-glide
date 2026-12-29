@@ -2797,6 +2797,25 @@ func (suite *GlideTestSuite) TestInvokeScript() {
 	script3.Close()
 }
 
+// Under PreferReplica a read-only script runs on a replica, which has to load it first.
+func (suite *GlideTestSuite) TestInvokeScriptReadOnlyRunsOnAReplica() {
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
+	client, err := suite.clusterClient(suite.defaultClusterClientConfig().WithReadFrom(config.PreferReplica))
+	require.NoError(suite.T(), err)
+	key := uuid.New().String()
+	// A body no node has cached, so the call gets NOSCRIPT and reloads it.
+	script := options.NewScript(fmt.Sprintf("-- %s\nreturn redis.call('INFO', 'replication')", key))
+	defer script.Close()
+
+	info, err := client.InvokeScriptReadOnlyWithOptions(
+		context.Background(),
+		*script,
+		*options.NewScriptOptions().WithKeys([]string{key}),
+	)
+	require.NoError(suite.T(), err)
+	assert.Contains(suite.T(), info, "role:slave")
+}
+
 func (suite *GlideTestSuite) TestScriptExistsWithoutRoute() {
 	client := suite.defaultClusterClient()
 

@@ -2178,6 +2178,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
     route_type: jint,
     route_param: JString,
     expect_utf8: jni::sys::jboolean,
+    read_only: jni::sys::jboolean,
 ) {
     run_ffi(|| {
         let Some(jvm) = get_jvm_or_complete_error(&mut env, callback_id, "executeScriptAsync")
@@ -2390,15 +2391,18 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
                     // ensures the flag is cleared on all exit paths.
                     let script_blocking_arc = script_pre_blocking_arc;
 
-                    let result = client
-                        .invoke_script(
-                            &hash_str,
-                            &keys_data.iter().map(|k| k.as_slice()).collect::<Vec<_>>(),
-                            &args_data.iter().map(|a| a.as_slice()).collect::<Vec<_>>(),
-                            routing_info,
-                        )
-                        .await
-                        .map_err(|e| client_error_unless_timeout(e, "Script execution failed"));
+                    let keys = keys_data.iter().map(|k| k.as_slice()).collect::<Vec<_>>();
+                    let args = args_data.iter().map(|a| a.as_slice()).collect::<Vec<_>>();
+                    let result = if read_only != 0 {
+                        client
+                            .invoke_script_read_only(&hash_str, &keys, &args, routing_info)
+                            .await
+                    } else {
+                        client
+                            .invoke_script(&hash_str, &keys, &args, routing_info)
+                            .await
+                    }
+                    .map_err(|e| client_error_unless_timeout(e, "Script execution failed"));
 
                     // Refresh activity after script completes so the abandon monitor
                     // does not reclaim the client immediately after a long blocking script.

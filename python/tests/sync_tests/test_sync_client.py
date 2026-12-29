@@ -86,6 +86,7 @@ from glide_shared.config import (
     BackoffStrategy,
     NodeAddress,
     ProtocolVersion,
+    ReadFrom,
     ServerCredentials,
 )
 from glide_shared.constants import (
@@ -12223,6 +12224,23 @@ class TestSyncScripts:
             glide_sync_client.invoke_script(script_2)
 
         assert re.match(r"^NOSCRIPT No matching script\.", str(exc_info.value))
+
+    @pytest.mark.skip_if_version_below("7.0.0")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_invoke_script_ro_runs_on_a_replica(
+        self, request, cluster_mode, protocol
+    ):
+        client = create_sync_client(
+            request, cluster_mode, protocol=protocol, read_from=ReadFrom.PREFER_REPLICA
+        )
+        key = get_random_string(10)
+        # A body no node has cached, so the call gets NOSCRIPT and reloads it.
+        script = Script(f"-- {key}\nreturn redis.call('INFO', 'replication')")
+
+        info = client.invoke_script_ro(script, keys=[key])
+        assert b"role:slave" in cast(bytes, info)
+        client.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
