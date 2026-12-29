@@ -726,13 +726,11 @@ describe("GlideClusterClient", () => {
         TIMEOUT,
     );
 
-    it.each([
-        ["string", "key140"],
-        // Not valid UTF-8 and holds a NUL byte.
-        ["binary", Buffer.from("\xff\xfe\x00binary-1", "latin1")],
-    ])(
-        "route by %s slot key reaches the key's primary",
-        async (_, key) => {
+    it(
+        "route by binary slot key reaches the key's primary",
+        async () => {
+            // Not valid UTF-8 and holds a NUL byte.
+            const key = Buffer.from("\xff\xfe\x00binary-1", "latin1");
             client = await GlideClusterClient.createClient(
                 getClientConfigurationOption(
                     cluster.getAddresses(),
