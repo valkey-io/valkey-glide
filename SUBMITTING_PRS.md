@@ -156,7 +156,7 @@ git cherry-pick -x -s <commit on main>
 
 Resolve any conflicts, run the affected tests, push the branch to your fork and open the PR against `release-X.Y`. Title it as described in [PR titles and release notes](#pr-titles-and-release-notes), and say in the description which conflicts you resolved, if any.
 
-A fix that lands on a release branch first, for example during release stabilization, is ported to `main` the same way: cherry-pick it with `-x` onto a branch from `main`.
+A fix that lands on a release branch first, for example during release stabilization, is ported to `main` the same way: cherry-pick it with `-x` onto a branch from `main` and open the PR against `main`. To port several fixes in one PR, cherry-pick them onto the same branch in the order they landed on the release branch. That PR is the "Release branch into `main`" case in [Merge Strategies](#merge-strategies), so it gets a merge commit and each fix keeps its own commit. `main` only accepts signed commits, so sign each cherry-pick with `-S` as well.
 
 ## CI Checks
 
