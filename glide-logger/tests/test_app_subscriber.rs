@@ -55,9 +55,15 @@ fn application_subscriber_gets_typed_fields_whatever_glide_level() {
         address = "127.0.0.1:6379",
         attempts = 3_u64
     );
+    log_with_fields!(
+        ERROR,
+        "connection creation",
+        "Gave up",
+        address = "127.0.0.1:6379"
+    );
 
     let events = events.lock().unwrap();
-    assert_eq!(events.len(), 1, "Events: {events:?}");
+    assert_eq!(events.len(), 2, "Events: {events:?}");
     assert_eq!(events[0]["address"], "127.0.0.1:6379");
     assert_eq!(events[0]["attempts"], 3);
 }
