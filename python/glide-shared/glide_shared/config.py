@@ -397,7 +397,7 @@ class RdmaConfiguration:
     RDMA moves values straight between server memory and host memory the caller
     registered, or GPU memory with ``device_memory``, instead of through the RESP
     reply. Only the synchronous client supports it and only on a machine with
-    libfabric installed — check :meth:`BaseClient.rdma_usable` first. Leaving
+    libfabric installed — check `BaseClient.rdma_usable` first. Leaving
     this unset means that no fabric is opened and libfabric is never loaded.
 
     Creating a client fails if RDMA is combined with enabled compression,

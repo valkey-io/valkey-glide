@@ -2252,7 +2252,7 @@ class BaseBatch:
         Unlink (delete) multiple keys from the database.
         A key is ignored if it does not exist.
         This command, similar to DEL, removes specified keys and ignores non-existent ones.
-        However, this command does not block the server, while `DEL <[valkey.io](https://valkey.io/commands/del>`_) does.
+        However, this command does not block the server, while [DEL](https://valkey.io/commands/del) does.
 
         See [valkey.io](https://valkey.io/commands/unlink/) for more details.
 
