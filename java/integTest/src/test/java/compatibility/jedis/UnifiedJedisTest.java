@@ -12,8 +12,11 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collectors;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import redis.clients.jedis.DefaultJedisClientConfig;
 import redis.clients.jedis.HostAndPort;
 import redis.clients.jedis.Jedis;
@@ -1443,27 +1446,29 @@ public class UnifiedJedisTest {
 
     /**
      * With null sorting params, sortReadonly must send SORT_RO, not SORT (issue #8560). The user may
-     * run every command except SORT, so sending SORT fails with NOPERM.
+     * run SORT_RO but not SORT, so sending SORT fails with NOPERM.
      */
-    @Test
-    void sort_readonly_with_null_params_sends_sort_ro() {
-        assumeTrue(SERVER_VERSION.isGreaterThanOrEqualTo("7.0.0"), "SORT_RO requires Valkey 7.0.0+");
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void sortReadonly_with_null_params_runs_for_sort_ro_only_user(boolean binary) {
+        assumeTrue(SERVER_VERSION.isGreaterThanOrEqualTo("7.0.0"), "SORT_RO added in version 7.0");
         String user = "sort_ro_only_" + UUID.randomUUID().toString().replace("-", "");
-        String password = "pw_" + UUID.randomUUID();
-        String key = "sort_ro_null_params_" + UUID.randomUUID();
+        String key = UUID.randomUUID().toString();
         try (Jedis admin = new Jedis(valkeyHost, valkeyPort)) {
             admin.rpush(key, "3", "1", "2");
-            admin.aclSetUser(user, "on", ">" + password, "~*", "&*", "+@all", "-sort");
+            // May run SORT_RO but not SORT. INFO is for the client's connection handshake.
+            admin.aclSetUser(user, "on", ">secret", "~*", "+info", "+sort_ro");
             try (UnifiedJedis reader =
                     new UnifiedJedis(
                             new HostAndPort(valkeyHost, valkeyPort),
-                            DefaultJedisClientConfig.builder().user(user).password(password).build())) {
-                assertEquals(Arrays.asList("1", "2", "3"), reader.sortReadonly(key, null));
-
-                List<byte[]> binary = reader.sortReadonly(key.getBytes(StandardCharsets.UTF_8), null);
-                assertEquals(3, binary.size());
-                assertArrayEquals("1".getBytes(StandardCharsets.UTF_8), binary.get(0));
-                assertArrayEquals("3".getBytes(StandardCharsets.UTF_8), binary.get(2));
+                            DefaultJedisClientConfig.builder().user(user).password("secret").build())) {
+                List<String> sorted =
+                        binary
+                                ? reader.sortReadonly(key.getBytes(StandardCharsets.UTF_8), null).stream()
+                                        .map(b -> new String(b, StandardCharsets.UTF_8))
+                                        .collect(Collectors.toList())
+                                : reader.sortReadonly(key, null);
+                assertEquals(Arrays.asList("1", "2", "3"), sorted);
             } finally {
                 admin.aclDelUser(user);
                 admin.del(key);
