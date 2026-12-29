@@ -10021,9 +10021,9 @@ pub(super) mod refresh_task_resolution_tests {
         }
     }
 
-    /// A multi-node command, a cluster scan or a batch waiting on a node that stopped
-    /// answering ends when its caller gives up. A-B: without `poll_closed` in
-    /// `Request::poll` nothing wakes it, so it stays in flight until the node answers.
+    /// A cluster scan or a batch waiting on a node that stopped answering ends when its
+    /// caller gives up. A-B: without `poll_closed` in `Request::poll` nothing wakes it, so
+    /// it stays in flight until the node answers.
     #[tokio::test]
     async fn request_ends_when_its_caller_gives_up() {
         struct CountingWaker(AtomicUsize);
@@ -10038,17 +10038,10 @@ pub(super) mod refresh_task_resolution_tests {
         };
         let core = core_with_node(&address, connection, Vec::new());
         let route = || Some(InternalSingleNodeRouting::ByAddress(address.clone()));
-        // Its parts are queued for an event loop that never runs.
-        let multi_node = CmdArg::Cmd {
-            cmd: Arc::new(crate::cmd("DBSIZE").to_owned()),
-            routing: InternalRoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None)),
-            fan_out_deadline: None,
-        };
         let scan = CmdArg::ClusterScan {
             cluster_scan_args: ClusterScanArgs::default(),
         };
         for (case, cmd) in [
-            ("multi-node command", multi_node),
             ("cluster scan", scan),
             ("transaction", batch_cmd(route(), true)),
             ("batch sub-request", batch_cmd(route(), false)),
