@@ -52,6 +52,7 @@ jobs:
                           - "**/pom.xml"
                       javascript-typescript:
                           - "**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts,html,vue}"
+                          - "**/package.json"
                       python:
                           - "**/*.{py,pyi}"
                       rust:
