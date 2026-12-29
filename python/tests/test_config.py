@@ -473,6 +473,8 @@ def test_unresponsive_node_threshold_in_protobuf_request():
     request = config._create_a_protobuf_conn_request(cluster_mode=True)
     assert request.unresponsive_node_threshold_ms == 250
 
+
+def test_unresponsive_node_threshold_zero_raises():
     with pytest.raises(ValueError, match="unresponsive_node_threshold"):
         AdvancedGlideClientConfiguration(unresponsive_node_threshold=0)
 

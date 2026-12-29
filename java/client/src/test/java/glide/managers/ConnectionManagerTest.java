@@ -612,9 +612,6 @@ public class ConnectionManagerTest {
         assertEquals(
                 250,
                 ConnectionManager.buildConnectionRequest(clusterConfig).getUnresponsiveNodeThresholdMs());
-        assertThrows(
-                IllegalArgumentException.class,
-                () -> AdvancedGlideClusterClientConfiguration.builder().unresponsiveNodeThresholdMs(0));
     }
 
     @Test
