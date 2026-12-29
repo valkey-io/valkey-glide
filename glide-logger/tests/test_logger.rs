@@ -92,6 +92,7 @@ mod tests {
         init(Some(glide_logger::Level::Debug), Some(identifier.as_str()));
         unsafe { std::env::remove_var("GLIDE_LOG_FORMAT") };
 
+        log_debug(identifier.as_str(), "plain line");
         log_with_fields!(
             DEBUG,
             identifier.as_str(),
@@ -101,7 +102,12 @@ mod tests {
         );
 
         let contents = get_file_contents(identifier.as_str());
-        let line: Value = serde_json::from_str(contents.trim_end()).expect(&contents);
+        // Every line is JSON, the plain one included.
+        let lines: Vec<Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).expect(&contents))
+            .collect();
+        let line = &lines[1];
         assert!(line["timestamp"].is_string(), "Contents: {contents}");
         assert_eq!(line["level"], "DEBUG");
         assert_eq!(
