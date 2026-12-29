@@ -235,6 +235,8 @@ pub struct RedisConnectionInfo {
     pub client_name: Option<String>,
     /// Optionally a library name that should be used for connection
     pub lib_name: Option<String>,
+    /// Optionally a library version that should be used for connection
+    pub lib_ver: Option<String>,
     /// Optionally a cache used for client-side caching
     pub cache: Option<Arc<dyn GlideCache>>,
     /// Whether to enable server-assisted client tracking (CLIENT TRACKING ON BCAST)
@@ -397,6 +399,7 @@ fn url_to_tcp_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
             },
             client_name: None,
             lib_name: None,
+            lib_ver: None,
             cache: None,
             server_assisted_cache: false,
         },
@@ -432,6 +435,7 @@ fn url_to_unix_connection_info(url: url::Url) -> RedisResult<ConnectionInfo> {
             },
             client_name: None,
             lib_name: None,
+            lib_ver: None,
             cache: None,
             server_assisted_cache: false,
         },
@@ -1008,26 +1012,57 @@ fn effective_lib_name<'a>(
     runtime_lib_name: Option<&'a str>,
     compile_time_lib_name: Option<&'a str>,
 ) -> &'a str {
-    runtime_lib_name
+    match runtime_lib_name
         .filter(|lib_name| !lib_name.is_empty())
         .or(compile_time_lib_name.filter(|lib_name| !lib_name.is_empty()))
-        .unwrap_or("UnknownClient")
+    {
+        Some(lib_name) => lib_name,
+        None => {
+            glide_logger::log_warn(
+                "client_set_info",
+                "No library name available. Defaulting to 'lib-name=UnknownClient'.",
+            );
+            "UnknownClient"
+        }
+    }
 }
 
-pub(crate) fn client_set_info_pipeline(lib_name: Option<&str>) -> Pipeline {
+fn effective_lib_ver<'a>(
+    runtime_lib_ver: Option<&'a str>,
+    compile_time_lib_ver: Option<&'a str>,
+) -> &'a str {
+    match runtime_lib_ver
+        .filter(|lib_ver| !lib_ver.is_empty())
+        .or(compile_time_lib_ver.filter(|lib_ver| !lib_ver.is_empty()))
+    {
+        Some(lib_ver) => lib_ver,
+        None => {
+            glide_logger::log_warn(
+                "client_set_info",
+                "No library version available. Defaulting to 'lib-ver=unknown'.",
+            );
+            "unknown"
+        }
+    }
+}
+
+pub(crate) fn client_set_info_pipeline(lib_name: Option<&str>, lib_ver: Option<&str>) -> Pipeline {
     let mut pipeline = crate::pipe();
-    let final_lib_name = effective_lib_name(lib_name, option_env!("GLIDE_NAME"));
+
+    let lib_name = effective_lib_name(lib_name, option_env!("GLIDE_NAME"));
     pipeline
         .cmd("CLIENT")
         .arg("SETINFO")
         .arg("LIB-NAME")
-        .arg(final_lib_name)
+        .arg(lib_name)
         .ignore();
+
+    let lib_ver = effective_lib_ver(lib_ver, option_env!("GLIDE_VERSION"));
     pipeline
         .cmd("CLIENT")
         .arg("SETINFO")
         .arg("LIB-VER")
-        .arg(std::env!("GLIDE_VERSION"))
+        .arg(lib_ver)
         .ignore();
     pipeline
 }
@@ -1083,8 +1118,11 @@ fn setup_connection(
 
     // result is ignored, as per the command's instructions.
     // https://redis.io/commands/client-setinfo/
-    let _: RedisResult<()> =
-        client_set_info_pipeline(connection_info.lib_name.as_deref()).query(&mut rv);
+    let _: RedisResult<()> = client_set_info_pipeline(
+        connection_info.lib_name.as_deref(),
+        connection_info.lib_ver.as_deref(),
+    )
+    .query(&mut rv);
 
     Ok(rv)
 }
@@ -1295,10 +1333,9 @@ impl Connection {
         };
         // shutdown connection on protocol error
         if let Err(e) = &result {
-            let shutdown = match e.as_io_error() {
-                Some(e) => e.kind() == io::ErrorKind::UnexpectedEof,
-                None => false,
-            };
+            // Not just UnexpectedEof: a peer killed with data in flight delivers RST,
+            // which surfaces as ConnectionReset and must also mark the socket closed.
+            let shutdown = e.is_connection_dropped();
             if shutdown {
                 // Notify the PushManager that the connection was lost
                 self.push_manager.try_send_raw(&Value::Push {
@@ -1806,9 +1843,16 @@ pub fn resp3_is_pub_sub_state_cleared(
 }
 
 /// Common logic for checking real cause of hello3 command error
+///
+/// A server without `HELLO` (or with it renamed) replies "unknown command" and
+/// echoes the arguments, which include `AUTH <user> <password>`. That reply must
+/// never be returned as is. Redis before 7.0 quotes the name with backticks;
+/// Redis 7.0+ and Valkey use single quotes.
 pub fn get_resp3_hello_command_error(err: RedisError) -> RedisError {
     if let Some(detail) = err.detail() {
-        if detail.starts_with("unknown command `HELLO`") {
+        if detail.starts_with("unknown command `HELLO`")
+            || detail.starts_with("unknown command 'HELLO'")
+        {
             return (
                 ErrorKind::RESP3NotSupported,
                 "Redis Server doesn't support HELLO command therefore resp3 cannot be used",
@@ -1823,43 +1867,150 @@ pub fn get_resp3_hello_command_error(err: RedisError) -> RedisError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn test_effective_lib_name_prefers_non_empty_runtime_name() {
-        assert_eq!(
-            effective_lib_name(Some("RuntimeClient"), Some("CompileTimeClient")),
-            "RuntimeClient"
-        );
+    fn server_error(reply: &[u8]) -> RedisError {
+        match crate::parse_redis_value(reply) {
+            Ok(Value::ServerError(e)) => e.into(),
+            other => panic!("expected a server error, got {other:?}"),
+        }
     }
 
     #[test]
-    fn test_effective_lib_name_uses_compile_time_name() {
-        assert_eq!(
-            effective_lib_name(None, Some("CompileTimeClient")),
-            "CompileTimeClient"
-        );
+    fn test_hello_unknown_command_hides_the_echoed_password() {
+        for reply in [
+            // Redis 7.0+ and Valkey
+            &b"-ERR unknown command 'HELLO', with args beginning with: '3' 'AUTH' 'app' 's3cretPW' \r\n"[..],
+            // Redis before 7.0
+            &b"-ERR unknown command `HELLO`, with args beginning with: `3`, `AUTH`, `app`, `s3cretPW`, \r\n"[..],
+        ] {
+            let err = get_resp3_hello_command_error(server_error(reply));
+            assert_eq!(err.kind(), ErrorKind::RESP3NotSupported);
+            assert!(!err.to_string().contains("s3cretPW"), "{err}");
+            assert!(!format!("{err:?}").contains("s3cretPW"), "{err:?}");
+        }
     }
 
     #[test]
-    fn test_effective_lib_name_uses_unknown_client_without_names() {
-        assert_eq!(effective_lib_name(None, None), "UnknownClient");
+    fn test_hello_other_errors_pass_through_unchanged() {
+        for reply in [
+            &b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"[..],
+            &b"-ERR max number of clients reached\r\n"[..],
+            &b"-NOPROTO unsupported protocol version\r\n"[..],
+        ] {
+            let original = server_error(reply);
+            let (kind, text) = (original.kind(), original.to_string());
+            let err = get_resp3_hello_command_error(original);
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.to_string(), text);
+        }
     }
 
     #[test]
-    fn test_effective_lib_name_treats_empty_compile_time_name_as_absent() {
-        assert_eq!(effective_lib_name(None, Some("")), "UnknownClient");
+    fn test_read_response_connection_reset_closes_and_notifies() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let timeout = Duration::from_secs(5);
+        for protocol in [ProtocolVersion::RESP2, ProtocolVersion::RESP3] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let transport = ActualConnection::new(
+                &ConnectionAddr::Tcp(addr.ip().to_string(), addr.port()),
+                Some(timeout),
+            )
+            .unwrap();
+            let deadline = Instant::now() + timeout;
+            let mut peer = loop {
+                match listener.accept() {
+                    Ok((peer, _)) => break peer,
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) => panic!("test peer did not accept the connection: {err}"),
+                }
+            };
+            // macOS can inherit the listener's nonblocking mode on accepted sockets.
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(timeout)).unwrap();
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            // Post-handshake state isolates response handling from setup errors.
+            let mut con = Connection {
+                con: transport,
+                parser: Parser::new(),
+                db: 0,
+                pubsub: false,
+                protocol,
+                push_manager: PushManager::new(Some(tx), None, None),
+            };
+            con.set_read_timeout(Some(timeout)).unwrap();
+            con.set_write_timeout(Some(timeout)).unwrap();
+
+            // Consuming the request before the reset rules out a write-side error.
+            con.send_packed_command(&cmd("PING").get_packed_command())
+                .unwrap();
+            assert_eq!(
+                Parser::new().parse_value(&mut peer).unwrap(),
+                Value::Array(vec![Value::BulkString(b"PING".to_vec().into())])
+            );
+            assert!(con.is_open());
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
+
+            // An ordinary close can produce EOF, which the old predicate already handled.
+            socket2::SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(peer);
+
+            let err = con.recv_response().unwrap_err();
+            assert_eq!(
+                err.as_io_error().map(io::Error::kind),
+                Some(io::ErrorKind::ConnectionReset),
+                "expected a read-side reset for {protocol:?}, got {err}"
+            );
+            assert!(!con.is_open(), "read-side reset left {protocol:?} open");
+            let push = rx
+                .try_recv()
+                .expect("missing disconnection push after reset");
+            assert_eq!(push.kind, PushKind::Disconnection);
+            assert!(push.data.is_empty());
+        }
     }
 
     #[test]
-    fn test_effective_lib_name_treats_empty_runtime_name_as_absent() {
-        assert_eq!(
-            effective_lib_name(Some(""), Some("CompileTimeClient")),
-            "CompileTimeClient"
-        );
+    fn test_effective_lib_name() {
+        let runtime = "RuntimeClient";
+        let compile = "CompileTimeClient";
+        let unknown = "UnknownClient";
+
+        assert_eq!(effective_lib_name(Some(runtime), Some(compile)), runtime);
+        assert_eq!(effective_lib_name(None, Some(compile)), compile);
+        assert_eq!(effective_lib_name(Some(""), Some(compile)), compile);
+        assert_eq!(effective_lib_name(None, Some("")), unknown);
+        assert_eq!(effective_lib_name(None, None), unknown);
     }
 
     #[test]
-    fn test_client_set_info_pipeline_uses_effective_lib_name() {
-        let pipeline = client_set_info_pipeline(Some("RuntimeClient"));
+    fn test_effective_lib_ver() {
+        let runtime = "1.2.3";
+        let compile = "9.9.9";
+        let unknown = "unknown";
+
+        assert_eq!(effective_lib_ver(Some(runtime), Some(compile)), runtime);
+        assert_eq!(effective_lib_ver(None, Some(compile)), compile);
+        assert_eq!(effective_lib_ver(Some(""), Some(compile)), compile);
+        assert_eq!(effective_lib_ver(None, Some("")), unknown);
+        assert_eq!(effective_lib_ver(None, None), unknown);
+    }
+
+    #[test]
+    fn test_client_set_info_pipeline_includes_lib_name_and_lib_ver() {
+        let pipeline = client_set_info_pipeline(Some("RuntimeClient"), Some("1.2.3"));
         let packed_commands = pipeline.get_packed_pipeline();
         let cmd_str = String::from_utf8_lossy(&packed_commands);
 
@@ -1867,6 +2018,8 @@ mod tests {
         assert!(cmd_str.contains("SETINFO"));
         assert!(cmd_str.contains("LIB-NAME"));
         assert!(cmd_str.contains("RuntimeClient"));
+        assert!(cmd_str.contains("LIB-VER"));
+        assert!(cmd_str.contains("1.2.3"));
     }
 
     #[test]
@@ -1979,6 +2132,7 @@ mod tests {
                         protocol: ProtocolVersion::RESP2,
                         client_name: None,
                         lib_name: None,
+                        lib_ver: None,
                         cache: None,
                         server_assisted_cache: false,
                     },

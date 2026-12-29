@@ -161,8 +161,11 @@ protoc-*.zip
 # python build artifact folders
 glide-sync/ffi
 glide-sync/glide-core
-glide-sync/logger_core
+glide-sync/glide-logger
+glide-sync/glide-telemetry
+glide-sync/glide-rdma
 glide-sync/glide_shared
+glide-sync/glide-shared-rs
 glide-async/python/glide_shared
 
 # Copied README files for packaging

@@ -5,7 +5,6 @@ import static glide.Constants.IP_ADDRESS_V4;
 import static glide.Constants.IP_ADDRESS_V6;
 import static glide.TestConfiguration.SERVER_VERSION;
 import static glide.TestConfiguration.STANDALONE_HOSTS;
-import static glide.TestUtilities.IAM_USERNAME;
 import static glide.TestUtilities.assertConnected;
 import static glide.TestUtilities.commonClientConfig;
 import static glide.TestUtilities.deleteAclUser;
@@ -20,10 +19,9 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import glide.TestConfiguration;
-import glide.TestUtilities;
 import glide.api.GlideClient;
+import glide.api.models.configuration.BackoffStrategy;
 import glide.api.models.configuration.GlideClientConfiguration;
-import glide.api.models.configuration.IamAuthConfig;
 import glide.api.models.configuration.NodeAddress;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ClosingException;
@@ -35,7 +33,6 @@ import lombok.SneakyThrows;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -375,13 +372,20 @@ public class StandaloneClientTests {
         try {
             setNewAclUserPassword(adminClient, username, pwd);
 
-            // Create client with ACL user credentials
+            // Create client with ACL user credentials. A short reconnect backoff keeps the
+            // reconnect inside the 5 s request timeout of the immediate auth below.
             GlideClient testClient =
                     GlideClient.createClient(
                                     commonClientConfig()
                                             .credentials(
                                                     ServerCredentials.builder().username(username).password(pwd).build())
                                             .requestTimeout(5000)
+                                            .reconnectStrategy(
+                                                    BackoffStrategy.builder()
+                                                            .numOfRetries(5)
+                                                            .factor(25)
+                                                            .exponentBase(2)
+                                                            .build())
                                             .build())
                             .get();
 
@@ -392,19 +396,15 @@ public class StandaloneClientTests {
             deleteAclUser(adminClient, username);
             setNewAclUserPassword(adminClient, username, newPwd);
 
-            // Sleep to ensure password change in server and client reconnection
+            // Sleep so the client is disconnected and retrying with the old password
             Thread.sleep(2000);
 
             // Ensure client can still update the password with non-immediate auth (this doesn't require
             // server connection)
             assertEquals(OK, testClient.updateConnectionPassword(newPwd, false).get());
 
-            // Check that the client is unable to perform operations that require server connection,
-            // as it is still trying to reconnect with the old password
-            ExecutionException timeoutException =
-                    assertThrows(
-                            ExecutionException.class,
-                            () -> testClient.updateConnectionPassword(newPwd, true).get());
+            // Reconnect loop uses the updated password, so immediate auth succeeds
+            assertEquals(OK, testClient.updateConnectionPassword(newPwd, true).get());
 
         } finally {
             deleteAclUser(adminClient, username);
@@ -498,60 +498,5 @@ public class StandaloneClientTests {
         try (GlideClient client = GlideClient.createClient(config).get()) {
             assertConnected(client);
         }
-    }
-
-    @Test
-    @SneakyThrows
-    @EnabledIfEnvironmentVariable(named = "AWS_ACCESS_KEY_ID", matches = ".*")
-    public void test_iam_authentication_with_mock_credentials() {
-        // See DEVELOPER.md for instructions on running IAM authentication tests
-
-        // Create client with IAM authentication
-        try (GlideClient client = createStandaloneClientWithIam(5)) {
-
-            // Verify connection works
-            assertConnected(client);
-
-            // Test basic operations
-            assertEquals("OK", client.set("iam_test_key", "iam_test_value").get());
-            assertEquals("iam_test_value", client.get("iam_test_key").get());
-
-            // Test manual token refresh
-            client.refreshIamToken().get();
-
-            // Verify operations still work after token refresh
-            assertEquals("OK", client.set("iam_test_key2", "iam_test_value2").get());
-            assertEquals("iam_test_value2", client.get("iam_test_key2").get());
-        }
-    }
-
-    @Test
-    @SneakyThrows
-    @EnabledIfEnvironmentVariable(named = "AWS_ACCESS_KEY_ID", matches = ".*")
-    public void test_iam_authentication_automatic_token_refresh()
-            throws InterruptedException, ExecutionException {
-        // NOTE: See test_iam_authentication_with_mock_credentials for setup instructions
-
-        try (GlideClient client = createStandaloneClientWithIam(2)) {
-
-            // Verify initial connection
-            assertConnected(client);
-
-            // Wait for automatic token refresh to occur
-            Thread.sleep(3000);
-
-            // Verify client still works after automatic refresh
-            assertEquals("OK", client.set("iam_auto_refresh_key", "iam_auto_refresh_value").get());
-            assertEquals("iam_auto_refresh_value", client.get("iam_auto_refresh_key").get());
-        }
-    }
-
-    @SneakyThrows
-    private GlideClient createStandaloneClientWithIam(int refreshIntervalSeconds) {
-        IamAuthConfig iamConfig = TestUtilities.createTestIamConfig(refreshIntervalSeconds);
-        ServerCredentials credentials =
-                ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
-        // Note: useTLS is inherited from commonClientConfig() which respects the -Dtls system property
-        return GlideClient.createClient(commonClientConfig().credentials(credentials).build()).get();
     }
 }

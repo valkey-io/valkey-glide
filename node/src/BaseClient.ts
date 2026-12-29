@@ -74,7 +74,9 @@ import {
     GlideClientHandle,
     createLeakedStringVec,
     registerAddressResolver,
+    registerCredentialProvider,
     removeAddressResolver,
+    removeCredentialProvider,
     StreamAddOptions,
     StreamClaimOptions,
     StreamGroupOptions,
@@ -85,6 +87,7 @@ import {
     TimeUnit,
     TimeoutError,
     ValkeyError,
+    DelexOptions,
     ZAddOptions,
     ZScanOptions,
     convertFieldsAndValuesToHashDataType,
@@ -105,6 +108,8 @@ import {
     createDecr,
     createDecrBy,
     createDel,
+    createDelEx,
+    createDelIfEq,
     createDump,
     createExists,
     createExpire,
@@ -131,6 +136,7 @@ import {
     createHGet,
     createHGetAll,
     createHGetEx,
+    createHGetDel,
     createHIncrBy,
     createHIncrByFloat,
     createHKeys,
@@ -285,8 +291,10 @@ import {
     createZUnion,
     createZUnionStore,
     dropOtelSpan,
+    freeLeakedValue,
     getStatistics,
     compressionConfigToProtobuf,
+    toClientCreationError,
     validateCompressionConfiguration,
     valueFromPointer,
     valueFromSplitPointer,
@@ -297,6 +305,11 @@ import {
     response,
 } from "../build-ts/ProtobufMessage";
 import { resolveClientLibraryName } from "./ClientLibraryNameResolver.js";
+import { IsolatedScope } from "./IsolatedScope.js";
+import {
+    clearScopeConnectionRequest,
+    setScopeConnectionRequest,
+} from "./ScopeInternal.js";
 /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
 type PromiseFunction = (value?: any) => void;
 type ErrorFunction = (error: ValkeyError) => void;
@@ -383,6 +396,9 @@ export type MutualTls =
  * @internal
  */
 const MAX_UINT32 = 2 ** 32 - 1;
+
+/** The largest reconnect jitter the core accepts. */
+const MAX_JITTER_PERCENT = 100;
 
 /**
  * Reads a PEM file for TLS configuration. Shared by
@@ -492,6 +508,54 @@ function validateReloadInterval(value: number | undefined): void {
         throw new ConfigurationError(
             `mutualTls.reloadIntervalSeconds must be a positive integer no greater than ${MAX_UINT32}.`,
         );
+    }
+}
+
+/**
+ * Rejects a slot ID outside 0 to 16383. protobufjs encodes the `int32` `slotId`
+ * modulo 2^32, so 2^32 would reach the core as slot 0 and 1.5 as slot 1, both
+ * valid. The core cannot reject what it never receives, so this check has to
+ * stay client-side.
+ *
+ * @internal
+ */
+function validateSlotId(id: number): void {
+    if (!Number.isInteger(id) || id < 0 || id > 16383) {
+        throw new RequestError(
+            `Invalid slot ID: ${id}. Slot ID must be between 0 and 16383`,
+        );
+    }
+}
+
+/**
+ * Rejects a reconnect strategy value outside the range the core accepts, instead of letting
+ * protobuf wrap a negative or oversized value into a different unsigned one.
+ *
+ * @internal
+ */
+function validateConnectionBackoff(
+    backoff: BaseClientConfiguration["connectionBackoff"],
+): void {
+    if (backoff === undefined) {
+        return;
+    }
+
+    const fields: [string, number | undefined, number][] = [
+        ["numberOfRetries", backoff.numberOfRetries, MAX_UINT32],
+        ["factor", backoff.factor, MAX_UINT32],
+        ["exponentBase", backoff.exponentBase, MAX_UINT32],
+        ["jitterPercent", backoff.jitterPercent, MAX_JITTER_PERCENT],
+    ];
+
+    for (const [name, value, max] of fields) {
+        if (
+            value !== undefined &&
+            (!Number.isInteger(value) || value < 0 || value > max)
+        ) {
+            throw new ConfigurationError(
+                `invalid reconnect strategy: ${name} must be an integer between 0 and ${max}, got ${value}`,
+            );
+        }
     }
 }
 
@@ -802,6 +866,19 @@ export enum ServiceType {
     MemoryDB = "MemoryDB",
 }
 
+/** AWS credentials returned by a custom credential provider. */
+export interface AwsCredentials {
+    accessKeyId: string;
+    secretAccessKey: string;
+    sessionToken?: string;
+    /** Unix epoch milliseconds; omit when expiry is unknown. */
+    expiresAtEpochMillis?: number;
+}
+
+/** Supplies credentials synchronously or asynchronously for IAM token signing. */
+export type GlideCredentialProvider = () =>
+    AwsCredentials | Promise<AwsCredentials>;
+
 /** Configuration settings for IAM authentication. */
 export interface IamAuthConfig {
     /** The name of the ElastiCache/MemoryDB cluster. */
@@ -815,6 +892,8 @@ export interface IamAuthConfig {
      * If not provided, defaults to 300 seconds (5 min).
      */
     refreshIntervalSeconds?: number;
+    /** Optional direct-client credential source replacing the default AWS chain. */
+    credentialProvider?: GlideCredentialProvider;
 }
 
 /** Represents the credentials for connecting to a server. */
@@ -855,7 +934,26 @@ export type ReadFrom =
          prioritizing local replicas, then the local primary, and falling back to any replica or the primary if needed.*/
     | "AZAffinityReplicasAndPrimary"
     /** Spread the read requests between all nodes (primary and replicas) in a round robin manner.*/
-    | "allNodes";
+    | "allNodes"
+    /** Spread the read requests round robin across all nodes (primary and replicas) within the client's Availability
+        Zone (AZ). Falls back to a round robin across all nodes when no node in the client's AZ is available. Unlike
+        `AZAffinityReplicasAndPrimary`, this strategy does not prioritize replicas ahead of the primary within the AZ,
+        which allows an even per-node read distribution. Unlike `allNodes`, which is AZ agnostic, this strategy is
+        scoped to the client's AZ. Requires `clientAz` to be set.*/
+    | "AZAffinityAllNodes";
+
+/**
+ * The set of {@link ReadFrom} strategies that are scoped to the client's Availability
+ * Zone and therefore require `clientAz` to be set. This is the single source of truth
+ * for AZ-affinity validation: any new AZ-scoped {@link ReadFrom} member must be added
+ * here so it is not silently allowed to skip the `clientAz` requirement. It is enforced
+ * to stay in sync with {@link ReadFrom} by a unit test.
+ */
+export const AZ_AFFINITY_READ_FROM_STRATEGIES: ReadonlySet<ReadFrom> = new Set([
+    "AZAffinity",
+    "AZAffinityReplicasAndPrimary",
+    "AZAffinityAllNodes",
+]);
 
 /**
  * Controls how the client discovers node roles and topology in standalone mode.
@@ -913,11 +1011,11 @@ export enum NodeDiscoveryMode {
  *
  * ### Read Strategy
  *
- * - Use `readFrom` to specify the client's read strategy (e.g., primary, preferReplica, AZAffinity, AZAffinityReplicasAndPrimary).
+ * - Use `readFrom` to specify the client's read strategy (e.g., primary, preferReplica, AZAffinity, AZAffinityReplicasAndPrimary, AZAffinityAllNodes).
  *
  * ### Availability Zone
  *
- * - Use `clientAz` to specify the client's availability zone, which can influence read operations when using `readFrom: 'AZAffinity'or `readFrom: 'AZAffinityReplicasAndPrimary'`.
+ * - Use `clientAz` to specify the client's availability zone, which can influence read operations when using `readFrom: 'AZAffinity'`, `readFrom: 'AZAffinityReplicasAndPrimary'`, or `readFrom: 'AZAffinityAllNodes'`.
  *
  * ### Decoder Settings
  *
@@ -931,9 +1029,9 @@ export enum NodeDiscoveryMode {
  * - **Reconnection Strategy**: Customize how the client should attempt reconnections using `connectionBackoff`.
  *   - `numberOfRetries`: The maximum number of retry attempts with increasing delays.
  *     - After this limit is reached, the retry interval becomes constant.
- *   - `factor`: A multiplier applied to the base delay between retries, specified in milliseconds (e.g., `500` means a 500ms base delay).
- *   - `exponentBase`: The exponential growth factor for delays (e.g., `2` means the delay doubles with each retry).
- *  - `jitterPercent`: An optional percentage of jitter to add to the delay (e.g., `30` means the final delay will vary randomly between 70% and 130% of the calculated delay).
+ *   - `factor`: A multiplier applied to the base delay between retries, specified in milliseconds (e.g., `500` means a 500ms base delay). A value of `0` means the default (`100`) is used.
+ *   - `exponentBase`: The exponential growth factor for delays (e.g., `2` means the delay doubles with each retry). A value of `0` means the default (`2`) is used.
+ *  - `jitterPercent`: An optional percentage of jitter to add to the delay, between `0` and `100` (e.g., `30` means the final delay will vary randomly between 70% and 130% of the calculated delay). A value outside that range is rejected when the client is created.
  *
  * @example
  * ```typescript
@@ -1094,7 +1192,7 @@ export interface BaseClientConfiguration {
     inflightRequestsLimit?: number;
     /**
      * Availability Zone of the client.
-     * If ReadFrom strategy is AZAffinity or AZAffinityReplicasAndPrimary, this setting ensures that readonly commands are directed to nodes within the specified AZ if they exist.
+     * If ReadFrom strategy is AZAffinity, AZAffinityReplicasAndPrimary, or AZAffinityAllNodes, this setting ensures that readonly commands are directed to nodes within the specified AZ if they exist.
      *
      * @example
      * ```typescript
@@ -1103,6 +1201,8 @@ export interface BaseClientConfiguration {
      * configuration.readFrom = 'AZAffinity'; // Directs read operations to nodes within the same AZ
      * Or
      * configuration.readFrom = 'AZAffinityReplicasAndPrimary'; // Directs read operations to any node (primary or replica) within the same AZ
+     * Or
+     * configuration.readFrom = 'AZAffinityAllNodes'; // Spreads read operations round robin across all nodes (primary and replicas) within the same AZ
      * ```
      */
     clientAz?: string;
@@ -1119,23 +1219,25 @@ export interface BaseClientConfiguration {
         /**
          * Number of retry attempts that the client should perform when disconnected from the server, where the time between retries increases.
          * Once the retries have reached the maximum value, the time between retries will remain constant until a reconnect attempt is succesful.
-         * Value must be an integer.
+         * Value must be an integer between 0 and 2^32 - 1; any other value is rejected when the client is created.
          */
         numberOfRetries: number;
         /**
          * The multiplier that will be applied to the waiting time between each retry.
          * This value is specified in milliseconds.
-         * Value must be an integer.
+         * Value must be an integer between 0 and 2^32 - 1; any other value is rejected when the client is created.
+         * A value of 0 means the default (100) is used.
          */
         factor: number;
         /**
          * The exponent base configured for the strategy.
-         * Value must be an integer.
+         * Value must be an integer between 0 and 2^32 - 1; any other value is rejected when the client is created.
+         * A value of 0 means the default (2) is used.
          */
         exponentBase: number;
-        /** The Jitter percent on the calculated duration.
+        /** The Jitter percent on the calculated duration, between 0 and 100.
+         * Any other value, or a non-integer, is rejected when the client is created.
          * If not set, a default value will be used.
-         * Value is optional, and must be an integer.
          */
         jitterPercent?: number;
     };
@@ -1173,12 +1275,30 @@ export interface BaseClientConfiguration {
      * ```
      */
     lazyConnect?: boolean;
+    /**
+     * Connects in the background instead of during client creation or the first command.
+     *
+     * - **Default**: `false`.
+     *
+     * @remarks
+     * `createClient` returns at once and the client retries, as set by `connectionBackoff`,
+     * until the first connection is up. Until then every command fails at once with a
+     * {@link ConnectionError} that includes the last attempt's error, such as `WRONGPASS`, and
+     * `updateConnectionPassword` with `immediateAuth` `false` stores the password for the next
+     * attempt. When set, `lazyConnect` has no effect.
+     */
+    connectInBackground?: boolean;
 
     /**
      * Configuration for automatic compression of values.
      * When enabled, values that meet the minimum size threshold will be
      * automatically compressed before being sent to the server and
      * decompressed when retrieved.
+     *
+     * Some commands are rejected when compression is enabled because they
+     * operate on compressed bytes. For incompatible commands and their reasons,
+     * see
+     * {@link https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands|Valkey GLIDE - Data Compression}.
      *
      * @example
      * ```typescript
@@ -1194,8 +1314,10 @@ export interface BaseClientConfiguration {
      * Client-side cache configuration.
      *
      * @remarks
-     * When provided, enables client-side caching for cacheable commands (GET, HGETALL, SMEMBERS).
+     * When provided, enables client-side caching for cacheable commands (GET, MGET, HGETALL, SMEMBERS).
      * The cache reduces network round-trips and server load by storing frequently accessed data locally.
+     * An MGET response may combine locally cached values with values fetched from the server, so it does not provide
+     * an atomic snapshot across all keys.
      *
      * - **Memory Management**: The cache respects the configured memory limit and evicts entries based on the specified policy.
      * - **TTL Support**: Entries can have optional time-to-live values for automatic expiration.
@@ -1316,6 +1438,8 @@ export interface AdvancedBaseClientConfiguration {
      * such as enabling an insecure mode that bypasses certificate validation.
      */
     tlsAdvancedConfiguration?: {
+        // TODO #7707: Document that root certificates or IAM authentication with `insecure`
+        // is rejected.
         /**
          * Whether to bypass TLS certificate verification.
          *
@@ -1419,7 +1543,13 @@ export enum ObjectType {
     STREAM = "Stream",
 }
 
-function getRequestErrorClass(
+/**
+ * Maps the core's `RequestErrorType` code to the error class every path
+ * raises for it: command responses and the scope acquire.
+ *
+ * @internal
+ */
+export function getRequestErrorClass(
     type: response.RequestErrorType | null | undefined,
 ): typeof RequestError {
     if (type === response.RequestErrorType.Disconnect) {
@@ -1438,6 +1568,10 @@ function getRequestErrorClass(
         return CircuitBreakerError;
     }
 
+    if (type === response.RequestErrorType.Closing) {
+        return ClosingError;
+    }
+
     if (type === response.RequestErrorType.Unspecified) {
         return RequestError;
     }
@@ -1445,9 +1579,21 @@ function getRequestErrorClass(
     return RequestError;
 }
 
+/**
+ * An incoming pub/sub message.
+ *
+ * Each field is decoded with the decoder in effect for the message: the one passed to
+ * {@link BaseClient.tryGetPubSubMessage}, then the `decoder` of `pubsubSubscriptions`, then the
+ * client's `defaultDecoder`. With `Decoder.String`, a field that is not valid UTF-8 is delivered
+ * as a `Buffer` instead of being dropped, so any field can be a `Buffer` even on a client that
+ * uses strings.
+ */
 export interface PubSubMsg {
+    /** The message payload. */
     message: GlideString;
+    /** The channel the message was published to. */
     channel: GlideString;
+    /** The pattern that matched `channel`, for pattern subscriptions; otherwise `null`. */
     pattern?: GlideString | null;
 }
 
@@ -1468,9 +1614,35 @@ type WritePromiseOptions =
     BaseOptions | (BaseOptions & (ClusterBatchOptions | BatchOptions));
 
 /**
+ * @internal
+ * Errors inside a reply come from the native layer as plain `Error` objects
+ * whose `name` is the GLIDE error class. Gives such an error that class's
+ * prototype, so `instanceof` checks work. Other values are left as they are.
+ */
+export function restoreErrorPrototype(value: unknown): void {
+    // Compare by name: the native `Error` can come from another realm (e.g. jest's VM).
+    const error = value as Error | undefined;
+    if (error?.constructor?.name !== "Error") return;
+
+    if (error.name === "TimeoutError") {
+        Object.setPrototypeOf(error, TimeoutError.prototype);
+    } else if (error.name === "ConnectionError") {
+        Object.setPrototypeOf(error, ConnectionError.prototype);
+    } else if (error.name === "RequestError") {
+        Object.setPrototypeOf(error, RequestError.prototype);
+    }
+}
+
+/**
  * Base client interface for GLIDE
  */
 export class BaseClient {
+    private static nativeCreateDirectClient = CreateDirectClient;
+    private static nativeRegisterAddressResolver = registerAddressResolver;
+    private static nativeRemoveAddressResolver = removeAddressResolver;
+    private static nativeRegisterCredentialProvider =
+        registerCredentialProvider;
+    private static nativeRemoveCredentialProvider = removeCredentialProvider;
     protected readonly promiseCallbackFunctions:
         | [PromiseFunction, ErrorFunction, Decoder | undefined][]
         | [PromiseFunction, ErrorFunction][] = [];
@@ -1479,8 +1651,9 @@ export class BaseClient {
     protected defaultDecoder = Decoder.String;
     private readonly pubsubFutures: [PromiseFunction, ErrorFunction][] = [];
     private pendingPushNotification: response.Response[] = [];
-    private config: BaseClientConfiguration | undefined;
+    private config: BaseClientConfiguration;
     private addressResolverKey: string | undefined;
+    private credentialProviderKey: string | undefined;
     protected clientHandle: GlideClientHandle | null = null;
     /** Stores OTel span pointers keyed by callbackIndex for span lifecycle management. */
     private readonly otelSpanPointers = new Map<number, bigint>();
@@ -1490,6 +1663,7 @@ export class BaseClient {
         configuration: connection_request.IConnectionRequest,
     ) {
         if (options.pubsubSubscriptions) {
+            // TODO #7683: Remove if redundant once glide-core rejects Pub/Sub with RESP2.
             if (options.protocol == ProtocolVersion.RESP2) {
                 throw new ConfigurationError(
                     "PubSub subscriptions require RESP3 protocol, but RESP2 was configured.",
@@ -1564,15 +1738,17 @@ export class BaseClient {
                 }),
             });
         } else if (route.type === "primarySlotId") {
+            validateSlotId(route.id);
             return command_request.Routes.create({
-                slotKeyRoute: command_request.SlotIdRoute.create({
+                slotIdRoute: command_request.SlotIdRoute.create({
                     slotType: command_request.SlotTypes.Primary,
                     slotId: route.id,
                 }),
             });
         } else if (route.type === "replicaSlotId") {
+            validateSlotId(route.id);
             return command_request.Routes.create({
-                slotKeyRoute: command_request.SlotIdRoute.create({
+                slotIdRoute: command_request.SlotIdRoute.create({
                     slotType: command_request.SlotTypes.Replica,
                     slotId: route.id,
                 }),
@@ -1661,12 +1837,15 @@ export class BaseClient {
         }
 
         const [callback, context] = this.getPubsubCallbackAndContext(
-            this.config!,
+            this.config,
         );
 
         if (callback) {
-            const pubsubMessage =
-                this.notificationToPubSubMessageSafe(response);
+            const pubsubDecoder = this.getPubsubDecoder();
+            const pubsubMessage = this.notificationToPubSubMessageSafe(
+                response,
+                pubsubDecoder,
+            );
 
             if (pubsubMessage) {
                 callback(pubsubMessage, context);
@@ -1746,12 +1925,14 @@ export class BaseClient {
         this.dropOtelSpanForCallback(response.callbackIdx);
     };
 
-    protected constructor(options?: BaseClientConfiguration) {
+    protected constructor(
+        options: BaseClientConfiguration = { addresses: [] },
+    ) {
         // if logger has been initialized by the external-user on info level this log will be shown
         Logger.log("info", "Client lifetime", `construct client`);
 
         this.config = options;
-        this.defaultDecoder = options?.defaultDecoder ?? Decoder.String;
+        this.defaultDecoder = options.defaultDecoder ?? Decoder.String;
     }
 
     protected getCallbackIndex(): number {
@@ -1770,6 +1951,20 @@ export class BaseClient {
     }
 
     /**
+     * Like {@link ensureClientIsOpen}, but also rejects a client with no native
+     * handle, such as one released back to a `ClientPool`.
+     */
+    private ensureClientIsUsable() {
+        this.ensureClientIsOpen();
+
+        if (!this.clientHandle) {
+            throw new ClosingError(
+                "Client handle not initialized. Please create a new client.",
+            );
+        }
+    }
+
+    /**
      * @internal
      *
      * Creates a promise that resolves or rejects based on the result of a command request.
@@ -1779,6 +1974,7 @@ export class BaseClient {
      * @param options - Optional settings for the write operation, including route, batch options and decoder.
      * @param isAtomic - Indicates whether the operation should be executed atomically (AKA as a Transaction, in the case of a batch). Defaults to `false`.
      * @param raiseOnError - Determines whether to raise an error if any of the commands fails, in the case of a Batch and not a single command. Defaults to `false`.
+     * @param allowPartialResults - Whether a single command sent to several nodes returns each node's reply or error instead of failing on the first node error. Defaults to `false`.
      * @returns A promise that resolves with the result of the command(s) or rejects with an error.
      */
     protected createWritePromise<T>(
@@ -1788,36 +1984,21 @@ export class BaseClient {
         isAtomic = false,
 
         raiseOnError = false,
-    ): Promise<T> {
-        this.ensureClientIsOpen();
 
-        if (!this.clientHandle) {
-            throw new ClosingError(
-                "Client handle not initialized. Please create a new client.",
-            );
-        }
+        allowPartialResults = false,
+    ): Promise<T> {
+        this.ensureClientIsUsable();
 
         if (!Array.isArray(command)) {
-            return this.sendCommand<T>(command, options);
+            return this.sendCommand<T>(command, options, allowPartialResults);
         }
 
         // Batch commands
         return this.sendBatch<T>(command, options, isAtomic, raiseOnError).then(
             (result: T) => {
                 // Patch error prototypes in batch results.
-                // The Rust NAPI layer returns errors as plain JS Error objects with
-                // name="RequestError". We need to re-class them as RequestError instances
-                // so that `instanceof RequestError` checks work correctly.
                 if (Array.isArray(result)) {
-                    for (const item of result) {
-                        if (
-                            item?.constructor?.name === "Error" &&
-                            /* eslint-disable-next-line @typescript-eslint/no-explicit-any */
-                            (item as any).name === "RequestError"
-                        ) {
-                            Object.setPrototypeOf(item, RequestError.prototype);
-                        }
-                    }
+                    result.forEach(restoreErrorPrototype);
                 }
 
                 return result;
@@ -1956,6 +2137,7 @@ export class BaseClient {
     private sendCommand<T>(
         command: command_request.Command,
         options: WritePromiseOptions = {},
+        allowPartialResults = false,
     ): Promise<T> {
         let routeBytes: Uint8Array | undefined;
 
@@ -2022,6 +2204,7 @@ export class BaseClient {
                 argsPointerLow,
                 spanPtr,
                 routeBytes,
+                allowPartialResults,
             );
 
             if (command.argsVecPointer) {
@@ -2271,6 +2454,13 @@ export class BaseClient {
         return [null, null];
     }
 
+    private getPubsubDecoder(): Decoder | undefined {
+        return (
+            this.config as
+                GlideClientConfiguration | GlideClusterClientConfiguration
+        ).pubsubSubscriptions?.decoder;
+    }
+
     public async getPubSubMessage(): Promise<PubSubMsg> {
         if (this.isClosed) {
             throw new ClosingError(
@@ -2280,8 +2470,8 @@ export class BaseClient {
 
         // only throw error if BOTH config exists AND callback exists
         if (
-            this.isPubsubConfigured(this.config!) &&
-            this.getPubsubCallbackAndContext(this.config!)[0]
+            this.isPubsubConfigured(this.config) &&
+            this.getPubsubCallbackAndContext(this.config)[0]
         ) {
             throw new ConfigurationError(
                 "The operation will never complete since messages will be passed to the configured callback.",
@@ -2294,6 +2484,13 @@ export class BaseClient {
         });
     }
 
+    /**
+     * Returns the next queued pub/sub message without waiting, or `null` if none.
+     *
+     * @param decoder - Overrides the subscription `decoder` and the client's `defaultDecoder`
+     *   for this message. With `Decoder.String`, a field that is not valid UTF-8 is returned
+     *   as a `Buffer` instead of being dropped.
+     */
     public tryGetPubSubMessage(decoder?: Decoder): PubSubMsg | null {
         if (this.isClosed) {
             throw new ClosingError(
@@ -2303,13 +2500,16 @@ export class BaseClient {
 
         // only throw error if BOTH config exists AND callback exists
         if (
-            this.isPubsubConfigured(this.config!) &&
-            this.getPubsubCallbackAndContext(this.config!)[0]
+            this.isPubsubConfigured(this.config) &&
+            this.getPubsubCallbackAndContext(this.config)[0]
         ) {
             throw new ConfigurationError(
                 "The operation will never complete since messages will be passed to the configured callback.",
             );
         }
+
+        // Per-call decoder overrides the subscription decoder, which overrides defaultDecoder.
+        const effectiveDecoder = decoder ?? this.getPubsubDecoder();
 
         let msg: PubSubMsg | null = null;
         this.completePubSubFuturesSafe();
@@ -2318,7 +2518,7 @@ export class BaseClient {
             const pushNotification = this.pendingPushNotification.shift()!;
             msg = this.notificationToPubSubMessageSafe(
                 pushNotification,
-                decoder,
+                effectiveDecoder,
             );
         }
 
@@ -2330,12 +2530,16 @@ export class BaseClient {
     ): PubSubMsg | null {
         let msg: PubSubMsg | null = null;
         const responsePointer = pushNotification.respPointer;
-        let nextPushNotificationValue: Record<string, unknown> = {};
+        // `decoder` is already resolved by the caller: per-call decoder, then the
+        // subscription decoder. The client's `defaultDecoder` is the last fallback.
         const isStringDecoder =
             (decoder ?? this.defaultDecoder) === Decoder.String;
 
         if (responsePointer) {
-            nextPushNotificationValue =
+            // The native layer decodes the fields. With a string decoder, a field that is
+            // not valid UTF-8 comes back as a Buffer instead of throwing, so the message
+            // is delivered. The pointer is consumed by this single call.
+            const nextPushNotificationValue =
                 typeof responsePointer === "number"
                     ? (valueFromPointer(
                           responsePointer,
@@ -2349,13 +2553,7 @@ export class BaseClient {
 
             const messageKind = nextPushNotificationValue["kind"];
 
-            if (messageKind === "Disconnect") {
-                Logger.log(
-                    "warn",
-                    "disconnect notification",
-                    "Transport disconnected, messages might be lost",
-                );
-            } else if (
+            if (
                 messageKind === "Message" ||
                 messageKind === "PMessage" ||
                 messageKind === "SMessage"
@@ -2377,34 +2575,23 @@ export class BaseClient {
                         pattern: null,
                     };
                 }
-            } else if (
-                messageKind === "PSubscribe" ||
-                messageKind === "Subscribe" ||
-                messageKind === "SSubscribe" ||
-                messageKind === "Unsubscribe" ||
-                messageKind === "SUnsubscribe" ||
-                messageKind === "PUnsubscribe"
-            ) {
-                // pass
-            } else {
-                Logger.log(
-                    "error",
-                    "unknown notification",
-                    `Unknown notification: '${messageKind}'`,
-                );
             }
         }
 
         return msg;
     }
     completePubSubFuturesSafe() {
+        const pubsubDecoder = this.getPubsubDecoder();
+
         while (
             this.pendingPushNotification.length > 0 &&
             this.pubsubFutures.length > 0
         ) {
             const nextPushNotification = this.pendingPushNotification.shift()!;
-            const pubsubMessage =
-                this.notificationToPubSubMessageSafe(nextPushNotification);
+            const pubsubMessage = this.notificationToPubSubMessageSafe(
+                nextPushNotification,
+                pubsubDecoder,
+            );
 
             if (pubsubMessage) {
                 const [resolve] = this.pubsubFutures.shift()!;
@@ -2445,7 +2632,6 @@ export class BaseClient {
      * Get the value of `key` and optionally set its expiration. `GETEX` is similar to {@link get}.
      *
      * @see {@link https://valkey.io/commands/getex/|valkey.op} for more details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param key - The key to retrieve from the database.
      * @param options - (Optional) Additional Parameters:
@@ -2547,17 +2733,16 @@ export class BaseClient {
         );
     }
 
-    /** Set the given key with the given value. Return value is dependent on the passed options.
+    /**
+     * Sets the value of a key with the given options.
      *
      * @see {@link https://valkey.io/commands/set/|valkey.io} for details.
      *
      * @param key - The key to store.
-     * @param value - The value to store with the given key.
+     * @param value - The value to store with the given `key`.
      * @param options - (Optional) See {@link SetOptions} and {@link DecoderOption}.
-     * @returns - If the value is successfully set, return OK.
-     * If `conditional` in `options` is not set, the value will be set regardless of prior value existence.
-     * If value isn't set because of `onlyIfExists` or `onlyIfDoesNotExist` or `onlyIfEqual` conditions, return `null`.
-     * If `returnOldValue` is set, return the old value as a string.
+     * @returns If `returnOldValue` is not set, `"OK"` if the key was set, or `null` if the condition was not met.
+     * If `returnOldValue` is set, the old value stored at `key`, or `null` if `key` did not exist.
      *
      * @example
      * ```typescript
@@ -2594,6 +2779,17 @@ export class BaseClient {
      * console.log(result6);
      * // Output: null
      * // Value wasn't set because the comparisonValue is not equal to the current value of `key`. Value of `key` remains "new_value".
+     *
+     * // Example usage of set method with conditional option IFNE
+     * const result7 = await client.set("key", "another_new_value", {conditionalSet: "onlyIfNotEqual", comparisonValue: "new_value"});
+     * console.log(result7);
+     * // Output: null
+     * // Value wasn't set because the comparisonValue is equal to the current value of `key`. Value of `key` remains "new_value".
+     *
+     * const result8 = await client.set("key", "another_new_value", {conditionalSet: "onlyIfNotEqual", comparisonValue: "value we will compare to"});
+     * console.log(result8);
+     * // Output: 'OK'
+     * // Set "another_new_value" to "key" only if comparisonValue is not equal to the current value of "key".
      * ```
      */
     public async set(
@@ -2818,7 +3014,7 @@ export class BaseClient {
     /**
      * Move `key` from the currently selected database to the database specified by `dbIndex`.
      *
-     * @remarks Move is available for cluster mode since Valkey 9.0.0 and above.
+     * @since Valkey 9.0.0 for cluster client.
      *
      * @see {@link https://valkey.io/commands/move/|valkey.io} for more details.
      *
@@ -2908,7 +3104,7 @@ export class BaseClient {
      * no action.
      *
      * @see {@link https://valkey.io/commands/copy/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.2.0. destinationDB parameter for cluster mode is supported since Valkey 9.0.0 and above
+     * @since Valkey 9.0.0 for cluster client.
      *
      * @param source - The key to the source value.
      * @param destination - The key where the value should be copied to.
@@ -3203,7 +3399,6 @@ export class BaseClient {
      * Reads the array of bits representing the string that is held at `key` based on the specified `subcommands`.
      *
      * @see {@link https://valkey.io/commands/bitfield_ro/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.0.0.
      *
      * @param key - The key of the string.
      * @param subcommands - The {@link BitFieldGet} subcommands to be performed.
@@ -3621,7 +3816,6 @@ export class BaseClient {
      * Returns a random field name from the hash value stored at `key`.
      *
      * @see {@link https://valkey.io/commands/hrandfield/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param key - The key of the hash.
      * @param options - (Optional) See {@link DecoderOption}.
@@ -3721,7 +3915,6 @@ export class BaseClient {
      * Retrieves up to `count` random field names from the hash value stored at `key`.
      *
      * @see {@link https://valkey.io/commands/hrandfield/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param key - The key of the hash.
      * @param count - The number of field names to return.
@@ -3752,7 +3945,6 @@ export class BaseClient {
      * value stored at `key`.
      *
      * @see {@link https://valkey.io/commands/hrandfield/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param key - The key of the hash.
      * @param count - The number of field names to return.
@@ -3787,7 +3979,7 @@ export class BaseClient {
      *
      * @param key - The key of the hash.
      * @param fieldsAndValues - A map or array of field-value pairs to set.
-     * @param options - Optional parameters including field conditional changes and expiry settings.
+     * @param options - Optional parameters including key and field conditional changes and expiry settings.
      *                  See {@link HSetExOptions}.
      * @returns A number of fields that were set.
      *
@@ -3838,9 +4030,17 @@ export class BaseClient {
      *     }
      * );
      * console.log(updateResult); // 0 or 1 depending on whether field1 exists
+     *
+     * // Set fields only if the key already exists.
+     * const keyExistsResult = await client.hsetex(
+     *     "myHash",
+     *     { field1: "newValue1" },
+     *     { keyConditionalChange: ConditionalChange.ONLY_IF_EXISTS }
+     * );
+     * console.log(keyExistsResult); // 1 - "myHash" exists, so the field was set
      * ```
      *
-     * @since Valkey 9.0.0
+     * @since Valkey 9.0.0.
      * @see {@link https://valkey.io/commands/hsetex/|valkey.io}
      */
     public async hsetex(
@@ -3907,7 +4107,7 @@ export class BaseClient {
      * console.log(timestampValues); // ["value5"] - field expires in 1 minute
      * ```
      *
-     * @since Valkey 9.0.0
+     * @since Valkey 9.0.0.
      * @see {@link https://valkey.io/commands/hgetex/|valkey.io}
      */
     public async hgetex(
@@ -3919,6 +4119,40 @@ export class BaseClient {
             createHGetEx(key, fields, options),
             options,
         );
+    }
+
+    /**
+     * Gets and deletes the values associated with the specified `fields` in the hash
+     * stored at `key`. This is an atomic get-and-delete operation.
+     *
+     * @param key - The key of the hash.
+     * @param fields - The fields in the hash stored at `key` to retrieve and delete.
+     * @param options - (Optional) See {@link DecoderOption}.
+     * @returns An array of values associated with the given fields, in the same order
+     *          as they are requested. For every field that does not exist in the hash,
+     *          a null value is returned. If `key` does not exist, returns an array of
+     *          null values. The key is deleted automatically when its last field is removed.
+     *
+     * @example
+     * ```typescript
+     * // Get and delete fields from a hash
+     * const values = await client.hgetdel("myHash", ["field1", "field2"]);
+     * console.log(values); // ["value1", "value2"] - the fields are now removed
+     *
+     * // Fields that do not exist return null
+     * const mixed = await client.hgetdel("myHash", ["field3", "missing"]);
+     * console.log(mixed); // ["value3", null]
+     * ```
+     *
+     * @since Valkey 9.1.0.
+     * @see {@link https://valkey.io/commands/hgetdel/|valkey.io}
+     */
+    public async hgetdel(
+        key: GlideString,
+        fields: GlideString[],
+        options?: DecoderOption,
+    ): Promise<(GlideString | null)[]> {
+        return this.createWritePromise(createHGetDel(key, fields), options);
     }
 
     /**
@@ -4505,7 +4739,6 @@ export class BaseClient {
      * stored at `destination` depending on `whereFrom`, see {@link ListDirection}.
      *
      * @see {@link https://valkey.io/commands/lmove/|valkey.io} for details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param source - The key to the source list.
      * @param destination - The key to the destination list.
@@ -4557,7 +4790,6 @@ export class BaseClient {
      * @see {@link https://valkey.io/commands/blmove/|valkey.io} for details.
      * @remarks When in cluster mode, both `source` and `destination` must map to the same hash slot.
      * @remarks `BLMOVE` is a client blocking command, see {@link https://glide.valkey.io/how-to/connection-management/#blocking-commands|Valkey GLIDE Documentation} for more details and best practices.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param source - The key to the source list.
      * @param destination - The key to the destination list.
@@ -5061,7 +5293,7 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/sintercard/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param keys - The keys of the sets.
      * @param options - (Optional) Additional parameters:
@@ -5268,11 +5500,54 @@ export class BaseClient {
         return this.createWritePromise(createSIsMember(key, member));
     }
 
+    /** Returns if `member` is a member of the set stored at `key`,
+     * or `-1` if `key` does not exist.
+     *
+     * @see {@link https://valkey.io/commands/sismember/|valkey.io} for more details.
+     * @since Valkey 9.2.0.
+     *
+     * @param key - The key of the set.
+     * @param member - The member to check for existence in the set.
+     * @returns A status code indicating membership:
+     * - `1`: The member exists in the set.
+     * - `0`: The key exists but the member does not exist in the set.
+     * - `-1`: The key does not exist.
+     *
+     * @example
+     * ```typescript
+     * const result = await client.sismemberIfExists("my_set", "member1");
+     * console.log(result);
+     * // Output: 1
+     * // Indicates that `member1` exists in the set `my_set`.
+     * ```
+     *
+     * @example
+     * ```typescript
+     * const result = await client.sismemberIfExists("my_set", "non_existing_member");
+     * console.log(result);
+     * // Output: 0
+     * // Indicates that `my_set` exists but `non_existing_member` does not exist in it.
+     * ```
+     *
+     * @example
+     * ```typescript
+     * const result = await client.sismemberIfExists("non_existing_set", "member1");
+     * console.log(result);
+     * // Output: -1
+     * // Indicates that `non_existing_set` does not exist.
+     * ```
+     */
+    public async sismemberIfExists(
+        key: GlideString,
+        member: GlideString,
+    ): Promise<number> {
+        return this.createWritePromise(createSIsMember(key, member, true));
+    }
+
     /**
      * Checks whether each member is contained in the members of the set stored at `key`.
      *
      * @see {@link https://valkey.io/commands/smismember/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param key - The key of the set to check.
      * @param members - A list of members to check for existence in the set.
@@ -5581,7 +5856,7 @@ export class BaseClient {
      * To get the expiration with millisecond precision, use {@link pexpiretime}.
      *
      * @see {@link https://valkey.io/commands/expiretime/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param key - The `key` to determine the expiration value of.
      * @returns The expiration Unix timestamp in seconds, `-2` if `key` does not exist or `-1` if `key` exists but has no associated expire.
@@ -5682,7 +5957,7 @@ export class BaseClient {
      * Returns the absolute Unix timestamp (since January 1, 1970) at which the given `key` will expire, in milliseconds.
      *
      * @see {@link https://valkey.io/commands/pexpiretime/|valkey.io} for details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param key - The `key` to determine the expiration value of.
      * @returns The expiration Unix timestamp in seconds, `-2` if `key` does not exist or `-1` if `key` exists but has no associated expire.
@@ -5802,7 +6077,7 @@ export class BaseClient {
      * Returns the original source code of a script in the script cache.
      *
      * @see {@link https://valkey.io/commands/script-show|valkey.io} for more details.
-     * @remarks Since Valkey version 8.0.0.
+     * @since Valkey 8.0.0.
      *
      * @param sha1 - The SHA1 digest of the script.
      * @param options - (Optional) See {@link DecoderOption}.
@@ -5833,11 +6108,11 @@ export class BaseClient {
      * @param key - The key of the stream.
      * @param start - The starting stream entry ID bound for the range.
      *     - Use `value` to specify a stream entry ID.
-     *     - Use `isInclusive: false` to specify an exclusive bounded stream entry ID. This is only available starting with Valkey version 6.2.0.
+     *     - Use `isInclusive: false` to specify an exclusive bounded stream entry ID.
      *     - Use `InfBoundary.NegativeInfinity` to start with the minimum available ID.
      * @param end - The ending stream entry ID bound for the range.
      *     - Use `value` to specify a stream entry ID.
-     *     - Use `isInclusive: false` to specify an exclusive bounded stream entry ID. This is only available starting with Valkey version 6.2.0.
+     *     - Use `isInclusive: false` to specify an exclusive bounded stream entry ID.
      *     - Use `InfBoundary.PositiveInfinity` to end with the maximum available ID.
      * @param options - (Optional) Additional parameters:
      * - (Optional) `count`: the maximum count of stream entries to return.
@@ -5880,11 +6155,11 @@ export class BaseClient {
      * @param key - The key of the stream.
      * @param end - The ending stream entry ID bound for the range.
      *     - Use `value` to specify a stream entry ID.
-     *     - Use `isInclusive: false` to specify an exclusive bounded stream entry ID. This is only available starting with Valkey version 6.2.0.
+     *     - Use `isInclusive: false` to specify an exclusive bounded stream entry ID.
      *     - Use `InfBoundary.PositiveInfinity` to end with the maximum available ID.
      * @param start - The ending stream ID bound for the range.
      *     - Use `value` to specify a stream entry ID.
-     *     - Use `isInclusive: false` to specify an exclusive bounded stream entry ID. This is only available starting with Valkey version 6.2.0.
+     *     - Use `isInclusive: false` to specify an exclusive bounded stream entry ID.
      *     - Use `InfBoundary.NegativeInfinity` to start with the minimum available ID.
      * @param options - (Optional) Additional parameters:
      * - (Optional) `count`: the maximum count of stream entries to return.
@@ -6082,7 +6357,7 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/zintercard/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param keys - The keys of the sorted sets to intersect.
      * @param options - (Optional) Additional parameters:
@@ -6110,7 +6385,6 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/zdiff/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param keys - The keys of the sorted sets.
      * @param options - (Optional) See {@link DecoderOption}.
@@ -6141,7 +6415,6 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/zdiff/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param keys - The keys of the sorted sets.
      * @param options - (Optional) See {@link DecoderOption}.
@@ -6176,7 +6449,6 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/zdiffstore/|valkey.io} for more details.
      * @remarks When in cluster mode, all keys in `keys` and `destination` must map to the same hash slot.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param destination - The key for the resulting sorted set.
      * @param keys - The keys of the sorted sets to compare.
@@ -6316,7 +6588,6 @@ export class BaseClient {
      * Returns the scores associated with the specified `members` in the sorted set stored at `key`.
      *
      * @see {@link https://valkey.io/commands/zmscore/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param key - The key of the sorted set.
      * @param members - A list of members in the sorted set.
@@ -6485,7 +6756,6 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/zrangestore/|valkey.io} for more details.
      * @remarks When in cluster mode, `destination` and `source` must map to the same hash slot.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param destination - The key for the destination sorted set.
      * @param source - The key of the source sorted set.
@@ -6586,8 +6856,6 @@ export class BaseClient {
      *
      * @remarks When in cluster mode, all keys in `keys` must map to the same hash slot.
      *
-     * @remarks Since Valkey version 6.2.0.
-     *
      * @see {@link https://valkey.io/commands/zinter/|valkey.io} for details.
      *
      * @param keys - The keys of the sorted sets.
@@ -6619,8 +6887,6 @@ export class BaseClient {
      * @remarks When in cluster mode, all keys in `keys` must map to the same hash slot.
      *
      * @see {@link https://valkey.io/commands/zinter/|valkey.io} for details.
-     *
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param keys - The keys of the sorted sets with possible formats:
      *  - `GlideString[]` - for keys only.
@@ -6665,7 +6931,6 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/zunion/|valkey.io} for details.
      * @remarks When in cluster mode, all keys in `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param keys - The keys of the sorted sets.
      * @param options - (Optional) See {@link DecoderOption}.
@@ -6695,8 +6960,6 @@ export class BaseClient {
      * @remarks When in cluster mode, all keys in `keys` must map to the same hash slot.
      *
      * @see {@link https://valkey.io/commands/zunion/|valkey.io} for details.
-     *
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param keys - The keys of the sorted sets with possible formats:
      *  - string[] - for keys only.
@@ -6962,7 +7225,7 @@ export class BaseClient {
      *
      * @param keys - The keys of the sorted sets.
      * @param timeout - The number of seconds to wait for a blocking operation to complete. A value of
-     *     `0` will block indefinitely. Since 6.0.0: timeout is interpreted as a double instead of an integer.
+     *     `0` will block indefinitely.
      * @param options - (Optional) See {@link DecoderOption}.
      * @returns An `array` containing the key where the member was popped out, the member, itself, and the member score.
      *     If no member could be popped and the `timeout` expired, returns `null`.
@@ -7041,7 +7304,7 @@ export class BaseClient {
      *
      * @param keys - The keys of the sorted sets.
      * @param timeout - The number of seconds to wait for a blocking operation to complete. A value of
-     *     `0` will block indefinitely. Since 6.0.0: timeout is interpreted as a double instead of an integer.
+     *     `0` will block indefinitely.
      * @param options - (Optional) See {@link DecoderOption}.
      * @returns An `array` containing the key where the member was popped out, the member, itself, and the member score.
      *     If no member could be popped and the `timeout` expired, returns `null`.
@@ -7288,7 +7551,7 @@ export class BaseClient {
      * Returns the rank of `member` in the sorted set stored at `key` with its score, where scores are ordered from the lowest to highest.
      *
      * @see {@link https://valkey.io/commands/zrank/|valkey.io} for more details.
-     * @remarks Since Valkey version 7.2.0.
+     * @since Valkey 7.2.0.
      *
      * @param key - The key of the sorted set.
      * @param member - The member whose rank is to be retrieved.
@@ -7352,7 +7615,7 @@ export class BaseClient {
      * score, where scores are ordered from the highest to lowest, starting from `0`.
      *
      * @see {@link https://valkey.io/commands/zrevrank/|valkey.io} for more details.
-     * @remarks Since Valkey version 7.2.0.
+     * @since Valkey 7.2.0.
      *
      * @param key - The key of the sorted set.
      * @param member - The member whose rank is to be retrieved.
@@ -7780,7 +8043,6 @@ export class BaseClient {
      * Transfers ownership of pending stream entries that match the specified criteria.
      *
      * @see {@link https://valkey.io/commands/xautoclaim/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param key - The key of the stream.
      * @param group - The consumer group name.
@@ -7856,7 +8118,6 @@ export class BaseClient {
      * Transfers ownership of pending stream entries that match the specified criteria.
      *
      * @see {@link https://valkey.io/commands/xautoclaim/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param key - The key of the stream.
      * @param group - The consumer group name.
@@ -8016,7 +8277,6 @@ export class BaseClient {
      * - (Optional) `fullOptions`: If `true`, returns verbose information with a limit of the first 10 PEL entries.
      * If `number` is specified, returns verbose information limiting the returned PEL entries.
      * If `0` is specified, returns verbose information with no limit.
-     * @remark `fullOptions` - Available since Valkey version 6.0.0
      * - (Optional) `decoder`: see {@link DecoderOption}.
      * @returns A {@link ReturnTypeXinfoStream} of detailed stream information for the given `key`. See
      *     the example for a sample response.
@@ -8154,6 +8414,7 @@ export class BaseClient {
         AZAffinityReplicasAndPrimary:
             connection_request.ReadFrom.AZAffinityReplicasAndPrimary,
         allNodes: connection_request.ReadFrom.AllNodes,
+        AZAffinityAllNodes: connection_request.ReadFrom.AZAffinityAllNodes,
     };
 
     /**
@@ -8603,7 +8864,7 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/fcall/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param func - The function name.
      * @param keys - A list of `keys` accessed by the function. To ensure the correct execution of functions,
@@ -8632,7 +8893,7 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/fcall/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param func - The function name.
      * @param keys - A list of `keys` accessed by the function. To ensure the correct execution of functions,
@@ -8668,7 +8929,6 @@ export class BaseClient {
      * an `array` of indices of matching elements within the list.
      *
      * @see {@link https://valkey.io/commands/lpos/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.0.6.
      *
      * @param key - The name of the list.
      * @param element - The value to search for within the list.
@@ -8779,7 +9039,6 @@ export class BaseClient {
      * which are within the borders of the area specified by a given shape.
      *
      * @see {@link https://valkey.io/commands/geosearch/|valkey.io} for more details.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param key - The key of the sorted set.
      * @param searchFrom - The query's center point options, could be one of:
@@ -8866,7 +9125,6 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/geosearchstore/|valkey.io} for more details.
      * @remarks When in cluster mode, `destination` and `source` must map to the same hash slot.
-     * @remarks Since Valkey version 6.2.0.
      *
      * @param destination - The key of the destination sorted set.
      * @param source - The key of the sorted set.
@@ -8977,7 +9235,7 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/zmpop/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param keys - The keys of the sorted sets.
      * @param modifier - The element pop criteria - either {@link ScoreFilter.MIN} or
@@ -9024,7 +9282,7 @@ export class BaseClient {
      * @see {@link https://valkey.io/commands/bzmpop/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
      * @remarks `BZMPOP` is a client blocking command, see {@link https://glide.valkey.io/how-to/connection-management/#blocking-commands | Valkey GLIDE Documentation} for more details and best practices.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param keys - The keys of the sorted sets.
      * @param modifier - The element pop criteria - either {@link ScoreFilter.MIN} or
@@ -9244,7 +9502,7 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/lcs/|valkey.io} for more details.
      * @remarks When in cluster mode, `key1` and `key2` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param key1 - The key that stores the first string.
      * @param key2 - The key that stores the second string.
@@ -9274,7 +9532,7 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/lcs/|valkey.io} for more details.
      * @remarks When in cluster mode, `key1` and `key2` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param key1 - The key that stores the first string.
      * @param key2 - The key that stores the second string.
@@ -9307,7 +9565,7 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/lcs/|valkey.io} for more details.
      * @remarks When in cluster mode, `key1` and `key2` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param key1 - The key that stores the first string.
      * @param key2 - The key that stores the second string.
@@ -9551,11 +9809,61 @@ export class BaseClient {
     }
 
     /**
+     * Deletes `key` if its value meets the given condition.
+     *
+     * @see {@link https://valkey.io/commands/delex/|valkey.io} for more details.
+     *
+     * @param key - The key to delete.
+     * @param options - The condition for deleting the key.
+     * @returns `true` if `key` was deleted, `false` otherwise.
+     *
+     * @example
+     * ```typescript
+     * await client.set("key", "value");
+     * console.log(await client.delex("key", { condition: "onlyIfEqual", value: "other_value" })); // Output: false
+     * console.log(await client.delex("key", { condition: "onlyIfNotEqual", value: "value" })); // Output: false
+     * console.log(await client.delex("key", { condition: "onlyIfEqual", value: "value" })); // Output: true
+     * ```
+     *
+     * @since Valkey 9.2.0
+     */
+    public async delex(
+        key: GlideString,
+        options: DelexOptions,
+    ): Promise<boolean> {
+        return this.createWritePromise(createDelEx(key, options));
+    }
+
+    /**
+     * Deletes `key` if its value equals `value`.
+     *
+     * @see {@link https://valkey.io/commands/delifeq/|valkey.io} for more details.
+     *
+     * @param key - The key to delete.
+     * @param value - The value to compare against the key.
+     * @returns `true` if `key` was deleted, `false` otherwise.
+     *
+     * @example
+     * ```typescript
+     * const deleted = await client.delifeq("key", "value");
+     * console.log(deleted); // Output: true
+     * ```
+     *
+     * @since Valkey 9.0.0
+     */
+    public async delifeq(
+        key: GlideString,
+        value: GlideString,
+    ): Promise<boolean> {
+        return this.createWritePromise(createDelIfEq(key, value));
+    }
+
+    /**
      * Pops one or more elements from the first non-empty list from the provided `keys`.
      *
      * @see {@link https://valkey.io/commands/lmpop/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param keys - An array of keys.
      * @param direction - The direction based on which elements are popped from - see {@link ListDirection}.
@@ -9597,7 +9905,7 @@ export class BaseClient {
      *
      * @see {@link https://valkey.io/commands/blmpop/|valkey.io} for more details.
      * @remarks When in cluster mode, all `keys` must map to the same hash slot.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      *
      * @param keys - An array of keys.
      * @param direction - The direction based on which elements are popped from - see {@link ListDirection}.
@@ -9736,7 +10044,7 @@ export class BaseClient {
      * @see {@link https://valkey.io/commands/sort/|valkey.io} for more details.
      * @remarks When in cluster mode, both `key` and the patterns specified in {@link SortOptions.byPattern}
      * and {@link SortOptions.getPatterns} must map to the same hash slot. The use of {@link SortOptions.byPattern}
-     * and {@link SortOptions.getPatterns} in cluster mode is supported since Valkey version 8.0.
+     * and {@link SortOptions.getPatterns} in cluster mode is supported since Valkey 8.0.0.
      * @param key - The key of the list, set, or sorted set to be sorted.
      * @param options - (Optional) The {@link SortOptions} and {@link DecoderOption}.
      *
@@ -9769,10 +10077,10 @@ export class BaseClient {
      * This command is routed depending on the client's {@link ReadFrom} strategy.
      *
      * @see {@link https://valkey.io/commands/sort/|valkey.io} for more details.
-     * @remarks Since Valkey version 7.0.0.
+     * @since Valkey 7.0.0.
      * @remarks When in cluster mode, both `key` and the patterns specified in {@link SortOptions.byPattern}
      * and {@link SortOptions.getPatterns} must map to the same hash slot. The use of {@link SortOptions.byPattern}
-     * and {@link SortOptions.getPatterns} in cluster mode is supported since Valkey version 8.0.
+     * and {@link SortOptions.getPatterns} in cluster mode is supported since Valkey 8.0.0.
      * @param key - The key of the list, set, or sorted set to be sorted.
      * @param options - (Optional) The {@link SortOptions} and {@link DecoderOption}.
      * @returns An `Array` of sorted elements
@@ -9810,7 +10118,7 @@ export class BaseClient {
      * @see {@link https://valkey.io/commands/sort|valkey.io} for more details.
      * @remarks When in cluster mode, `key`, `destination` and the patterns specified in {@link SortOptions.byPattern}
      * and {@link SortOptions.getPatterns} must map to the same hash slot. The use of {@link SortOptions.byPattern}
-     * and {@link SortOptions.getPatterns} in cluster mode is supported since Valkey version 8.0.
+     * and {@link SortOptions.getPatterns} in cluster mode is supported since Valkey 8.0.0.
      *
      * @param key - The key of the list, set, or sorted set to be sorted.
      * @param destination - The key where the sorted result will be stored.
@@ -9847,6 +10155,8 @@ export class BaseClient {
     protected createClientRequest(
         options: BaseClientConfiguration,
     ): connection_request.IConnectionRequest {
+        validateConnectionBackoff(options.connectionBackoff);
+
         const readFrom = options.readFrom
             ? this.MAP_READ_FROM_STRATEGY[options.readFrom]
             : connection_request.ReadFrom.Primary;
@@ -9900,11 +10210,24 @@ export class BaseClient {
         const protocol = options.protocol as
             connection_request.ProtocolVersion | undefined;
 
-        // Validate that clientAz is set when using AZ affinity strategies
+        // Normalize clientAz: trim surrounding whitespace and treat a blank value as
+        // absent. The core compares availability zones with exact equality and never
+        // trims, so an untrimmed or whitespace-only value (e.g. " us-east-1a " or
+        // "   ") would match no node and silently fall through to the AZ-affinity
+        // all-nodes fallback. This mirrors Java's ConnectionManager.resolveClientAz.
+        const trimmedClientAz = options.clientAz?.trim();
+        const clientAz =
+            trimmedClientAz === undefined || trimmedClientAz === ""
+                ? undefined
+                : trimmedClientAz;
+
+        // Validate that clientAz is set when using AZ affinity strategies. The set of
+        // AZ-scoped strategies is declared once (AZ_AFFINITY_READ_FROM_STRATEGIES) so a
+        // newly added AZ strategy cannot silently skip this check.
         if (
-            (options.readFrom === "AZAffinity" ||
-                options.readFrom === "AZAffinityReplicasAndPrimary") &&
-            !options.clientAz
+            options.readFrom !== undefined &&
+            AZ_AFFINITY_READ_FROM_STRATEGIES.has(options.readFrom) &&
+            !clientAz
         ) {
             throw new ConfigurationError(
                 `clientAz must be set when readFrom is set to ${options.readFrom}`,
@@ -9943,9 +10266,10 @@ export class BaseClient {
             authenticationInfo,
             databaseId: options.databaseId,
             inflightRequestsLimit: options.inflightRequestsLimit,
-            clientAz: options.clientAz ?? null,
+            clientAz: clientAz ?? null,
             connectionRetryStrategy: options.connectionBackoff,
             lazyConnect: options.lazyConnect ?? false,
+            connectInBackground: options.connectInBackground ?? false,
             clientSideCache,
         };
 
@@ -10041,38 +10365,103 @@ export class BaseClient {
     protected async connectToServer(
         options: BaseClientConfiguration,
     ): Promise<void> {
-        const request = this.createClientRequest(options);
-
-        if (options.addressResolver) {
-            this.addressResolverKey = registerAddressResolver(
-                options.addressResolver,
-            );
-            request.addressResolverKey = this.addressResolverKey;
-        }
-
         try {
+            const credentials = options.credentials;
+            const credentialProvider =
+                credentials && "iamConfig" in credentials
+                    ? (
+                          credentials.iamConfig as {
+                              credentialProvider?: unknown;
+                          }
+                      ).credentialProvider
+                    : undefined;
+
+            if (
+                credentialProvider !== undefined &&
+                typeof credentialProvider !== "function"
+            ) {
+                throw new ConfigurationError(
+                    "credentialProvider must be a function or undefined.",
+                );
+            }
+
+            const request = this.createClientRequest(options);
+
+            if (options.addressResolver) {
+                this.addressResolverKey =
+                    BaseClient.nativeRegisterAddressResolver(
+                        options.addressResolver,
+                    );
+                request.addressResolverKey = this.addressResolverKey;
+            }
+
+            if (credentialProvider) {
+                this.credentialProviderKey =
+                    BaseClient.nativeRegisterCredentialProvider(
+                        credentialProvider as GlideCredentialProvider,
+                    );
+                request.credentialProviderKey = this.credentialProviderKey;
+            }
+
             const connectionRequestBytes = Buffer.from(
                 connection_request.ConnectionRequest.encode(
                     connection_request.ConnectionRequest.create(request),
                 ).finish(),
             );
 
-            this.clientHandle = await CreateDirectClient(
+            // Keep the exact bytes used to connect for scopedConnection().
+            setScopeConnectionRequest(this, connectionRequestBytes);
+
+            this.clientHandle = await BaseClient.createNativeClient(
                 connectionRequestBytes,
                 this.handleResponsesAvailable,
             );
+            // Native direct creation consumed the provider claim only after
+            // successful GlideClientHandle conversion.
+            this.credentialProviderKey = undefined;
             Logger.log(
                 "info",
                 "Client lifetime",
                 "Client connection established",
             );
         } catch (err) {
-            if (this.addressResolverKey) {
-                removeAddressResolver(this.addressResolverKey);
-                this.addressResolverKey = undefined;
-            }
-
+            this.cleanupConnectionRegistrations();
             throw err;
+        }
+    }
+
+    /** Creates the native client handle; a failure rejects with a `ValkeyError`. */
+    private static async createNativeClient(
+        connectionRequestBytes: Uint8Array,
+        wakeCallback: () => void,
+    ): Promise<GlideClientHandle> {
+        try {
+            return await BaseClient.nativeCreateDirectClient(
+                connectionRequestBytes,
+                wakeCallback,
+            );
+        } catch (error) {
+            throw toClientCreationError(error);
+        }
+    }
+
+    /** Remove setup registrations exactly once. */
+    private cleanupConnectionRegistrations(): void {
+        const addressResolverKey = this.addressResolverKey;
+        const credentialProviderKey = this.credentialProviderKey;
+        this.addressResolverKey = undefined;
+        this.credentialProviderKey = undefined;
+
+        try {
+            if (addressResolverKey) {
+                BaseClient.nativeRemoveAddressResolver(addressResolverKey);
+            }
+        } finally {
+            if (credentialProviderKey) {
+                BaseClient.nativeRemoveCredentialProvider(
+                    credentialProviderKey,
+                );
+            }
         }
     }
 
@@ -10110,26 +10499,87 @@ export class BaseClient {
     }
 
     /**
+     * Acquire an isolated execution scope on this client: a dedicated connection
+     * for operations that need per-connection state, such as `WATCH`/`MULTI`/`EXEC`
+     * transactions, `CLIENT TRACKING`, and blocking commands.
+     *
+     * The scope runs on its own connection through glide-core rather than the
+     * shared multiplexed one, so its state does not affect other commands on this
+     * client. This works on both a standalone client and a pool-borrowed client;
+     * the connection request captured at connect time is reused, so the caller
+     * does not have to produce any bytes.
+     *
+     * Release the scope when finished, or wrap it in a `try`/`finally`.
+     *
+     * @example
+     * ```typescript
+     * const scope = await client.scopedConnection();
+     * try {
+     *     await scope.watch("key");
+     *     const value = await scope.get("key");
+     *     await scope.multi();
+     *     await scope.set("key", String(Number(value ?? "0") + 1));
+     *     await scope.exec();
+     * } finally {
+     *     scope.release();
+     * }
+     * ```
+     *
+     * @param routingKey - In cluster mode, the key whose hash slot decides which
+     *     node the scope connects to. Every key used in the scope must hash to the
+     *     same slot. Defaults to slot 0.
+     * @param timeoutMs - Maximum time to wait for a scope, in milliseconds.
+     *     Default: 5000.
+     * @returns A new {@link IsolatedScope}.
+     * @throws {TimeoutError} if no scope became available within `timeoutMs`.
+     * @throws {ClosingError} if the client was closed while waiting.
+     * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
+     */
+    public async scopedConnection(
+        routingKey?: string,
+        timeoutMs = 5000,
+    ): Promise<IsolatedScope> {
+        this.ensureClientIsUsable();
+        return IsolatedScope.acquire(this, routingKey, timeoutMs);
+    }
+
+    /**
+     * @internal
+     * Rejects every pending call with a {@link ClosingError}. Settled slots are no-ops.
+     */
+    public rejectPendingCalls(errorMessage?: string): void {
+        this.promiseCallbackFunctions.forEach(([, reject]) => {
+            reject(new ClosingError(errorMessage || ""));
+        });
+    }
+
+    /**
      *  Terminate the client by closing all associated resources and any active promises.
      *  All open promises will be closed with an exception.
      * @param errorMessage - If defined, this error message will be passed along with the exceptions when closing all open promises.
      */
     public close(errorMessage?: string): void {
         this.isClosed = true;
-        this.promiseCallbackFunctions.forEach(([, reject]) => {
-            reject(new ClosingError(errorMessage || ""));
-        });
+        this.rejectPendingCalls(errorMessage);
 
         // Handle pubsub futures
         this.pubsubFutures.forEach(([, reject]) => {
             reject(new ClosingError(errorMessage || ""));
         });
 
-        // Clean up address resolver from the global registry
-        if (this.addressResolverKey) {
-            removeAddressResolver(this.addressResolverKey);
-            this.addressResolverKey = undefined;
+        // Free the native values of pushes that were never read.
+        for (const { respPointer } of this.pendingPushNotification.splice(0)) {
+            const { high, low } = respPointer as { high: number; low: number };
+            freeLeakedValue(high, low);
         }
+
+        // Drop the cached connection request so its credentials do not outlive
+        // the client.
+        clearScopeConnectionRequest(this);
+
+        // Clean up setup registrations. A consumed provider key was cleared
+        // after successful handle conversion and is therefore not removed here.
+        this.cleanupConnectionRegistrations();
 
         // Clean up OTel spans for in-flight requests to prevent memory leaks
         for (const spanPtr of this.otelSpanPointers.values()) {
@@ -10157,11 +10607,45 @@ export class BaseClient {
 
     /**
      * @internal
+     * Serialize a client configuration into the protobuf bytes expected by the
+     * Rust pool APIs (`createPool`, etc.).
+     *
+     * Exposed as a public static so that `ClientPool` (which is not a
+     * BaseClient subclass) can serialise connection config without making a
+     * real connection.
+     */
+    public static serializeConnectionRequest(
+        options: BaseClientConfiguration,
+        constructor: (options: BaseClientConfiguration) => BaseClient,
+    ): { bytes: Uint8Array; resolverKey: string | undefined } {
+        const instance = constructor(options);
+        const request = instance.createClientRequest(options);
+
+        let resolverKey: string | undefined;
+
+        if (options.addressResolver) {
+            // Register the resolver so Rust can find it by key when creating
+            // pool connections. The key must be embedded in the serialised
+            // request so every new pool connection can locate the callback.
+            resolverKey = registerAddressResolver(options.addressResolver);
+            request.addressResolverKey = resolverKey;
+        }
+
+        const bytes = Buffer.from(
+            connection_request.ConnectionRequest.encode(
+                connection_request.ConnectionRequest.create(request),
+            ).finish(),
+        );
+        return { bytes, resolverKey };
+    }
+
+    /**
+     * @internal
      * Creates and connects a client instance.
      */
     protected static async createClientInternal<TConnection extends BaseClient>(
         options: BaseClientConfiguration,
-        constructor: (options?: BaseClientConfiguration) => TConnection,
+        constructor: (options: BaseClientConfiguration) => TConnection,
     ): Promise<TConnection> {
         const overallStart = Date.now();
 
@@ -10209,7 +10693,7 @@ export class BaseClient {
         immediateAuth = false,
     ) {
         // If we’re on IAM, forbid password updates to avoid confusion.
-        const creds = this.config?.credentials;
+        const creds = this.config.credentials;
         const usingIam = !!creds && "iamConfig" in creds;
 
         if (usingIam) {
@@ -10228,11 +10712,10 @@ export class BaseClient {
             updateConnectionPassword,
         );
 
-        if (response === "OK" && !this.config?.credentials) {
+        if (response === "OK" && !this.config.credentials) {
             this.config = {
-                ...this.config!,
+                ...this.config,
                 credentials: {
-                    ...this.config!.credentials,
                     password: password ? password : "",
                 },
             };
@@ -10255,7 +10738,7 @@ export class BaseClient {
      */
     public async refreshIamToken(): Promise<GlideString> {
         if (
-            !this.config?.credentials ||
+            !this.config.credentials ||
             !("iamConfig" in this.config.credentials)
         ) {
             throw new ConfigurationError(

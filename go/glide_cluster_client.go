@@ -35,6 +35,7 @@ var _ interfaces.GlideClusterClientCommands = (*ClusterClient)(nil)
 type ClusterClient struct {
 	baseClient
 	clientConfig *config.ClusterClientConfiguration // stored for scoped_connection
+	connReqBytes []byte                             // pre-serialized ConnectionRequest (set for pool-borrowed clients)
 }
 
 // Creates a new [ClusterClient] instance and establishes a connection to a Valkey Cluster.
@@ -63,17 +64,18 @@ type ClusterClient struct {
 //	  - **Reconnection Strategy**: The `BackoffStrategy` settings define how the client will attempt to reconnect
 //	      in case of disconnections.
 //	  - **Pub/Sub Subscriptions**: Predefine Pub/Sub channels and patterns to subscribe to upon connection establishment.
-//	      Supports exact channels, patterns, and sharded channels (available since Valkey version 7.0).
+//	      Supports exact channels, patterns, and sharded channels (available since Valkey 7.0.0).
 func NewClusterClient(config *config.ClusterClientConfiguration) (*ClusterClient, error) {
-	client, err := createClient(config)
-	if err != nil {
-		return nil, err
-	}
+	var handler *MessageHandler
 	if config.HasSubscription() {
 		subConfig := config.GetSubscription()
-		client.setMessageHandler(NewMessageHandler(subConfig.GetCallback(), subConfig.GetContext()))
+		handler = NewMessageHandler(subConfig.GetCallback(), subConfig.GetContext())
 	} else {
-		client.setMessageHandler(NewMessageHandler(nil, nil))
+		handler = NewMessageHandler(nil, nil)
+	}
+	client, err := createClient(config, handler)
+	if err != nil {
+		return nil, err
 	}
 
 	return &ClusterClient{baseClient: *client, clientConfig: config}, nil
@@ -327,6 +329,35 @@ func (client *ClusterClient) InfoWithOptions(
 		return models.CreateEmptyClusterValue[string](), err
 	}
 	return models.CreateClusterSingleValue[string](data), nil
+}
+
+// Gets information and statistics about the server from all primaries (when `route` is nil) or all nodes, as a map from
+// each node address to its [models.NodeResult]: its reply string or its error. Each target node maps to its reply, or
+// to its error if it fails or does not answer before the request timeout. If every connected node fails, you still get
+// the map, with an error in every entry. The call itself returns an error when the client has no connection to any
+// target node, or when the client is too busy to return the map within the request timeout plus a small margin. Any
+// route other than [config.AllPrimaries] or [config.AllNodes] returns an error.
+//
+// See [valkey.io] for details.
+//
+// [valkey.io]: https://valkey.io/commands/info/
+func (client *ClusterClient) InfoWithPartialResults(
+	ctx context.Context,
+	infoOptions options.InfoOptions,
+	route config.MultiNodeRoute,
+) (map[string]models.NodeResult, error) {
+	if route != nil && route != config.AllPrimaries && route != config.AllNodes {
+		return nil, errors.New("InfoWithPartialResults needs a multi-node route: AllPrimaries or AllNodes")
+	}
+	optionArgs, err := infoOptions.ToArgs()
+	if err != nil {
+		return nil, err
+	}
+	response, err := client.executeCommandWithOptions(ctx, C.Info, optionArgs, route, true)
+	if err != nil {
+		return nil, err
+	}
+	return handleNodeResultMapResponse(response)
 }
 
 // CustomCommandWithRoute executes a single command, specified by args, without checking inputs. Every part of the command,
@@ -657,75 +688,48 @@ func (client *ClusterClient) clusterScan(
 		// Continue with execution
 	}
 
-	// make the channel buffered, so that we don't need to acquire the client.mu in the successCallback and failureCallback.
-	resultChannel := make(chan payload, 1)
-	resultChannelPtr := unsafe.Pointer(&resultChannel)
-
-	pinner := pinner{}
-	pinnedChannelPtr := uintptr(pinner.Pin(resultChannelPtr))
-	defer pinner.Unpin()
-
-	client.mu.Lock()
-	if client.coreClient == nil {
-		client.mu.Unlock()
-		return nil, NewClosingError("Cluster Scan failed. The client is closed.")
-	}
-	client.pending[resultChannelPtr] = struct{}{}
-
-	c_cursor := C.CString(cursor.GetCursor())
-	// These will be run in LIFO order; make sure not to free c_cursor before remove_cluster_scan_cursor
-	defer C.free(unsafe.Pointer(c_cursor))
-	defer C.remove_cluster_scan_cursor(c_cursor)
-
 	args, err := opts.ToArgs()
 	if err != nil {
 		return nil, err
 	}
 
-	var cArgsPtr *C.uintptr_t = nil
-	var argLengthsPtr *C.ulong = nil
+	var cArgsPtr *C.uintptr_t
+	var argLengthsPtr *C.ulong
 	if len(args) > 0 {
 		cArgs, argLengths := toCStrings(args)
 		cArgsPtr = &cArgs[0]
 		argLengthsPtr = &argLengths[0]
 	}
 
+	// make the channel buffered, so that we don't need to acquire the client.mu in the successCallback and failureCallback.
+	resultChannel := make(chan payload, 1)
+
+	client.mu.Lock()
+	if client.coreClient == nil {
+		client.mu.Unlock()
+		return nil, NewClosingError("Cluster Scan failed. The client is closed.")
+	}
+	requestID := client.beginRequest(resultChannel)
+
+	cCursor := C.CString(cursor.GetCursor())
+	// These will be run in LIFO order; make sure not to free cCursor before remove_cluster_scan_cursor.
+	defer C.free(unsafe.Pointer(cCursor))
+	defer C.remove_cluster_scan_cursor(cCursor)
+
 	C.request_cluster_scan(
 		client.coreClient,
-		C.uintptr_t(pinnedChannelPtr),
-		c_cursor,
+		C.uintptr_t(requestID),
+		cCursor,
 		C.size_t(len(args)),
 		cArgsPtr,
 		argLengthsPtr,
 	)
 	client.mu.Unlock()
 
-	// Wait for result or context cancellation
-	var payload payload
-	select {
-	case <-ctx.Done():
-		client.mu.Lock()
-		if client.pending != nil {
-			delete(client.pending, resultChannelPtr)
-		}
-		client.mu.Unlock()
-		// Start cleanup goroutine
-		go func() {
-			// Wait for payload on separate channel
-			if payload := <-resultChannel; payload.value != nil {
-				C.free_command_response(payload.value)
-			}
-		}()
-		return nil, ctx.Err()
-	case payload = <-resultChannel:
-		// Continue with normal processing
+	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
+	if err != nil {
+		return nil, err
 	}
-
-	client.mu.Lock()
-	if client.pending != nil {
-		delete(client.pending, resultChannelPtr)
-	}
-	client.mu.Unlock()
 
 	if payload.error != nil {
 		return nil, payload.error
@@ -746,6 +750,11 @@ func (client *ClusterClient) clusterScan(
 // Like the SCAN command, the method can be used to iterate over the keys in the database,
 // returning all keys the database has from when the scan started until the scan ends.
 // The same key can be returned in multiple scan iterations.
+//
+// Each iteration is bounded by the client's request timeout. If iterations keep timing out,
+// use [ClusterClient.ScanWithOptions] with a smaller count, or a longer request timeout.
+// Each call releases its cursor, so after an error, including a timeout, the scan must
+// start again from [models.NewClusterScanCursor].
 //
 // See [valkey.io] for details.
 //
@@ -788,6 +797,11 @@ func (client *ClusterClient) Scan(
 // returning all keys the database has from when the scan started until the scan ends.
 // The same key can be returned in multiple scan iterations.
 //
+// Each iteration is bounded by the client's request timeout. If iterations keep timing out,
+// use a smaller count or a longer request timeout.
+// Each call releases its cursor, so after an error, including a timeout, the scan must
+// start again from [models.NewClusterScanCursor].
+//
 // See [valkey.io] for details.
 //
 // Parameters:
@@ -828,7 +842,7 @@ func (client *ClusterClient) ScanWithOptions(
 //
 // Return value:
 //
-// A piece of generative computer art of that specific valkey version along with the Valkey version.
+// A piece of generative computer art of that specific Valkey version along with the Valkey version.
 //
 // [valkey.io]: https://valkey.io/commands/lolwut/
 func (client *ClusterClient) Lolwut(ctx context.Context) (string, error) {
@@ -848,7 +862,7 @@ func (client *ClusterClient) Lolwut(ctx context.Context) (string, error) {
 //
 // Return value:
 //
-// A piece of generative computer art of that specific valkey version along with the Valkey version.
+// A piece of generative computer art of that specific Valkey version along with the Valkey version.
 //
 // [valkey.io]: https://valkey.io/commands/lolwut/
 func (client *ClusterClient) LolwutWithOptions(
@@ -1170,7 +1184,7 @@ func (client *ClusterClient) BgSaveScheduleWithOptions(
 // Aborts all in-progress and scheduled background saves.
 // The command will be routed to all primary nodes.
 //
-// Available since Valkey 8.1.
+// Available since Valkey 8.1.0.
 //
 // See [valkey.io] for details.
 //
@@ -1190,7 +1204,7 @@ func (client *ClusterClient) BgSaveCancel(ctx context.Context) (models.ClusterVa
 // Aborts all in-progress and scheduled background saves.
 // The command will be routed to the nodes defined by specified route, or to all primary nodes.
 //
-// Available since Valkey 8.1.
+// Available since Valkey 8.1.0.
 //
 // See [valkey.io] for details.
 //
@@ -2301,7 +2315,7 @@ func (client *ClusterClient) RandomKeyWithRoute(ctx context.Context, opts option
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2340,7 +2354,7 @@ func (client *ClusterClient) FunctionLoadWithRoute(ctx context.Context,
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2367,7 +2381,7 @@ func (client *ClusterClient) FunctionFlushWithRoute(ctx context.Context, route o
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2394,7 +2408,7 @@ func (client *ClusterClient) FunctionFlushSyncWithRoute(ctx context.Context, rou
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2422,7 +2436,7 @@ func (client *ClusterClient) FunctionFlushAsyncWithRoute(ctx context.Context, ro
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2471,7 +2485,7 @@ func (client *ClusterClient) FCallWithRoute(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2520,7 +2534,7 @@ func (client *ClusterClient) FCallReadOnlyWithRoute(ctx context.Context,
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2547,7 +2561,7 @@ func (client *ClusterClient) FCallWithArgs(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2598,7 +2612,7 @@ func (client *ClusterClient) FCallWithArgsWithRoute(ctx context.Context,
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2650,7 +2664,7 @@ func (client *ClusterClient) FCallReadOnlyWithArgsWithRoute(ctx context.Context,
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2679,7 +2693,7 @@ func (client *ClusterClient) FCallReadOnlyWithArgs(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2717,7 +2731,7 @@ func (client *ClusterClient) FunctionStats(ctx context.Context) (
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2761,7 +2775,7 @@ func (client *ClusterClient) FunctionStatsWithRoute(ctx context.Context,
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2783,7 +2797,7 @@ func (client *ClusterClient) FunctionDelete(ctx context.Context, libName string)
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2817,7 +2831,7 @@ func (client *ClusterClient) FunctionDeleteWithRoute(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // Note:
 //
@@ -2839,7 +2853,7 @@ func (client *ClusterClient) FunctionKill(ctx context.Context) (string, error) {
 	if err != nil {
 		return models.DefaultStringResponse, err
 	}
-	return handleStringResponse(result)
+	return handleOkResponse(result)
 }
 
 // Kills a function that is currently executing.
@@ -2848,7 +2862,7 @@ func (client *ClusterClient) FunctionKill(ctx context.Context) (string, error) {
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -2880,7 +2894,7 @@ func (client *ClusterClient) FunctionKillWithRoute(ctx context.Context, route op
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2906,7 +2920,7 @@ func (client *ClusterClient) FunctionList(ctx context.Context, query models.Func
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2986,7 +3000,7 @@ func (client *ClusterClient) Publish(ctx context.Context, channel string, messag
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3012,7 +3026,7 @@ func (client *ClusterClient) PubSubShardChannels(ctx context.Context) ([]string,
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3039,7 +3053,7 @@ func (client *ClusterClient) PubSubShardChannelsWithPattern(ctx context.Context,
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3070,7 +3084,7 @@ func (client *ClusterClient) PubSubShardNumSub(ctx context.Context, channels ...
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -3096,7 +3110,7 @@ func (client *ClusterClient) FunctionDump(ctx context.Context) (string, error) {
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3141,7 +3155,7 @@ func (client *ClusterClient) FunctionDumpWithRoute(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -3168,7 +3182,7 @@ func (client *ClusterClient) FunctionRestore(ctx context.Context, payload string
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3204,7 +3218,7 @@ func (client *ClusterClient) FunctionRestoreWithRoute(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -3236,7 +3250,7 @@ func (client *ClusterClient) FunctionRestoreWithPolicy(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3821,7 +3835,7 @@ func (client *ClusterClient) ClusterNodesWithRoute(
 // Each shard contains information about the primary and replicas.
 // The command will be routed to a random node.
 //
-// Since: Valkey 7.0 and above.
+// Since: Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3844,7 +3858,7 @@ func (client *ClusterClient) ClusterShards(ctx context.Context) ([]map[string]an
 
 // ClusterShardsWithRoute returns the mapping of cluster slots to shards with routing options.
 //
-// Since: Valkey 7.0 and above.
+// Since: Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3964,7 +3978,7 @@ func (client *ClusterClient) ClusterMyIdWithRoute(
 // ClusterMyShardId returns the shard ID of the current node.
 // The command will be routed to a random node.
 //
-// Since: Valkey 7.2 and above.
+// Since: Valkey 7.2.0.
 //
 // See [valkey.io] for details.
 //
@@ -3987,7 +4001,7 @@ func (client *ClusterClient) ClusterMyShardId(ctx context.Context) (string, erro
 
 // ClusterMyShardIdWithRoute returns the shard ID with routing options.
 //
-// Since: Valkey 7.2 and above.
+// Since: Valkey 7.2.0.
 //
 // See [valkey.io] for details.
 //
@@ -4078,7 +4092,7 @@ func (client *ClusterClient) ClusterCountKeysInSlot(ctx context.Context, slot in
 // ClusterLinks returns information about all TCP links between cluster nodes.
 // The command will be routed to a random node.
 //
-// Since: Valkey 7.0 and above.
+// Since: Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -4101,7 +4115,7 @@ func (client *ClusterClient) ClusterLinks(ctx context.Context) ([]map[string]any
 
 // ClusterLinksWithRoute returns link information with routing options.
 //
-// Since: Valkey 7.0 and above.
+// Since: Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //

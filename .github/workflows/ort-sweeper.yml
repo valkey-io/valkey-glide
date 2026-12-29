@@ -10,12 +10,12 @@ on:
 
 jobs:
     trigger-ort-check:
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         if: github.repository_owner == 'valkey-io'
 
         steps:
             - name: Checkout repository
-              uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+              uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
                   fetch-depth: 0
 
@@ -54,7 +54,7 @@ jobs:
                     # Check if commits after the tag are only ORT attribution updates
                     # If all post-tag commits are automated ORT updates, the branch is effectively dormant
                     # KEEP IN SYNC WITH ort.yml commit-message (currently "Updated attribution files")
-                    non_ort_commits=$(git log --format="%s" "$latest_final_tag".."origin/$branch" \
+                    non_ort_commits=$(git log --format="%s" "$latest_final_tag..origin/$branch" \
                       | grep -Ev '^Updated attribution files for commit [0-9a-f]' || true)
 
                     if [ -z "$non_ort_commits" ]; then
@@ -68,7 +68,7 @@ jobs:
                   if [ -n "$skipped" ]; then
                     echo "Skipped branches:$skipped"
                   fi
-                  echo "branches=$branches" >> $GITHUB_OUTPUT
+                  echo "branches=$branches" >> "$GITHUB_OUTPUT"
               env:
                   GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 

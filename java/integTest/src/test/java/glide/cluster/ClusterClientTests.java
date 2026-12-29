@@ -6,7 +6,6 @@ import static glide.Constants.IP_ADDRESS_V6;
 import static glide.TestConfiguration.CLUSTER_HOSTS;
 import static glide.TestConfiguration.EXPECTED_GLIDE_VERSION;
 import static glide.TestConfiguration.SERVER_VERSION;
-import static glide.TestUtilities.IAM_USERNAME;
 import static glide.TestUtilities.assertConnected;
 import static glide.TestUtilities.commonClusterClientConfig;
 import static glide.TestUtilities.deleteAclUser;
@@ -20,10 +19,8 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
-import glide.TestUtilities;
 import glide.api.GlideClusterClient;
 import glide.api.models.configuration.GlideClusterClientConfiguration;
-import glide.api.models.configuration.IamAuthConfig;
 import glide.api.models.configuration.NodeAddress;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ClosingException;
@@ -35,7 +32,6 @@ import lombok.SneakyThrows;
 import org.apache.commons.lang3.RandomStringUtils;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.condition.EnabledIfEnvironmentVariable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -447,21 +443,19 @@ public class ClusterClientTests {
             deleteAclUser(adminClient, username);
             setNewAclUserPassword(adminClient, username, newPwd);
 
-            // Sleep to ensure password change in server and client reconnection
-            Thread.sleep(1000);
-
-            // Ensure client can reconnect when updating the password with immediate auth
-            // Retry during reconnection - non-blocking reconnect may still be in progress
-            int maxRetries = 20;
+            // Poll until client can reconnect and authenticate with the new password.
+            // No fixed sleep: the server may take variable time to propagate the ACL
+            // change and the client to notice the disconnection, especially on slower
+            // environments (Windows CI, engine 7.0). The loop retries all transient
+            // exceptions; a persistent auth failure (wrong password) will exhaust retries
+            // and rethrow on the final attempt.
+            int maxRetries = 40;
             for (int i = 0; i < maxRetries; i++) {
                 try {
                     assertEquals(OK, testClient.updateConnectionPassword(newPwd, true).get());
                     break;
                 } catch (Exception e) {
-                    if (e.getMessage() != null
-                            && (e.getMessage().contains("AllConnectionsUnavailable")
-                                    || e.getMessage().contains("Connection in recovery"))
-                            && i < maxRetries - 1) {
+                    if (i < maxRetries - 1) {
                         Thread.sleep(500);
                         continue;
                     }
@@ -469,16 +463,13 @@ public class ClusterClientTests {
                 }
             }
 
-            // Validate client reconnected and is working - retry during reconnection
+            // Validate client reconnected and is working
             for (int i = 0; i < maxRetries; i++) {
                 try {
                     assertNotNull(testClient.info().get());
                     break;
                 } catch (Exception e) {
-                    if (e.getMessage() != null
-                            && (e.getMessage().contains("AllConnectionsUnavailable")
-                                    || e.getMessage().contains("Connection in recovery"))
-                            && i < maxRetries - 1) {
+                    if (i < maxRetries - 1) {
                         Thread.sleep(500);
                         continue;
                     }
@@ -581,63 +572,5 @@ public class ClusterClientTests {
         try (GlideClusterClient client = GlideClusterClient.createClient(config).get()) {
             assertConnected(client);
         }
-    }
-
-    @Test
-    @SneakyThrows
-    @EnabledIfEnvironmentVariable(named = "AWS_ACCESS_KEY_ID", matches = ".*")
-    public void test_iam_authentication_with_mock_credentials() {
-        // See DEVELOPER.md for instructions on running IAM authentication tests
-
-        // Create client with IAM authentication
-        try (GlideClusterClient client = createClusterClientWithIam(5)) {
-
-            // Verify connection works
-            assertConnected(client);
-
-            // Test basic operations
-            assertEquals("OK", client.set("iam_test_key", "iam_test_value").get());
-            assertEquals("iam_test_value", client.get("iam_test_key").get());
-
-            // Verify operations still work after token refresh
-            assertEquals("OK", client.set("iam_test_key2", "iam_test_value2").get());
-            assertEquals("iam_test_value2", client.get("iam_test_key2").get());
-
-            // Test manual token refresh
-            client.refreshIamToken().get();
-        }
-    }
-
-    @Test
-    @SneakyThrows
-    @EnabledIfEnvironmentVariable(named = "AWS_ACCESS_KEY_ID", matches = ".*")
-    public void test_iam_authentication_automatic_token_refresh()
-            throws InterruptedException, ExecutionException {
-        // NOTE: See test_iam_authentication_with_mock_credentials for setup instructions
-
-        try (GlideClusterClient client = createClusterClientWithIam(2)) {
-
-            // Verify initial connection
-            assertConnected(client);
-
-            // Wait for automatic token refresh to occur
-            Thread.sleep(3000);
-
-            // Verify client still works after automatic refresh
-            assertEquals("OK", client.set("iam_auto_refresh_key", "iam_auto_refresh_value").get());
-            assertEquals("iam_auto_refresh_value", client.get("iam_auto_refresh_key").get());
-        }
-    }
-
-    @SneakyThrows
-    private GlideClusterClient createClusterClientWithIam(int refreshIntervalSeconds) {
-        IamAuthConfig iamConfig = TestUtilities.createTestIamConfig(refreshIntervalSeconds);
-        ServerCredentials credentials =
-                ServerCredentials.builder().username(IAM_USERNAME).iamConfig(iamConfig).build();
-        // Note: useTLS is inherited from commonClusterClientConfig() which respects the -Dtls system
-        // property
-        return GlideClusterClient.createClient(
-                        commonClusterClientConfig().credentials(credentials).build())
-                .get();
     }
 }

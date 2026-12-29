@@ -44,6 +44,7 @@ struct BuilderParams {
     slots_refresh_rate_limit: SlotsRefreshRateLimit,
     client_name: Option<String>,
     lib_name: Option<String>,
+    lib_ver: Option<String>,
     response_timeout: Option<Duration>,
     protocol: ProtocolVersion,
     reconnect_retry_strategy: Option<RetryStrategy>,
@@ -52,6 +53,9 @@ struct BuilderParams {
     tcp_nodelay: bool,
     cache: Option<Arc<dyn GlideCache>>,
     server_assisted_cache: bool,
+    search_coordinator: bool,
+    #[cfg(feature = "rdma")]
+    rdma_fabric: Option<glide_rdma::RdmaFabric>,
     address_resolver: Option<Arc<dyn AddressResolver>>,
     recovery_requests_queue_size: Option<u32>,
 }
@@ -150,6 +154,7 @@ pub struct ClusterParams {
     pub(crate) tls_params: Option<TlsConnParams>,
     pub(crate) client_name: Option<String>,
     pub(crate) lib_name: Option<String>,
+    pub(crate) lib_ver: Option<String>,
     pub(crate) connection_timeout: Duration,
     pub(crate) response_timeout: Duration,
     pub(crate) protocol: ProtocolVersion,
@@ -159,6 +164,9 @@ pub struct ClusterParams {
     pub(crate) tcp_nodelay: bool,
     pub(crate) cache: Option<Arc<dyn GlideCache>>,
     pub(crate) server_assisted_cache: bool,
+    pub(crate) search_coordinator: bool,
+    #[cfg(feature = "rdma")]
+    pub(crate) rdma_fabric: Option<glide_rdma::RdmaFabric>,
     /// Optional callback for resolving addresses before connection.
     pub(crate) address_resolver: Option<Arc<dyn AddressResolver>>,
     pub(crate) recovery_requests_queue_size: Option<u32>,
@@ -195,6 +203,7 @@ impl ClusterParams {
             tls_params,
             client_name: value.client_name,
             lib_name: value.lib_name,
+            lib_ver: value.lib_ver,
             response_timeout: value.response_timeout.unwrap_or(Duration::MAX),
             protocol: value.protocol,
             reconnect_retry_strategy: value.reconnect_retry_strategy,
@@ -203,6 +212,9 @@ impl ClusterParams {
             tcp_nodelay: value.tcp_nodelay,
             cache: value.cache,
             server_assisted_cache: value.server_assisted_cache,
+            search_coordinator: value.search_coordinator,
+            #[cfg(feature = "rdma")]
+            rdma_fabric: value.rdma_fabric,
             address_resolver: value.address_resolver,
             recovery_requests_queue_size: value.recovery_requests_queue_size,
         })
@@ -229,6 +241,7 @@ impl ClusterParams {
             tls_params: None,
             client_name: None,
             lib_name: None,
+            lib_ver: None,
             response_timeout: Duration::from_secs(1),
             protocol: ProtocolVersion::RESP2,
             reconnect_retry_strategy: None,
@@ -237,6 +250,9 @@ impl ClusterParams {
             tcp_nodelay: false,
             cache: None,
             server_assisted_cache: false,
+            search_coordinator: false,
+            #[cfg(feature = "rdma")]
+            rdma_fabric: None,
             address_resolver: None,
             recovery_requests_queue_size: None, // will use default of 1000 in buffer_pending_requests
         }
@@ -371,6 +387,12 @@ impl ClusterClientBuilder {
     /// Sets library name for the new ClusterClient.
     pub fn lib_name(mut self, lib_name: String) -> ClusterClientBuilder {
         self.builder_params.lib_name = Some(lib_name);
+        self
+    }
+
+    /// Sets library version for the new ClusterClient.
+    pub fn lib_ver(mut self, lib_ver: String) -> ClusterClientBuilder {
+        self.builder_params.lib_ver = Some(lib_ver);
         self
     }
 
@@ -628,6 +650,24 @@ impl ClusterClientBuilder {
         self
     }
 
+    /// Sets the fabric a connection advertises when it handshakes for RDMA.
+    #[cfg(feature = "rdma")]
+    pub fn rdma_fabric(
+        mut self,
+        rdma_fabric: Option<glide_rdma::RdmaFabric>,
+    ) -> ClusterClientBuilder {
+        self.builder_params.rdma_fabric = rdma_fabric;
+        self
+    }
+
+    /// Declares that the search module on every shard runs with its coordinator, so any
+    /// shard can serve `FT.SEARCH`, `FT.AGGREGATE` and `FT.PROFILE`. When true, those
+    /// queries are routed to a random shard instead of the shard owning the index name.
+    pub fn search_coordinator(mut self, present: bool) -> ClusterClientBuilder {
+        self.builder_params.search_coordinator = present;
+        self
+    }
+
     /// Sets whether server-assisted client-side caching (CLIENT TRACKING) is enabled.
     pub fn server_assisted_cache(mut self, enabled: bool) -> ClusterClientBuilder {
         self.builder_params.server_assisted_cache = enabled;
@@ -722,6 +762,34 @@ impl ClusterClient {
         iam_token_provider: Option<Arc<dyn crate::client::IAMTokenProvider>>,
         cert_params_provider: Option<Arc<dyn crate::client::CertParamsProvider>>,
     ) -> RedisResult<cluster_async::ClusterConnection> {
+        self.get_generic_async_connection(
+            push_sender,
+            pubsub_synchronizer,
+            iam_token_provider,
+            cert_params_provider,
+        )
+        .await
+    }
+
+    /// Basically [`Self::get_async_connection`] over a connection type of the caller's
+    /// choosing. Allows for pairing an RDMA session with a cluster connection.
+    #[cfg(feature = "cluster-async")]
+    pub async fn get_generic_async_connection<C>(
+        &self,
+        push_sender: Option<mpsc::UnboundedSender<PushInfo>>,
+        pubsub_synchronizer: Option<Arc<dyn crate::pubsub_synchronizer::PubSubSynchronizer>>,
+        iam_token_provider: Option<Arc<dyn crate::client::IAMTokenProvider>>,
+        cert_params_provider: Option<Arc<dyn crate::client::CertParamsProvider>>,
+    ) -> RedisResult<cluster_async::ClusterConnection<C>>
+    where
+        C: cluster_async::Connect
+            + crate::aio::ConnectionLike
+            + Clone
+            + Send
+            + Sync
+            + Unpin
+            + 'static,
+    {
         cluster_async::ClusterConnection::new(
             &self.initial_nodes,
             self.cluster_params.clone(),

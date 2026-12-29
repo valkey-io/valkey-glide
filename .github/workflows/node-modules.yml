@@ -14,7 +14,11 @@ on:
             - glide-core/redis-rs/redis/src/**
             - node/src/server-modules/**
             - node/tests/ServerModules.test.ts
+            - node/tests/ServerModulesSearchQueryFeatures.test.ts
+            - node/tests/searchCapabilityHelpers.ts
             - .github/workflows/node-modules.yml
+            - .github/actions/ensure-clean-tree/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -24,7 +28,11 @@ on:
             - glide-core/redis-rs/redis/src/**
             - node/src/server-modules/**
             - node/tests/ServerModules.test.ts
+            - node/tests/ServerModulesSearchQueryFeatures.test.ts
+            - node/tests/searchCapabilityHelpers.ts
             - .github/workflows/node-modules.yml
+            - .github/actions/ensure-clean-tree/action.yml
+            - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
@@ -51,10 +59,10 @@ run-name: ${{ github.event_name == 'workflow_dispatch' && (inputs.name == '' && 
 jobs:
     test-modules-linux:
         name: Modules Tests (Linux)
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         timeout-minutes: 35
         steps:
-            - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
             - name: Install shared dependencies
               uses: ./.github/actions/install-shared-dependencies
@@ -65,7 +73,7 @@ jobs:
                   engine-version: "9.0"
 
             - name: Setup Node
-              uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+              uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
               with:
                   node-version: latest
 
@@ -74,11 +82,10 @@ jobs:
               with:
                   engine-version: "9.0"
 
-            - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       node/rust-client/target
-                      glide-core/src/generated
                   key: x86_64-unknown-linux-gnu-node
                   restore-keys: |
                       x86_64-unknown-linux-gnu-glide-core
@@ -96,6 +103,11 @@ jobs:
                   npm run test:modules -- \
                     --standalone-endpoints=${{ env.MODULES_STANDALONE_ENDPOINT }} \
                     --cluster-endpoints=${{ env.MODULES_CLUSTER_ENDPOINTS }}
+
+            - name: Ensure module tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Node module tests on Linux
 
             - name: Upload test reports
               if: always()
@@ -115,20 +127,19 @@ jobs:
 
         steps:
             - name: Setup self-hosted runner access
-              run: sudo chown -R $USER:$USER /home/ubuntu/actions-runner/_work/valkey-glide
+              run: sudo chown -R "$USER:$USER" /home/ubuntu/actions-runner/_work/valkey-glide
 
-            - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
             - name: Install Node.js
-              uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+              uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
               with:
                   node-version: latest
 
-            - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
                   path: |
                       node/rust-client/target
-                      glide-core/src/generated
                   key: aarch64-unknown-linux-gnu-node
                   restore-keys: |
                       aarch64-unknown-linux-gnu-glide-core
@@ -143,6 +154,11 @@ jobs:
             - name: test
               run: npm run test:modules -- --cluster-endpoints=${{ secrets.MEMDB_MODULES_ENDPOINT }} --tls=true
               working-directory: ./node
+
+            - name: Ensure module tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Node module tests on persistent ARM64 runner
 
             - name: Upload test reports
               if: always()

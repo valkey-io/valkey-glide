@@ -17,6 +17,7 @@ from glide_shared import (
     AggregationType,
     AllNodes,
     AllPrimaries,
+    AwsCredentials,
     BackoffStrategy,
     Batch,
     BatchOptions,
@@ -73,12 +74,21 @@ from glide_shared import (
     FtAggregateSortBy,
     FtAggregateSortProperty,
     FtCreateOptions,
+    FtHybridCombine,
+    FtHybridFunction,
+    FtHybridLinear,
+    FtHybridOptions,
+    FtHybridRrf,
+    FtHybridSearchArm,
+    FtHybridVsimArm,
+    FtHybridVsimFilter,
     FtInfoResponse,
     FtProfileOptions,
     FtProfileResponse,
     FtSearchLimit,
     FtSearchOptions,
     FtSearchResponse,
+    FtWithCursor,
     FunctionRestorePolicy,
     GeoSearchByBox,
     GeoSearchByRadius,
@@ -87,8 +97,12 @@ from glide_shared import (
     GeoUnit,
     GlideClientConfiguration,
     GlideClusterClientConfiguration,
+    GlideCredentialProvider,
     GlideError,
+    GraphResult,
+    GraphStatistics,
     HashFieldConditionalChange,
+    HybridFilterPolicy,
     IamAuthConfig,
     IdBound,
     InfBound,
@@ -103,6 +117,7 @@ from glide_shared import (
     LexBoundary,
     Limit,
     ListDirection,
+    LoadField,
     MaxId,
     MemoryStats,
     MemoryStatsDb,
@@ -115,6 +130,7 @@ from glide_shared import (
     ObjectType,
     OffsetOptions,
     OnlyIfEqual,
+    OnlyIfNotEqual,
     OpenTelemetryConfig,
     OpenTelemetryMetricsConfig,
     OpenTelemetryTracesConfig,
@@ -170,6 +186,7 @@ from glide_shared import (
     TXInfoStreamResponse,
     UnsignedEncoding,
     UpdateOptions,
+    ValueComparison,
     VectorAlgorithm,
     VectorField,
     VectorFieldAttributes,
@@ -182,10 +199,11 @@ from glide_shared import (
     load_client_key_from_file,
     load_root_certificates_from_file,
 )
-from glide_shared._glide_ffi import _GlideFFI as _FFI
 
+from ._ffi_instance import _ASYNC_FFI
 from .async_commands import (
     ft,
+    glide_graph,
     glide_json,
 )
 from .client_pool import AsyncClientPool, PoolConfig
@@ -198,7 +216,7 @@ from .opentelemetry import OpenTelemetry
 
 
 def get_min_compressed_size() -> int:
-    return _FFI().lib.get_min_compressed_size()
+    return _ASYNC_FFI.lib.get_min_compressed_size()
 
 
 _glide_module = sys.modules[__name__]
@@ -232,7 +250,31 @@ class _LegacyModule(types.ModuleType):
         super().__init__(name)
         self._warned = False
 
+    def _no_attribute(self, name):
+        # Same message as a normal module's. name/obj give Python's "Did you mean" hint;
+        # obj is glide, where the proxy's names actually live.
+        err = AttributeError(f"module '{self.__name__}' has no attribute '{name}'")
+        err.name, err.obj = name, _glide_module
+        return err
+
     def __getattr__(self, name):
+        """Forward attribute lookups to top-level glide module, warning on deprecated access while exempting dunders."""
+        if name == "__all__":
+            return _glide_module.__all__
+        if name.startswith("__") and name.endswith("__"):
+            raise self._no_attribute(name)
+        # Resolve the name before warning, so a probe for a name that doesn't exist
+        # (e.g. IPython's `_repr_html_`) raises AttributeError without warning or using
+        # up the one-shot warning.
+        try:
+            value = getattr(_glide_module, name)
+        except AttributeError:
+            # A proxied legacy package's submodules are proxies too (e.g.
+            # glide.async_commands.server_modules.ft_options). Resolving them here keeps
+            # `from glide.async_commands.server_modules import ft_options` warning, as before.
+            value = sys.modules.get(f"{self.__name__}.{name}")
+            if not isinstance(value, _LegacyModule):
+                raise self._no_attribute(name) from None
         if not self._warned:
             warnings.warn(
                 f"Importing from '{self.__name__}' is deprecated. "
@@ -241,9 +283,7 @@ class _LegacyModule(types.ModuleType):
                 stacklevel=2,
             )
             self._warned = True
-
-        # Access the attribute from the real top-level glide module
-        return getattr(_glide_module, name)
+        return value
 
 
 # Replace old modules with lazy proxy modules
@@ -287,6 +327,8 @@ __all__ = [
     "ServerCredentials",
     "ServiceType",
     "IamAuthConfig",
+    "AwsCredentials",
+    "GlideCredentialProvider",
     "NodeAddress",
     "OpenTelemetry",
     "OpenTelemetryConfig",
@@ -338,6 +380,7 @@ __all__ = [
     "ClientPauseMode",
     "ConditionalChange",
     "OnlyIfEqual",
+    "OnlyIfNotEqual",
     "ExpireOptions",
     "ExpiryGetEx",
     "ExpirySet",
@@ -384,6 +427,7 @@ __all__ = [
     "TrimByMaxLen",
     "TrimByMinId",
     "UpdateOptions",
+    "ValueComparison",
     "ClusterScanCursor",
     # PubSub
     "PubSubMsg",
@@ -393,6 +437,10 @@ __all__ = [
     # Monitor
     "MonitorClient",
     "MonitorMsg",
+    # Graph
+    "glide_graph",
+    "GraphResult",
+    "GraphStatistics",
     # Json
     "glide_json",
     "json_batch",
@@ -452,6 +500,17 @@ __all__ = [
     "FtAggregateReducer",
     "FtAggregateSortBy",
     "FtAggregateSortProperty",
+    "FtWithCursor",
+    "LoadField",
+    "FtHybridCombine",
+    "FtHybridFunction",
+    "FtHybridLinear",
+    "FtHybridOptions",
+    "FtHybridRrf",
+    "FtHybridSearchArm",
+    "FtHybridVsimArm",
+    "FtHybridVsimFilter",
+    "HybridFilterPolicy",
     "FtProfileOptions",
     "QueryType",
     # Cache,

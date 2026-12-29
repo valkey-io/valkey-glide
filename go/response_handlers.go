@@ -19,14 +19,40 @@ import (
 	"github.com/valkey-io/valkey-glide/go/v2/options"
 )
 
+// responseTypeName returns the name of a ResponseType, for error messages only.
+func responseTypeName(responseType uint32) string {
+	switch responseType {
+	case uint32(C.Null):
+		return "Null"
+	case uint32(C.Int):
+		return "Int"
+	case uint32(C.Float):
+		return "Float"
+	case uint32(C.Bool):
+		return "Bool"
+	case uint32(C.String):
+		return "String"
+	case uint32(C.Array):
+		return "Array"
+	case uint32(C.Map):
+		return "Map"
+	case uint32(C.Sets):
+		return "Sets"
+	case uint32(C.Ok):
+		return "Ok"
+	case uint32(C.Error):
+		return "Error"
+	}
+	return fmt.Sprintf("Unknown(%d)", responseType)
+}
+
 func checkResponseType(response *C.struct_CommandResponse, expectedType C.ResponseType, isNilable bool) error {
 	expectedTypeInt := uint32(expectedType)
-	expectedTypeStr := C.get_response_type_string(expectedTypeInt)
 
 	if !isNilable && response == nil {
 		return fmt.Errorf(
 			"unexpected return type from Valkey: got nil, expected %s",
-			C.GoString(expectedTypeStr),
+			responseTypeName(expectedTypeInt),
 		)
 	}
 
@@ -38,11 +64,10 @@ func checkResponseType(response *C.struct_CommandResponse, expectedType C.Respon
 		return nil
 	}
 
-	actualTypeStr := C.get_response_type_string(response.response_type)
 	return fmt.Errorf(
 		"unexpected return type from Valkey: got %s, expected %s",
-		C.GoString(actualTypeStr),
-		C.GoString(expectedTypeStr),
+		responseTypeName(response.response_type),
+		responseTypeName(expectedTypeInt),
 	)
 }
 
@@ -147,7 +172,8 @@ func parseInterface(response *C.struct_CommandResponse) (any, error) {
 		if !ok {
 			return nil, errors.New("error message isn't a string")
 		}
-		return errors.New(errStrString), nil
+		// An error node carries its error type in int_value.
+		return GoError(uint32(response.int_value), errStrString), nil
 	}
 
 	return nil, errors.New("unexpected return type from Valkey")
@@ -1347,6 +1373,39 @@ func handleStringToAnyMapResponse(response *C.struct_CommandResponse) (map[strin
 		return nil, err
 	}
 	return result.(map[string]any), nil
+}
+
+// handleNodeResultMapResponse reads a partial-results map, from each node address to its reply string or its error,
+// straight into one NodeResult per node.
+func handleNodeResultMapResponse(response *C.struct_CommandResponse) (map[string]models.NodeResult, error) {
+	defer C.free_command_response(response)
+
+	typeErr := checkResponseType(response, C.Map, false)
+	if typeErr != nil {
+		return nil, typeErr
+	}
+
+	entries := unsafe.Slice(response.array_value, response.array_value_len)
+	result := make(map[string]models.NodeResult, len(entries))
+	for _, entry := range entries {
+		address := C.GoStringN(entry.map_key.string_value, C.int(entry.map_key.string_value_len))
+		value := entry.map_value
+		text := C.GoStringN(value.string_value, C.int(value.string_value_len))
+		switch value.response_type {
+		case C.String:
+			result[address] = models.NodeResult{Reply: text}
+		case C.Error:
+			// An error node carries its error type in int_value.
+			result[address] = models.NodeResult{Err: GoError(uint32(value.int_value), text)}
+		default:
+			return nil, fmt.Errorf(
+				"unexpected partial result type for node %s: %s",
+				address,
+				responseTypeName(value.response_type),
+			)
+		}
+	}
+	return result, nil
 }
 
 func handleLCSMatchResponse(

@@ -4,6 +4,8 @@ package integTest
 
 import (
 	"context"
+	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -2389,4 +2391,308 @@ func (suite *GlideTestSuite) TestModuleFtSearchSortByReturnExcludesSortFieldStan
 	assert.Equal(suite.T(), []string{"Mango", "Aardvark", "Zebra"}, descNames)
 
 	glideft.FtDropIndex(ctx, client, index)
+}
+
+func classifyInkeysProbeError(msg string) bool {
+	return strings.Contains(msg, "Unexpected") && strings.Contains(msg, "INKEYS")
+}
+
+func classifyBfloat16SimdCapabilityError(msg string) bool {
+	return strings.Contains(msg, "BFLOAT16") && strings.Contains(msg, "SIMD")
+}
+
+// probeSearchInKeysSupportCluster reports whether the cluster's search module accepts
+// FT.SEARCH ... INKEYS, the capability probe for valkey-search 1.3.0 or later.
+func (suite *GlideTestSuite) probeSearchInKeysSupportCluster(
+	ctx context.Context, client *glide.ClusterClient,
+) bool {
+	probeIndex := "__glide_search_inkeys_probe_" + uuid.New().String()
+	_, err := client.CustomCommand(ctx, []string{"FT.CREATE", probeIndex, "SCHEMA", "title", "TEXT"})
+	require.NoError(
+		suite.T(), err,
+		"search 1.3 capability probe could not create a test index (is the search module loaded at all?)",
+	)
+	defer func() {
+		if _, dropErr := client.CustomCommand(ctx, []string{"FT.DROPINDEX", probeIndex}); dropErr != nil {
+			_, retryErr := client.CustomCommand(ctx, []string{"FT.DROPINDEX", probeIndex})
+			require.NoError(
+				suite.T(), retryErr,
+				"search 1.3 capability probe could not clean up its own test index %q after one retry", probeIndex,
+			)
+		}
+	}()
+
+	_, err = client.CustomCommand(ctx, []string{"FT.SEARCH", probeIndex, "*", "INKEYS", "0"})
+	if err == nil {
+		return true
+	}
+	if classifyInkeysProbeError(err.Error()) {
+		return false
+	}
+	suite.FailNow("search 1.3 capability probe got an unexpected error: " + err.Error())
+	return false
+}
+
+func readMapField(reply any, field string) (any, bool) {
+	v, ok := flatToMap(reply)[field]
+	return v, ok
+}
+
+func parseEmulateReleaseLevel(configGetReply any) (string, bool) {
+	value, ok := readMapField(configGetReply, "search.emulate-release")
+	if !ok || value == nil {
+		return "", false
+	}
+	switch v := value.(type) {
+	case string:
+		return v, true
+	case []byte:
+		return string(v), true
+	default:
+		return fmt.Sprintf("%v", v), true
+	}
+}
+
+func checkVersionLt(level string, minLevel string) bool {
+	strip := func(v string) []int {
+		base := strings.SplitN(v, "-", 2)[0]
+		parts := strings.Split(base, ".")
+		nums := make([]int, len(parts))
+		for i, p := range parts {
+			n, _ := strconv.Atoi(p)
+			nums[i] = n
+		}
+		return nums
+	}
+	a := strip(level)
+	b := strip(minLevel)
+	maxLen := len(a)
+	if len(b) > maxLen {
+		maxLen = len(b)
+	}
+	for i := 0; i < maxLen; i++ {
+		x, y := 0, 0
+		if i < len(a) {
+			x = a[i]
+		}
+		if i < len(b) {
+			y = b[i]
+		}
+		if x != y {
+			return x < y
+		}
+	}
+	return false
+}
+
+func (suite *GlideTestSuite) getEmulateReleaseLevel(ctx context.Context, client *glide.ClusterClient) string {
+	reply, err := client.CustomCommand(ctx, []string{"CONFIG", "GET", "search.emulate-release"})
+	require.NoError(suite.T(), err, "CONFIG GET search.emulate-release failed on a 1.3-capable module")
+	var unwrapped any
+	if reply.IsMultiValue() {
+		multi := reply.MultiValue()
+		unwrapped = make(map[string]any, len(multi))
+		for k, v := range multi {
+			unwrapped.(map[string]any)[k] = v
+		}
+	} else {
+		unwrapped = reply.SingleValue()
+	}
+	level, ok := parseEmulateReleaseLevel(unwrapped)
+	if !ok {
+		suite.FailNow("search.emulate-release could not be parsed from a 1.3-capable module's CONFIG GET reply")
+	}
+	return level
+}
+
+func (suite *GlideTestSuite) TestModuleFtSearchInKeys() {
+	client := suite.defaultClusterClient()
+	ctx := context.Background()
+	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
+
+	prefix := "{" + uuid.New().String() + "}:"
+	index := prefix + "index"
+
+	_, err := glideft.ClusterFtCreate(ctx, client, index,
+		[]options.Field{options.NewTextField("title")},
+		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
+	assert.NoError(suite.T(), err)
+
+	key1 := prefix + "1"
+	key2 := prefix + "2"
+	key3 := prefix + "3"
+	for _, key := range []string{key1, key2, key3} {
+		_, err = client.HSet(ctx, key, map[string]string{"title": "hello world"})
+		assert.NoError(suite.T(), err)
+	}
+	time.Sleep(time.Second)
+
+	all, err := glideft.ClusterFtSearch(ctx, client, index, "*", nil)
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), int64(3), all.TotalResults)
+
+	none, err := glideft.ClusterFtSearch(ctx, client, index, "*", &options.FtSearchOptions{InKeys: []string{}})
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), int64(0), none.TotalResults)
+
+	some, err := glideft.ClusterFtSearch(
+		ctx, client, index, "*", &options.FtSearchOptions{InKeys: []string{key1, key2}},
+	)
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), int64(2), some.TotalResults)
+	someKeys := make(map[string]struct{}, len(some.Documents))
+	for _, doc := range some.Documents {
+		someKeys[doc.Key] = struct{}{}
+	}
+	assert.Equal(suite.T(), map[string]struct{}{key1: {}, key2: {}}, someKeys)
+
+	glideft.ClusterFtDropIndex(ctx, client, index)
+}
+
+func (suite *GlideTestSuite) TestModuleFtSearchCountMapsToLimitZeroZero() {
+	client := suite.defaultClusterClient()
+	ctx := context.Background()
+
+	prefix := "{" + uuid.New().String() + "}:"
+	index := prefix + "index"
+
+	_, err := glideft.ClusterFtCreate(ctx, client, index,
+		[]options.Field{options.NewTextField("title")},
+		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
+	assert.NoError(suite.T(), err)
+
+	_, err = client.HSet(ctx, prefix+"1", map[string]string{"title": "hello"})
+	assert.NoError(suite.T(), err)
+	_, err = client.HSet(ctx, prefix+"2", map[string]string{"title": "hello"})
+	assert.NoError(suite.T(), err)
+	time.Sleep(time.Second)
+
+	result, err := glideft.ClusterFtSearch(ctx, client, index, "@title:hello", &options.FtSearchOptions{Count: true})
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), int64(2), result.TotalResults)
+	assert.Equal(suite.T(), 0, len(result.Documents))
+
+	glideft.ClusterFtDropIndex(ctx, client, index)
+}
+
+func (suite *GlideTestSuite) TestModuleFtAggregateTypedReducers() {
+	client := suite.defaultClusterClient()
+	ctx := context.Background()
+	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
+
+	prefix := "{" + uuid.New().String() + "}:"
+	index := prefix + "index"
+
+	_, err := glideft.ClusterFtCreate(ctx, client, index,
+		[]options.Field{options.NewTextField("category"), options.NewNumericField("price")},
+		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
+	assert.NoError(suite.T(), err)
+
+	_, err = client.HSet(ctx, prefix+"1", map[string]string{"category": "a", "price": "10"})
+	assert.NoError(suite.T(), err)
+	_, err = client.HSet(ctx, prefix+"2", map[string]string{"category": "a", "price": "30"})
+	assert.NoError(suite.T(), err)
+	_, err = client.HSet(ctx, prefix+"3", map[string]string{"category": "a", "price": "10"})
+	assert.NoError(suite.T(), err)
+	time.Sleep(time.Second)
+
+	firstValue, err := options.NewFirstValueReducer(
+		"@price", &options.FtAggregateFirstValueOptions{By: "@price", Order: constants.FtAggregateOrderByDesc}, "max_price",
+	)
+	assert.NoError(suite.T(), err)
+
+	rows, err := glideft.ClusterFtAggregate(ctx, client, index, "*", &options.FtAggregateOptions{
+		Clauses: []options.FtAggregateClause{
+			&options.FtAggregateGroupBy{
+				Properties: []string{"@category"},
+				Reducers: []options.FtAggregateReducer{
+					options.NewToListReducer("@price", "prices"),
+					firstValue,
+					options.NewRandomSampleReducer("@price", 2, "sample"),
+				},
+			},
+		},
+	})
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), 1, len(rows))
+
+	row := rows[0]
+	pricesAny, ok := row["prices"].([]any)
+	assert.True(suite.T(), ok, "prices should be an array")
+	prices := make([]string, len(pricesAny))
+	for i, p := range pricesAny {
+		prices[i] = fmt.Sprintf("%v", p)
+	}
+	sort.Strings(prices)
+	assert.Equal(suite.T(), []string{"10", "30"}, prices)
+
+	assert.Equal(suite.T(), "30", fmt.Sprintf("%v", row["max_price"]))
+
+	sampleAny, ok := row["sample"].([]any)
+	assert.True(suite.T(), ok, "sample should be an array")
+	assert.Equal(suite.T(), 2, len(sampleAny), "RANDOM_SAMPLE output should be capped at the configured size")
+	validPrices := map[string]struct{}{"10": {}, "30": {}}
+	for _, v := range sampleAny {
+		assert.Contains(suite.T(), validPrices, fmt.Sprintf("%v", v), "sampled value should be one of the group's own prices")
+	}
+
+	glideft.ClusterFtDropIndex(ctx, client, index)
+}
+
+func (suite *GlideTestSuite) TestModuleFtCreateFilterScoreField() {
+	client := suite.defaultClusterClient()
+	ctx := context.Background()
+	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
+
+	prefix := "{" + uuid.New().String() + "}:"
+	index := prefix + "index"
+
+	_, err := glideft.ClusterFtCreate(ctx, client, index,
+		[]options.Field{
+			options.NewTextField("title").SetSortable(true),
+			options.NewNumericField("boost"),
+		},
+		&options.FtCreateOptions{
+			DataType:   constants.IndexDataTypeHash,
+			Prefixes:   []string{prefix},
+			Filter:     "@title != ''",
+			ScoreField: "boost",
+		})
+	assert.NoError(suite.T(), err)
+
+	_, err = client.HSet(ctx, prefix+"1", map[string]string{"title": "hello", "boost": "5"})
+	assert.NoError(suite.T(), err)
+	_, err = client.HSet(ctx, prefix+"2", map[string]string{"title": "", "boost": "7"})
+	assert.NoError(suite.T(), err)
+	time.Sleep(time.Second)
+
+	info, err := glideft.ClusterFtInfo(ctx, client, index)
+	assert.NoError(suite.T(), err)
+	assert.NotEmpty(suite.T(), info)
+
+	indexDefinition, ok := info["index_definition"]
+	assert.True(suite.T(), ok, "FT.INFO reply is missing index_definition")
+	scoreField, scoreFieldPresent := readMapField(indexDefinition, "score_field")
+
+	level := suite.getEmulateReleaseLevel(ctx, client)
+	if !checkVersionLt(level, "1.3.0") {
+		assert.True(suite.T(), scoreFieldPresent, "score_field should be reported at emulate-release >= 1.3.0")
+		assert.Equal(suite.T(), "boost", fmt.Sprintf("%v", scoreField))
+	} else {
+		assert.False(suite.T(), scoreFieldPresent, "score_field should not be reported below emulate-release 1.3.0")
+	}
+
+	result, err := glideft.ClusterFtSearch(ctx, client, index, "*", nil)
+	assert.NoError(suite.T(), err)
+	assert.Equal(suite.T(), int64(1), result.TotalResults)
+	assert.Equal(suite.T(), 1, len(result.Documents))
+	assert.Equal(suite.T(), prefix+"1", result.Documents[0].Key)
+
+	glideft.ClusterFtDropIndex(ctx, client, index)
 }

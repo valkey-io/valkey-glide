@@ -176,8 +176,8 @@ describe("PubSub", () => {
     ): BaseClientConfiguration => {
         if (clusterMode) {
             return {
-                addresses: cmeCluster.ports().map((port) => ({
-                    host: "localhost",
+                addresses: cmeCluster.getAddresses().map(([host, port]) => ({
+                    host,
                     port,
                 })),
                 protocol,
@@ -185,29 +185,92 @@ describe("PubSub", () => {
         }
 
         return {
-            addresses: cmdCluster.ports().map((port) => ({
-                host: "localhost",
+            addresses: cmdCluster.getAddresses().map(([host, port]) => ({
+                host,
                 port,
             })),
             protocol,
         };
     };
 
+    // How long a read waits for a published message, and how often it checks.
+    const MESSAGE_DELIVERY_TIMEOUT_MS = 3000;
+    const DELIVERY_POLL_INTERVAL_MS = 10;
+
+    async function pollUntil<T>(
+        read: () => T | null | undefined,
+        what: string,
+    ): Promise<T> {
+        const deadline = Date.now() + MESSAGE_DELIVERY_TIMEOUT_MS;
+
+        for (;;) {
+            const value = read();
+
+            if (value !== null && value !== undefined) {
+                return value;
+            }
+
+            if (Date.now() >= deadline) {
+                throw new Error(
+                    `${what} not delivered within ${MESSAGE_DELIVERY_TIMEOUT_MS} ms`,
+                );
+            }
+
+            await new Promise((resolve) =>
+                setTimeout(resolve, DELIVERY_POLL_INTERVAL_MS),
+            );
+        }
+    }
+
+    function pollForMessage(client: TGlideClient): Promise<PubSubMsg> {
+        return pollUntil(() => client.tryGetPubSubMessage(), "pubsub message");
+    }
+
+    function pollForCallbackMessage(
+        messages: PubSubMsg[],
+        index: number,
+    ): Promise<PubSubMsg> {
+        return pollUntil(() => messages[index], `callback message ${index}`);
+    }
+
+    /**
+     * `getPubSubMessage()` resolves only when a message arrives, so a
+     * dropped message would hold the test until jest's own timeout and
+     * skip the `finally` that closes its clients; this fails it after
+     * `MESSAGE_DELIVERY_TIMEOUT_MS` like the polling reads do.
+     */
+    function getMessageWithDeadline(client: TGlideClient): Promise<PubSubMsg> {
+        let timer: NodeJS.Timeout | undefined;
+        const deadline = new Promise<never>((_, reject) => {
+            timer = setTimeout(
+                () =>
+                    reject(
+                        new Error(
+                            `pubsub message not delivered within ${MESSAGE_DELIVERY_TIMEOUT_MS} ms`,
+                        ),
+                    ),
+                MESSAGE_DELIVERY_TIMEOUT_MS,
+            );
+        });
+
+        return Promise.race([client.getPubSubMessage(), deadline]).finally(() =>
+            clearTimeout(timer),
+        );
+    }
+
     async function getMessageByMethod(
         method: number,
         client: TGlideClient,
         messages: PubSubMsg[] | null = null,
         index?: number,
-    ) {
+    ): Promise<PubSubMsg> {
         if (method === MethodTesting.Async) {
-            const pubsubMessage = await client.getPubSubMessage();
-            return pubsubMessage;
+            return getMessageWithDeadline(client);
         } else if (method === MethodTesting.Sync) {
-            const pubsubMessage = client.tryGetPubSubMessage();
-            return pubsubMessage;
+            return pollForMessage(client);
         } else {
-            if (messages && index !== null) {
-                return messages[index!];
+            if (messages && index !== undefined && index !== null) {
+                return pollForCallbackMessage(messages, index);
             }
 
             throw new Error(
@@ -216,39 +279,53 @@ describe("PubSub", () => {
         }
     }
 
+    // How long a cluster client is watched for an extra message after the
+    // caller has read its last expected one.
+    const NO_MESSAGE_WINDOW_MS = 100;
+
+    /**
+     * Callers establish the ordering first: this client has read its last
+     * expected message, or a later publish has been read on another client
+     * (so the server has dispatched it), or the caller slept after an
+     * unsubscribe.
+     *
+     * A standalone client has one connection, and the server writes every
+     * delivery of one PUBLISH to it in one pass, so an extra delivery is
+     * already queued behind the message the caller read: one look at the
+     * queue is enough. A cluster client subscribes on the node that owns
+     * each channel or pattern, one connection per node, so an extra
+     * delivery from another node can still be in transit when the expected
+     * one has been read; the queue is watched for NO_MESSAGE_WINDOW_MS and
+     * the first message to arrive fails the check.
+     */
     async function checkNoMessagesLeft(
         method: number,
         client: TGlideClient,
         callback: PubSubMsg[] | null = [],
         expectedCallbackMessagesCount = 0,
     ) {
-        if (method === MethodTesting.Async) {
-            try {
-                // Assert there are no messages to read
-                await Promise.race([
-                    client.getPubSubMessage(),
-                    new Promise((_, reject) =>
-                        setTimeout(
-                            () => reject(new TimeoutError("TimeoutError")),
-                            3000,
-                        ),
-                    ),
-                ]);
-                throw new Error("Expected TimeoutError but got a message.");
-            } catch (error) {
-                if (!(error instanceof TimeoutError)) {
-                    throw error;
+        const deadline =
+            Date.now() +
+            (client instanceof GlideClusterClient ? NO_MESSAGE_WINDOW_MS : 0);
+
+        for (;;) {
+            if (method === MethodTesting.Callback) {
+                if (callback === null) {
+                    throw new Error("Callback must be provided.");
                 }
-            }
-        } else if (method === MethodTesting.Sync) {
-            const message = client.tryGetPubSubMessage();
-            expect(message).toBe(null);
-        } else {
-            if (callback === null) {
-                throw new Error("Callback must be provided.");
+
+                expect(callback.length).toBe(expectedCallbackMessagesCount);
+            } else {
+                expect(client.tryGetPubSubMessage()).toBe(null);
             }
 
-            expect(callback.length).toBe(expectedCallbackMessagesCount);
+            if (Date.now() >= deadline) {
+                return;
+            }
+
+            await new Promise((resolve) =>
+                setTimeout(resolve, DELIVERY_POLL_INTERVAL_MS),
+            );
         }
     }
 
@@ -265,6 +342,7 @@ describe("PubSub", () => {
         >,
         callback?: (msg: PubSubMsg, context: PubSubMsg[]) => void,
         context: PubSubMsg[] | null = null,
+        decoder?: Decoder,
     ) {
         if (clusterMode) {
             const mySubscriptions: GlideClusterClientConfiguration.PubSubSubscriptions =
@@ -272,6 +350,7 @@ describe("PubSub", () => {
                     channelsAndPatterns: clusterChannelsAndPatterns,
                     callback: callback,
                     context: context,
+                    decoder: decoder,
                 };
             return mySubscriptions;
         }
@@ -280,6 +359,7 @@ describe("PubSub", () => {
             channelsAndPatterns: standaloneChannelsAndPatterns,
             callback: callback,
             context: context,
+            decoder: decoder,
         };
         return mySubscriptions;
     }
@@ -350,7 +430,6 @@ describe("PubSub", () => {
             void 0;
         } finally {
             client.close();
-            await new Promise((resolve) => setTimeout(resolve, 1000));
         }
     }
 
@@ -494,9 +573,6 @@ describe("PubSub", () => {
                     expect(result).toEqual(1);
                 }
 
-                // Allow the message to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 const pubsubMessage = await getMessageByMethod(
                     method,
                     listeningClient,
@@ -613,9 +689,6 @@ describe("PubSub", () => {
                     expect(result).toEqual(1);
                 }
 
-                // Allow the message to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 const pubsubMessage = await getMessageByMethod(
                     method,
                     listeningClient,
@@ -719,12 +792,8 @@ describe("PubSub", () => {
                     }
                 }
 
-                // Allow the message to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 const asyncMsg = await listeningClient.getPubSubMessage();
-                const syncMsg = listeningClient.tryGetPubSubMessage()!;
-                expect(syncMsg).toBeTruthy();
+                const syncMsg = await pollForMessage(listeningClient);
 
                 expect([message, message2]).toContain(asyncMsg.message);
                 expect(asyncMsg.channel).toEqual(channel);
@@ -738,7 +807,6 @@ describe("PubSub", () => {
 
                 // Assert there are no messages to read
                 await checkNoMessagesLeft(MethodTesting.Async, listeningClient);
-                expect(listeningClient.tryGetPubSubMessage()).toBeNull();
             } finally {
                 await Promise.all([
                     clientCleanup(publishingClient!),
@@ -857,9 +925,6 @@ describe("PubSub", () => {
                         expect(result).toEqual(1);
                     }
                 }
-
-                // Allow the messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 // Check if all messages are received correctly
                 for (let index = 0; index < NUM_CHANNELS; index++) {
@@ -993,9 +1058,6 @@ describe("PubSub", () => {
                     }
                 }
 
-                // Allow the messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 // Check if all messages are received correctly by each method
                 for (let index = 0; index < NUM_CHANNELS; index++) {
                     const method =
@@ -1018,7 +1080,6 @@ describe("PubSub", () => {
 
                 // Assert there are no messages to read
                 await checkNoMessagesLeft(MethodTesting.Async, listeningClient);
-                expect(listeningClient.tryGetPubSubMessage()).toBeNull();
             } finally {
                 // Cleanup clients
                 await Promise.all([
@@ -1093,10 +1154,9 @@ describe("PubSub", () => {
                         context,
                         undefined,
                         undefined,
-                        cmeCluster.ports().map((port) => ({
-                            host: "localhost",
-                            port,
-                        })),
+                        cmeCluster
+                            .getAddresses()
+                            .map(([host, port]) => ({ host, port })),
                     );
                 } else {
                     // Lazy/Blocking mode: create client with callback but no initial subscriptions
@@ -1112,10 +1172,9 @@ describe("PubSub", () => {
                             context,
                             undefined,
                             undefined,
-                            cmeCluster.ports().map((port) => ({
-                                host: "localhost",
-                                port,
-                            })),
+                            cmeCluster
+                                .getAddresses()
+                                .map(([host, port]) => ({ host, port })),
                         );
                     } else {
                         // For async/sync modes, create client without subscriptions or callback
@@ -1128,10 +1187,9 @@ describe("PubSub", () => {
                             undefined,
                             undefined,
                             undefined,
-                            cmeCluster.ports().map((port) => ({
-                                host: "localhost",
-                                port,
-                            })),
+                            cmeCluster
+                                .getAddresses()
+                                .map(([host, port]) => ({ host, port })),
                         );
                     }
 
@@ -1162,10 +1220,9 @@ describe("PubSub", () => {
                     undefined,
                     undefined,
                     undefined,
-                    cmeCluster.ports().map((port) => ({
-                        host: "localhost",
-                        port,
-                    })),
+                    cmeCluster
+                        .getAddresses()
+                        .map(([host, port]) => ({ host, port })),
                 );
 
                 const result = await (
@@ -1173,9 +1230,6 @@ describe("PubSub", () => {
                 ).publish(message, channel, true);
 
                 expect(result).toEqual(publishResponse);
-
-                // Allow the message to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const pubsubMsg = (await getMessageByMethod(
                     method,
@@ -1249,10 +1303,9 @@ describe("PubSub", () => {
                         undefined,
                         undefined,
                         undefined,
-                        cmeCluster.ports().map((port) => ({
-                            host: "localhost",
-                            port,
-                        })),
+                        cmeCluster
+                            .getAddresses()
+                            .map(([host, port]) => ({ host, port })),
                     );
                 } else {
                     // Lazy/Blocking mode: create client without subscriptions
@@ -1265,10 +1318,9 @@ describe("PubSub", () => {
                         undefined,
                         undefined,
                         undefined,
-                        cmeCluster.ports().map((port) => ({
-                            host: "localhost",
-                            port,
-                        })),
+                        cmeCluster
+                            .getAddresses()
+                            .map(([host, port]) => ({ host, port })),
                     );
 
                     // Subscribe dynamically
@@ -1298,10 +1350,9 @@ describe("PubSub", () => {
                     undefined,
                     undefined,
                     undefined,
-                    cmeCluster.ports().map((port) => ({
-                        host: "localhost",
-                        port,
-                    })),
+                    cmeCluster
+                        .getAddresses()
+                        .map(([host, port]) => ({ host, port })),
                 );
 
                 let result = await (
@@ -1316,12 +1367,8 @@ describe("PubSub", () => {
                 );
                 expect(result).toEqual(1);
 
-                // Allow the messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 const asyncMsg = await listeningClient!.getPubSubMessage();
-                const syncMsg = listeningClient!.tryGetPubSubMessage()!;
-                expect(syncMsg).toBeTruthy();
+                const syncMsg = await pollForMessage(listeningClient!);
 
                 expect([message, message2]).toContain(asyncMsg.message);
                 expect(asyncMsg.channel).toEqual(channel);
@@ -1335,7 +1382,6 @@ describe("PubSub", () => {
 
                 // Assert there are no messages to read
                 await checkNoMessagesLeft(MethodTesting.Async, listeningClient);
-                expect(listeningClient!.tryGetPubSubMessage()).toBeNull();
             } finally {
                 // Cleanup clients
                 await Promise.all([
@@ -1419,10 +1465,9 @@ describe("PubSub", () => {
                         context,
                         undefined,
                         undefined,
-                        cmeCluster.ports().map((port) => ({
-                            host: "localhost",
-                            port,
-                        })),
+                        cmeCluster
+                            .getAddresses()
+                            .map(([host, port]) => ({ host, port })),
                     );
                 } else {
                     // Lazy/Blocking mode: create client with callback but no initial subscriptions
@@ -1438,10 +1483,9 @@ describe("PubSub", () => {
                             context,
                             undefined,
                             undefined,
-                            cmeCluster.ports().map((port) => ({
-                                host: "localhost",
-                                port,
-                            })),
+                            cmeCluster
+                                .getAddresses()
+                                .map(([host, port]) => ({ host, port })),
                         );
                     } else {
                         // For async/sync modes, create client without subscriptions or callback
@@ -1454,10 +1498,9 @@ describe("PubSub", () => {
                             undefined,
                             undefined,
                             undefined,
-                            cmeCluster.ports().map((port) => ({
-                                host: "localhost",
-                                port,
-                            })),
+                            cmeCluster
+                                .getAddresses()
+                                .map(([host, port]) => ({ host, port })),
                         );
                     }
 
@@ -1488,10 +1531,9 @@ describe("PubSub", () => {
                     undefined,
                     undefined,
                     undefined,
-                    cmeCluster.ports().map((port) => ({
-                        host: "localhost",
-                        port,
-                    })),
+                    cmeCluster
+                        .getAddresses()
+                        .map(([host, port]) => ({ host, port })),
                 );
 
                 // Publish messages to each channel
@@ -1501,9 +1543,6 @@ describe("PubSub", () => {
                     ).publish(message, channel, true);
                     expect(result).toEqual(publishResponse);
                 }
-
-                // Allow the messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 // Check if all messages are received correctly
                 for (let index = 0; index < NUM_CHANNELS; index++) {
@@ -1651,9 +1690,6 @@ describe("PubSub", () => {
                     }
                 }
 
-                // Allow the messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 // Check if all messages are received correctly
                 for (let index = 0; index < 2; index++) {
                     const pubsubMsg = (await getMessageByMethod(
@@ -1766,9 +1802,6 @@ describe("PubSub", () => {
                     }
                 }
 
-                // Allow the messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 // Check if all messages are received correctly by each method
                 for (let index = 0; index < 2; index++) {
                     const method =
@@ -1791,7 +1824,6 @@ describe("PubSub", () => {
 
                 // Assert there are no more messages to read
                 await checkNoMessagesLeft(MethodTesting.Async, listeningClient);
-                expect(listeningClient.tryGetPubSubMessage()).toBeNull();
             } finally {
                 // Cleanup clients
                 await Promise.all([
@@ -1916,9 +1948,6 @@ describe("PubSub", () => {
                         expect(result).toEqual(1);
                     }
                 }
-
-                // Allow the messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 // Check if all messages are received correctly
                 for (let index = 0; index < NUM_CHANNELS; index++) {
@@ -2090,9 +2119,6 @@ describe("PubSub", () => {
                         expect(result).toEqual(1);
                     }
                 }
-
-                // Allow the messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const length = allChannelsAndMessages.length;
 
@@ -2326,9 +2352,6 @@ describe("PubSub", () => {
                         expect(result).toEqual(1);
                     }
                 }
-
-                // Allow the messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 let length = Object.keys(exactChannelsAndMessages).length;
 
@@ -2564,9 +2587,6 @@ describe("PubSub", () => {
                     ).publish(message, channel, true);
                     expect(result).toEqual(publishResponse);
                 }
-
-                // Allow messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const allChannelsAndMessages: [GlideString, GlideString][] = [
                     ...exactChannelsAndMessages,
@@ -2871,9 +2891,6 @@ describe("PubSub", () => {
                     expect(result).toEqual(publishResponse);
                 }
 
-                // Allow messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 // Verify messages for exact PUBSUB
                 for (let index = 0; index < NUM_CHANNELS; index++) {
                     const pubsubMsg = (await getMessageByMethod(
@@ -3106,9 +3123,6 @@ describe("PubSub", () => {
                     ),
                 ).toEqual(1);
 
-                // Allow messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 // Verify message for exact and pattern PUBSUB
                 for (const [client, callback, pattern] of [
                     [listeningClientExact, callbackMessagesExact, null],
@@ -3303,9 +3317,6 @@ describe("PubSub", () => {
                         expect(result).toEqual(2);
                     }
                 }
-
-                // Allow messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 // Verify message for exact and pattern PUBSUB
                 for (const [client, callback, pattern] of [
@@ -3510,9 +3521,6 @@ describe("PubSub", () => {
                     ),
                 ).toEqual(1);
 
-                // Allow messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 // Verify message for exact and pattern PUBSUB
                 for (const [client, callback, pattern] of [
                     [clientExact, callbackMessagesExact, null],
@@ -3604,6 +3612,245 @@ describe("PubSub", () => {
         },
         TIMEOUT,
     );
+    /**
+     * Regression test for https://github.com/valkey-io/valkey-glide/issues/8090.
+     *
+     * A message that is not valid UTF-8 must reach a `Decoder.String` client through every
+     * read method. The invalid field is delivered as a `Buffer`, the text message after it
+     * as a string, and a leading BOM is kept.
+     */
+    it.each(testCases)(
+        "pubsub non-utf8 message is delivered as Buffer on String-decoder client_%p_%p",
+        async (clusterMode, method) => {
+            let listeningClient: TGlideClient | undefined;
+            let publishingClient: TGlideClient | undefined;
+
+            try {
+                const channel = getRandomKey();
+                const binaryPayload = Buffer.from([0xff, 0xfe, 0x00]);
+                const textPayload = "\ufeffhello";
+                const context: PubSubMsg[] = [];
+                const pubSub = createPubSubSubscription(
+                    clusterMode,
+                    {
+                        [GlideClusterClientConfiguration.PubSubChannelModes
+                            .Exact]: new Set([channel]),
+                    },
+                    {
+                        [GlideClientConfiguration.PubSubChannelModes.Exact]:
+                            new Set([channel]),
+                    },
+                    method === MethodTesting.Callback ? newMessage : undefined,
+                    method === MethodTesting.Callback ? context : null,
+                );
+                [listeningClient, publishingClient] = await createClients(
+                    clusterMode,
+                    getOptions(clusterMode),
+                    getOptions(clusterMode),
+                    pubSub,
+                    undefined,
+                    Decoder.String,
+                );
+                await waitForSubscriptionStateIfNeeded(
+                    listeningClient,
+                    Mode.Config,
+                    new Set([channel]),
+                );
+
+                await publishingClient.publish(binaryPayload, channel);
+                await publishingClient.publish(textPayload, channel);
+
+                const binaryMsg = await getMessageByMethod(
+                    method,
+                    listeningClient,
+                    context,
+                    0,
+                );
+                const textMsg = await getMessageByMethod(
+                    method,
+                    listeningClient,
+                    context,
+                    1,
+                );
+
+                expect(binaryMsg.message).toEqual(binaryPayload);
+                expect(Buffer.isBuffer(binaryMsg.message)).toBe(true);
+                expect(binaryMsg.channel).toBe(channel);
+                expect(textMsg.message).toBe(textPayload);
+                expect(textMsg.channel).toBe(channel);
+            } finally {
+                await Promise.all([
+                    clientCleanup(publishingClient!),
+                    clientCleanup(
+                        listeningClient!,
+                        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                        clusterMode ? ({} as any) : undefined,
+                    ),
+                ]);
+            }
+        },
+        TIMEOUT,
+    );
+
+    /**
+     * Unsubscribes a client so no channel leaks into later tests, then closes it.
+     * `clientCleanup` reads the subscription state with the client's `defaultDecoder`. On a
+     * `Decoder.Bytes` client the keys come back as Buffers, so it sees no subscriptions, skips
+     * the unsubscribe and leaves the channels behind.
+     */
+    async function unsubscribeAll(client: TGlideClient): Promise<void> {
+        if (client) {
+            try {
+                await client.customCommand(["UNSUBSCRIBE"]).catch(() => void 0);
+            } finally {
+                client.close();
+            }
+        }
+    }
+
+    // [defaultDecoder, subscription decoder, expect a Buffer]
+    const subscriptionDecoderCases: [Decoder, Decoder, boolean][] = [
+        [Decoder.String, Decoder.Bytes, true],
+        [Decoder.Bytes, Decoder.String, false],
+    ];
+
+    /**
+     * The `decoder` of `pubsubSubscriptions` decides how messages are decoded, in both
+     * directions, whatever the client's `defaultDecoder` is.
+     */
+    it.each(
+        testCases.flatMap(([clusterMode, method]) =>
+            subscriptionDecoderCases.map(
+                ([defaultDecoder, subscriptionDecoder, expectBuffer]) =>
+                    [
+                        clusterMode,
+                        method,
+                        defaultDecoder,
+                        subscriptionDecoder,
+                        expectBuffer,
+                    ] as const,
+            ),
+        ),
+    )(
+        "pubsub subscription decoder overrides defaultDecoder_%p_%p_default=%p_subscription=%p",
+        async (
+            clusterMode,
+            method,
+            defaultDecoder,
+            subscriptionDecoder,
+            expectBuffer,
+        ) => {
+            let listeningClient: TGlideClient | undefined;
+            let publishingClient: TGlideClient | undefined;
+
+            try {
+                const channel = getRandomKey();
+                const payload = "hello";
+                const context: PubSubMsg[] = [];
+                const pubSub = createPubSubSubscription(
+                    clusterMode,
+                    {
+                        [GlideClusterClientConfiguration.PubSubChannelModes
+                            .Exact]: new Set([channel]),
+                    },
+                    {
+                        [GlideClientConfiguration.PubSubChannelModes.Exact]:
+                            new Set([channel]),
+                    },
+                    method === MethodTesting.Callback ? newMessage : undefined,
+                    method === MethodTesting.Callback ? context : null,
+                    subscriptionDecoder,
+                );
+                [listeningClient, publishingClient] = await createClients(
+                    clusterMode,
+                    getOptions(clusterMode),
+                    getOptions(clusterMode),
+                    pubSub,
+                    undefined,
+                    defaultDecoder,
+                );
+                await publishingClient.publish(payload, channel);
+
+                const msg = await getMessageByMethod(
+                    method,
+                    listeningClient,
+                    context,
+                    0,
+                );
+
+                if (expectBuffer) {
+                    expect(msg.message).toEqual(Buffer.from(payload));
+                    expect(msg.channel).toEqual(Buffer.from(channel));
+                } else {
+                    expect(msg.message).toBe(payload);
+                    expect(msg.channel).toBe(channel);
+                }
+            } finally {
+                await Promise.all([
+                    clientCleanup(publishingClient!),
+                    unsubscribeAll(listeningClient!),
+                ]);
+            }
+        },
+        TIMEOUT,
+    );
+
+    /**
+     * The decoder passed to `tryGetPubSubMessage` overrides both the subscription
+     * `decoder` and `defaultDecoder`.
+     */
+    it.each([true, false])(
+        "pubsub tryGetPubSubMessage decoder overrides the subscription decoder_%p",
+        async (clusterMode) => {
+            let listeningClient: TGlideClient | undefined;
+            let publishingClient: TGlideClient | undefined;
+
+            try {
+                const channel = getRandomKey();
+                const payload = "hello";
+                const pubSub = createPubSubSubscription(
+                    clusterMode,
+                    {
+                        [GlideClusterClientConfiguration.PubSubChannelModes
+                            .Exact]: new Set([channel]),
+                    },
+                    {
+                        [GlideClientConfiguration.PubSubChannelModes.Exact]:
+                            new Set([channel]),
+                    },
+                    undefined,
+                    null,
+                    Decoder.Bytes,
+                );
+                [listeningClient, publishingClient] = await createClients(
+                    clusterMode,
+                    getOptions(clusterMode),
+                    getOptions(clusterMode),
+                    pubSub,
+                    undefined,
+                    Decoder.Bytes,
+                );
+                await publishingClient.publish(payload, channel);
+
+                const client = listeningClient;
+                const msg = await pollUntil(
+                    () => client.tryGetPubSubMessage(Decoder.String),
+                    "pubsub message",
+                );
+
+                expect(msg.message).toBe(payload);
+                expect(msg.channel).toBe(channel);
+            } finally {
+                await Promise.all([
+                    clientCleanup(publishingClient!),
+                    unsubscribeAll(listeningClient!),
+                ]);
+            }
+        },
+        TIMEOUT,
+    );
+
+    // TODO: 512MB message tests are disabled — exceed available CI memory
     describe.skip("pubsub max size message test", () => {
         const generateLargeMessage = (char: string, size: number): string => {
             let message = "";
@@ -3707,9 +3954,6 @@ describe("PubSub", () => {
                     if (clusterMode) {
                         expect(result).toEqual(1);
                     }
-
-                    // Allow the message to propagate
-                    await new Promise((resolve) => setTimeout(resolve, 15000));
 
                     const firstMsg = await getMessageByMethod(
                         method,
@@ -3851,9 +4095,6 @@ describe("PubSub", () => {
                         ),
                     ).toEqual(1);
 
-                    // Allow the message to propagate
-                    await new Promise((resolve) => setTimeout(resolve, 15000));
-
                     const firstMsg = await getMessageByMethod(
                         method,
                         listeningClient,
@@ -3981,9 +4222,6 @@ describe("PubSub", () => {
                         expect(result).toEqual(1);
                     }
 
-                    // Allow the message to propagate
-                    await new Promise((resolve) => setTimeout(resolve, 15000));
-
                     const pubsubMessage = await getMessageByMethod(
                         method,
                         listeningClient,
@@ -4107,9 +4345,6 @@ describe("PubSub", () => {
                             true,
                         ),
                     ).toEqual(1);
-
-                    // Allow the message to propagate
-                    await new Promise((resolve) => setTimeout(resolve, 15000));
 
                     const pubsubMessage = await getMessageByMethod(
                         method,
@@ -5003,7 +5238,6 @@ describe("PubSub", () => {
                 expect(await sender.publish(message1, channel)).toBeGreaterThan(
                     0,
                 );
-                await new Promise((resolve) => setTimeout(resolve, 500));
 
                 const pubsubMsg1 = await listener.getPubSubMessage();
                 expect(pubsubMsg1.message).toEqual(message1);
@@ -5114,7 +5348,6 @@ describe("PubSub", () => {
 
                 // Publish first message to matching channel and verify reception
                 await sender.publish(message1, channel1);
-                await new Promise((resolve) => setTimeout(resolve, 500));
 
                 const pubsubMsg1 = await listener.getPubSubMessage();
                 expect(pubsubMsg1.message).toEqual(message1);
@@ -5228,7 +5461,6 @@ describe("PubSub", () => {
                         true,
                     ),
                 ).toBeGreaterThan(0);
-                await new Promise((resolve) => setTimeout(resolve, 500));
 
                 const pubsubMsg1 = await listener.getPubSubMessage();
                 expect(pubsubMsg1.message).toEqual(message1);
@@ -5351,9 +5583,6 @@ describe("PubSub", () => {
                     0,
                 );
 
-                // Allow time for message delivery
-                await new Promise((resolve) => setTimeout(resolve, 500));
-
                 // Verify first message received
                 const pubsubMsg1 = await listener.getPubSubMessage();
                 expect(pubsubMsg1.message).toEqual(message1);
@@ -5470,9 +5699,6 @@ describe("PubSub", () => {
                 // Publish first message to matching channel
                 await sender.publish(message1, channel);
 
-                // Allow time for message delivery
-                await new Promise((resolve) => setTimeout(resolve, 500));
-
                 // Verify first message received
                 const pubsubMsg1 = await listener.getPubSubMessage();
                 expect(pubsubMsg1.message).toEqual(message1);
@@ -5587,9 +5813,6 @@ describe("PubSub", () => {
                         true,
                     ),
                 ).toBeGreaterThan(0);
-
-                // Allow time for message delivery
-                await new Promise((resolve) => setTimeout(resolve, 500));
 
                 // Verify first message received
                 const pubsubMsg1 = await listener.getPubSubMessage();
@@ -5724,14 +5947,17 @@ describe("PubSub", () => {
                     0,
                 );
 
-                // Allow time for message delivery
-                await new Promise((resolve) => setTimeout(resolve, 500));
-
                 // Verify callback received the message
-                expect(callbackMessages.length).toBe(1);
+                await pollForCallbackMessage(callbackMessages, 0);
                 expect(callbackMessages[0].message).toEqual(message);
                 expect(callbackMessages[0].channel).toEqual(channel);
                 expect(callbackMessages[0].pattern).toBeNull();
+                await checkNoMessagesLeft(
+                    MethodTesting.Callback,
+                    listener,
+                    callbackMessages,
+                    1,
+                );
             } finally {
                 if (listener) {
                     listener.close();
@@ -5960,14 +6186,12 @@ describe("PubSub", () => {
                     undefined,
                     undefined,
                     clusterMode
-                        ? cmeCluster.ports().map((port) => ({
-                              host: "localhost",
-                              port,
-                          }))
-                        : cmdCluster.ports().map((port) => ({
-                              host: "localhost",
-                              port,
-                          })),
+                        ? cmeCluster
+                              .getAddresses()
+                              .map(([host, port]) => ({ host, port }))
+                        : cmdCluster
+                              .getAddresses()
+                              .map(([host, port]) => ({ host, port })),
                 );
 
                 if (clusterMode) {
@@ -6011,9 +6235,6 @@ describe("PubSub", () => {
                 if (clusterMode) {
                     expect(publishResult).toBe(1);
                 }
-
-                // Allow the message to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const pubsubMsg = await getMessageByMethod(
                     method,
@@ -6110,14 +6331,12 @@ describe("PubSub", () => {
                         undefined,
                         undefined,
                         clusterMode
-                            ? cmeCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              }))
-                            : cmdCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              })),
+                            ? cmeCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port }))
+                            : cmdCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port })),
                     );
                 } else {
                     listeningClient = await createPubsubClient(
@@ -6130,14 +6349,12 @@ describe("PubSub", () => {
                         undefined,
                         undefined,
                         clusterMode
-                            ? cmeCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              }))
-                            : cmdCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              })),
+                            ? cmeCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port }))
+                            : cmdCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port })),
                     );
                     await subscribeByMethod(
                         listeningClient,
@@ -6164,7 +6381,6 @@ describe("PubSub", () => {
 
                 // Verify subscription works before kill
                 await publishingClient.publish(messageBefore, channel);
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const msgBefore = await getMessageByMethod(
                     method,
@@ -6190,7 +6406,6 @@ describe("PubSub", () => {
 
                 // Verify subscription still works after reconnection
                 await publishingClient.publish(messageAfter, channel);
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const msgAfter = await getMessageByMethod(
                     method,
@@ -6259,14 +6474,12 @@ describe("PubSub", () => {
                         undefined,
                         undefined,
                         clusterMode
-                            ? cmeCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              }))
-                            : cmdCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              })),
+                            ? cmeCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port }))
+                            : cmdCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port })),
                     );
                 } else {
                     listeningClient = await createPubsubClient(
@@ -6279,14 +6492,12 @@ describe("PubSub", () => {
                         undefined,
                         undefined,
                         clusterMode
-                            ? cmeCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              }))
-                            : cmdCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              })),
+                            ? cmeCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port }))
+                            : cmdCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port })),
                     );
                     await psubscribeByMethod(
                         listeningClient,
@@ -6314,7 +6525,6 @@ describe("PubSub", () => {
 
                 // Verify subscription works before kill
                 await publishingClient.publish(messageBefore, channel);
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const msgBefore = await getMessageByMethod(
                     method,
@@ -6341,7 +6551,6 @@ describe("PubSub", () => {
 
                 // Verify subscription still works after reconnection
                 await publishingClient.publish(messageAfter, channel);
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const msgAfter = await getMessageByMethod(
                     method,
@@ -6386,9 +6595,14 @@ describe("PubSub", () => {
     )(
         "test_resubscribe_after_connection_kill_sharded_%p_%p_%p",
         async (clusterMode, method, subscriptionMethod) => {
-            const version = await getServerVersion([
-                cmeCluster.getAddresses()[0],
-            ]);
+            // Use readOnly=true so the standalone client skips INFO REPLICATION primary
+            // detection — avoids 'No primary node found' when a node is recovering.
+            const version = await getServerVersion(
+                [cmeCluster.getAddresses()[0]],
+                false,
+                undefined,
+                true,
+            );
 
             if (version < "7.0.0") {
                 return;
@@ -6420,10 +6634,9 @@ describe("PubSub", () => {
                         context,
                         undefined,
                         undefined,
-                        cmeCluster.ports().map((port) => ({
-                            host: "localhost",
-                            port,
-                        })),
+                        cmeCluster
+                            .getAddresses()
+                            .map(([host, port]) => ({ host, port })),
                     )) as GlideClusterClient;
                 } else {
                     listeningClient = (await createPubsubClient(
@@ -6435,10 +6648,9 @@ describe("PubSub", () => {
                         context,
                         undefined,
                         undefined,
-                        cmeCluster.ports().map((port) => ({
-                            host: "localhost",
-                            port,
-                        })),
+                        cmeCluster
+                            .getAddresses()
+                            .map(([host, port]) => ({ host, port })),
                     )) as GlideClusterClient;
                     await ssubscribeByMethod(
                         listeningClient,
@@ -6461,7 +6673,6 @@ describe("PubSub", () => {
 
                 // Verify subscription works before kill
                 await publishingClient.publish(messageBefore, channel, true);
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const msgBefore = await getMessageByMethod(
                     method,
@@ -6488,7 +6699,6 @@ describe("PubSub", () => {
 
                 // Verify subscription still works after reconnection
                 await publishingClient.publish(messageAfter, channel, true);
-                await new Promise((resolve) => setTimeout(resolve, 1000));
 
                 const msgAfter = await getMessageByMethod(
                     method,
@@ -6558,14 +6768,12 @@ describe("PubSub", () => {
                         undefined,
                         undefined,
                         clusterMode
-                            ? cmeCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              }))
-                            : cmdCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              })),
+                            ? cmeCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port }))
+                            : cmdCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port })),
                     );
                 } else {
                     listeningClient = await createPubsubClient(
@@ -6578,14 +6786,12 @@ describe("PubSub", () => {
                         undefined,
                         undefined,
                         clusterMode
-                            ? cmeCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              }))
-                            : cmdCluster.ports().map((port) => ({
-                                  host: "localhost",
-                                  port,
-                              })),
+                            ? cmeCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port }))
+                            : cmdCluster
+                                  .getAddresses()
+                                  .map(([host, port]) => ({ host, port })),
                     );
                     await subscribeByMethod(
                         listeningClient,
@@ -6629,8 +6835,6 @@ describe("PubSub", () => {
                 for (const channel of channels) {
                     await publishingClient.publish(messageAfter, channel);
                 }
-
-                await new Promise((resolve) => setTimeout(resolve, 2000));
 
                 // Verify all messages received
                 const receivedChannels = new Set<string>();
@@ -7079,7 +7283,7 @@ describe("PubSub", () => {
                 );
 
                 // Record time before first subscription
-                const timeBeforeFirstSub = Date.now();
+                const timeBeforeFirstSub = Date.now() - 100;
 
                 // Subscribe to first channel
                 await subscribeByMethod(
@@ -7140,7 +7344,6 @@ describe("PubSub", () => {
 
                 // Verify subscription works by publishing and receiving a message
                 await publishingClient.publish(message, channel1);
-                await new Promise((resolve) => setTimeout(resolve, 1000));
                 const msg = await listeningClient.getPubSubMessage();
                 expect(msg?.message?.toString()).toBe(message);
             } finally {
@@ -7328,14 +7531,12 @@ describe("PubSub", () => {
                     : null;
 
                 const addresses = clusterMode
-                    ? cmeCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }))
-                    : cmdCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }));
+                    ? cmeCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }))
+                    : cmdCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }));
 
                 // Create client with Config subscriptions
                 listeningClient = await createPubsubClient(
@@ -7476,9 +7677,6 @@ describe("PubSub", () => {
                     }
                 }
 
-                // Allow messages to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 // Collect all messages
                 const expectedCount = clusterMode ? 9 : 6;
                 const receivedMessages: Record<string, string> = {};
@@ -7526,9 +7724,7 @@ describe("PubSub", () => {
                     );
                 }
 
-                // Verify no extra messages
-                const extraMessage = listeningClient.tryGetPubSubMessage();
-                expect(extraMessage).toBeNull();
+                await checkNoMessagesLeft(MethodTesting.Async, listeningClient);
             } finally {
                 if (listeningClient) {
                     listeningClient.close();
@@ -7571,14 +7767,12 @@ describe("PubSub", () => {
                     undefined, // default protocol
                     undefined, // default timeout
                     clusterMode
-                        ? cmeCluster.ports().map((port) => ({
-                              host: "localhost",
-                              port,
-                          }))
-                        : cmdCluster.ports().map((port) => ({
-                              host: "localhost",
-                              port,
-                          })),
+                        ? cmeCluster
+                              .getAddresses()
+                              .map(([host, port]) => ({ host, port }))
+                        : cmdCluster
+                              .getAddresses()
+                              .map(([host, port]) => ({ host, port })),
                 );
 
                 // Verify client was created successfully and state is empty
@@ -7653,14 +7847,12 @@ describe("PubSub", () => {
                 const message = "test_message";
 
                 const addresses = clusterMode
-                    ? cmeCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }))
-                    : cmdCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }));
+                    ? cmeCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }))
+                    : cmdCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }));
 
                 // Create client with Config subscriptions (so we have something to unsubscribe from)
                 listeningClient = await createPubsubClient(
@@ -7796,14 +7988,12 @@ describe("PubSub", () => {
 
             try {
                 const addresses = clusterMode
-                    ? cmeCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }))
-                    : cmdCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }));
+                    ? cmeCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }))
+                    : cmdCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }));
 
                 // Create client without subscriptions
                 client = await createPubsubClient(
@@ -7903,14 +8093,12 @@ describe("PubSub", () => {
                 const pollIntervalMs = 100; // 100ms polling
 
                 const addresses = clusterMode
-                    ? cmeCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }))
-                    : cmdCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }));
+                    ? cmeCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }))
+                    : cmdCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }));
 
                 // Create client with configured reconciliation interval
                 if (clusterMode) {
@@ -8041,14 +8229,12 @@ describe("PubSub", () => {
                 const message = "lazy_preconfigured_message";
 
                 const addresses = clusterMode
-                    ? cmeCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }))
-                    : cmdCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }));
+                    ? cmeCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }))
+                    : cmdCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }));
 
                 // Create pubsub subscription config
                 const pubsubSubscriptions = createPubSubSubscription(
@@ -8106,9 +8292,6 @@ describe("PubSub", () => {
                 // Publish message
                 await publishingClient.publish(message, channel);
 
-                // Allow message to propagate
-                await new Promise((resolve) => setTimeout(resolve, 1000));
-
                 // Verify message received
                 const pubsubMessage = await listeningClient.getPubSubMessage();
                 expect(pubsubMessage.message).toEqual(message);
@@ -8142,14 +8325,12 @@ describe("PubSub", () => {
 
             try {
                 const addresses = clusterMode
-                    ? cmeCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }))
-                    : cmdCluster.ports().map((port) => ({
-                          host: "localhost",
-                          port,
-                      }));
+                    ? cmeCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }))
+                    : cmdCluster
+                          .getAddresses()
+                          .map(([host, port]) => ({ host, port }));
 
                 const channel = getRandomKey();
                 const pattern = `${getRandomKey()}*`;

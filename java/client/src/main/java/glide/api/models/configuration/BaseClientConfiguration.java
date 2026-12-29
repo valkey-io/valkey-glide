@@ -122,9 +122,20 @@ public abstract class BaseClientConfiguration {
     private final ClientCircuitBreakerConfiguration clientCircuitBreakerConfiguration;
 
     /**
-     * Availability Zone of the client. If ReadFrom strategy is AZAffinity or
-     * AZAffinityReplicasAndPrimary, this setting ensures that readonly commands are directed to nodes
-     * within the specified AZ if exits.
+     * Availability Zone of the client, used by the AZ-affinity read strategies:
+     *
+     * <ul>
+     *   <li>{@link ReadFrom#AZ_AFFINITY}: readonly commands go to replicas in this AZ.
+     *   <li>{@link ReadFrom#AZ_AFFINITY_REPLICAS_AND_PRIMARY}: readonly commands go to nodes in this
+     *       AZ, replicas before the primary.
+     *   <li>{@link ReadFrom#AZ_AFFINITY_ALL_NODES}: readonly commands are spread equally across all
+     *       nodes in this AZ.
+     * </ul>
+     *
+     * <p>Needed by all three. Surrounding whitespace is trimmed. When it is unset or blank, {@code
+     * createClient} throws a {@code ConfigurationError} for {@link ReadFrom#AZ_AFFINITY_ALL_NODES};
+     * for the other two, the core logs a warning and reads use {@link ReadFrom#PREFER_REPLICA}
+     * instead.
      */
     private final String clientAZ;
 
@@ -193,13 +204,13 @@ public abstract class BaseClientConfiguration {
      */
     private final AddressResolver addressResolver;
 
-    /*
+    /**
      * Configuration for automatic transparent compression of values.
      *
      * <p>When set, values sent to the server will be compressed using the specified backend if they
      * meet the minimum size threshold. Compressed values are automatically decompressed on retrieval.
      *
-     * <p><b>Note:</b> This feature is experimental. Currently only applies to GET and SET commands.
+     * <p>See {@link CompressionConfiguration} for the supported commands.
      *
      * @see CompressionConfiguration
      */

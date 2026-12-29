@@ -1,7 +1,7 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
 use glide_core::client::FINISHED_SCAN_CURSOR;
-use glide_core::errors::error_message;
+use glide_core::errors::{RequestErrorType, error_message, error_type};
 // Protocol constants for Java (defined directly since we don't use socket layer)
 const TYPE_HASH: &str = "hash";
 const TYPE_LIST: &str = "list";
@@ -24,10 +24,12 @@ use jni::sys::{jint, jlong};
 use parking_lot::Mutex;
 use redis::Value;
 use std::str::FromStr;
+use std::sync::atomic::AtomicU32;
 use std::sync::{Arc, OnceLock};
 
 mod address_resolver;
 mod errors;
+mod iam_token_callback;
 mod jni_client;
 mod jni_pool;
 mod jni_scope;
@@ -38,6 +40,7 @@ use errors::{FFIError, handle_errors, run_ffi};
 use jni_client::*;
 
 use crate::address_resolver::JavaAddressResolver;
+use crate::iam_token_callback::{JavaIamTokenCallback, make_iam_provider_callback};
 /// Process command arguments for compression, matching the socket_listener pattern.
 /// Extracts args from the command, applies compression if applicable, and rebuilds the command.
 fn process_command_for_compression(
@@ -75,12 +78,6 @@ fn process_command_for_compression(
         Some(rt) => rt,
         None => return Ok(()), // Unknown command - no compression processing needed
     };
-
-    // Check if the command is incompatible with compression - this should error out
-    glide_core::compression::validate_command_compression_compatibility(
-        request_type,
-        compression_manager_ref,
-    )?;
 
     let mut args: Vec<Vec<u8>> = all_args[1..].to_vec();
     glide_core::compression::process_command_args_for_compression(
@@ -471,18 +468,23 @@ fn resp_value_to_java<'local>(
             Ok(hash_map)
         }
         Value::ServerError(server_error) => {
-            let err_msg = error_message(&server_error.into());
-            let jmsg = env.new_string(err_msg)?;
+            let error = server_error.into();
+            let jmsg = env.new_string(error_message(&error))?;
             let cache = get_java_value_conversion_cache_safe(env)?;
-            let cls = to_local_jclass(env, &cache.request_exception_class)?;
-            let raw = jmsg.into_raw();
-            let obj = unsafe {
-                env.new_object_unchecked(
-                    cls,
-                    cache.request_exception_ctor,
-                    &[jni::sys::jvalue { l: raw }],
-                )?
+            let (class, ctor) = match error_type(&error) {
+                RequestErrorType::Timeout => {
+                    (&cache.timeout_exception_class, cache.timeout_exception_ctor)
+                }
+                RequestErrorType::Disconnect => (
+                    &cache.connection_exception_class,
+                    cache.connection_exception_ctor,
+                ),
+                _ => (&cache.request_exception_class, cache.request_exception_ctor),
             };
+            let cls = to_local_jclass(env, class)?;
+            let raw = jmsg.into_raw();
+            let obj =
+                unsafe { env.new_object_unchecked(cls, ctor, &[jni::sys::jvalue { l: raw }])? };
             // Recreate to allow drop and avoid leaking the local ref
             let _ = unsafe { JString::from_raw(raw) };
             Ok(obj)
@@ -509,6 +511,61 @@ fn array_to_java_array<'local>(
     }
 
     Ok(items.into())
+}
+
+/// RAII guard that decrements the `is_blocking` counter when dropped.
+/// Ensures the counter is always decremented on every exit path from a blocking
+/// command dispatch (normal completion, early return, cancellation).
+struct UnmarkOnDrop(Option<Arc<AtomicU32>>);
+impl Drop for UnmarkOnDrop {
+    fn drop(&mut self) {
+        if let Some(arc) = self.0.take() {
+            // Atomic CAS decrement: avoids the TOCTOU window between load and fetch_sub.
+            // If count > 0, decrement atomically; if already 0, do nothing (no underflow).
+            //TODO: (#7175) `fetch_update` is deprecated for `try_update` since Rust 1.99, but `try_update`
+            // needs 1.95 and the MSRV is 1.94.1.
+            #[allow(deprecated)]
+            let _ = arc.fetch_update(
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+                |v| if v > 0 { Some(v - 1) } else { None },
+            );
+        }
+    }
+}
+
+/// The strong count of the `Arc<GlideSpan>` that Java hands over as `span_ptr`.
+/// Releasing it in `Drop` covers every exit, including a task that is dropped or panics.
+struct RootSpan(Arc<glide_core::GlideSpan>);
+
+impl RootSpan {
+    /// # Safety
+    /// `span_ptr` is 0, or comes from `Arc::into_raw` on an `Arc<GlideSpan>` (as
+    /// `createLeakedOtelSpan` does). The caller gives up that count and does not use the
+    /// pointer again.
+    unsafe fn take(span_ptr: jlong) -> Option<Self> {
+        // Checking 0 first keeps a call without a span out of the validator's warning log.
+        if span_ptr == 0
+            || !unsafe { glide_core::GlideOpenTelemetry::is_span_pointer_valid(span_ptr as u64) }
+        {
+            return None;
+        }
+        // SAFETY: the caller's contract above. The validation only screens out obviously
+        // bad values; it does not make the pointer valid.
+        Some(RootSpan(unsafe {
+            Arc::from_raw(span_ptr as *const glide_core::GlideSpan)
+        }))
+    }
+}
+
+impl Drop for RootSpan {
+    fn drop(&mut self) {
+        // `end` panics on a poisoned lock, and a panic while unwinding aborts. The SDK span
+        // ends itself when its last owner drops.
+        if !std::thread::panicking() {
+            self.0.end();
+        }
+    }
 }
 
 /// Returns the maximum total length in bytes of request arguments.
@@ -657,29 +714,29 @@ pub extern "system" fn Java_glide_ffi_resolvers_ScriptResolver_dropScript<'local
     .unwrap_or(())
 }
 
-impl From<logger_core::Level> for Level {
-    fn from(level: logger_core::Level) -> Self {
+impl From<glide_logger::Level> for Level {
+    fn from(level: glide_logger::Level) -> Self {
         match level {
-            logger_core::Level::Error => Level(0),
-            logger_core::Level::Warn => Level(1),
-            logger_core::Level::Info => Level(2),
-            logger_core::Level::Debug => Level(3),
-            logger_core::Level::Trace => Level(4),
-            logger_core::Level::Off => Level(5),
+            glide_logger::Level::Error => Level(0),
+            glide_logger::Level::Warn => Level(1),
+            glide_logger::Level::Info => Level(2),
+            glide_logger::Level::Debug => Level(3),
+            glide_logger::Level::Trace => Level(4),
+            glide_logger::Level::Off => Level(5),
         }
     }
 }
 
-impl TryFrom<Level> for logger_core::Level {
+impl TryFrom<Level> for glide_logger::Level {
     type Error = FFIError;
-    fn try_from(level: Level) -> Result<Self, <logger_core::Level as TryFrom<Level>>::Error> {
+    fn try_from(level: Level) -> Result<Self, <glide_logger::Level as TryFrom<Level>>::Error> {
         match level.0 {
-            0 => Ok(logger_core::Level::Error),
-            1 => Ok(logger_core::Level::Warn),
-            2 => Ok(logger_core::Level::Info),
-            3 => Ok(logger_core::Level::Debug),
-            4 => Ok(logger_core::Level::Trace),
-            5 => Ok(logger_core::Level::Off),
+            0 => Ok(glide_logger::Level::Error),
+            1 => Ok(glide_logger::Level::Warn),
+            2 => Ok(glide_logger::Level::Info),
+            3 => Ok(glide_logger::Level::Debug),
+            4 => Ok(glide_logger::Level::Trace),
+            5 => Ok(glide_logger::Level::Off),
             _ => Err(FFIError::Logger(format!(
                 "Invalid log level: {:?}",
                 level.0
@@ -709,7 +766,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_LoggerResolver_logInternal<'loca
 
             let message: String = env.get_string(&message)?.into();
 
-            logger_core::log(level.try_into()?, log_identifier, message);
+            glide_logger::log(level.try_into()?, log_identifier, message);
             Ok(())
         }
         let result = log_internal(&mut env, level, log_identifier, message);
@@ -741,7 +798,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_LoggerResolver_initInternal<'loc
                 Some(lvl) => Some(Level(lvl).try_into()?),
                 None => None,
             };
-            let logger_level = logger_core::init(level, file_name.as_deref());
+            let logger_level = glide_logger::init(level, file_name.as_deref());
             Ok(Level::from(logger_level).0)
         }
         let result = init_internal(&mut env, level, file_name);
@@ -1059,8 +1116,8 @@ pub extern "system" fn Java_glide_ffi_resolvers_OpenTelemetryResolver_initOpenTe
 
                 glide_rt.runtime.block_on(async {
                     if let Err(e) = glide_core::GlideOpenTelemetry::initialise(config.build()) {
-                        logger_core::log(
-                            logger_core::Level::Error,
+                        glide_logger::log(
+                            glide_logger::Level::Error,
                             "OpenTelemetry",
                             format!("Failed to initialize OpenTelemetry: {e}"),
                         );
@@ -1100,6 +1157,56 @@ pub extern "system" fn Java_glide_ffi_resolvers_OpenTelemetryResolver_createLeak
             Ok(s as jlong)
         }
         let result = create_leaked_otel_span(&mut env, name);
+        handle_errors(&mut env, result)
+    })
+    .unwrap_or(0)
+}
+
+/// Creates a span under the given parent context, or a standalone span if parsing it fails.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_ffi_resolvers_OpenTelemetryResolver_createLeakedOtelSpanWithTraceContextNative<
+    'local,
+>(
+    mut env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    name: JString<'local>,
+    trace_id: JString<'local>,
+    span_id: JString<'local>,
+    trace_flags: jint,
+    trace_state: JString<'local>,
+) -> jlong {
+    run_ffi(|| {
+        let result = (|| -> Result<jlong, FFIError> {
+            let name: String = env.get_string(&name)?.into();
+            let trace_id: String = env.get_string(&trace_id)?.into();
+            let span_id: String = env.get_string(&span_id)?.into();
+            let trace_state: Option<String> = match env.get_string(&trace_state) {
+                Ok(state) => Some(state.into()),
+                Err(JniError::NullPtr(_)) => None,
+                Err(err) => return Err(err.into()),
+            };
+            let span = u8::try_from(trace_flags)
+                .ok()
+                .and_then(|flags| {
+                    glide_core::GlideSpan::new_with_remote_context(
+                        &name,
+                        &trace_id,
+                        &span_id,
+                        flags,
+                        trace_state.as_deref(),
+                    )
+                    .ok()
+                })
+                .unwrap_or_else(|| {
+                    glide_logger::log_warn_rate_limited!(
+                        "OpenTelemetry",
+                        5,
+                        "Invalid parent span context; falling back to a standalone span"
+                    );
+                    glide_core::GlideOpenTelemetry::new_span(&name)
+                });
+            Ok(Arc::into_raw(Arc::new(span)) as jlong)
+        })();
         handle_errors(&mut env, result)
     })
     .unwrap_or(0)
@@ -1166,12 +1273,15 @@ fn safe_create_jstring<'local>(mut env: JNIEnv<'local>, input: &str) -> JString<
 /// If address_resolver is not null, it will be stored as a global reference and used
 /// for address resolution callbacks. The global reference ensures the resolver is not
 /// garbage collected while the client is alive.
+/// If iam_credentials_provider is not null, it will be stored as a global reference
+/// and invoked whenever Rust needs to sign a fresh IAM token with custom credentials.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_glide_internal_GlideNativeBridge_createClient(
     mut env: JNIEnv,
     _class: JClass,
     connection_request_bytes: JByteArray,
     address_resolver: JObject,
+    iam_credentials_provider: JObject,
 ) -> jlong {
     run_ffi(|| {
         // Convert Java byte array to Rust bytes
@@ -1194,6 +1304,19 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createClient(
             }
         };
 
+        if request.credential_provider_key.is_some() {
+            if iam_credentials_provider.is_null() {
+                log::error!(
+                    "The credential_provider_key protobuf field is not supported by direct Java JNI clients; pass a GlideCredentialProvider object instead."
+                );
+            } else {
+                log::error!(
+                    "Direct Java JNI clients cannot mix a GlideCredentialProvider object with the unsupported credential_provider_key protobuf field."
+                );
+            }
+            return Some(0);
+        }
+
         // Convert protobuf to glide_core ConnectionRequest
         let mut connection_request = glide_core::client::ConnectionRequest::from(request);
 
@@ -1212,6 +1335,44 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createClient(
                     connection_request.address_resolver = Some(Arc::new(resolver));
                 }
                 None => {
+                    return Some(0);
+                }
+            }
+        }
+
+        // If an IAM credentials provider is provided, wrap it so that Rust calls back
+        // into Java whenever it needs to sign a fresh token with custom credentials.
+        if !iam_credentials_provider.is_null() {
+            match jni_client::JVM.get().cloned() {
+                Some(jvm) => {
+                    match JavaIamTokenCallback::new(&mut env, jvm, &iam_credentials_provider) {
+                        Some(cb) => {
+                            if let Some(auth_info) = connection_request.authentication_info.as_mut()
+                                && let Some(iam_config) = auth_info.iam_config.as_mut()
+                            {
+                                iam_config.credentials_provider =
+                                    Some(make_iam_provider_callback(cb));
+                            } else {
+                                log::error!(
+                                    "IAM credentials provider supplied but no IAM configuration \
+                                     found in the connection request. Refusing to create client \
+                                     to prevent a silent fallback to the default AWS credential \
+                                     chain."
+                                );
+                                return Some(0);
+                            }
+                        }
+                        None => {
+                            return Some(0);
+                        }
+                    }
+                }
+                None => {
+                    log::error!(
+                        "IAM credentials provider supplied but JVM is not initialised. \
+                         Cannot inject custom credentials — refusing to fall back to the \
+                         default AWS credential chain."
+                    );
                     return Some(0);
                 }
             }
@@ -1252,7 +1413,31 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createClient(
                 Some(safe_handle as jlong)
             }
             Err(e) => {
-                log::error!("Failed to create client: {e}");
+                // Do not include the full error in the log to prevent leaking credential
+                // material. The error is thrown as a Java exception so the caller can
+                // inspect it.
+                log::error!("Failed to create client.");
+                // Throw a ClosingException so the caller receives the actual error detail
+                // rather than a generic ClosingException("Connection refused") from handle==0.
+                let msg = e.to_string();
+                match env.exception_check() {
+                    Ok(false) => {
+                        if env
+                            .throw_new("glide/api/models/exceptions/ClosingException", &msg)
+                            .is_err()
+                        {
+                            log::error!(
+                                "Failed to throw ClosingException for client creation error."
+                            );
+                        }
+                    }
+                    Ok(true) => {
+                        // An exception is already pending; don't clobber it.
+                    }
+                    Err(err) => {
+                        log::error!("Failed to check pending exception: {err}");
+                    }
+                }
                 Some(0)
             }
         }
@@ -1305,6 +1490,38 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_isConnected(
         }
     })
     .unwrap_or(0)
+}
+
+/// Answers `GET key` from the client-side cache on the calling thread. Returns null to send
+/// the command as usual: no hit, a declined client state, or (with `require_utf8`) a value that
+/// is not valid UTF-8.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_internal_GlideNativeBridge_tryGetCached<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    client_ptr: jlong,
+    key: JByteArray<'local>,
+    require_utf8: jni::sys::jboolean,
+) -> jni::sys::jbyteArray {
+    run_ffi(|| {
+        let handle_id = client_ptr as u64;
+        let value = {
+            // Release the handle-table guard before allocating the Java array.
+            let client = get_handle_table().get(&handle_id)?;
+            let key = env.convert_byte_array(&key).ok()?;
+            let value = client.peek_cached_string(&key)?;
+            if require_utf8 != 0 && std::str::from_utf8(&value).is_err() {
+                return None;
+            }
+            client.record_cache_hit();
+            value
+        };
+        // If allocation fails, the pending Java exception is thrown on return.
+        env.byte_array_from_slice(&value)
+            .ok()
+            .map(|array| array.into_raw())
+    })
+    .unwrap_or(std::ptr::null_mut())
 }
 
 /// Get client information from native layer.
@@ -1399,6 +1616,10 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
     span_ptr: jlong,
 ) {
     run_ffi(|| {
+        // SAFETY: `span_ptr` comes from `createLeakedOtelSpan`, and Java never frees a span
+        // it has passed to this call.
+        let root_span = unsafe { RootSpan::take(span_ptr) };
+
         let Some(jvm) = get_jvm_or_complete_error(&mut env, callback_id, "executeBatchAsync")
         else {
             return Some(());
@@ -1406,15 +1627,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
 
         let handle_id = client_ptr as u64;
 
-        // Refresh pool activity for batch dispatch and get pool_id for blocking protection
-        let batch_pool_id: Option<u64> =
-            if let Some(entry) = crate::jni_pool::get_pool_client_map().get(&handle_id) {
-                let pool_id = *entry.value();
-                glide_core::pool::refresh_client_activity(pool_id, handle_id);
-                Some(pool_id)
-            } else {
-                None
-            };
+        glide_core::pool::refresh_activity_by_client(handle_id);
 
         // Extract request types
         let cmd_count = match env.get_array_length(&request_types) {
@@ -1440,27 +1653,71 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
             return Some(());
         }
 
-        // Extract args: byte[][][] -> Vec<Vec<Vec<u8>>>
-        let all_args: Result<Vec<Vec<Vec<u8>>>, FFIError> = (|| {
-            let mut result = Vec::with_capacity(cmd_count);
-            for i in 0..cmd_count {
-                let cmd_args_obj = env.get_object_array_element(&args, i as i32)?;
-                let cmd_args_array = JObjectArray::from(cmd_args_obj);
-                let arg_count = env.get_array_length(&cmd_args_array)? as usize;
-                let mut cmd_args = Vec::with_capacity(arg_count);
-                for j in 0..arg_count {
-                    let arg_obj = env.get_object_array_element(&cmd_args_array, j as i32)?;
-                    let arg_bytes = env.convert_byte_array(JByteArray::from(arg_obj))?;
-                    cmd_args.push(arg_bytes);
-                }
-                result.push(cmd_args);
+        // Build every Cmd once, directly from the JNI arrays.
+        let built_cmds: Result<Vec<redis::Cmd>, String> = (|| {
+            // The raw loop below indexes `args` by request-type position, so check its
+            // shape first: a null or short array would otherwise be undefined behaviour
+            // or a misleading error.
+            if args.is_null() {
+                return Err("batch args array is null".to_string());
             }
-            Ok(result)
+            let args_len = env.get_array_length(&args).map_err(|e| e.to_string())? as usize;
+            if args_len != cmd_count {
+                return Err(format!(
+                    "batch has {cmd_count} request types but {args_len} argument arrays"
+                ));
+            }
+            let raw = env.get_raw();
+            let mut cmds = Vec::with_capacity(cmd_count);
+            let mut scratch: Vec<u8> = Vec::new();
+            unsafe {
+                let fns = &**raw;
+                let get_elem = fns.GetObjectArrayElement.unwrap();
+                let get_len = fns.GetArrayLength.unwrap();
+                let get_region = fns.GetByteArrayRegion.unwrap();
+                let delete_ref = fns.DeleteLocalRef.unwrap();
+                let exception_check = fns.ExceptionCheck.unwrap();
+                for (i, rt) in req_types.iter().enumerate() {
+                    let proto_rt = protobuf::EnumOrUnknown::<
+                        glide_core::command_request::RequestType,
+                    >::from_i32(*rt);
+                    let request_type: glide_core::request_type::RequestType = proto_rt.into();
+                    let Some(mut cmd) = request_type.get_command() else {
+                        return Err(format!("Invalid request type in batch: request_type={rt}"));
+                    };
+                    let cmd_args = get_elem(raw, args.as_raw(), i as jint);
+                    if cmd_args.is_null() {
+                        return Err(format!("null args for batch command {i}"));
+                    }
+                    let arg_count = get_len(raw, cmd_args);
+                    for j in 0..arg_count {
+                        let arg = get_elem(raw, cmd_args, j);
+                        if arg.is_null() {
+                            delete_ref(raw, cmd_args);
+                            return Err(format!("null arg {j} for batch command {i}"));
+                        }
+                        let len = get_len(raw, arg) as usize;
+                        scratch.clear();
+                        scratch.reserve(len);
+                        get_region(raw, arg, 0, len as jint, scratch.as_mut_ptr() as *mut i8);
+                        scratch.set_len(len);
+                        delete_ref(raw, arg);
+                        cmd.arg(scratch.as_slice());
+                    }
+                    delete_ref(raw, cmd_args);
+                    cmds.push(cmd);
+                }
+                if exception_check(raw) != 0 {
+                    return Err("Java exception while reading batch args".to_string());
+                }
+            }
+            Ok(cmds)
         })();
 
-        let all_args = match all_args {
-            Ok(a) => a,
+        let built_cmds = match built_cmds {
+            Ok(c) => c,
             Err(e) => {
+                let _ = env.exception_clear();
                 jni_client::complete_error_sync(
                     &mut env,
                     callback_id,
@@ -1494,23 +1751,45 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
             None
         };
 
+        // Synchronously detect if any command in the batch is a blocking command and
+        // raise the counter BEFORE spawning, so the abandon monitor cannot observe
+        // is_blocking=0 in the window between spawn() and task execution.
+        let batch_pre_blocking_arc: Option<Arc<AtomicU32>> = {
+            let has_blocking = built_cmds
+                .iter()
+                .any(glide_core::client::is_blocking_command);
+            if has_blocking {
+                let arc = if crate::jni_pool::get_pool_client_map().contains_key(&handle_id) {
+                    glide_core::pool::get_blocking_flag(handle_id)
+                } else {
+                    None
+                };
+                if let Some(ref a) = arc {
+                    a.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                arc
+            } else {
+                None
+            }
+        };
+
         get_runtime().spawn(async move {
+            // RAII guard: ensures is_blocking counter is decremented on every exit path —
+            // client-not-found, routing/pipeline errors (via ?), normal completion,
+            // or cancellation.
+            // Guard arms immediately on task entry — counter was already incremented before spawn.
+            let unmark_guard = UnmarkOnDrop(batch_pre_blocking_arc.clone());
+
             let client_result = jni_client::ensure_client_for_handle(handle_id).await;
             match client_result {
                 Ok(mut client) => {
                     // Create "send_batch" child span for OTel tracing
-                    let mut send_batch_span: Option<glide_core::GlideSpan> = None;
-                    if span_ptr != 0
-                        && let Ok(root_span) = unsafe {
-                            glide_core::GlideOpenTelemetry::span_from_pointer(span_ptr as u64)
-                        }
-                        && let Ok(child) = root_span.add_span("send_batch")
-                    {
-                        send_batch_span = Some(child);
-                    }
+                    let send_batch_span = root_span
+                        .as_ref()
+                        .and_then(|root| root.0.add_span("send_batch").ok());
 
                     let result: Result<redis::Value, redis::RedisError> = async {
-                        // Build pipeline directly from arrays
+                        // Build the pipeline from the commands built above
                         let mut pipeline = redis::Pipeline::with_capacity(cmd_count);
                         if is_atomic_bool {
                             pipeline.atomic();
@@ -1519,23 +1798,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                             pipeline.set_pipeline_span(Some(child.clone()));
                         }
 
-                        for (i, rt) in req_types.iter().enumerate() {
-                            let proto_rt = protobuf::EnumOrUnknown::<
-                                glide_core::command_request::RequestType,
-                            >::from_i32(*rt);
-                            let request_type: glide_core::request_type::RequestType =
-                                proto_rt.into();
-                            let Some(mut cmd) = request_type.get_command() else {
-                                return Err(redis::RedisError::from((
-                                    redis::ErrorKind::ClientError,
-                                    "Invalid request type in batch",
-                                    format!("request_type={}", rt),
-                                )));
-                            };
-                            for arg in &all_args[i] {
-                                cmd.arg(arg.as_slice());
-                            }
-                            // Apply compression
+                        for mut cmd in built_cmds {
                             #[allow(clippy::collapsible_if)]
                             if client.is_compression_enabled() {
                                 if let Err(e) = process_command_for_compression(&mut cmd, &client) {
@@ -1566,10 +1829,11 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                             ))
                         })?;
 
-                        // Mark as blocking for duration of batch/script execution
-                        if let Some(pid) = batch_pool_id {
-                            glide_core::pool::mark_client_blocking(pid, handle_id, true);
-                        }
+                        // Use the pre-armed Arc (set synchronously before spawn). No need to
+                        // re-fetch or re-set: the flag is already true if any command is
+                        // blocking. The RAII guard at the top of the task handles clearing
+                        // the flag on all exit paths.
+                        let batch_blocking_arc = batch_pre_blocking_arc;
 
                         // Execute
                         let exec_res = if is_atomic_bool {
@@ -1596,39 +1860,22 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                                 .await
                         };
 
-                        // Unmark blocking after batch completes
-                        if let Some(pid) = batch_pool_id {
-                            glide_core::pool::mark_client_blocking(pid, handle_id, false);
+                        // Refresh the activity timer after the batch completes so the
+                        // abandon monitor doesn't reclaim the client immediately after a
+                        // long-running blocking batch. Flag clearing is handled by the
+                        // RAII guard on drop.
+                        if batch_blocking_arc.is_some() {
+                            glide_core::pool::refresh_activity_by_client(handle_id);
                         }
 
-                        // Decompress if needed
-                        match exec_res {
-                            Ok(value) => {
-                                if client.is_compression_enabled() {
-                                    if let Some(manager) = client.compression_manager() {
-                                        match glide_core::compression::decompress_batch_response(
-                                            value.clone(),
-                                            manager.as_ref(),
-                                        ) {
-                                            Ok(decompressed) => Ok(decompressed),
-                                            Err(e) => {
-                                                logger_core::log_warn_rate_limited!(
-                                                    "compression",
-                                                    5,
-                                                    format!("Failed to decompress batch response: {}, returning original", e)
-                                                );
-                                                Ok(value)
-                                            }
-                                        }
-                                    } else {
-                                        Ok(value)
-                                    }
-                                } else {
-                                    Ok(value)
-                                }
-                            }
-                            Err(e) => Err(e),
-                        }
+                        exec_res.and_then(|value| {
+                            glide_core::compression::try_decompress_batch_response(
+                                value,
+                                client.compression_manager().as_deref(),
+                                raise_on_error_bool,
+                            )
+                            .map_err(redis::RedisError::from)
+                        })
                     }
                     .await;
 
@@ -1637,21 +1884,14 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                         child.end();
                     }
 
-                    // End OpenTelemetry root span if one was created
-                    if span_ptr != 0
-                        && let Ok(span) = unsafe {
-                            glide_core::GlideOpenTelemetry::span_from_pointer(span_ptr as u64)
-                        }
-                    {
-                        span.end();
-                        unsafe {
-                            std::sync::Arc::from_raw(span_ptr as *const glide_core::GlideSpan);
-                        }
-                    }
-
+                    drop(root_span);
+                    // Clear before completing (see the command task).
+                    drop(unmark_guard);
                     complete_callback(jvm, callback_id, result, !expect_utf8_bool);
                 }
                 Err(err) => {
+                    drop(root_span);
+                    drop(unmark_guard);
                     complete_callback(
                         jvm,
                         callback_id,
@@ -1686,6 +1926,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
     route_type: jint,
     route_param: JString,
     expect_utf8: jni::sys::jboolean,
+    allow_partial_results: jni::sys::jboolean,
     span_ptr: jlong,
 ) {
     run_ffi(|| {
@@ -1764,8 +2005,62 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
         };
 
         let expect_utf8_bool = expect_utf8 != 0;
+        let allow_partial_results = allow_partial_results != 0;
+
+        // Synchronously detect if this is a blocking command and raise the flag
+        // BEFORE spawning the async task, so the abandon monitor cannot observe
+        // is_blocking=0 in the window between spawn() and task execution on
+        // a worker thread (Bug fix: pre-spawn counter race).
+        let pre_blocking_arc: Option<Arc<AtomicU32>> = {
+            let proto_rt =
+                protobuf::EnumOrUnknown::<glide_core::command_request::RequestType>::from_i32(
+                    request_type,
+                );
+            let rt: glide_core::request_type::RequestType = proto_rt.into();
+            let is_blocking = if matches!(rt, glide_core::request_type::RequestType::CustomCommand)
+            {
+                // For CustomCommand the actual command name is args_data[0].
+                // Use is_blocking_command_name with the remaining args so XREAD BLOCK is
+                // handled correctly.
+                args_data
+                    .first()
+                    .map(|name| {
+                        glide_core::client::is_blocking_command_name(
+                            name.as_slice(),
+                            &args_data[1..],
+                        )
+                    })
+                    .unwrap_or(false)
+            } else if let Some(mut cmd) = rt.get_command() {
+                // Append args so blocking-command detection works for arg-gated
+                // commands like XREAD BLOCK and XREADGROUP BLOCK.
+                for arg in &args_data {
+                    cmd.arg(arg.as_slice());
+                }
+                glide_core::client::is_blocking_command(&cmd)
+            } else {
+                false
+            };
+            if is_blocking {
+                let arc = if crate::jni_pool::get_pool_client_map().contains_key(&handle_id) {
+                    glide_core::pool::get_blocking_flag(handle_id)
+                } else {
+                    None
+                };
+                if let Some(ref a) = arc {
+                    a.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                arc
+            } else {
+                None
+            }
+        };
 
         get_runtime().spawn(async move {
+            // Guard arms immediately on task entry — counter was already incremented before spawn.
+            // This ensures the counter is decremented on every exit path: normal completion,
+            // early ?-return inside the inner async block, and task cancellation.
+            let unmark_guard = UnmarkOnDrop(pre_blocking_arc.clone());
             let result: Result<redis::Value, redis::RedisError> = async {
                 let mut client = jni_client::ensure_client_for_handle(handle_id)
                     .await
@@ -1792,6 +2087,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
                 for arg in &args_data {
                     cmd.arg(arg.as_slice());
                 }
+                cmd.set_allow_partial_results(allow_partial_results);
 
                 // Apply compression
                 #[allow(clippy::collapsible_if)]
@@ -1823,27 +2119,23 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
                 })?;
 
                 // Abandon monitor integration: for pool-borrowed clients refresh the
-                // inactivity timer on every command, and mark blocking commands so the
-                // monitor skips them while they are in flight.
-                let blocking_flag = crate::jni_pool::get_pool_client_map()
-                    .get(&handle_id)
-                    .map(|entry| *entry.value())
-                    .and_then(|pool_id| {
-                        glide_core::pool::refresh_client_activity(pool_id, handle_id);
-                        if glide_core::client::is_blocking_command(&cmd)
-                            && glide_core::pool::mark_client_blocking(pool_id, handle_id, true)
-                        {
-                            Some(pool_id)
-                        } else {
-                            None
-                        }
-                    });
+                // inactivity timer on every command. For blocking commands, the flag was
+                // already raised synchronously on the JNI thread (pre_blocking_arc) before
+                // this task was spawned, eliminating the race window between spawn() and
+                // task execution where the abandon monitor could observe is_blocking=false.
+                glide_core::pool::refresh_activity_by_client(handle_id);
+
+                // Use the pre-armed Arc (set synchronously before spawn). No need to
+                // re-fetch or re-set here: the flag is already true if this is a blocking
+                // command. The _unmark_guard (UnmarkOnDrop) will clear it on drop.
 
                 let result = client.send_command(&mut cmd, routing).await;
 
-                // Unmark blocking after command completes
-                if let Some(pool_id) = blocking_flag {
-                    glide_core::pool::mark_client_blocking(pool_id, handle_id, false);
+                // Refresh the activity timer after a blocking command so the abandon
+                // monitor does not reclaim the client immediately after completion.
+                // The _unmark_guard will clear the blocking flag on drop.
+                if pre_blocking_arc.is_some() {
+                    glide_core::pool::refresh_activity_by_client(handle_id);
                 }
 
                 result
@@ -1861,6 +2153,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
                 }
             }
 
+            // Clear before completing: the caller may release the client as soon as
+            // the future completes, and release discards a client still marked blocking.
+            drop(unmark_guard);
             complete_callback(jvm, callback_id, result, !expect_utf8_bool);
         });
 
@@ -1890,15 +2185,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
             return Some(());
         };
 
-        // Refresh pool activity for script dispatch and get pool_id for blocking protection
-        let script_pool_id: Option<u64> =
-            if let Some(entry) = crate::jni_pool::get_pool_client_map().get(&(handle_id as u64)) {
-                let pool_id = *entry.value();
-                glide_core::pool::refresh_client_activity(pool_id, handle_id as u64);
-                Some(pool_id)
-            } else {
-                None
-            };
+        glide_core::pool::refresh_activity_by_client(handle_id as u64);
 
         // Extract script hash
         let hash_str = match env.get_string(&hash) {
@@ -2013,9 +2300,34 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
             None
         };
 
+        // Synchronously raise the blocking counter for scripts BEFORE spawning: scripts
+        // execute synchronously on the server (EVALSHA blocks until completion), so the
+        // client must be considered blocking for the duration. Raising the counter here
+        // prevents the abandon monitor from reclaiming the client in the window between
+        // spawn() and when the async task actually runs on a worker thread.
+        // Conservative: mark blocking for the full batch/script duration regardless
+        // of whether the payload contains a blocking command.
+        // Gate on pool membership so non-pool clients are unaffected.
+        let script_pre_blocking_arc: Option<Arc<AtomicU32>> = {
+            if crate::jni_pool::get_pool_client_map().contains_key(&client_handle_id) {
+                let arc = glide_core::pool::get_blocking_flag(client_handle_id);
+                if let Some(ref a) = arc {
+                    a.fetch_add(1, std::sync::atomic::Ordering::Release);
+                }
+                arc
+            } else {
+                None
+            }
+        };
+
         // Spawn async task for script execution using FFI-imported patterns
         let runtime = get_runtime();
         runtime.spawn(async move {
+            // RAII guard: ensures is_blocking counter is decremented on every exit path —
+            // routing errors, client-not-found, normal completion, or cancellation.
+            // Guard arms immediately on task entry — counter was already incremented before spawn.
+            let unmark_guard = UnmarkOnDrop(script_pre_blocking_arc.clone());
+
             let client_result = ensure_client_for_handle(client_handle_id).await;
             match client_result {
                 Ok(mut client) => {
@@ -2029,6 +2341,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
                         ) {
                             Ok(r) => r,
                             Err(e) => {
+                                drop(unmark_guard);
                                 complete_callback(
                                     jvm,
                                     callback_id,
@@ -2056,6 +2369,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
                         match routing::get_route(Default::default(), Some(&route_cmd)) {
                             Ok(r) => r,
                             Err(e) => {
+                                drop(unmark_guard);
                                 complete_callback(
                                     jvm,
                                     callback_id,
@@ -2071,10 +2385,10 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
                         }
                     };
 
-                    // Mark as blocking for duration of script execution
-                    if let Some(pid) = script_pool_id {
-                        glide_core::pool::mark_client_blocking(pid, handle_id as u64, true);
-                    }
+                    // Use the pre-armed Arc (set synchronously before spawn). The flag is
+                    // already true, so no re-fetch or re-set needed. The RAII guard above
+                    // ensures the flag is cleared on all exit paths.
+                    let script_blocking_arc = script_pre_blocking_arc;
 
                     let result = client
                         .invoke_script(
@@ -2084,20 +2398,18 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
                             routing_info,
                         )
                         .await
-                        .map_err(|e| {
-                            redis::RedisError::from((
-                                redis::ErrorKind::ClientError,
-                                "Script execution failed",
-                                e.to_string(),
-                            ))
-                        });
+                        .map_err(|e| client_error_unless_timeout(e, "Script execution failed"));
 
-                    // Unmark blocking after script completes
-                    if let Some(pid) = script_pool_id {
-                        glide_core::pool::mark_client_blocking(pid, handle_id as u64, false);
+                    // Refresh activity after script completes so the abandon monitor
+                    // does not reclaim the client immediately after a long blocking script.
+                    // The RAII guard handles clearing the is_blocking flag on drop.
+                    if script_blocking_arc.is_some() {
+                        glide_core::pool::refresh_activity_by_client(client_handle_id);
                     }
 
                     let binary_mode = expect_utf8 == 0;
+                    // Clear before completing (see the command task).
+                    drop(unmark_guard);
                     complete_callback(jvm, callback_id, result, binary_mode);
                 }
                 Err(err) => {
@@ -2107,6 +2419,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
                         err.to_string(),
                     )));
                     let binary_mode = expect_utf8 == 0;
+                    drop(unmark_guard);
                     complete_callback(jvm, callback_id, error, binary_mode);
                 }
             }
@@ -2146,13 +2459,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_updateConnectionPas
                         .update_connection_password(password_opt, do_immediate)
                         .await
                         .map(|_| redis::Value::Okay)
-                        .map_err(|e| {
-                            redis::RedisError::from((
-                                redis::ErrorKind::ClientError,
-                                "Password update failed",
-                                e.to_string(),
-                            ))
-                        });
+                        .map_err(|e| client_error_unless_timeout(e, "Password update failed"));
 
                     complete_callback(jvm, callback_id, result, false);
                 }
@@ -2195,13 +2502,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_refreshIamToken(
                         .refresh_iam_token()
                         .await
                         .map(|_| redis::Value::Okay)
-                        .map_err(|e| {
-                            redis::RedisError::from((
-                                redis::ErrorKind::ClientError,
-                                "IAM token refresh failed",
-                                e.to_string(),
-                            ))
-                        });
+                        .map_err(|e| client_error_unless_timeout(e, "IAM token refresh failed"));
                     complete_callback(jvm, callback_id, result, false);
                 }
                 Err(err) => {
@@ -2319,6 +2620,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeClusterScanA
             match client_result {
                 Ok(mut client) => {
                     // Get or create scan state cursor - using redis compatible types for now
+                    // TODO #7161: Update to use new glide_core::Client methods.
                     let scan_state_cursor = if cursor_str.is_empty() || cursor_str == "0" {
                         // Create new initial cursor
                         redis::ScanStateRC::new()
@@ -2363,11 +2665,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeClusterScanA
                         .cluster_scan(&scan_state_cursor, scan_args)
                         .await
                         .map_err(|e| {
-                            redis::RedisError::from((
-                                redis::ErrorKind::ClientError,
-                                "Cluster scan execution failed",
-                                e.to_string(),
-                            ))
+                            client_error_unless_timeout(e, "Cluster scan execution failed")
                         });
 
                     // binary_mode = !expect_utf8
@@ -2412,6 +2710,10 @@ pub struct JavaValueConversionCache {
     big_integer_ctor: JMethodID,
     request_exception_class: GlobalRef,
     request_exception_ctor: JMethodID,
+    timeout_exception_class: GlobalRef,
+    timeout_exception_ctor: JMethodID,
+    connection_exception_class: GlobalRef,
+    connection_exception_ctor: JMethodID,
 }
 
 static JAVA_VALUE_CONVERSION_CACHE: OnceLock<Mutex<Option<JavaValueConversionCache>>> =
@@ -2475,6 +2777,16 @@ fn get_java_value_conversion_cache(
     let req_exc_ctor = env.get_method_id(&req_exc_cls, "<init>", "(Ljava/lang/String;)V")?;
     let request_exception_class = env.new_global_ref(&req_exc_cls)?;
 
+    let timeout_exc_cls = env.find_class("glide/api/models/exceptions/TimeoutException")?;
+    let timeout_exc_ctor =
+        env.get_method_id(&timeout_exc_cls, "<init>", "(Ljava/lang/String;)V")?;
+    let timeout_exception_class = env.new_global_ref(&timeout_exc_cls)?;
+
+    let connection_exc_cls = env.find_class("glide/api/models/exceptions/ConnectionException")?;
+    let connection_exc_ctor =
+        env.get_method_id(&connection_exc_cls, "<init>", "(Ljava/lang/String;)V")?;
+    let connection_exception_class = env.new_global_ref(&connection_exc_cls)?;
+
     let cache = JavaValueConversionCache {
         long_class,
         long_ctor,
@@ -2495,6 +2807,10 @@ fn get_java_value_conversion_cache(
         big_integer_ctor: bi_ctor,
         request_exception_class,
         request_exception_ctor: req_exc_ctor,
+        timeout_exception_class,
+        timeout_exception_ctor: timeout_exc_ctor,
+        connection_exception_class,
+        connection_exception_ctor: connection_exc_ctor,
     };
 
     // Prefer existing value if concurrently initialized
@@ -2591,15 +2907,24 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createMonitorClient
                         FFIError::Logger(format!("Failed to parse ConnectionRequest: {e}"))
                     })?;
 
+            if proto_request.credential_provider_key.is_some()
+                || proto_request
+                    .authentication_info
+                    .as_ref()
+                    .is_some_and(|auth| auth.iam_credentials.is_some())
+            {
+                return Err(FFIError::Logger(
+                    "Monitor clients do not support IAM authentication or credential_provider_key"
+                        .to_string(),
+                ));
+            }
+
             // Extract first address
             let addr_proto = proto_request
                 .addresses
                 .first()
                 .ok_or_else(|| FFIError::Logger("No addresses in ConnectionRequest".to_string()))?;
-            let address = glide_core::client::NodeAddress {
-                host: addr_proto.host.to_string(),
-                port: addr_proto.port as u16,
-            };
+            let address = glide_core::client::NodeAddress::from(addr_proto);
 
             let lib_name = if proto_request.lib_name.is_empty() {
                 None
@@ -2630,6 +2955,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createMonitorClient
                         },
                         client_name: None,
                         lib_name: lib_name.clone(),
+                        lib_ver: None,
                         cache: None,
                         server_assisted_cache: false,
                     }
@@ -2646,6 +2972,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createMonitorClient
                         },
                         client_name: None,
                         lib_name,
+                        lib_ver: None,
                         cache: None,
                         server_assisted_cache: false,
                     }
@@ -2799,4 +3126,51 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_getCacheMetrics(
         Some(())
     })
     .unwrap_or(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::RootSpan;
+    use jni::sys::jlong;
+    use std::sync::Arc;
+
+    fn handed_over(span: &Arc<glide_core::GlideSpan>) -> jlong {
+        Arc::into_raw(Arc::clone(span)) as jlong
+    }
+
+    #[test]
+    fn root_span_releases_the_handed_over_count() {
+        let kept = Arc::new(glide_core::GlideOpenTelemetry::new_span("test"));
+        let root = unsafe { RootSpan::take(handed_over(&kept)) };
+        assert!(root.is_some());
+        assert_eq!(Arc::strong_count(&kept), 2);
+
+        drop(root);
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn root_span_releases_the_handed_over_count_while_unwinding() {
+        let kept = Arc::new(glide_core::GlideOpenTelemetry::new_span("test"));
+        let span_ptr = handed_over(&kept);
+
+        let unwound = std::panic::catch_unwind(move || {
+            let _root = unsafe { RootSpan::take(span_ptr) };
+            panic!("unwind with the guard alive");
+        });
+
+        assert!(unwound.is_err());
+        assert_eq!(Arc::strong_count(&kept), 1);
+    }
+
+    #[test]
+    fn root_span_takes_nothing_from_a_null_pointer() {
+        assert!(unsafe { RootSpan::take(0) }.is_none());
+    }
+
+    #[test]
+    fn root_span_takes_nothing_from_a_pointer_that_fails_validation() {
+        let misaligned: jlong = 0x1_0000_0001;
+        assert!(unsafe { RootSpan::take(misaligned) }.is_none());
+    }
 }

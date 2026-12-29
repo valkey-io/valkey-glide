@@ -48,8 +48,10 @@ from .commands.core_options import (
     MigrateOptions,
     MonitorMsg,
     OnlyIfEqual,
+    OnlyIfNotEqual,
     PubSubMsg,
     UpdateOptions,
+    ValueComparison,
 )
 from .commands.latency import LatencyEntry, LatencyEventInfo
 from .commands.memory import MemoryStats, MemoryStatsDb
@@ -64,6 +66,8 @@ from .commands.server_modules.ft_options.ft_aggregate_options import (
     FtAggregateReducer,
     FtAggregateSortBy,
     FtAggregateSortProperty,
+    FtWithCursor,
+    LoadField,
 )
 from .commands.server_modules.ft_options.ft_create_options import (
     DataType,
@@ -81,6 +85,17 @@ from .commands.server_modules.ft_options.ft_create_options import (
     VectorFieldAttributesHnsw,
     VectorType,
 )
+from .commands.server_modules.ft_options.ft_hybrid_options import (
+    FtHybridCombine,
+    FtHybridFunction,
+    FtHybridLinear,
+    FtHybridOptions,
+    FtHybridRrf,
+    FtHybridSearchArm,
+    FtHybridVsimArm,
+    FtHybridVsimFilter,
+    HybridFilterPolicy,
+)
 from .commands.server_modules.ft_options.ft_profile_options import (
     FtProfileOptions,
     QueryType,
@@ -93,6 +108,7 @@ from .commands.server_modules.ft_options.ft_search_options import (
     ReturnField,
     ShardScope,
 )
+from .commands.server_modules.graph import GraphResult, GraphStatistics
 from .commands.server_modules.json_options import (
     JsonArrIndexOptions,
     JsonArrPopOptions,
@@ -133,18 +149,23 @@ from .config import (
     AddressResolver,
     AdvancedGlideClientConfiguration,
     AdvancedGlideClusterClientConfiguration,
+    AwsCredentials,
     BackoffStrategy,
     ClientCircuitBreakerConfiguration,
     CompressionBackend,
     CompressionConfiguration,
     GlideClientConfiguration,
     GlideClusterClientConfiguration,
+    GlideCredentialProvider,
     IamAuthConfig,
     NodeAddress,
     NodeDiscoveryMode,
     PeriodicChecksManualInterval,
     PeriodicChecksStatus,
     ProtocolVersion,
+    RdmaConfiguration,
+    RdmaProvider,
+    RdmaSetChecksum,
     ReadFrom,
     ServerCredentials,
     ServiceType,
@@ -184,6 +205,7 @@ from .exceptions import (
     ExecAbortError,
     GlideError,
     LoggerError,
+    RdmaError,
     RequestError,
     TimeoutError,
 )
@@ -218,11 +240,16 @@ __all__ = [
     "AddressResolver",
     "AdvancedGlideClientConfiguration",
     "AdvancedGlideClusterClientConfiguration",
+    "AwsCredentials",
     "ClientCircuitBreakerConfiguration",
     "CompressionBackend",
     "CompressionConfiguration",
+    "RdmaConfiguration",
+    "RdmaProvider",
+    "RdmaSetChecksum",
     "GlideClientConfiguration",
     "GlideClusterClientConfiguration",
+    "GlideCredentialProvider",
     "BackoffStrategy",
     "ReadFrom",
     "NodeDiscoveryMode",
@@ -276,6 +303,7 @@ __all__ = [
     "ConditionalChange",
     "HashFieldConditionalChange",
     "OnlyIfEqual",
+    "OnlyIfNotEqual",
     "ExpireOptions",
     "ExpiryGetEx",
     "ExpirySet",
@@ -321,6 +349,7 @@ __all__ = [
     "TrimByMaxLen",
     "TrimByMinId",
     "UpdateOptions",
+    "ValueComparison",
     # PubSub
     "PubSubMsg",
     "ALL_CHANNELS",
@@ -328,6 +357,9 @@ __all__ = [
     "ALL_SHARDED_CHANNELS",
     # Monitor
     "MonitorMsg",
+    # Graph
+    "GraphResult",
+    "GraphStatistics",
     # Json
     "json_batch",
     "JsonGetOptions",
@@ -350,6 +382,7 @@ __all__ = [
     "ConnectionError",
     "ExecAbortError",
     "GlideError",
+    "RdmaError",
     "RequestError",
     "TimeoutError",
     "LoggerError",
@@ -383,6 +416,17 @@ __all__ = [
     "FtAggregateReducer",
     "FtAggregateSortBy",
     "FtAggregateSortProperty",
+    "FtWithCursor",
+    "LoadField",
+    "FtHybridCombine",
+    "FtHybridFunction",
+    "FtHybridLinear",
+    "FtHybridOptions",
+    "FtHybridRrf",
+    "FtHybridSearchArm",
+    "FtHybridVsimArm",
+    "FtHybridVsimFilter",
+    "HybridFilterPolicy",
     "FtProfileOptions",
     "QueryType",
     # OpenTelemetry

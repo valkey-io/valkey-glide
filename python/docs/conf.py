@@ -28,7 +28,6 @@ extensions = [
 templates_path = ["_templates"]
 exclude_patterns = ["_build", "Thumbs.db", ".DS_Store"]
 autodoc_mock_imports = [
-    "glide.glide",
     "glide_shared.protobuf",
     "pytest",
     "google",
@@ -118,6 +117,16 @@ def avoid_duplicate(app, what, name, obj, skip, options):
         "client_addr",
         "command",
         "args",
+        # ValueComparison
+        "comparison_value",
+        # RdmaConfiguration
+        "provider",
+        "interface",
+        "device_memory",
+        # RdmaProvider.Tcp
+        "bind",
+        # RdmaSetChecksum.Known
+        "value",
     )
     # Check if the attribute name itself is in exclusions
     if name in exclusions:

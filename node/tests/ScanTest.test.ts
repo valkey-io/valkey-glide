@@ -13,6 +13,7 @@ import {
     GlideString,
     ObjectType,
     ProtocolVersion,
+    RequestError,
 } from "../build-ts";
 import {
     flushAndCloseClient,
@@ -74,7 +75,7 @@ describe("Scan GlideClusterClient", () => {
             ]);
             let cursor = new ClusterScanCursor();
             const allKeys: GlideString[] = [];
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
 
             while (!cursor.isFinished()) {
                 [cursor, keys] = await client.scan(cursor, { count: 10 });
@@ -143,7 +144,7 @@ describe("Scan GlideClusterClient", () => {
             );
 
             let cursor = new ClusterScanCursor();
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
             const allKeys: GlideString[] = [];
 
             while (!cursor.isFinished()) {
@@ -186,7 +187,7 @@ describe("Scan GlideClusterClient", () => {
                 expect(await client.set(key3, "value")).toEqual("OK");
 
             let cursor = new ClusterScanCursor();
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
             const allKeys: GlideString[] = [];
 
             while (!cursor.isFinished()) {
@@ -223,8 +224,8 @@ describe("Scan GlideClusterClient", () => {
                 expect(await client.set(key, "value")).toEqual("OK");
 
             let cursor = new ClusterScanCursor();
-            let keysOf1: GlideString[] = [];
-            let keysOf100: GlideString[] = [];
+            let keysOf1: GlideString[];
+            let keysOf100: GlideString[];
             const allKeys: GlideString[] = [];
             let successfulComparedScans = 0;
 
@@ -271,7 +272,7 @@ describe("Scan GlideClusterClient", () => {
             );
 
             let cursor = new ClusterScanCursor();
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
             const allKeys: GlideString[] = [];
 
             while (!cursor.isFinished()) {
@@ -348,7 +349,7 @@ describe("Scan GlideClusterClient", () => {
             const encodedStreamKeys = streamKeys.map((key) => Buffer.from(key));
 
             let cursor = new ClusterScanCursor();
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
             const allKeys: GlideString[] = [];
 
             while (!cursor.isFinished()) {
@@ -541,6 +542,31 @@ describe("Scan GlideClusterClient", () => {
         },
         TIMEOUT,
     );
+
+    it.each([
+        ["0", "string"],
+        [null, "null"],
+        [undefined, "undefined"],
+        [{}, "object"],
+        [[], "array"],
+    ])(
+        "fails with RequestError if cursor is not a ClusterScanCursor (input: %p, type: %s)",
+        async (invalidCursor, expectedType) => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            const scanPromise = client.scan(invalidCursor as never);
+            await expect(scanPromise).rejects.toBeInstanceOf(RequestError);
+            await expect(scanPromise).rejects.toThrow(
+                `Invalid cursor parameter: expected instance of ClusterScanCursor, received ${expectedType}. ` +
+                    `Use 'new ClusterScanCursor()' to start a cluster scan.`,
+            );
+        },
+        TIMEOUT,
+    );
 });
 
 //standalone tests
@@ -590,7 +616,7 @@ describe("Scan GlideClient", () => {
             ]);
             let cursor: GlideString = "0";
             const allKeys: GlideString[] = [];
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
 
             do {
                 [cursor, keys] = await client.scan(cursor, { count: 10 });
@@ -660,7 +686,7 @@ describe("Scan GlideClient", () => {
             );
 
             let cursor: GlideString = "0";
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
             const allKeys: GlideString[] = [];
 
             do {
@@ -703,7 +729,7 @@ describe("Scan GlideClient", () => {
                 expect(await client.set(key3, "value")).toEqual("OK");
 
             let cursor: GlideString = "0";
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
             const allKeys: GlideString[] = [];
 
             do {
@@ -740,8 +766,8 @@ describe("Scan GlideClient", () => {
                 expect(await client.set(key, "value")).toEqual("OK");
 
             let cursor: GlideString = "0";
-            let keysOf1: GlideString[] = [];
-            let keysOf100: GlideString[] = [];
+            let keysOf1: GlideString[];
+            let keysOf100: GlideString[];
             const allKeys: GlideString[] = [];
             let successfulComparedScans = 0;
 
@@ -788,7 +814,7 @@ describe("Scan GlideClient", () => {
             );
 
             let cursor: GlideString = "0";
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
             const allKeysEncoded: GlideString[] = [];
 
             do {
@@ -865,7 +891,7 @@ describe("Scan GlideClient", () => {
             const encodedStreamKeys = streamKeys.map((key) => Buffer.from(key));
 
             let cursor: GlideString = "0";
-            let keys: GlideString[] = [];
+            let keys: GlideString[];
             const allKeys: GlideString[] = [];
 
             do {

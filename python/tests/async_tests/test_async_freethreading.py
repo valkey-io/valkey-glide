@@ -19,10 +19,6 @@ from glide import (
     PoolConfig,
 )
 from glide.glide_client import GlideClient
-from glide_shared.config import (
-    NodeAddress,
-    ProtocolVersion,
-)
 
 from tests.utils.utils import get_standalone_address as _get_standalone_address
 
@@ -33,22 +29,6 @@ def is_free_threaded() -> bool:
     if hasattr(sys, "_is_gil_enabled"):
         return not sys._is_gil_enabled()
     return False
-
-
-def _get_config(request=None) -> GlideClientConfiguration:
-    if request is not None:
-        host = request.config.getoption("--host", default="localhost")
-        port = int(request.config.getoption("--port", default="6379"))
-        return GlideClientConfiguration(
-            addresses=[NodeAddress(host, port)],
-            request_timeout=30000,
-            protocol=ProtocolVersion.RESP3,
-        )
-    return GlideClientConfiguration(
-        addresses=[_get_standalone_address()],
-        request_timeout=30000,
-        protocol=ProtocolVersion.RESP3,
-    )
 
 
 def get_standalone_config() -> GlideClientConfiguration:
@@ -80,20 +60,13 @@ class TestAsyncFreeThreading:
             _client_pool.clear()
         yield
 
-    async def _create_client_or_skip(self, config):
-        """Create a client, skipping the test if the server is unreachable."""
-        try:
-            return await GlideClient.create(config)
-        except Exception as e:
-            pytest.skip(f"Client creation failed (server unreachable): {e}")
-
-    async def test_concurrent_commands_single_client(self, request):
+    async def test_concurrent_commands_single_client(self):
         """
         Many concurrent commands on the same client — exercises _pending_futures
         dict under high concurrency.
         """
-        config = _get_config(request)
-        client = await self._create_client_or_skip(config)
+        config = get_standalone_config()
+        client = await GlideClient.create(config)
         try:
             num_tasks = 20
             errors = []
@@ -121,13 +94,13 @@ class TestAsyncFreeThreading:
         finally:
             await client.close()
 
-    async def test_high_concurrency_pipeline(self, request):
+    async def test_high_concurrency_pipeline(self):
         """
         Fire 500 commands without sequential awaiting — tests _pending_futures
         map under high entry count.
         """
-        config = _get_config(request)
-        client = await self._create_client_or_skip(config)
+        config = get_standalone_config()
+        client = await GlideClient.create(config)
         try:
             num_ops = 100
             keys = [f"async-pipe-{i}-{uuid.uuid4().hex[:6]}" for i in range(num_ops)]
@@ -155,24 +128,22 @@ class TestAsyncFreeThreading:
         finally:
             await client.close()
 
-    async def test_multiple_clients_concurrent(self, request):
+    async def test_multiple_clients_concurrent(self):
         """
         Multiple async clients operating concurrently — exercises the shared
         pipe reader's _client_registry lookups under concurrent access.
         """
-        config = _get_config(request)
+        config = get_standalone_config()
         num_clients = 4
         ops_per_client = 50
         errors = []
 
-        clients = [
-            await self._create_client_or_skip(config) for _ in range(num_clients)
-        ]
+        clients = [await GlideClient.create(config) for _ in range(num_clients)]
         try:
 
             async def client_worker(client_idx, client):
                 for i in range(ops_per_client):
-                    key = f"multi-client-{client_idx}-{i}"
+                    key = f"multi-client-{client_idx}-{i}-{uuid.uuid4().hex[:8]}"
                     expected = f"c{client_idx}-{i}"
                     try:
                         await client.set(key, expected)
@@ -286,7 +257,7 @@ class TestAsyncFreeThreading:
             async with pool.borrow() as client:
                 for i in range(ops_per_task):
                     try:
-                        key = f"parser-{task_id}-{i}"
+                        key = f"parser-{task_id}-{i}-{uuid.uuid4().hex[:8]}"
                         await client.set(key, str(i))
                         val = await client.get(key)
                         actual = int(val) if val else -1

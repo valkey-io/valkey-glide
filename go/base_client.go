@@ -5,7 +5,7 @@ package glide
 // #cgo LDFLAGS: -lglide_ffi
 // #cgo !windows LDFLAGS: -lm
 // #cgo darwin LDFLAGS: -framework Security
-// #cgo darwin,amd64 LDFLAGS: -framework CoreFoundation
+// #cgo darwin LDFLAGS: -framework CoreFoundation
 // #cgo linux,amd64,!musl LDFLAGS: -L${SRCDIR}/rustbin/x86_64-unknown-linux-gnu
 // #cgo linux,amd64,musl LDFLAGS: -L${SRCDIR}/rustbin/x86_64-unknown-linux-musl
 // #cgo linux,arm64,!musl LDFLAGS: -L${SRCDIR}/rustbin/aarch64-unknown-linux-gnu
@@ -14,16 +14,24 @@ package glide
 // #cgo darwin,amd64 LDFLAGS: -L${SRCDIR}/rustbin/x86_64-apple-darwin
 // #include "lib.h"
 //
-// void successCallback(void *channelPtr, struct CommandResponse *message);
-// void failureCallback(void *channelPtr, char *errMessage, RequestErrorType errType);
-// void pubSubCallback(void *clientPtr, enum PushKind kind,
-//                     const uint8_t *message, int64_t message_len,
-//                     const uint8_t *channel, int64_t channel_len,
-//                     const uint8_t *pattern, int64_t pattern_len);
+// void successCallback(uintptr_t requestID, struct CommandResponse *message);
+// void failureCallback(uintptr_t requestID, char *errMessage, RequestErrorType errType);
+// void pubSubCallback(uintptr_t callbackID, enum PushKind kind,
+//                     void *message, int64_t messageLen,
+//                     void *channel, int64_t channelLen,
+//                     void *pattern, int64_t patternLen);
 // uint16_t addressResolverCallback(uintptr_t client_id, const uint8_t *host, uintptr_t host_len,
 //                                  uint16_t port,
 //                                  uint8_t *resolved_host_buf, uintptr_t resolved_host_buf_len,
 //                                  uintptr_t *resolved_host_len);
+// uint8_t credentialProviderCallback(uintptr_t client_id,
+//                                    uint8_t *access_key_id_buf, uintptr_t access_key_id_buf_len,
+//                                    uintptr_t *access_key_id_len,
+//                                    uint8_t *secret_access_key_buf, uintptr_t secret_access_key_buf_len,
+//                                    uintptr_t *secret_access_key_len,
+//                                    uint8_t *session_token_buf, uintptr_t session_token_buf_len,
+//                                    uintptr_t *session_token_len,
+//                                    int64_t *expires_at_epoch_millis);
 import "C"
 
 import (
@@ -59,22 +67,21 @@ type payload struct {
 type clientConfiguration interface {
 	ToProtobuf() (*protobuf.ConnectionRequest, error)
 	GetAddressResolver() config.AddressResolver
+	GetCredentialProvider() config.GlideCredentialProvider
 }
 
 type baseClient struct {
-	pending        map[unsafe.Pointer]struct{}
+	pending        map[uintptr]struct{}
 	coreClient     unsafe.Pointer
 	mu             *sync.Mutex
 	messageHandler *MessageHandler
-	resolverID     uintptr
+	// resolverID is the shared callback ID used for both the address-resolver and the
+	// credential-provider callbacks. Both are registered under the same clientID, so a
+	// single field suffices; no separate credentialProviderID is needed.
+	resolverID uintptr
 }
 
-// setMessageHandler assigns a message handler to the client for processing pub/sub messages
-func (client *baseClient) setMessageHandler(handler *MessageHandler) {
-	client.messageHandler = handler
-}
-
-// getMessageHandler returns the currently assigned message handler
+// getMessageHandler returns the message handler assigned at creation.
 func (client *baseClient) getMessageHandler() *MessageHandler {
 	return client.messageHandler
 }
@@ -142,7 +149,7 @@ func buildAsyncClientType(successCb C.SuccessCallback, failureCb C.FailureCallba
 // Passes the pointers to callback functions which will be invoked when the command succeeds or fails.
 // Once the connection is established, this function invokes `free_connection_response` exposed by rust library to free the
 // connection_response to avoid any memory leaks.
-func createClient(cfg clientConfiguration) (*baseClient, error) {
+func createClient(cfg clientConfiguration, handler *MessageHandler) (*baseClient, error) {
 	request, err := cfg.ToProtobuf()
 	if err != nil {
 		return nil, err
@@ -163,29 +170,54 @@ func createClient(cfg clientConfiguration) (*baseClient, error) {
 	if err != nil {
 		return nil, NewClosingError(err.Error())
 	}
-	client := &baseClient{pending: make(map[unsafe.Pointer]struct{}), mu: &sync.Mutex{}}
+	// Registry readers must see a fully initialized handler on the first push.
+	client := &baseClient{pending: make(map[uintptr]struct{}), mu: &sync.Mutex{}, messageHandler: handler}
 
-	// Determine resolver callback and client ID
+	// Determine resolver callback, credential provider callback, and shared client ID.
+	// A single clientID is passed to create_client and forwarded to both callbacks.
 	var resolverCallback C.AddressResolverCallback
+	var credProviderCallback C.CredentialProviderCallback
 	var clientID uintptr
-	if cfgWithResolver, ok := cfg.(interface{ GetAddressResolver() config.AddressResolver }); ok {
-		if resolver := cfgWithResolver.GetAddressResolver(); resolver != nil {
+	if resolver := cfg.GetAddressResolver(); resolver != nil {
+		if clientID == 0 {
 			clientID = uintptr(clientIDCounter.Add(1))
-			registerResolver(clientID, resolver)
-			resolverCallback = C.AddressResolverCallback(unsafe.Pointer(C.addressResolverCallback))
 		}
+		registerResolver(clientID, resolver)
+		resolverCallback = C.AddressResolverCallback(unsafe.Pointer(C.addressResolverCallback))
+	}
+	if provider := cfg.GetCredentialProvider(); provider != nil {
+		if clientID == 0 {
+			clientID = uintptr(clientIDCounter.Add(1))
+		}
+		registerCredentialProvider(clientID, provider)
+		credProviderCallback = C.CredentialProviderCallback(unsafe.Pointer(C.credentialProviderCallback))
 	}
 
-	cResponse := (*C.struct_ConnectionResponse)(
-		C.create_client(
-			(*C.uchar)(requestBytes),
-			C.uintptr_t(byteCount),
-			&clientType,
-			C.PubSubCallback(unsafe.Pointer(C.pubSubCallback)),
-			resolverCallback,
-			C.uintptr_t(clientID),
-		),
-	)
+	var cResponse *C.struct_ConnectionResponse
+	if credProviderCallback != nil {
+		cResponse = (*C.struct_ConnectionResponse)(
+			C.create_client_with_credential_provider(
+				(*C.uchar)(requestBytes),
+				C.uintptr_t(byteCount),
+				&clientType,
+				C.PubSubCallback(unsafe.Pointer(C.pubSubCallback)),
+				resolverCallback,
+				C.uintptr_t(clientID),
+				credProviderCallback,
+			),
+		)
+	} else {
+		cResponse = (*C.struct_ConnectionResponse)(
+			C.create_client(
+				(*C.uchar)(requestBytes),
+				C.uintptr_t(byteCount),
+				&clientType,
+				C.PubSubCallback(unsafe.Pointer(C.pubSubCallback)),
+				resolverCallback,
+				C.uintptr_t(clientID),
+			),
+		)
+	}
 
 	defer C.free_connection_response(cResponse)
 	cErr := cResponse.connection_error_message
@@ -193,6 +225,7 @@ func createClient(cfg clientConfiguration) (*baseClient, error) {
 		message := C.GoString(cErr)
 		if clientID != 0 {
 			unregisterResolver(clientID)
+			unregisterCredentialProvider(clientID)
 		}
 		return nil, NewConnectionError(message)
 	}
@@ -222,16 +255,64 @@ func (client *baseClient) Close() {
 
 	if client.resolverID != 0 {
 		unregisterResolver(client.resolverID)
+		unregisterCredentialProvider(client.resolverID)
 		client.resolverID = 0
 	}
 
-	// iterating the channel map while holding the lock guarantees those unsafe.Pointers is still valid
-	// because holding the lock guarantees the owner of the unsafe.Pointer hasn't exit.
-	for channelPtr := range client.pending {
-		resultChannel := *(*chan payload)(channelPtr)
-		resultChannel <- payload{value: nil, error: NewClosingError("ExecuteCommand failed: the client is closed")}
+	client.failPendingRequests(NewClosingError("ExecuteCommand failed: the client is closed"))
+}
+
+// failPendingRequests must be called while client.mu is held.
+func (client *baseClient) failPendingRequests(err error) {
+	for requestID := range client.pending {
+		if resultChannel, ok := takeRequest(requestID); ok {
+			resultChannel <- payload{value: nil, error: err}
+		}
 	}
 	client.pending = nil
+}
+
+// beginRequest registers resultChannel and tracks the request for Close. The caller must hold client.mu and verify
+// that client.coreClient is non-nil.
+func (client *baseClient) beginRequest(resultChannel chan payload) uintptr {
+	requestID := registerRequest(resultChannel)
+	client.pending[requestID] = struct{}{}
+	return requestID
+}
+
+// removePendingRequest removes a completed request from the client's pending set.
+func (client *baseClient) removePendingRequest(requestID uintptr) {
+	client.mu.Lock()
+	if client.pending != nil {
+		delete(client.pending, requestID)
+	}
+	client.mu.Unlock()
+}
+
+// discardResponse waits for and releases a response that its original caller no longer needs.
+func discardResponse(resultChannel chan payload) {
+	if result := <-resultChannel; result.value != nil {
+		C.free_command_response(result.value)
+	}
+}
+
+// waitForResponse returns a response or handles cancellation without retaining an FFI response.
+func (client *baseClient) waitForResponse(
+	ctx context.Context,
+	requestID uintptr,
+	resultChannel chan payload,
+) (payload, error) {
+	select {
+	case <-ctx.Done():
+		client.removePendingRequest(requestID)
+		if _, claimed := takeRequest(requestID); !claimed {
+			go discardResponse(resultChannel)
+		}
+		return payload{}, ctx.Err()
+	case result := <-resultChannel:
+		client.removePendingRequest(requestID)
+		return result, nil
+	}
 }
 
 func (client *baseClient) executeCommand(
@@ -314,6 +395,18 @@ func (client *baseClient) executeCommandWithRoute(
 	args []string,
 	route config.Route,
 ) (*C.struct_CommandResponse, error) {
+	return client.executeCommandWithOptions(ctx, requestType, args, route, false)
+}
+
+// executeCommandWithOptions is executeCommandWithRoute, plus allowPartialResults: when true, a command sent to several
+// nodes returns each node's reply or error instead of failing on the first node error.
+func (client *baseClient) executeCommandWithOptions(
+	ctx context.Context,
+	requestType C.RequestType,
+	args []string,
+	route config.Route,
+	allowPartialResults bool,
+) (*C.struct_CommandResponse, error) {
 	// Check if context is already done
 	select {
 	case <-ctx.Done():
@@ -354,56 +447,43 @@ func (client *baseClient) executeCommandWithRoute(
 	}
 	// make the channel buffered, so that we don't need to acquire the client.mu in the successCallback and failureCallback.
 	resultChannel := make(chan payload, 1)
-	resultChannelPtr := unsafe.Pointer(&resultChannel)
-
-	pinner := pinner{}
-	pinnedChannelPtr := uintptr(pinner.Pin(resultChannelPtr))
-	defer pinner.Unpin()
 
 	client.mu.Lock()
 	if client.coreClient == nil {
 		client.mu.Unlock()
 		return nil, NewClosingError("executeCommand failed: the client is closed")
 	}
-	client.pending[resultChannelPtr] = struct{}{}
-	C.command(
-		client.coreClient,
-		C.uintptr_t(pinnedChannelPtr),
-		uint32(requestType),
-		C.size_t(len(args)),
-		cArgsPtr,
-		argLengthsPtr,
-		routeBytesPtr,
-		routeBytesCount,
-		C.uint64_t(spanPtr),
-	)
-	client.mu.Unlock()
-	// Wait for result or context cancellation
-	var payload payload
-	select {
-	case <-ctx.Done():
-		client.mu.Lock()
-		if client.pending != nil {
-			delete(client.pending, resultChannelPtr)
-		}
-		client.mu.Unlock()
-		// Start cleanup goroutine
-		go func() {
-			// Wait for payload on separate channel
-			if payload := <-resultChannel; payload.value != nil {
-				C.free_command_response(payload.value)
-			}
-		}()
-		return nil, ctx.Err()
-	case payload = <-resultChannel:
-		// Continue with normal processing
-	}
-
-	client.mu.Lock()
-	if client.pending != nil {
-		delete(client.pending, resultChannelPtr)
+	requestID := client.beginRequest(resultChannel)
+	if allowPartialResults {
+		C.command_with_partial_results(
+			client.coreClient,
+			C.uintptr_t(requestID),
+			uint32(requestType),
+			C.size_t(len(args)),
+			cArgsPtr,
+			argLengthsPtr,
+			routeBytesPtr,
+			routeBytesCount,
+			C.uint64_t(spanPtr),
+		)
+	} else {
+		C.command(
+			client.coreClient,
+			C.uintptr_t(requestID),
+			uint32(requestType),
+			C.size_t(len(args)),
+			cArgsPtr,
+			argLengthsPtr,
+			routeBytesPtr,
+			routeBytesCount,
+			C.uint64_t(spanPtr),
+		)
 	}
 	client.mu.Unlock()
+	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
+	if err != nil {
+		return nil, err
+	}
 
 	if payload.error != nil {
 		return nil, payload.error
@@ -454,10 +534,8 @@ func (client *baseClient) executeBatch(
 
 	// make the channel buffered, so that we don't need to acquire the client.mu in the successCallback and failureCallback.
 	resultChannel := make(chan payload, 1)
-	resultChannelPtr := unsafe.Pointer(&resultChannel)
 
 	pinner := pinner{}
-	pinnedChannelPtr := uintptr(pinner.Pin(resultChannelPtr))
 	defer pinner.Unpin()
 
 	client.mu.Lock()
@@ -465,18 +543,18 @@ func (client *baseClient) executeBatch(
 		client.mu.Unlock()
 		return nil, NewClosingError("ExecuteBatch failed. The client is closed.")
 	}
-	client.pending[resultChannelPtr] = struct{}{}
+	requestID := client.beginRequest(resultChannel)
 
-	batchInfo := createBatchInfo(pinner, batch)
+	batchInfo := createBatchInfo(&pinner, batch)
 	var optionsPtr *C.BatchOptionsInfo
 	if options != nil {
-		batchOptionsInfo := createBatchOptionsInfo(pinner, *options)
+		batchOptionsInfo := createBatchOptionsInfo(&pinner, *options)
 		optionsPtr = &batchOptionsInfo
 	}
 
 	C.batch(
 		client.coreClient,
-		C.uintptr_t(pinnedChannelPtr),
+		C.uintptr_t(requestID),
 		&batchInfo,
 		C._Bool(raiseOnError),
 		optionsPtr,
@@ -484,32 +562,10 @@ func (client *baseClient) executeBatch(
 	)
 	client.mu.Unlock()
 
-	// Wait for result or context cancellation
-	var payload payload
-	select {
-	case <-ctx.Done():
-		client.mu.Lock()
-		if client.pending != nil {
-			delete(client.pending, resultChannelPtr)
-		}
-		client.mu.Unlock()
-		// Start cleanup goroutine
-		go func() {
-			// Wait for payload on separate channel
-			if payload := <-resultChannel; payload.value != nil {
-				C.free_command_response(payload.value)
-			}
-		}()
-		return nil, ctx.Err()
-	case payload = <-resultChannel:
-		// Continue with normal processing
+	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
+	if err != nil {
+		return nil, err
 	}
-
-	client.mu.Lock()
-	if client.pending != nil {
-		delete(client.pending, resultChannelPtr)
-	}
-	client.mu.Unlock()
 
 	if payload.error != nil {
 		return nil, payload.error
@@ -524,7 +580,7 @@ func (client *baseClient) executeBatch(
 	return batch.Convert(response)
 }
 
-func createBatchOptionsInfo(pinner pinner, options internal.BatchOptions) C.BatchOptionsInfo {
+func createBatchOptionsInfo(pinner *pinner, options internal.BatchOptions) C.BatchOptionsInfo {
 	info := C.BatchOptionsInfo{}
 	info.retry_server_error = C._Bool(false)
 	info.retry_connection_error = C._Bool(false)
@@ -549,7 +605,7 @@ func createBatchOptionsInfo(pinner pinner, options internal.BatchOptions) C.Batc
 }
 
 // TODO align with others to return struct, not a pointer
-func createRouteInfo(pinner pinner, route config.Route) *C.RouteInfo {
+func createRouteInfo(pinner *pinner, route config.Route) *C.RouteInfo {
 	if route != nil {
 		routeInfo := C.RouteInfo{}
 		switch r := route.(type) {
@@ -582,7 +638,7 @@ func createRouteInfo(pinner pinner, route config.Route) *C.RouteInfo {
 	return nil
 }
 
-func createBatchInfo(pinner pinner, batch internal.Batch) C.BatchInfo {
+func createBatchInfo(pinner *pinner, batch internal.Batch) C.BatchInfo {
 	numCommands := len(batch.Commands)
 	info := C.BatchInfo{}
 	info.is_atomic = C._Bool(batch.IsAtomic)
@@ -602,7 +658,7 @@ func createBatchInfo(pinner pinner, batch internal.Batch) C.BatchInfo {
 	return info
 }
 
-func createCmdInfo(pinner pinner, cmd internal.Cmd) C.CmdInfo {
+func createCmdInfo(pinner *pinner, cmd internal.Cmd) C.CmdInfo {
 	numArgs := len(cmd.Args)
 	info := C.CmdInfo{}
 	info.request_type = cmd.RequestType
@@ -619,6 +675,8 @@ func createCmdInfo(pinner pinner, cmd internal.Cmd) C.CmdInfo {
 		info.args = (**C.uchar)(pinner.Pin(unsafe.Pointer(&cArgsPtr[0])))
 		info.args_len = (*C.ulong)(pinner.Pin(unsafe.Pointer(&argLengthsPtr[0])))
 	}
+	// No per-command route
+	info.route_info = nil
 	return info
 }
 
@@ -637,55 +695,28 @@ func (client *baseClient) submitConnectionPasswordUpdate(
 
 	// Create a channel to receive the result
 	resultChannel := make(chan payload, 1)
-	resultChannelPtr := unsafe.Pointer(&resultChannel)
-
-	pinner := pinner{}
-	pinnedChannelPtr := uintptr(pinner.Pin(resultChannelPtr))
-	defer pinner.Unpin()
 
 	client.mu.Lock()
 	if client.coreClient == nil {
 		client.mu.Unlock()
 		return models.DefaultStringResponse, NewClosingError("UpdatePassword failed. The client is closed.")
 	}
-	client.pending[resultChannelPtr] = struct{}{}
+	requestID := client.beginRequest(resultChannel)
 
 	password_cstring := C.CString(password)
 	defer C.free(unsafe.Pointer(password_cstring))
 	C.update_connection_password(
 		client.coreClient,
-		C.uintptr_t(pinnedChannelPtr),
+		C.uintptr_t(requestID),
 		password_cstring,
 		C._Bool(immediateAuth),
 	)
 	client.mu.Unlock()
 
-	// Wait for result or context cancellation
-	var payload payload
-	select {
-	case <-ctx.Done():
-		client.mu.Lock()
-		if client.pending != nil {
-			delete(client.pending, resultChannelPtr)
-		}
-		client.mu.Unlock()
-		// Start cleanup goroutine
-		go func() {
-			// Wait for payload on separate channel
-			if payload := <-resultChannel; payload.value != nil {
-				C.free_command_response(payload.value)
-			}
-		}()
-		return models.DefaultStringResponse, ctx.Err()
-	case payload = <-resultChannel:
-		// Continue with normal processing
+	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
+	if err != nil {
+		return models.DefaultStringResponse, err
 	}
-
-	client.mu.Lock()
-	if client.pending != nil {
-		delete(client.pending, resultChannelPtr)
-	}
-	client.mu.Unlock()
 
 	if payload.error != nil {
 		return models.DefaultStringResponse, payload.error
@@ -772,51 +803,24 @@ func (client *baseClient) submitRefreshIamToken(ctx context.Context) (string, er
 
 	// Create a channel to receive the result
 	resultChannel := make(chan payload, 1)
-	resultChannelPtr := unsafe.Pointer(&resultChannel)
-
-	pinner := pinner{}
-	pinnedChannelPtr := uintptr(pinner.Pin(resultChannelPtr))
-	defer pinner.Unpin()
 
 	client.mu.Lock()
 	if client.coreClient == nil {
 		client.mu.Unlock()
 		return models.DefaultStringResponse, NewClosingError("RefreshIamToken failed. The client is closed.")
 	}
-	client.pending[resultChannelPtr] = struct{}{}
+	requestID := client.beginRequest(resultChannel)
 
 	C.refresh_iam_token(
 		client.coreClient,
-		C.uintptr_t(pinnedChannelPtr),
+		C.uintptr_t(requestID),
 	)
 	client.mu.Unlock()
 
-	// Wait for result or context cancellation
-	var payload payload
-	select {
-	case <-ctx.Done():
-		client.mu.Lock()
-		if client.pending != nil {
-			delete(client.pending, resultChannelPtr)
-		}
-		client.mu.Unlock()
-		// Start cleanup goroutine
-		go func() {
-			// Wait for payload on separate channel
-			if payload := <-resultChannel; payload.value != nil {
-				C.free_command_response(payload.value)
-			}
-		}()
-		return models.DefaultStringResponse, ctx.Err()
-	case payload = <-resultChannel:
-		// Continue with normal processing
+	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
+	if err != nil {
+		return models.DefaultStringResponse, err
 	}
-
-	client.mu.Lock()
-	if client.pending != nil {
-		delete(client.pending, resultChannelPtr)
-	}
-	client.mu.Unlock()
 
 	if payload.error != nil {
 		return models.DefaultStringResponse, payload.error
@@ -902,52 +906,25 @@ func (client *baseClient) submitGetCacheMetrics(
 
 	// Create a channel to receive the result
 	resultChannel := make(chan payload, 1)
-	resultChannelPtr := unsafe.Pointer(&resultChannel)
-
-	pinner := pinner{}
-	pinnedChannelPtr := uintptr(pinner.Pin(resultChannelPtr))
-	defer pinner.Unpin()
 
 	client.mu.Lock()
 	if client.coreClient == nil {
 		client.mu.Unlock()
 		return nil, NewClosingError("GetCacheMetrics failed. The client is closed.")
 	}
-	client.pending[resultChannelPtr] = struct{}{}
+	requestID := client.beginRequest(resultChannel)
 
 	C.get_cache_metrics(
 		client.coreClient,
-		C.uintptr_t(pinnedChannelPtr),
+		C.uintptr_t(requestID),
 		C.int(metricsType),
 	)
 	client.mu.Unlock()
 
-	// Wait for result or context cancellation
-	var payload payload
-	select {
-	case <-ctx.Done():
-		client.mu.Lock()
-		if client.pending != nil {
-			delete(client.pending, resultChannelPtr)
-		}
-		client.mu.Unlock()
-		// Start cleanup goroutine
-		go func() {
-			// Wait for payload on separate channel
-			if payload := <-resultChannel; payload.value != nil {
-				C.free_command_response(payload.value)
-			}
-		}()
-		return nil, ctx.Err()
-	case payload = <-resultChannel:
-		// Continue with normal processing
+	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
+	if err != nil {
+		return nil, err
 	}
-
-	client.mu.Lock()
-	if client.pending != nil {
-		delete(client.pending, resultChannelPtr)
-	}
-	client.mu.Unlock()
 
 	if payload.error != nil {
 		return nil, payload.error
@@ -1207,10 +1184,7 @@ func (client *baseClient) Set(ctx context.Context, key string, value string) (st
 	return handleOkResponse(result)
 }
 
-// SetWithOptions sets the given key with the given value using the given options. The return value is dependent on the
-// passed options. If the value is successfully set, "OK" is returned. If value isn't set because of [constants.OnlyIfExists]
-// or [constants.OnlyIfDoesNotExist] conditions, models.CreateNilStringResult() is returned. If [constants.ReturnOldValue] is
-// set, the old value is returned.
+// SetWithOptions sets the value of a key with the given options.
 //
 // See [valkey.io] for details.
 //
@@ -1223,10 +1197,8 @@ func (client *baseClient) Set(ctx context.Context, key string, value string) (st
 //
 // Return value:
 //
-//	If the value is successfully set, return models.Result[string] containing "OK".
-//	If value isn't set because of ConditionalSet.OnlyIfExists or ConditionalSet.OnlyIfDoesNotExist
-//	or ConditionalSet.OnlyIfEquals conditions, return models.CreateNilStringResult().
-//	If SetOptions.returnOldValue is set, return the old value as a String.
+//	If [options.SetOptions.ReturnOldValue] is not set, "OK" if the key was set, or models.CreateNilStringResult() if the
+//	condition was not met. If it is set, the old value stored at key, or models.CreateNilStringResult() if key did not exist.
 //
 // [valkey.io]: https://valkey.io/commands/set/
 func (client *baseClient) SetWithOptions(
@@ -1274,10 +1246,6 @@ func (client *baseClient) Get(ctx context.Context, key string) (models.Result[st
 
 // Get string value associated with the given key, or an empty string is returned [models.CreateNilStringResult()] if no such
 // value exists.
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // See [valkey.io] for details.
 //
@@ -1396,9 +1364,9 @@ func (client *baseClient) MSetNX(ctx context.Context, keyValueMap map[string]str
 
 // Move key from the currently selected database to the database specified by `dbIndex`.
 //
-// Note:
+// Since:
 //
-//	In cluster mode move is available since Valkey 9.0.0 and above.
+//	Valkey 9.0.0 for cluster client.
 //
 // See [valkey.io] for details.
 //
@@ -1683,11 +1651,72 @@ func (client *baseClient) Append(ctx context.Context, key string, value string) 
 	return handleIntResponse(result)
 }
 
+// Deletes `key` if its value equals `value`.
+//
+// Since:
+//
+//	Valkey 9.0 and above.
+//
+// See [valkey.io] for details.
+//
+// Parameters:
+//
+//	ctx   - The context for controlling the command execution.
+//	key   - The key to delete.
+//	value - The value to compare against the key.
+//
+// Return value:
+//
+//	`true` if `key` was deleted, `false` otherwise.
+//
+// [valkey.io]: https://valkey.io/commands/delifeq/
+func (client *baseClient) DelIfEq(ctx context.Context, key string, value string) (bool, error) {
+	result, err := client.executeCommand(ctx, C.DelIfEq, []string{key, value})
+	if err != nil {
+		return models.DefaultBoolResponse, err
+	}
+
+	return handleBoolResponse(result)
+}
+
+// Deletes `key` if its value meets the given condition.
+//
+// Since:
+//
+//	Valkey 9.2 and above.
+//
+// See [valkey.io] for details.
+//
+// Parameters:
+//
+//	ctx       - The context for controlling the command execution.
+//	key       - The key to delete.
+//	options   - The condition for deleting the key.
+//
+// Return value:
+//
+//	`true` if `key` was deleted, `false` otherwise.
+//
+// [valkey.io]: https://valkey.io/commands/delex/
+func (client *baseClient) DelEx(ctx context.Context, key string, options options.DelexOptions) (bool, error) {
+	optionArgs, err := options.ToArgs()
+	if err != nil {
+		return models.DefaultBoolResponse, err
+	}
+
+	result, err := client.executeCommand(ctx, C.DelEx, append([]string{key}, optionArgs...))
+	if err != nil {
+		return models.DefaultBoolResponse, err
+	}
+
+	return handleBoolResponse(result)
+}
+
 // Returns the longest common subsequence between strings stored at `key1` and `key2`.
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // Note:
 //
@@ -1723,7 +1752,7 @@ func (client *baseClient) LCS(ctx context.Context, key1 string, key2 string) (*m
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // Note:
 //
@@ -1758,7 +1787,7 @@ func (client *baseClient) LCSLen(ctx context.Context, key1, key2 string) (*model
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // Note:
 //
@@ -2216,10 +2245,6 @@ func (client *baseClient) HScanWithOptions(
 
 // Returns a random field name from the hash value stored at `key`.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for details.
 //
 // Parameters:
@@ -2242,10 +2267,6 @@ func (client *baseClient) HRandField(ctx context.Context, key string) (models.Re
 }
 
 // Retrieves up to `count` random field names from the hash value stored at `key`.
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // See [valkey.io] for details.
 //
@@ -2273,10 +2294,6 @@ func (client *baseClient) HRandFieldWithCount(ctx context.Context, key string, c
 
 // Retrieves up to `count` random field names along with their values from the hash
 // value stored at `key`.
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // See [valkey.io] for details.
 //
@@ -2314,7 +2331,7 @@ func (client *baseClient) HRandFieldWithCountWithValues(ctx context.Context, key
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2355,7 +2372,7 @@ func (client *baseClient) HSetEx(
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2392,6 +2409,42 @@ func (client *baseClient) HGetEx(
 	return handleStringOrNilArrayResponse(result)
 }
 
+// HGetDel gets and deletes the values of one or more fields of a given hash key. The specified fields are
+// atomically retrieved and removed from the hash. When the last field is removed, the key is deleted.
+//
+// Since:
+//
+//	Valkey 9.1.0.
+//
+// See [valkey.io] for details.
+//
+// Parameters:
+//
+//	ctx    - The context for controlling the command execution.
+//	key    - The key of the hash.
+//	fields - The fields in the hash stored at key to retrieve and delete from the database.
+//
+// Return value:
+//
+//	An array of [models.Result[string]] values associated with the given fields, in the same order as they are requested.
+//	- For every field that does not exist in the hash, a [models.CreateNilStringResult()] is returned.
+//	- If key does not exist, returns an array of [models.CreateNilStringResult()] with the same length as fields.
+//
+// [valkey.io]: https://valkey.io/commands/hgetdel/
+func (client *baseClient) HGetDel(ctx context.Context, key string, fields []string) ([]models.Result[string], error) {
+	args, err := internal.BuildHGetDelArgs(key, fields)
+	if err != nil {
+		return nil, err
+	}
+
+	result, err := client.executeCommand(ctx, C.HGetDel, args)
+	if err != nil {
+		return nil, err
+	}
+
+	return handleStringOrNilArrayResponse(result)
+}
+
 // Sets an expiration (TTL or time to live) on one or more fields of a given hash key. You must specify at least one
 // field.
 // Field(s) will automatically be deleted from the hash key when their TTLs expire.
@@ -2406,7 +2459,7 @@ func (client *baseClient) HGetEx(
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2453,7 +2506,7 @@ func (client *baseClient) HExpire(
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2499,7 +2552,7 @@ func (client *baseClient) HExpireAt(
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2546,7 +2599,7 @@ func (client *baseClient) HPExpire(
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2592,7 +2645,7 @@ func (client *baseClient) HPExpireAt(
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2628,7 +2681,7 @@ func (client *baseClient) HPersist(ctx context.Context, key string, fields []str
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2664,7 +2717,7 @@ func (client *baseClient) HTtl(ctx context.Context, key string, fields []string)
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2700,7 +2753,7 @@ func (client *baseClient) HPTtl(ctx context.Context, key string, fields []string
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -2737,7 +2790,7 @@ func (client *baseClient) HExpireTime(ctx context.Context, key string, fields []
 //
 // Since:
 //
-//	Valkey 9.0 and above.
+//	Valkey 9.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3146,6 +3199,38 @@ func (client *baseClient) SIsMember(ctx context.Context, key string, member stri
 	return handleBoolResponse(result)
 }
 
+// SIsMemberIfExists returns if member is a member of the set stored at key,
+// or -1 if key does not exist.
+//
+// Since:
+//
+//	Valkey 9.2.0.
+//
+// See [valkey.io] for details.
+//
+// Parameters:
+//
+//	ctx    - The context for controlling the command execution.
+//	key    - The key of the set.
+//	member - The member to check for existence in the set.
+//
+// Return value:
+//
+//	A status code indicating membership:
+//	- 1: The member exists in the set.
+//	- 0: The key exists but the member does not exist in the set.
+//	- -1: The key does not exist.
+//
+// [valkey.io]: https://valkey.io/commands/sismember/
+func (client *baseClient) SIsMemberIfExists(ctx context.Context, key string, member string) (int64, error) {
+	result, err := client.executeCommand(ctx, C.SIsMember, []string{key, member, constants.IfExistsKeyword})
+	if err != nil {
+		return models.DefaultIntResponse, err
+	}
+
+	return handleIntResponse(result)
+}
+
 // SDiff computes the difference between the first set and all the successive sets in keys.
 //
 // Note:
@@ -3263,7 +3348,7 @@ func (client *baseClient) SInterStore(ctx context.Context, destination string, k
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // Note:
 //
@@ -3294,7 +3379,7 @@ func (client *baseClient) SInterCard(ctx context.Context, keys []string) (int64,
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // Note:
 //
@@ -3937,7 +4022,7 @@ func (client *baseClient) LPushX(ctx context.Context, key string, elements []str
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -3989,7 +4074,7 @@ func (client *baseClient) LMPop(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -4044,7 +4129,7 @@ func (client *baseClient) LMPopCount(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -4100,7 +4185,7 @@ func (client *baseClient) BLMPop(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -4229,10 +4314,6 @@ func (client *baseClient) LMove(
 // Note:
 //   - When in cluster mode, `source` and `destination` must map to the same hash slot.
 //   - `BLMove` is a client blocking command, see [Blocking Commands] for more details and best practices.
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // See [valkey.io] for details.
 //
@@ -4366,7 +4447,7 @@ func (client *baseClient) Exists(ctx context.Context, keys []string) (int64, err
 //
 // [valkey.io]: https://valkey.io/commands/expire/
 func (client *baseClient) Expire(ctx context.Context, key string, expireTime time.Duration) (bool, error) {
-	result, err := client.executeCommand(ctx, C.Expire, []string{key, utils.FloatToString(expireTime.Seconds())})
+	result, err := client.executeCommand(ctx, C.Expire, []string{key, utils.DurationToSecondsString(expireTime)})
 	if err != nil {
 		return models.DefaultBoolResponse, err
 	}
@@ -4408,7 +4489,7 @@ func (client *baseClient) ExpireWithOptions(
 	result, err := client.executeCommand(
 		ctx,
 		C.Expire,
-		[]string{key, utils.FloatToString(expireTime.Seconds()), expireConditionStr},
+		[]string{key, utils.DurationToSecondsString(expireTime), expireConditionStr},
 	)
 	if err != nil {
 		return models.DefaultBoolResponse, err
@@ -5567,7 +5648,7 @@ func (client *baseClient) BZPopMin(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -5629,7 +5710,7 @@ func (client *baseClient) BZMPop(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -5903,7 +5984,7 @@ func (client *baseClient) ZRank(ctx context.Context, key string, member string) 
 //
 // Since:
 //
-//	Valkey 7.2.0 and above.
+//	Valkey 7.2.0.
 //
 // See [valkey.io] for details.
 //
@@ -5962,7 +6043,7 @@ func (client *baseClient) ZRevRank(ctx context.Context, key string, member strin
 //
 // Since:
 //
-//	Valkey 7.2.0 and above.
+//	Valkey 7.2.0.
 //
 // See [valkey.io] for details.
 //
@@ -6041,10 +6122,6 @@ func (client *baseClient) XLen(ctx context.Context, key string) (int64, error) {
 
 // Transfers ownership of pending stream entries that match the specified criteria.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for more details.
 //
 // Parameters:
@@ -6080,10 +6157,6 @@ func (client *baseClient) XAutoClaim(
 }
 
 // Transfers ownership of pending stream entries that match the specified criteria.
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // See [valkey.io] for more details.
 //
@@ -6133,10 +6206,6 @@ func (client *baseClient) XAutoClaimWithOptions(
 
 // Transfers ownership of pending stream entries that match the specified criteria.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for more details.
 //
 // Parameters:
@@ -6172,10 +6241,6 @@ func (client *baseClient) XAutoClaimJustId(
 }
 
 // Transfers ownership of pending stream entries that match the specified criteria.
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // See [valkey.io] for more details.
 //
@@ -6812,10 +6877,6 @@ func (client *baseClient) ZRandMemberWithCountWithScores(
 
 // Returns the scores associated with the specified `members` in the sorted set stored at `key`.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for details.
 //
 // Parameters:
@@ -6946,7 +7007,7 @@ func (client *baseClient) Sort(ctx context.Context, key string) ([]models.Result
 //	while others did not. If this behavior impacts your application logic, consider splitting
 //	the request into sub-requests per slot to ensure atomicity.
 //	The use of SortOptions.byPattern and SortOptions.getPatterns in cluster mode is
-//	supported since Valkey version 8.0.
+//	supported since Valkey 8.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -7016,7 +7077,7 @@ func (client *baseClient) SortReadOnly(ctx context.Context, key string) ([]model
 //	while others did not. If this behavior impacts your application logic, consider splitting
 //	the request into sub-requests per slot to ensure atomicity.
 //	The use of SortOptions.byPattern and SortOptions.getPatterns in cluster mode is
-//	supported since Valkey version 8.0.
+//	supported since Valkey 8.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -7102,7 +7163,7 @@ func (client *baseClient) SortStore(ctx context.Context, key string, destination
 //	while others did not. If this behavior impacts your application logic, consider splitting
 //	the request into sub-requests per slot to ensure atomicity.
 //	The use of SortOptions.byPattern and SortOptions.getPatterns
-//	in cluster mode is supported since Valkey version 8.0.
+//	in cluster mode is supported since Valkey 8.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -7620,10 +7681,6 @@ func (client *baseClient) BitPosWithOptions(
 //
 //	When in cluster mode, both `source` and `destination` must map to the same hash slot.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for details.
 //
 // Parameters:
@@ -7652,10 +7709,6 @@ func (client *baseClient) Copy(ctx context.Context, source string, destination s
 // Note:
 //
 //	When in cluster mode, both `source` and `destination` must map to the same hash slot.
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // See [valkey.io] for details.
 //
@@ -8315,10 +8368,6 @@ func (client *baseClient) ZInterStoreWithOptions(
 //
 //	When in cluster mode, all `keys` must map to the same hash slot.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for details.
 //
 // Parameters:
@@ -8347,10 +8396,6 @@ func (client *baseClient) ZDiff(ctx context.Context, keys []string) ([]string, e
 // Note:
 //
 //	When in cluster mode, all `keys` must map to the same hash slot.
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // See [valkey.io] for details.
 //
@@ -8384,10 +8429,6 @@ func (client *baseClient) ZDiffWithScores(ctx context.Context, keys []string) ([
 //
 //	When in cluster mode, `destination` and all `keys` must map to the same hash slot.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for details.
 //
 // Parameters:
@@ -8415,10 +8456,6 @@ func (client *baseClient) ZDiffStore(ctx context.Context, destination string, ke
 
 // Returns the union of members from sorted sets specified by the given `keys`.
 // To get the elements with their scores, see [Client.ZUnionWithScores] or [ClusterClient.ZUnionWithScores].
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // Note:
 //
@@ -8450,10 +8487,6 @@ func (client *baseClient) ZUnion(ctx context.Context, keys options.KeyArray) ([]
 
 // Returns the union of members and their scores from sorted sets specified by the given
 // `keysOrWeightedKeys`.
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // Note:
 //
@@ -8586,7 +8619,7 @@ func (client *baseClient) ZUnionStoreWithOptions(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -8614,7 +8647,7 @@ func (client *baseClient) ZInterCard(ctx context.Context, keys []string) (int64,
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -9011,10 +9044,6 @@ func (client *baseClient) GeoDistWithUnit(
 // Returns the members of a sorted set populated with geospatial information using [Client.GeoAdd] or [ClusterClient.GeoAdd],
 // which are within the borders of the area specified by a given shape.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for more details.
 //
 // Parameters:
@@ -9078,10 +9107,6 @@ func (client *baseClient) GeoSearchWithFullOptions(
 // Returns the members of a sorted set populated with geospatial information using [Client.GeoAdd] or [ClusterClient.GeoAdd],
 // which are within the borders of the area specified by a given shape.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for more details.
 //
 // Parameters:
@@ -9135,10 +9160,6 @@ func (client *baseClient) GeoSearchWithResultOptions(
 // Returns the members of a sorted set populated with geospatial information using [Client.GeoAdd] or [ClusterClient.GeoAdd],
 // which are within the borders of the area specified by a given shape.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for more details.
 //
 // Parameters:
@@ -9183,10 +9204,6 @@ func (client *baseClient) GeoSearchWithInfoOptions(
 // Returns the members of a sorted set populated with geospatial information using [Client.GeoAdd] or [ClusterClient.GeoAdd],
 // which are within the borders of the area specified by a given shape.
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // See [valkey.io] for more details.
 //
 // Parameters:
@@ -9224,10 +9241,6 @@ func (client *baseClient) GeoSearch(
 // within a circular or rectangular area and stores the result in `destinationKey`. If
 // `destinationKey` already exists, it is overwritten. Otherwise, a new sorted set will be
 // created. To get the result directly, see [Client.GeoSearchWithFullOptions] or [ClusterClient.GeoSearchWithFullOptions].
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // Note:
 //
@@ -9297,10 +9310,6 @@ func (client *baseClient) GeoSearchStoreWithFullOptions(
 // `destinationKey` already exists, it is overwritten. Otherwise, a new sorted set will be
 // created. To get the result directly, see [Client.GeoSearchWithFullOptions] or [ClusterClient.GeoSearchWithFullOptions].
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // Note:
 //
 // When in cluster mode, `destinationKey` and `sourceKey` must map to the same hash slot.
@@ -9347,10 +9356,6 @@ func (client *baseClient) GeoSearchStore(
 // within a circular or rectangular area and stores the result in `destinationKey`. If
 // `destinationKey` already exists, it is overwritten. Otherwise, a new sorted set will be
 // created. To get the result directly, see [Client.GeoSearchWithFullOptions] or [ClusterClient.GeoSearchWithFullOptions].
-//
-// Since:
-//
-//	Valkey 6.2.0 and above.
 //
 // Note:
 //
@@ -9401,10 +9406,6 @@ func (client *baseClient) GeoSearchStoreWithResultOptions(
 // `destinationKey` already exists, it is overwritten. Otherwise, a new sorted set will be
 // created. To get the result directly, see [Client.GeoSearchWithFullOptions] or [ClusterClient.GeoSearchWithFullOptions].
 //
-// Since:
-//
-//	Valkey 6.2.0 and above.
-//
 // Note:
 //
 // When in cluster mode, `destinationKey` and `sourceKey` must map to the same hash slot.
@@ -9453,7 +9454,7 @@ func (client *baseClient) GeoSearchStoreWithInfoOptions(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -9485,7 +9486,7 @@ func (client *baseClient) FunctionLoad(ctx context.Context, libraryCode string, 
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for details.
 //
@@ -9510,7 +9511,7 @@ func (client *baseClient) FunctionFlush(ctx context.Context) (string, error) {
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -9535,7 +9536,7 @@ func (client *baseClient) FunctionFlushSync(ctx context.Context) (string, error)
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -9562,7 +9563,7 @@ func (client *baseClient) FunctionFlushAsync(ctx context.Context) (string, error
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -9589,7 +9590,7 @@ func (client *baseClient) FCall(ctx context.Context, function string) (any, erro
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -9617,7 +9618,7 @@ func (client *baseClient) FCallReadOnly(ctx context.Context, function string) (a
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -9658,7 +9659,7 @@ func (client *baseClient) FCallWithKeysAndArgs(
 //
 // Since:
 //
-//	Valkey 7.0 and above.
+//	Valkey 7.0.0.
 //
 // See [valkey.io] for more details.
 //
@@ -9943,11 +9944,6 @@ func (client *baseClient) executeScriptWithRoute(
 
 	// make the channel buffered, so that we don't need to acquire the client.mu in the successCallback and failureCallback.
 	resultChannel := make(chan payload, 1)
-	resultChannelPtr := unsafe.Pointer(&resultChannel)
-
-	pinner := pinner{}
-	pinnedChannelPtr := uintptr(pinner.Pin(resultChannelPtr))
-	defer pinner.Unpin()
 
 	// Create span if OpenTelemetry is enabled and sampling is configured
 	var spanPtr uint64
@@ -9964,12 +9960,12 @@ func (client *baseClient) executeScriptWithRoute(
 		client.mu.Unlock()
 		return nil, NewClosingError("ExecuteScript failed. The client is closed.")
 	}
-	client.pending[resultChannelPtr] = struct{}{}
+	requestID := client.beginRequest(resultChannel)
 	hash_cstring := C.CString(hash)
 	defer C.free(unsafe.Pointer(hash_cstring))
 	C.invoke_script(
 		client.coreClient,
-		C.uintptr_t(pinnedChannelPtr),
+		C.uintptr_t(requestID),
 		hash_cstring,
 		C.size_t(len(keys)),
 		cKeysPtr,
@@ -9983,32 +9979,10 @@ func (client *baseClient) executeScriptWithRoute(
 	)
 	client.mu.Unlock()
 
-	// Wait for result or context cancellation
-	var payload payload
-	select {
-	case <-ctx.Done():
-		client.mu.Lock()
-		if client.pending != nil {
-			delete(client.pending, resultChannelPtr)
-		}
-		client.mu.Unlock()
-		// Start cleanup goroutine
-		go func() {
-			// Wait for payload on separate channel
-			if payload := <-resultChannel; payload.value != nil {
-				C.free_command_response(payload.value)
-			}
-		}()
-		return nil, ctx.Err()
-	case payload = <-resultChannel:
-		// Continue with normal processing
+	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
+	if err != nil {
+		return nil, err
 	}
-
-	client.mu.Lock()
-	if client.pending != nil {
-		delete(client.pending, resultChannelPtr)
-	}
-	client.mu.Unlock()
 
 	if payload.error != nil {
 		return nil, payload.error
@@ -10087,7 +10061,7 @@ func (client *baseClient) ScriptFlushWithMode(ctx context.Context, mode options.
 //
 // Since:
 //
-//	Valkey 8.0.0
+//	Valkey 8.0.0.
 //
 // See [valkey.io] for details.
 //
