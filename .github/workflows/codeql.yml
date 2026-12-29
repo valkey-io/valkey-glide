@@ -70,7 +70,7 @@ jobs:
         strategy:
             fail-fast: false
             matrix:
-                language: ${{ fromJSON(needs.changes.result == 'success' && needs.changes.outputs.languages || '["actions","c-cpp","go","java-kotlin","javascript-typescript","python","rust"]') }}
+                language: ${{ fromJSON(needs.changes.result == 'success' && github.event.pull_request.changed_files <= 3000 && needs.changes.outputs.languages || '["actions","c-cpp","go","java-kotlin","javascript-typescript","python","rust"]') }}
 
         steps:
             - name: Checkout repository
