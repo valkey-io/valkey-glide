@@ -21,7 +21,8 @@ const maxListedFailures = 50
 // writeFailedTestSummary lists a suite's failed tests in the GitHub Actions job summary, each linked to
 // the line that declares the test method. Go does not expose a test's failure messages; the job log has them.
 // It runs from HandleStats, which testify calls once after the suite with every test's result, including tests
-// that panic. A crash or a go test timeout ends the process first, so that run writes nothing.
+// that panic. testify skips HandleStats when SetupSuite fails, for example when the servers do not start, and a
+// crash or a go test timeout ends the process first, so those runs write nothing.
 func writeFailedTestSummary(testSuite any, stats *suite.SuiteInformation) {
 	summary := os.Getenv("GITHUB_STEP_SUMMARY")
 	if summary == "" {
