@@ -393,17 +393,14 @@ async fn create_connection(
                 Ok(Err(e)) => e,
                 _ => std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
             };
-            {
-                let backend = connection_backend.get_backend_client();
-                let address = &backend.get_connection_info().addr;
-                log_with_fields!(
-                    WARN,
-                    "connection creation",
-                    format_args!("Failed connecting to {address}, due to {err}"),
-                    address = %address,
-                    error_kind = ?err.kind()
-                );
-            }
+            let address = &client.get_connection_info().addr;
+            log_with_fields!(
+                WARN,
+                "connection creation",
+                format_args!("Failed connecting to {address}, due to {err}"),
+                address = %address,
+                error_kind = ?err.kind()
+            );
             let connection = ReconnectingConnection {
                 inner: Arc::new(InnerReconnectingConnection::new(
                     ConnectionState::InitializedDisconnected,
