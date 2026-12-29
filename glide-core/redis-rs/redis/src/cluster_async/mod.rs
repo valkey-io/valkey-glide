@@ -2221,6 +2221,9 @@ impl ReconnectMode {
 pub(crate) enum ExistingConnection {
     /// Keep the existing connections if they pass a health check.
     HealthCheck,
+    /// Recheck the connections after a send failure even if a refresh is already running.
+    #[cfg(feature = "rdma")]
+    HealthCheckAfterSendFailure,
     /// The caller killed the socket with an unanswered RDMA handshake.
     #[cfg(feature = "rdma")]
     AbandonedHandshake,
@@ -3233,8 +3236,9 @@ where
                     .get_mut(&address)
                 {
                     Some(task) => {
-                        // A health check already in flight can have missed the socket just killed.
-                        task.recheck_connections |= abandoned;
+                        // A running check may have missed the affected user connection.
+                        task.recheck_connections |= abandoned
+                            || existing_conn == ExistingConnection::HealthCheckAfterSendFailure;
                         task.abandoned_handshake |= abandoned;
                         task.abandoned_handshake
                     }
@@ -4714,7 +4718,11 @@ where
                     core,
                     HashSet::from([ClusterAddress::ReadyToDial(address.clone())]),
                     RefreshConnectionType::AllConnections,
-                    ExistingConnection::AbandonedHandshake,
+                    if conn.is_closed() {
+                        ExistingConnection::AbandonedHandshake
+                    } else {
+                        ExistingConnection::HealthCheckAfterSendFailure
+                    },
                 )
                 .await;
             }
@@ -8226,6 +8234,8 @@ pub(super) mod refresh_task_resolution_tests {
         closed: Arc<AtomicBool>,
         #[cfg(feature = "rdma")]
         pending_pong: Arc<AtomicBool>,
+        #[cfg(feature = "rdma")]
+        stalled_writer: bool,
     }
 
     #[tokio::test]
@@ -8849,11 +8859,16 @@ pub(super) mod refresh_task_resolution_tests {
             if let Some(closed) = _cmd.cluster_caller_closed() {
                 return Box::pin(async move {
                     closed.await;
-                    self.pending_pong.store(true, Ordering::SeqCst);
-                    self.closed.store(true, Ordering::SeqCst);
+                    let reason = if self.stalled_writer {
+                        "Pipeline channel full — connection likely dead"
+                    } else {
+                        self.pending_pong.store(true, Ordering::SeqCst);
+                        self.closed.store(true, Ordering::SeqCst);
+                        "abandoned HELLO"
+                    };
                     Err(RedisError::command_not_sent(
                         ErrorKind::FatalSendError,
-                        "abandoned HELLO".into(),
+                        reason.into(),
                     ))
                 });
             }
@@ -10365,6 +10380,73 @@ pub(super) mod refresh_task_resolution_tests {
             .write()
             .refresh_conn_state
             .clear_refresh_state();
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn abandoned_transfer_on_an_open_stalled_socket_starts_health_check() {
+        let address = "127.0.0.1:6390";
+        for management_first in [false, true] {
+            let socket = RecordingConnection {
+                stalled_writer: true,
+                ..RecordingConnection::new(FAILING_COMMANDS_PORT)
+            };
+            let mut node = recording_node(6390);
+            node.user_connection = ConnectionDetails {
+                conn: socket.clone(),
+                ip: None,
+                az: None,
+            }
+            .into_future();
+            let core = core_with_single_node(6390, node);
+            let (caller, guard) = tokio::sync::watch::channel(());
+            let mut transfer = crate::cmd("BLOB.RDMA_GET");
+            transfer.cluster_caller = Some(caller);
+            let mut attempt = Box::pin(ClusterConnInner::try_cmd_request(
+                Arc::new(transfer),
+                InternalSingleNodeRouting::ByAddress(address.into()).into(),
+                None,
+                core.clone(),
+            ));
+            assert!(futures::poll!(attempt.as_mut()).is_pending());
+            if management_first {
+                ClusterConnInner::trigger_refresh_connection_tasks(
+                    core.clone(),
+                    HashSet::from([ClusterAddress::ReadyToDial(address.into())]),
+                    RefreshConnectionType::OnlyManagementConnection,
+                    ExistingConnection::HealthCheck,
+                )
+                .await;
+            }
+            drop(guard);
+            let error = attempt.await.unwrap_err().1;
+            assert_eq!(error.kind(), ErrorKind::FatalSendError);
+            assert!(error.is_command_not_sent());
+            assert!(!socket.is_closed());
+
+            let refreshed = {
+                let connections = core.conn_lock.read();
+                let refresh = connections
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .get(address)
+                    .expect("an open socket with a stalled writer needs a health check");
+                assert!(refresh.may_keep_existing_conn);
+                assert!(!refresh.abandoned_handshake);
+                connections
+                    .notifier_for_address(address)
+                    .unwrap()
+                    .notified_owned()
+            };
+            refreshed.await;
+            let node = core.conn_lock.read().node_for_address(address).unwrap();
+            let mut user = node.user_connection.conn.await;
+            assert!(
+                !Arc::ptr_eq(&user.closed, &socket.closed),
+                "stalled user socket was republished, management_first={management_first}"
+            );
+            assert!(user.req_packed_command(&crate::cmd("PING")).await.is_ok());
+        }
     }
 
     #[cfg(feature = "rdma")]
