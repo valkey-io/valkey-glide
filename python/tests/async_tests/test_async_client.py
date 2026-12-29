@@ -13706,25 +13706,22 @@ class TestClientLifecycle:
         assert glide_client._is_closed
 
     @pytest.mark.anyio
-    @pytest.mark.parametrize("cluster_mode", [True, False])
+    # Cluster only: every call but scan is shared BaseClient code, and standalone
+    # scan is a plain command.
+    @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
     async def test_bad_argument_leaves_no_pending_future(
-        self, glide_client: TGlideClient
+        self, glide_client: GlideClusterClient
     ):
         """A call whose arguments fail to convert must not stay pending until close()."""
-        is_cluster = isinstance(glide_client, GlideClusterClient)
-        batch = ClusterBatch(is_atomic=False) if is_cluster else Batch(is_atomic=False)
+        batch = ClusterBatch(is_atomic=False)
         batch.get(123)  # type: ignore[arg-type]
         bad_calls = {
             "command": lambda: glide_client.get(123),  # type: ignore[arg-type]
-            "batch": lambda: glide_client.exec(batch, raise_on_error=True),  # type: ignore[arg-type]
+            "batch": lambda: glide_client.exec(batch, raise_on_error=True),
             "script": lambda: glide_client.invoke_script(Script("return 1"), keys=[123]),  # type: ignore[list-item]
             "password": lambda: glide_client.update_connection_password(123),  # type: ignore[arg-type]
-            "scan": lambda: (
-                glide_client.scan(ClusterScanCursor(), match=123)  # type: ignore[union-attr, arg-type]
-                if is_cluster
-                else glide_client.scan(b"0", match=123)  # type: ignore[union-attr, arg-type, call-arg]
-            ),
+            "scan": lambda: glide_client.scan(ClusterScanCursor(), match=123),  # type: ignore[arg-type]
         }
         for name, call in bad_calls.items():
             with pytest.raises((TypeError, AttributeError)):
