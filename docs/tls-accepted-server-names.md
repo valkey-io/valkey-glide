@@ -492,15 +492,16 @@ What the numbers show:
 
 ## 9. Test plan
 
-CI, as `glide-core` integration tests against local TLS Valkey. The server
-certificates name only `primary.valkey.example` (or `dr.valkey.example`), and
-the client dials an alias: `localhost`, or a dotted alias from a private hosts
-file.
+CI, as `glide-core` integration tests against local TLS Valkey, plus one
+redis-rs unit test of the verifier. The server certificates name only
+`primary.valkey.example` (or `dr.valkey.example`), and the client dials an
+alias: `localhost`, or a dotted alias from a private hosts file.
 
 | Scenario | Expected |
 |---|---|
 | Standalone through the alias with no names, a wrong name, the right name | Mismatch, mismatch, PONG |
 | Wrong CA with the right name, standalone | Chain error |
+| Verifier rule, as a redis-rs unit test: `AcceptedNamesVerifier` over a stub inner verifier that returns `UnknownIssuer` for the dialed host and accepts the configured name | `UnknownIssuer`. No connect can show this: a real verifier returns the same chain error for every name |
 | Names add and never replace: the certificate names the dialed host and the only configured name is wrong, standalone | Connects |
 | IP-literal, trailing-dot and uppercase names | Match |
 | Cluster seed through the alias, with nodes announced by IP, by hostname, and with an empty endpoint | All primaries answer. Without names, mismatch |
@@ -548,9 +549,9 @@ red:
 
 | Mutation | Test that must fail |
 |---|---|
-| Retry on any verification error, not only on name mismatches | Wrong CA with the right name |
+| Retry on any verification error, not only on name mismatches | Verifier rule |
 | Skip the first pass against the dialed host (replace instead of add) | Names add and never replace |
-| Accept a configured name without calling the inner verifier | Wrong name, standalone and cluster |
+| Accept a configured name without calling the inner verifier | Standalone through the alias, the wrong name; wrong CA with the right name |
 | Apply names to the seed only, or keep `builder.certs(..)` when names are set | Cluster through the alias |
 | Drop the names in `handle_reload`, or skip `set_accepted_server_names` on the manager | mTLS reload; scope with a reload handle |
 | Remove the insecure or TLS-off rejection | Config rejection |
