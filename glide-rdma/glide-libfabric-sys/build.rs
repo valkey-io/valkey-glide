@@ -95,9 +95,12 @@ fn stage_bindings(source: &std::path::Path, destination: &std::path::Path) {
         // Strip any leading underscore first, so the starting point is the same
         // whichever platform generated the file.
         text = text.replace(&underscored, &bare);
-        if target_is_macos() {
-            text = text.replace(&bare, &underscored);
-        }
+        let target_name = if target_is_macos() {
+            underscored
+        } else {
+            format!("\"{prefix}")
+        };
+        text = text.replace(&bare, &target_name);
     }
 
     std::fs::write(destination, text)
