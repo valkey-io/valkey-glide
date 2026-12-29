@@ -43,7 +43,6 @@ from setuptools.command.build_ext import build_ext as build_ext_orig
 from setuptools.command.build_py import build_py as build_py_orig
 from setuptools.command.sdist import sdist as sdist_orig
 from setuptools.dist import Distribution
-from wheel.bdist_wheel import bdist_wheel as bdist_wheel_orig  # type: ignore
 
 
 @dataclass(frozen=True)
@@ -196,14 +195,6 @@ class BinaryDistribution(Distribution):
         return True
 
 
-class bdist_wheel(bdist_wheel_orig):
-    """Customize wheel metadata to mark as non-pure Python"""
-
-    def finalize_options(self):
-        super().finalize_options()
-        self.root_is_pure = False
-
-
 class build_ext(build_ext_orig):
     """Builds the Rust FFI library and _fast_response native extension using Cargo"""
 
@@ -351,7 +342,6 @@ setup(
     cmdclass={
         "build_py": build_py,
         "build_ext": build_ext,
-        "bdist_wheel": bdist_wheel,
         "sdist": sdist,
         "clean": CleanCommand,  # type: ignore
     },

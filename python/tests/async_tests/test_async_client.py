@@ -136,6 +136,7 @@ from tests.utils.utils import (
     assert_memory_stats_fields,
     assert_responses_in,
     build_client_side_cache,
+    caught_unraisable,
     check_function_list_response,
     check_function_stats_response,
     check_if_server_version_lt,
@@ -221,12 +222,17 @@ class TestGlideClients:
         pipe_client_id = client._pipe_client_id
         # Under "error" the warning raises inside the finalizer and reaches
         # sys.unraisablehook, so only the closed connection proves it still ran.
-        with warnings.catch_warnings(record=True) as caught:
+        with (
+            caught_unraisable() as unraisable,
+            warnings.catch_warnings(record=True) as caught,
+        ):
             warnings.simplefilter(resource_warning_filter, ResourceWarning)
             del client
             gc.collect()
         if resource_warning_filter == "always":
             assert any(issubclass(w.category, ResourceWarning) for w in caught)
+        else:
+            assert unraisable == [ResourceWarning]
         assert pipe_client_id not in _client_registry
         await wait_for(
             dropped_client_gone,
