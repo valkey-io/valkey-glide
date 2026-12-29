@@ -530,21 +530,16 @@ jobs:
               working-directory: ./python
               run: |
                   python -m pip install --upgrade pip
-                  pip install sphinx sphinx-rtd-theme
+                  pip install -r docs/requirements.txt
 
             - name: Build docs
-              working-directory: ./python/docs
-              run: |
-                  sphinx-apidoc -o glide_async ../glide-async/python
-                  sphinx-apidoc -o glide_sync ../glide-sync/glide_sync
-                  sphinx-apidoc -o glide_shared ../glide-shared/glide_shared
-                  make clean
-                  make html SPHINXOPTS="-W --keep-going"
+              working-directory: ./python
+              run: python -m mkdocs build --strict
 
             - name: Ensure Python docs leave the worktree clean
               uses: ./.github/actions/ensure-clean-tree
               with:
-                  context: Python Sphinx API and HTML documentation generation
+                  context: Python MkDocs API documentation generation
 
     get-containers:
         runs-on: ubuntu-24.04
