@@ -222,8 +222,7 @@ fn execute_command(
     // Convert command arguments into a vector of pointers
     let command_vec = [command_bytes.as_ptr()];
     let command_ptr = command_vec.as_ptr() as *const usize;
-    let args_len = command_len;
-    let args_len_vec = [args_len];
+    let args_len_vec = [command_len];
     let args_len_ptr = args_len_vec.as_ptr();
 
     let empty_data: Vec<u8> = vec![];
@@ -339,8 +338,7 @@ fn execute_command_with_route_info(
     let command_len = command_bytes.len();
     let command_vec = [command_bytes.as_ptr()];
     let command_ptr = command_vec.as_ptr() as *const usize;
-    let args_len = command_len;
-    let args_len_vec = [args_len];
+    let args_len_vec = [command_len];
     let args_len_ptr = args_len_vec.as_ptr();
 
     let command_res_ptr = unsafe {

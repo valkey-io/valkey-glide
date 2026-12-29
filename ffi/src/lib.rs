@@ -5779,8 +5779,9 @@ mod tests_convert_double_pointer_to_vec {
             .collect();
     }
 
-    /// The bindings fill `CmdInfo.args_len` with `size_t` lengths. Reading them as a narrower
-    /// type, such as `c_ulong` (32 bits on Windows), gives every argument the wrong length.
+    /// The bindings fill `CmdInfo.args_len` with pointer-sized lengths. Reading them as a 32-bit
+    /// type (`c_ulong` on Windows) breaks every argument after the first: `SET key value` becomes
+    /// `SET "" val`.
     #[test]
     fn batch_command_keeps_every_argument_length() {
         let args: [&[u8]; 3] = [b"SET", b"key", b"value"];
