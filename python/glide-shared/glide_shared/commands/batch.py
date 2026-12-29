@@ -5460,6 +5460,15 @@ class BaseBatch:
         before this command, both in the case where the specified number of replicas are reached, or
         when the timeout is reached.
 
+        In an atomic batch (transaction) the command does not block. It returns at once with the number of
+        replicas that have acknowledged so far, which can be lower than `numreplicas` even when the replicas
+        are healthy, and it does not wait for the writes queued in the same transaction. To wait for those
+        writes, call `wait` on the client after the transaction runs.
+
+        In a non-atomic batch (pipeline) the command blocks as usual, but `timeout` does not extend the batch
+        timeout (the client's request timeout unless `timeout` is set in the batch options). Set the batch
+        timeout above `timeout`, or the batch can fail with a timeout error first.
+
         See [valkey.io](https://valkey.io/commands/wait) for more details.
 
         Args:
@@ -5467,7 +5476,7 @@ class BaseBatch:
             timeout (int): The timeout value specified in milliseconds.
 
         Command Response:
-            bytes: The number of replicas reached by all the writes performed in the context of the current connection.
+            int: The number of replicas reached by all the writes performed in the context of the current connection.
         """
         args: List[TEncodable] = [str(numreplicas), str(timeout)]
         return self.append_command(RequestType.Wait, args)

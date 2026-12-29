@@ -4869,12 +4869,21 @@ func (b *BaseBatch[T]) GetBit(key string, offset int64) *T {
 // transferred and acknowledged by at least the specified number of replicas or if the timeout is reached,
 // whichever is earlier.
 //
+// In an atomic batch (transaction) the command does not block. It returns at once with the number of
+// replicas that have acknowledged so far, which can be lower than numberOfReplicas even when the replicas
+// are healthy, and it does not wait for the writes queued in the same transaction. To wait for those
+// writes, call Wait on the client after the transaction runs.
+//
+// In a non-atomic batch (pipeline) the command blocks as usual, but timeout does not extend the batch
+// timeout (the client's request timeout unless WithTimeout is set on the batch options). Set the batch
+// timeout above timeout, or the batch can fail with a timeout error first.
+//
 // See [valkey.io] for details.
 //
 // Parameters:
 //
 //	numberOfReplicas - The number of replicas to reach.
-//	timeout - The timeout value. A value of `0` will block indefinitely.
+//	timeout - The timeout value. A value of `0` will block indefinitely, except in an atomic batch.
 //
 // Command Response:
 //
