@@ -392,7 +392,7 @@ class TestGlideClients:
             temp_client = await create_client(request, cluster_mode=False)
             if await check_if_server_version_lt(temp_client, "9.0.0"):
                 await temp_client.close()
-                return pytest.mark.skip(
+                pytest.skip(
                     reason="Database ID selection in cluster mode requires Valkey >= 9.0.0"
                 )
             await temp_client.close()
@@ -411,7 +411,7 @@ class TestGlideClients:
             temp_client = await create_client(request, cluster_mode=False)
             if await check_if_server_version_lt(temp_client, "9.0.0"):
                 await temp_client.close()
-                return pytest.mark.skip(
+                pytest.skip(
                     reason="Database ID selection in cluster mode requires Valkey >= 9.0.0"
                 )
             await temp_client.close()
@@ -1110,7 +1110,7 @@ class TestCommands:
     async def test_select(self, glide_client: GlideClient, cluster_mode):
         if cluster_mode:
             if await check_if_server_version_lt(glide_client, "9.0.0"):
-                return pytest.mark.skip(
+                pytest.skip(
                     reason="Database ID selection in cluster mode requires Valkey >= 9.0.0"
                 )
 
@@ -1129,7 +1129,7 @@ class TestCommands:
     async def test_move(self, glide_client: TGlideClient, cluster_mode):
         if cluster_mode:
             if await check_if_server_version_lt(glide_client, "9.0.0"):
-                return pytest.mark.skip(
+                pytest.skip(
                     reason="Database ID selection in cluster mode requires Valkey >= 9.0.0"
                 )
 
@@ -5533,9 +5533,7 @@ class TestCommands:
         if isinstance(
             glide_client, GlideClusterClient
         ) and await check_if_server_version_lt(glide_client, "8.0.0"):
-            return pytest.mark.skip(
-                reason="Valkey version required in cluster mode>= 8.0.0"
-            )
+            pytest.skip(reason="Valkey version required in cluster mode>= 8.0.0")
         key = "{user}" + get_random_string(10)
         store = "{user}" + get_random_string(10)
         user_key1, user_key2, user_key3, user_key4, user_key5 = (
