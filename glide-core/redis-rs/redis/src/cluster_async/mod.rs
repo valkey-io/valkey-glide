@@ -8224,6 +8224,20 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn replacing_connections_does_not_dial_a_node_a_refresh_holds() {
+        // A refresh holds a node that doesn't answer outside the map.
+        let core = core_with_single_node(6379, user_only_node(1234));
+        insert_in_progress_refresh(&core, &format!("127.0.0.1:{HANGING_CONNECT_PORT}"), true);
+        // A dial of it would end only at the connection timeout (1 s).
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            ClusterConnInner::replace_all_connections(&core),
+        )
+        .await
+        .expect("the swap doesn't wait for the held node");
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn replacing_connections_refreshes_a_node_it_cannot_dial() {
         // A new connection to these ports fails its setup, or never finishes.
         for port in [FAILING_COMMANDS_PORT, HANGING_CONNECT_PORT] {
