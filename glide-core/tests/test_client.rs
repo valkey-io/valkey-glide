@@ -9879,13 +9879,16 @@ pub(crate) mod shared_client_tests {
     }
 
     /// A raw transaction's queued `SELECT` isn't matched to a later
-    /// transaction's reply when the calls in between are cancelled: the `EXEC`
-    /// and the next `MULTI` dropped before their replies, and one queued
-    /// command too, so the next `EXEC`'s reply count matches what core counted.
+    /// transaction's reply when the calls in between are cancelled: the `EXEC`,
+    /// `DISCARD` or `RESET` that ends it and the next `MULTI` dropped before
+    /// their replies, and one queued command too, so the next `EXEC`'s reply
+    /// count matches what core counted.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_cancelled_exec_leaves_no_queued_select_for_the_next_transaction() {
+    fn test_cancelled_transaction_end_leaves_no_queued_select_for_the_next_transaction(
+        #[values("EXEC", "DISCARD", "RESET")] end: &str,
+    ) {
         block_on_all(async {
             let test_basics = setup_test_basics(false, TestConfiguration::default()).await;
             let BackingServer::Standalone(server) = &test_basics.server else {
@@ -9939,7 +9942,12 @@ pub(crate) mod shared_client_tests {
             };
             assert_eq!(send(&["MULTI"]).await, Ok(Value::Okay));
             send(&["SELECT", "99"]).await.expect("SELECT 99 is queued");
-            paused(&[&["EXEC"]]).await;
+            paused(match end {
+                "EXEC" => &[&["EXEC"]],
+                "DISCARD" => &[&["DISCARD"]],
+                _ => &[&["RESET"]],
+            })
+            .await;
             paused(&[&["MULTI"], &["SET", "{k}1", "v"]]).await;
             send(&["SET", "{k}2", "v"])
                 .await
