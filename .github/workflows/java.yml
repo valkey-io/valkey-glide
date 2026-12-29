@@ -271,8 +271,8 @@ jobs:
                   # Also install Corretto 11, Gradle's compile and test toolchain (java/build.gradle).
                   # Without it, Gradle downloads a Temurin 11 through foojay.
                   yum install -y git tar java-${{ matrix.java }}-amazon-corretto-devel.x86_64 java-11-amazon-corretto-devel.x86_64
-                  echo "JAVA_HOME=/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto" >> "$GITHUB_ENV"
-                  echo "/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto/bin" >> "$GITHUB_PATH"
+                  echo "JAVA_HOME=/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto.x86_64" >> "$GITHUB_ENV"
+                  echo "/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto.x86_64/bin" >> "$GITHUB_PATH"
                   echo IMAGE=amazonlinux:latest | sed -r 's/:/-/g' >> $GITHUB_ENV
             # Replace `:` in the variable otherwise it can't be used in `upload-artifact`
             - uses: actions/checkout@v4
