@@ -9740,11 +9740,8 @@ pub(crate) mod shared_client_tests {
                     test_basics.client.send_command(&mut cmd, None).await
                 };
                 if command == &end {
-                    let failed = !reply
-                        .as_ref()
-                        .is_ok_and(|value| value.clone().extract_error().is_ok());
                     assert_eq!(
-                        failed,
+                        reply.is_err(),
                         end.ends_with("EXEC") && commands.contains(&"SELECT 99"),
                         "{end} returned {reply:?}"
                     );
