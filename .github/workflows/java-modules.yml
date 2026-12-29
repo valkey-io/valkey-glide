@@ -57,8 +57,11 @@ jobs:
             - name: Set up JDK
               uses: actions/setup-java@v4
               with:
-                  distribution: "temurin"
-                  java-version: 17
+                  distribution: "corretto"
+                  # 11 is Gradle's compile and test toolchain (java/build.gradle); 17 runs Gradle.
+                  java-version: |
+                      11
+                      17
 
             - name: Install shared software dependencies
               uses: ./.github/workflows/install-shared-dependencies
@@ -133,8 +136,11 @@ jobs:
             - name: Set up JDK
               uses: actions/setup-java@v4
               with:
-                  distribution: "temurin"
-                  java-version: 17
+                  distribution: "corretto"
+                  # 11 is Gradle's compile and test toolchain (java/build.gradle); 17 runs Gradle.
+                  java-version: |
+                      11
+                      17
 
             - name: Install protoc (protobuf)
               uses: arduino/setup-protoc@v3
