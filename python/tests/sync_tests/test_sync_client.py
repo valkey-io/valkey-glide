@@ -12,7 +12,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Mapping, Optional, Union, cast
+from typing import Any, Dict, Generator, List, Mapping, Optional, Union, cast
 
 import pytest
 from glide_shared.commands.batch import Batch, ClusterBatch
@@ -11003,6 +11003,144 @@ class TestCommands:
         assert isinstance(stats, MemoryStats)
         assert_memory_stats_fields(stats, version)
         assert_memory_stats_db_entry(stats.db[0])
+
+    @pytest.fixture
+    def acl_user(self, glide_sync_client: TGlideClient) -> Generator[str, None, None]:
+        username = f"acl-{get_random_string(10)}"
+        rules: List[TEncodable] = ["on", ">password", "+get", "~key*"]
+        if not sync_check_if_server_version_lt(glide_sync_client, "7.0.0"):
+            rules.append("(+set ~sel*)")
+        assert glide_sync_client.acl_setuser(username, rules) == OK
+        yield username
+        glide_sync_client.acl_deluser([username])
+
+    def _fail_auth(self, glide_sync_client: TGlideClient, username: str) -> None:
+        with pytest.raises(RequestError, match="WRONGPASS"):
+            glide_sync_client.custom_command(["AUTH", username, "wrong-password"])
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_getuser(self, glide_sync_client: TGlideClient, acl_user: str):
+        user = cast(Dict[bytes, Any], glide_sync_client.acl_getuser(acl_user))
+        assert isinstance(user, dict)
+        assert b"on" in user[b"flags"] and isinstance(user[b"flags"], set)
+        assert user[b"keys"] == b"~key*"
+        if not sync_check_if_server_version_lt(glide_sync_client, "7.0.0"):
+            assert user[b"selectors"][0][b"keys"] == b"~sel*"
+        if isinstance(glide_sync_client, GlideClusterClient):
+            # ACL SETUSER runs on every node, and each node replies in the same shape.
+            per_node = glide_sync_client.acl_getuser(acl_user, route=AllNodes())
+            assert isinstance(per_node, dict)
+            assert all(node_user == user for node_user in per_node.values())
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_getuser_missing_user(self, glide_sync_client: TGlideClient):
+        assert glide_sync_client.acl_getuser(get_random_string(10)) is None
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_deluser(self, glide_sync_client: TGlideClient):
+        usernames = [f"acl-{get_random_string(10)}" for _ in range(2)]
+        for username in usernames:
+            assert glide_sync_client.acl_setuser(username, []) == OK
+        assert glide_sync_client.acl_deluser([*usernames, get_random_string(10)]) == 2
+        assert glide_sync_client.acl_getuser(usernames[0]) is None
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_users(self, glide_sync_client: TGlideClient, acl_user: str):
+        users = glide_sync_client.acl_users()
+        assert isinstance(users, list)
+        assert acl_user.encode() in users
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_list(self, glide_sync_client: TGlideClient, acl_user: str):
+        rules = glide_sync_client.acl_list()
+        assert isinstance(rules, list)
+        assert any(line.startswith(f"user {acl_user} ".encode()) for line in rules)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_whoami(self, glide_sync_client: TGlideClient):
+        assert glide_sync_client.acl_whoami() == b"default"
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_cat(self, glide_sync_client: TGlideClient):
+        assert b"string" in cast(List[bytes], glide_sync_client.acl_cat())
+        assert b"get" in cast(List[bytes], glide_sync_client.acl_cat("string"))
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_genpass(self, glide_sync_client: TGlideClient):
+        assert len(cast(bytes, glide_sync_client.acl_genpass())) == 64
+        assert len(cast(bytes, glide_sync_client.acl_genpass(32))) == 8
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_dryrun(self, glide_sync_client: TGlideClient, acl_user: str):
+        if sync_check_if_server_version_lt(glide_sync_client, "7.0.0"):
+            pytest.skip("ACL DRYRUN was added in 7.0.0")
+        assert glide_sync_client.acl_dryrun(acl_user, "GET", ["key1"]) == OK
+        denied = glide_sync_client.acl_dryrun(acl_user, "DEL", ["key1"])
+        assert isinstance(denied, bytes) and b"no permissions" in denied
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_log(self, glide_sync_client: TGlideClient, acl_user: str):
+        self._fail_auth(glide_sync_client, acl_user)
+        entries = cast(List[Dict[bytes, Any]], glide_sync_client.acl_log(100))
+        entry = next(e for e in entries if e[b"username"] == acl_user.encode())
+        assert entry[b"reason"] == b"auth"
+        assert isinstance(entry[b"age-seconds"], float)
+        if isinstance(glide_sync_client, GlideClusterClient):
+            # The failed AUTH ran on every node, and each node's log has the entry.
+            logs = glide_sync_client.acl_log(100, AllNodes())
+            assert isinstance(logs, dict)
+            for node_log in logs.values():
+                node_entry = next(
+                    e for e in node_log if e[b"username"] == acl_user.encode()
+                )
+                assert isinstance(node_entry[b"age-seconds"], float)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_log_count(self, glide_sync_client: TGlideClient, acl_user: str):
+        # Two different users, so the server logs two entries rather than one.
+        self._fail_auth(glide_sync_client, acl_user)
+        self._fail_auth(glide_sync_client, get_random_string(10))
+        assert len(cast(list, glide_sync_client.acl_log(1))) == 1
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_acl_log_reset(self, glide_sync_client: TGlideClient, acl_user: str):
+        self._fail_auth(glide_sync_client, acl_user)
+        if isinstance(glide_sync_client, GlideClusterClient):
+            # Each node keeps its own log.
+            replies = glide_sync_client.acl_log_reset(AllNodes())
+            assert isinstance(replies, dict)
+            assert set(replies.values()) == {OK}
+            logs = glide_sync_client.acl_log(100, AllNodes())
+            assert isinstance(logs, dict)
+            entries = [e for node_log in logs.values() for e in node_log]
+        else:
+            assert glide_sync_client.acl_log_reset() == OK
+            entries = glide_sync_client.acl_log(100)
+        assert all(e[b"username"] != acl_user.encode() for e in entries)
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.parametrize("command", ["acl_save", "acl_load"])
+    def test_sync_acl_file_commands_without_acl_file(
+        self, glide_sync_client: TGlideClient, command: str
+    ):
+        config = cast(Mapping, glide_sync_client.config_get(["aclfile"]))
+        if config.get(b"aclfile"):
+            pytest.skip("the server has an ACL file")
+        with pytest.raises(RequestError, match="not configured to use an ACL file"):
+            getattr(glide_sync_client, command)()
 
 
 class TestMultiKeyCommandCrossSlot:
