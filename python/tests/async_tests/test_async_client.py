@@ -21,7 +21,13 @@ else:
 
 import anyio
 import pytest
-from glide import GlideClient, GlideClusterClient, Script, TGlideClient
+from glide import (
+    ClusterScanCursor,
+    GlideClient,
+    GlideClusterClient,
+    Script,
+    TGlideClient,
+)
 from glide.glide_client import _client_registry
 from glide_shared import ClosingError, RequestError
 from glide_shared.commands.batch import Batch, ClusterBatch
@@ -13698,6 +13704,32 @@ class TestClientLifecycle:
         assert await glide_client.get("aclose_test") == b"value"
         await glide_client.aclose()
         assert glide_client._is_closed
+
+    @pytest.mark.anyio
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_bad_argument_leaves_no_pending_future(
+        self, glide_client: TGlideClient
+    ):
+        """A call whose arguments fail to convert must not stay pending until close()."""
+        is_cluster = isinstance(glide_client, GlideClusterClient)
+        batch = ClusterBatch(is_atomic=False) if is_cluster else Batch(is_atomic=False)
+        batch.get(123)  # type: ignore[arg-type]
+        bad_calls = {
+            "command": lambda: glide_client.get(123),  # type: ignore[arg-type]
+            "batch": lambda: glide_client.exec(batch, raise_on_error=True),  # type: ignore[arg-type]
+            "script": lambda: glide_client.invoke_script(Script("return 1"), keys=[123]),  # type: ignore[list-item]
+            "password": lambda: glide_client.update_connection_password(123),  # type: ignore[arg-type]
+            "scan": lambda: (
+                glide_client.scan(ClusterScanCursor(), match=123)  # type: ignore[union-attr, arg-type]
+                if is_cluster
+                else glide_client.scan(b"0", match=123)  # type: ignore[union-attr, arg-type, call-arg]
+            ),
+        }
+        for name, call in bad_calls.items():
+            with pytest.raises((TypeError, AttributeError)):
+                await call()
+            assert glide_client._pending_futures == {}, name
 
     @pytest.mark.anyio
     async def test_client_recreation_after_close(self, request):
