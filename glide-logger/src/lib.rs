@@ -3,6 +3,7 @@
  */
 use once_cell::sync::OnceCell;
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::RwLock,
     sync::atomic::{AtomicUsize, Ordering},
@@ -208,6 +209,8 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
             .try_init()
             .ok(); // Ignore the error if subscriber already set
 
+        install_panic_hook();
+
         let reloads: Reloads = Reloads {
             console_reload: RwLock::new(stdout_reload),
             file_reload: RwLock::new(file_reload),
@@ -265,6 +268,47 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
     level
 }
 
+/// Logs every Rust panic, with its message and location, as an error through this logger.
+/// The hook that was set before (by default the one that prints to stderr) runs first, so its
+/// output survives a failing log write. Release builds of the bindings use `panic = "abort"`,
+/// so the process still ends after the hook returns.
+fn install_panic_hook() {
+    // `set_hook` panics on a thread that is already panicking, for example when a `Drop` impl
+    // logs the first line during unwinding.
+    if std::thread::panicking() {
+        return;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        // A panic raised inside a log call (for example a log file that cannot be created)
+        // must not be logged again: the logger is half way through that call and would block.
+        if !IN_LOG_CALL.get() {
+            log_error("panic", info.to_string());
+        }
+    }));
+}
+
+thread_local! {
+    static IN_LOG_CALL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Marks this thread as inside a log call until dropped, also when the call unwinds.
+struct InLogCall;
+
+impl InLogCall {
+    fn enter() -> Self {
+        IN_LOG_CALL.set(true);
+        InLogCall
+    }
+}
+
+impl Drop for InLogCall {
+    fn drop(&mut self) {
+        IN_LOG_CALL.set(false);
+    }
+}
+
 macro_rules! create_log {
     ($name:ident, $uppercase_level:tt) => {
         pub fn $name<Message: AsRef<str>, Identifier: AsRef<str>>(
@@ -276,6 +320,7 @@ macro_rules! create_log {
             };
             let message_ref = message.as_ref();
             let identifier_ref = log_identifier.as_ref();
+            let _in_log_call = InLogCall::enter();
             event!(
                 tracing::Level::$uppercase_level,
                 "{identifier_ref} - {message_ref}"
