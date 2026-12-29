@@ -866,7 +866,7 @@ class CoreCommands(Protocol):
                 of being allocated, and the corresponding element is the number
                 of bytes written as a byte string (e.g. b'4096'); a missing key
                 is still None. This matches the single-key get(key, buffer=...)
-                convention, so read value i from buffers[i][:int(result[i])].
+                convention, so read value i from `buffers[i][:int(result[i])]`.
 
         Examples:
             >>> client.set("key1", "value1")

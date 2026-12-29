@@ -52,7 +52,7 @@ class StandaloneCommands(CoreCommands):
 
         Args:
             command_args (List[TEncodable]): List of the command's arguments, where each argument is either a string or bytes.
-            Every part of the command, including the command name and subcommands, should be added as a separate value in args.
+                Every part of the command, including the command name and subcommands, should be added as a separate value in args.
 
         Returns:
             TResult: The returning value depends on the executed command.
@@ -468,7 +468,7 @@ class StandaloneCommands(CoreCommands):
         See [valkey.io](https://valkey.io/commands/function-delete/) for more details.
 
         Args:
-            library_code (TEncodable): The library name to delete
+            library_name (TEncodable): The library name to delete
 
         Returns:
             TOK: A simple `OK`.

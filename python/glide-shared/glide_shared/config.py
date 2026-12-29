@@ -247,9 +247,9 @@ class CompressionConfiguration:
     """
     Represents the compression configuration for automatic compression of values.
 
-    For supported commands, see `compression_behavior() <https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs>`_.
+    For supported commands, see [compression_behavior()](https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs).
 
-    For incompatible commands, see `compression_incompatibility_reason() <https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs>`_.
+    For incompatible commands, see [compression_incompatibility_reason()](https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs).
 
     Attributes:
         enabled (bool): Whether compression is enabled. Defaults to False.

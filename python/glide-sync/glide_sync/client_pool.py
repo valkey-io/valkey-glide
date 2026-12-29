@@ -114,8 +114,8 @@ class ClientPool:
             A ready-to-use ClientPool instance.
 
         Raises:
-            The same exception that GlideClient.create() would raise on
-            connection failure.
+            Exception: The same exception that GlideClient.create() would raise on
+                connection failure.
         """
         pool = cls(client_config, pool_config)
         try:

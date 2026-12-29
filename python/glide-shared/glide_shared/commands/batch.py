@@ -413,7 +413,7 @@ class BaseBatch:
 
         Args:
             parameters_map (Mapping[TEncodable, TEncodable]): A map consisting of configuration
-            parameters and their respective values to set.
+                parameters and their respective values to set.
 
         Command response:
             OK: Returns OK if all configurations have been successfully set.
@@ -475,7 +475,7 @@ class BaseBatch:
                   request into sub-requests per slot to ensure atomicity.
 
         Args:
-            parameters (Mapping[TEncodable, TEncodable]): A map of key value pairs.
+            key_value_map (Mapping[TEncodable, TEncodable]): A map of key value pairs.
 
         Command response:
             OK: a simple OK response.
@@ -628,7 +628,7 @@ class BaseBatch:
 
         Args:
             message (Optional[TEncodable]): An optional message to include in the PING command. If not provided,
-            the server will respond with "PONG". If provided, the server will respond with a copy of the message.
+                the server will respond with "PONG". If provided, the server will respond with a copy of the message.
 
         Command response:
            bytes: b"PONG" if `message` is not provided, otherwise return a copy of `message`.
@@ -2788,7 +2788,7 @@ class BaseBatch:
         Args:
             key (TEncodable): The `key` to create.
             ttl (int): The expiry time (in milliseconds). If `0`, the `key` will persist.
-            value (TEncodable) The serialized value to deserialize and assign to `key`.
+            value (TEncodable): The serialized value to deserialize and assign to `key`.
             replace (bool): Set to `True` to replace the key if it exists.
             absttl (bool): Set to `True` to specify that `ttl` represents an absolute Unix
                 timestamp (in milliseconds).
@@ -3486,7 +3486,7 @@ class BaseBatch:
             key (TEncodable): The key of the sorted set.
             members_geospatialdata (Mapping[TEncodable, GeospatialData]): A mapping of member names to their
                 corresponding positions. See `GeospatialData`.
-            The command will report an error when the user attempts to index coordinates outside the specified ranges.
+                The command will report an error when the user attempts to index coordinates outside the specified ranges.
             existing_options (Optional[ConditionalChange]): Options for handling existing members.
 
                 - NX: Only add new elements.
@@ -4015,7 +4015,7 @@ class BaseBatch:
         Args:
             key (TEncodable): The key of the sorted set.
             range_query (Union[RangeByIndex, RangeByLex, RangeByScore]): The range query object representing the type of range
-            query to perform.
+                query to perform.
 
                 - For range queries by index (rank), use RangeByIndex.
                 - For range queries by lexicographical order, use RangeByLex.
@@ -4047,7 +4047,7 @@ class BaseBatch:
         Args:
             key (TEncodable): The key of the sorted set.
             range_query (Union[RangeByIndex, RangeByScore]): The range query object representing the type of range query
-            to perform.
+                to perform.
 
                 - For range queries by index (rank), use RangeByIndex.
                 - For range queries by score, use RangeByScore.
@@ -4083,7 +4083,7 @@ class BaseBatch:
             destination (TEncodable): The key for the destination sorted set.
             source (TEncodable): The key of the source sorted set.
             range_query (Union[RangeByIndex, RangeByLex, RangeByScore]): The range query object representing the type of
-            range query to perform.
+                range query to perform.
 
                 - For range queries by index (rank), use RangeByIndex.
                 - For range queries by lexicographical order, use RangeByLex.
@@ -4684,7 +4684,7 @@ class BaseBatch:
 
         Args:
             keys (List[TEncodable]): The keys of the sorted sets.
-            modifier (ScoreFilter): The element pop criteria - either ScoreFilter.MIN or ScoreFilter.MAX to pop
+            filter (ScoreFilter): The element pop criteria - either ScoreFilter.MIN or ScoreFilter.MAX to pop
                 members with the lowest/highest scores accordingly.
             count (Optional[int]): The number of elements to pop.
 

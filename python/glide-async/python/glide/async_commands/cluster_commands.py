@@ -59,10 +59,10 @@ class ClusterCommands(CoreCommands):
 
         Args:
             command_args (List[TEncodable]): List of the command's arguments, where each argument is either a string or bytes.
-            Every part of the command, including the command name and subcommands, should be added as a separate value in args.
+                Every part of the command, including the command name and subcommands, should be added as a separate value in args.
             route (Optional[Route]): The command will be routed automatically based on the passed command's default request
                 policy, unless `route` is provided, in which
-            case the client will route the command to the nodes defined by `route`. Defaults to None.
+                case the client will route the command to the nodes defined by `route`. Defaults to None.
 
         Returns:
             TClusterResponse[TResult]: The returning value depends on the executed command and the route.
@@ -1548,7 +1548,7 @@ class ClusterCommands(CoreCommands):
         Args:
             sha1s (List[TEncodable]): List of SHA1 digests of the scripts to check.
             route (Optional[Route]): The command will be routed to all primary nodes, unless `route` is provided, in which
-            case the client will route the command to the nodes defined by `route`. Defaults to None.
+                case the client will route the command to the nodes defined by `route`. Defaults to None.
 
         Returns:
             TClusterResponse[List[bool]]: A list of boolean values indicating the existence of each script.
