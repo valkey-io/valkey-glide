@@ -726,6 +726,37 @@ describe("GlideClusterClient", () => {
         TIMEOUT,
     );
 
+    it.each([
+        ["string", "key140"],
+        // Not valid UTF-8 and holds a NUL byte.
+        ["binary", Buffer.from("\xff\xfe\x00binary-1", "latin1")],
+    ])(
+        "route by %s slot key reaches the key's primary",
+        async (_, key) => {
+            client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(
+                    cluster.getAddresses(),
+                    ProtocolVersion.RESP3,
+                ),
+            );
+            const slot = (await client.customCommand([
+                "CLUSTER",
+                "KEYSLOT",
+                key,
+            ])) as number;
+            const ownerId = await client.customCommand(["CLUSTER", "MYID"], {
+                route: { type: "primarySlotId", id: slot },
+            });
+
+            expect(
+                await client.customCommand(["CLUSTER", "MYID"], {
+                    route: { type: "primarySlotKey", key },
+                }),
+            ).toEqual(ownerId);
+        },
+        TIMEOUT,
+    );
+
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
         `route by address reaches correct node_%p`,
         async (protocol) => {

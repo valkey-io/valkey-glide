@@ -1,7 +1,7 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
 from enum import Enum
-from typing import Optional
+from typing import TYPE_CHECKING, Optional
 
 from glide_shared.exceptions import RequestError
 from glide_shared.protobuf.command_request_pb2 import (
@@ -10,6 +10,9 @@ from glide_shared.protobuf.command_request_pb2 import (
     SimpleRoutes,
 )
 from glide_shared.protobuf.command_request_pb2 import SlotTypes as ProtoSlotTypes
+
+if TYPE_CHECKING:
+    from glide_shared.constants import TEncodable
 
 
 class SlotType(Enum):
@@ -70,10 +73,11 @@ class SlotKeyRoute(Route):
 
     Attributes:
         slot_type (SlotType): Defines type of the node being addressed.
-        slot_key (str): The request will be sent to nodes managing this key.
+        slot_key (TEncodable): The request will be sent to nodes managing this key. It may be
+            `bytes` that are not valid UTF-8.
     """
 
-    def __init__(self, slot_type: SlotType, slot_key: str) -> None:
+    def __init__(self, slot_type: SlotType, slot_key: "TEncodable") -> None:
         super().__init__()
         self.slot_type = slot_type
         self.slot_key = slot_key
@@ -149,7 +153,9 @@ def build_protobuf_route(route: Optional[Route]) -> Optional[Routes]:
         protobuf_route.simple_routes = SimpleRoutes.Random
     elif isinstance(route, SlotKeyRoute):
         protobuf_route.slot_key_route.slot_type = to_protobuf_slot_type(route.slot_type)
-        protobuf_route.slot_key_route.slot_key = route.slot_key
+        from glide_shared.ffi_helpers import encode_arg
+
+        protobuf_route.slot_key_route.slot_key = encode_arg(route.slot_key)
     elif isinstance(route, SlotIdRoute):
         protobuf_route.slot_id_route.slot_type = to_protobuf_slot_type(route.slot_type)
         protobuf_route.slot_id_route.slot_id = route.slot_id

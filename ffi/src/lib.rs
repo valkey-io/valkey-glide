@@ -6969,7 +6969,7 @@ fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<RoutingInfo
         }
         Value::SlotKeyRoute(slot_key_route) => Ok(Some(RoutingInfo::SingleNode(
             SingleNodeRoutingInfo::SpecificNode(Route::new(
-                redis::cluster_topology::get_slot(slot_key_route.slot_key.as_bytes()),
+                redis::cluster_topology::get_slot(&slot_key_route.slot_key),
                 get_slot_addr(&slot_key_route.slot_type)?,
             )),
         ))),

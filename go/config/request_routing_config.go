@@ -97,7 +97,8 @@ type SlotKeyRoute struct {
 }
 
 // - slotType: Defines type of the node being addressed.
-// - slotKey: The request will be sent to nodes managing this key.
+// - slotKey: The request will be sent to nodes managing this key. It may hold any bytes, including ones that are not
+// valid UTF-8, for example string([]byte{0xff, 0x00}).
 func NewSlotKeyRoute(slotType SlotType, slotKey string) *SlotKeyRoute {
 	return &SlotKeyRoute{SlotType: slotType, SlotKey: slotKey}
 }

@@ -392,6 +392,22 @@ func (suite *GlideTestSuite) TestClusterCustomCommandWithRoute_AllNodes() {
 	assert.Equal(suite.T(), "PONG", result.SingleValue())
 }
 
+func (suite *GlideTestSuite) TestClusterCustomCommandWithRoute_BinarySlotKey() {
+	client := suite.defaultClusterClient()
+	// Not valid UTF-8 and holds a NUL byte.
+	key := string([]byte{0xff, 0xfe, 0x00}) + "binary-1"
+	slot, err := client.CustomCommand(context.Background(), []string{"CLUSTER", "KEYSLOT", key})
+	suite.NoError(err)
+	ownerID, err := client.CustomCommandWithRoute(context.Background(), []string{"CLUSTER", "MYID"},
+		config.NewSlotIdRoute(config.SlotTypePrimary, int32(slot.SingleValue().(int64))))
+	suite.NoError(err)
+
+	result, err := client.CustomCommandWithRoute(context.Background(), []string{"CLUSTER", "MYID"},
+		config.NewSlotKeyRoute(config.SlotTypePrimary, key))
+	suite.NoError(err)
+	assert.Equal(suite.T(), ownerID.SingleValue(), result.SingleValue())
+}
+
 func (suite *GlideTestSuite) TestPingWithOptions_NoRoute() {
 	client := suite.defaultClusterClient()
 	options := options.ClusterPingOptions{

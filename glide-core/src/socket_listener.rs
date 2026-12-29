@@ -609,7 +609,7 @@ fn get_route(
         }
         Value::SlotKeyRoute(slot_key_route) => Ok(Some(RoutingInfo::SingleNode(
             SingleNodeRoutingInfo::SpecificNode(Route::new(
-                redis::cluster_topology::get_slot(slot_key_route.slot_key.as_bytes()),
+                redis::cluster_topology::get_slot(&slot_key_route.slot_key),
                 get_slot_addr(&slot_key_route.slot_type)?,
             )),
         ))),
@@ -1382,5 +1382,24 @@ mod tests {
                 "slot {valid_slot}"
             );
         }
+    }
+
+    #[test]
+    fn get_route_accepts_a_slot_key_that_is_not_utf8() {
+        use protobuf::Message;
+        let key = [0xff, 0xfe, 0x00, b'k'];
+        // `Routes { slot_key_route: SlotKeyRoute { slot_key: key } }` on the wire.
+        let mut wire = vec![0x12, 6, 0x12, 4];
+        wire.extend_from_slice(&key);
+        let routes = Routes::parse_from_bytes(&wire).expect("route should decode");
+        assert_eq!(
+            get_route(Some(Box::new(routes)), None).expect("route should be accepted"),
+            Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(
+                    redis::cluster_topology::get_slot(&key),
+                    SlotAddr::Master
+                ))
+            ))
+        );
     }
 }

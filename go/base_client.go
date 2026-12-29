@@ -368,7 +368,7 @@ func routeToProtobuf(route config.Route) (*protobuf.Routes, error) {
 				Value: &protobuf.Routes_SlotKeyRoute{
 					SlotKeyRoute: &protobuf.SlotKeyRoute{
 						SlotType: slotType,
-						SlotKey:  route.SlotKey,
+						SlotKey:  []byte(route.SlotKey),
 					},
 				},
 			}, nil

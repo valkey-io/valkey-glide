@@ -16,12 +16,12 @@ use protobuf::EnumOrUnknown;
 /// The encoding convention from Java:
 /// - `route_type >= 0` with `route_param = None` → SimpleRoutes (0=AllNodes, 1=AllPrimaries, else Random)
 /// - `route_type >= 100` with `route_param = Some(slot_id_str)` → SlotIdRoute (offset by 100)
-/// - `route_type >= 0` with `route_param = Some(slot_key)` → SlotKeyRoute
+/// - `route_type >= 0` with `route_param = Some(slot_key)` → SlotKeyRoute (the key's raw bytes)
 /// - `route_type < 0` with `route_param = Some("host:port")` → ByAddressRoute
 pub(crate) fn resolve_routing_from_params(
     has_route: bool,
     route_type: i32,
-    route_param: Option<&str>,
+    route_param: Option<&[u8]>,
     cmd: Option<&Cmd>,
 ) -> RedisResult<Option<RoutingInfo>> {
     if !has_route {
@@ -44,8 +44,8 @@ pub(crate) fn resolve_routing_from_params(
             1 => SlotTypes::Replica,
             _ => SlotTypes::Primary,
         };
-        let param_str = route_param.unwrap_or_default();
-        if let Ok(slot_id) = param_str.parse::<i32>() {
+        let param_str = route_param.and_then(|p| std::str::from_utf8(p).ok());
+        if let Some(slot_id) = param_str.and_then(|p| p.parse::<i32>().ok()) {
             routes.set_slot_id_route(SlotIdRoute {
                 slot_type: EnumOrUnknown::new(slot_type),
                 slot_id,
@@ -58,17 +58,19 @@ pub(crate) fn resolve_routing_from_params(
             1 => SlotTypes::Replica,
             _ => SlotTypes::Primary,
         };
-        let param_str = route_param.unwrap_or_default();
-        if !param_str.is_empty() {
+        let slot_key = route_param.unwrap_or_default();
+        if !slot_key.is_empty() {
             routes.set_slot_key_route(SlotKeyRoute {
                 slot_type: EnumOrUnknown::new(slot_type),
-                slot_key: param_str.into(),
+                slot_key: bytes::Bytes::copy_from_slice(slot_key),
                 ..Default::default()
             });
         }
     } else if route_type < 0 && route_param.is_some() {
         // ByAddressRoute: route_type = -1, param = "host:port"
-        let param_str = route_param.unwrap_or_default();
+        let param_str = route_param
+            .and_then(|p| std::str::from_utf8(p).ok())
+            .unwrap_or_default();
         if let Some((host, port_str)) = param_str.split_once(':')
             && let Ok(port) = port_str.parse::<i32>()
         {
@@ -155,7 +157,7 @@ pub(crate) fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<
         }
         Value::SlotKeyRoute(slot_key_route) => Ok(Some(RoutingInfo::SingleNode(
             SingleNodeRoutingInfo::SpecificNode(Route::new(
-                redis::cluster_topology::get_slot(slot_key_route.slot_key.as_bytes()),
+                redis::cluster_topology::get_slot(&slot_key_route.slot_key),
                 get_slot_addr(&slot_key_route.slot_type)?,
             )),
         ))),

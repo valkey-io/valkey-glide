@@ -2,6 +2,7 @@
 package glide.api.models.configuration;
 
 import edu.umd.cs.findbugs.annotations.SuppressFBWarnings;
+import glide.api.models.GlideString;
 import glide.api.models.exceptions.RequestException;
 import lombok.Getter;
 import lombok.NonNull;
@@ -96,11 +97,10 @@ public class RequestRoutingConfiguration {
      * If {@link SlotType#REPLICA} is used, the request will be routed to a replica, even if the
      * strategy is {@link ReadFrom#PRIMARY}.
      */
-    @Getter
     public static class SlotKeyRoute implements SingleNodeRoute {
-        private final String slotKey;
+        private final GlideString slotKey;
 
-        private final SlotType slotType;
+        @Getter private final SlotType slotType;
 
         /**
          * Create a route using a slot key and a slot type.
@@ -109,8 +109,34 @@ public class RequestRoutingConfiguration {
          * @param slotType Defines the type of the node being addressed.
          */
         public SlotKeyRoute(String slotKey, SlotType slotType) {
+            this(slotKey == null ? null : GlideString.of(slotKey), slotType);
+        }
+
+        /**
+         * Create a route using a binary slot key and a slot type. The key may hold any bytes, including
+         * ones that are not valid UTF-8.
+         *
+         * @param slotKey The request will be sent to nodes managing this key.
+         * @param slotType Defines the type of the node being addressed.
+         */
+        public SlotKeyRoute(GlideString slotKey, SlotType slotType) {
             this.slotKey = slotKey;
             this.slotType = slotType;
+        }
+
+        /**
+         * @return The slot key as a <code>String</code>. Use {@link #getBinarySlotKey()} for a key that
+         *     is not valid UTF-8.
+         */
+        public String getSlotKey() {
+            return slotKey == null ? null : slotKey.getString();
+        }
+
+        /**
+         * @return The slot key as a {@link GlideString}.
+         */
+        public GlideString getBinarySlotKey() {
+            return slotKey;
         }
     }
 

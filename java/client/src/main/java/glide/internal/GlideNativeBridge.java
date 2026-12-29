@@ -66,7 +66,7 @@ public class GlideNativeBridge {
             byte[][] args,
             boolean hasRoute,
             int routeType,
-            String routeParam,
+            byte[] routeParam,
             boolean expectUtf8Response,
             boolean allowPartialResults,
             long spanPtr);
@@ -83,7 +83,7 @@ public class GlideNativeBridge {
      * @param retryConnectionError whether to retry on connection errors
      * @param hasRoute whether routing is specified
      * @param routeType route type int
-     * @param routeParam route parameter string
+     * @param routeParam route parameter bytes: the slot key, the slot ID or "host:port"
      */
     public static native void executeBatchAsync(
             long clientPtr,
@@ -97,7 +97,7 @@ public class GlideNativeBridge {
             boolean retryConnectionError,
             boolean hasRoute,
             int routeType,
-            String routeParam,
+            byte[] routeParam,
             boolean expectUtf8Response,
             long spanPtr);
 
@@ -129,7 +129,7 @@ public class GlideNativeBridge {
             byte[][] args,
             boolean hasRoute,
             int routeType,
-            String routeParam,
+            byte[] routeParam,
             boolean expectUtf8Response);
 
     /** Get glide-core default connection timeout in milliseconds */

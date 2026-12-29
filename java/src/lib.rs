@@ -1611,7 +1611,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
     retry_connection_error: jni::sys::jboolean,
     has_route: jni::sys::jboolean,
     route_type: jint,
-    route_param: JString,
+    route_param: JByteArray,
     expect_utf8: jni::sys::jboolean,
     span_ptr: jlong,
 ) {
@@ -1742,11 +1742,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
         // Extract route parameters
         let has_route_bool = has_route != 0;
         let route_type_val: i32 = route_type;
-        let route_param_str: Option<String> = if !route_param.is_null() {
-            match env.get_string(&route_param) {
-                Ok(s) => Some(s.into()),
-                Err(_) => None,
-            }
+        let route_param_bytes: Option<Vec<u8>> = if !route_param.is_null() {
+            env.convert_byte_array(&route_param).ok()
         } else {
             None
         };
@@ -1818,7 +1815,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
                         let routing = routing::resolve_routing_from_params(
                             has_route_bool,
                             route_type_val,
-                            route_param_str.as_deref(),
+                            route_param_bytes.as_deref(),
                             None,
                         )
                         .map_err(|e| {
@@ -1924,7 +1921,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
     args: JObjectArray,
     has_route: jni::sys::jboolean,
     route_type: jint,
-    route_param: JString,
+    route_param: JByteArray,
     expect_utf8: jni::sys::jboolean,
     allow_partial_results: jni::sys::jboolean,
     span_ptr: jlong,
@@ -1995,11 +1992,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
         // Extract route parameters
         let has_route_bool = has_route != 0;
         let route_type_val: i32 = route_type;
-        let route_param_str: Option<String> = if !route_param.is_null() {
-            match env.get_string(&route_param) {
-                Ok(s) => Some(s.into()),
-                Err(_) => None,
-            }
+        let route_param_bytes: Option<Vec<u8>> = if !route_param.is_null() {
+            env.convert_byte_array(&route_param).ok()
         } else {
             None
         };
@@ -2107,7 +2101,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
                 let routing = routing::resolve_routing_from_params(
                     has_route_bool,
                     route_type_val,
-                    route_param_str.as_deref(),
+                    route_param_bytes.as_deref(),
                     Some(&cmd),
                 )
                 .map_err(|e| {
@@ -2176,7 +2170,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
     args: jni::objects::JObjectArray,
     has_route: jni::sys::jboolean,
     route_type: jint,
-    route_param: JString,
+    route_param: JByteArray,
     expect_utf8: jni::sys::jboolean,
 ) {
     run_ffi(|| {
@@ -2291,11 +2285,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
         // Extract route parameters on the current thread (avoid JNI env escaping into async)
         let has_route_bool = has_route != 0;
         let route_type_val: i32 = route_type;
-        let route_param_str: Option<String> = if !route_param.is_null() {
-            match env.get_string(&route_param) {
-                Ok(s) => Some(s.into()),
-                Err(_) => None,
-            }
+        let route_param_bytes: Option<Vec<u8>> = if !route_param.is_null() {
+            env.convert_byte_array(&route_param).ok()
         } else {
             None
         };
@@ -2336,7 +2327,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
                         match routing::resolve_routing_from_params(
                             true,
                             route_type_val,
-                            route_param_str.as_deref(),
+                            route_param_bytes.as_deref(),
                             None,
                         ) {
                             Ok(r) => r,

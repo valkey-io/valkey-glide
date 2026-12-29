@@ -445,9 +445,9 @@ public class CommandManager {
     private static final class DirectRouteArgs {
         final boolean hasRoute;
         final int routeType;
-        final String routeParam;
+        final byte[] routeParam;
 
-        DirectRouteArgs(boolean hasRoute, int routeType, String routeParam) {
+        DirectRouteArgs(boolean hasRoute, int routeType, byte[] routeParam) {
             this.hasRoute = hasRoute;
             this.routeType = routeType;
             this.routeParam = routeParam;
@@ -467,19 +467,20 @@ public class CommandManager {
         }
         if (route instanceof SlotKeyRoute) {
             int routeType = ((SlotKeyRoute) route).getSlotType().ordinal();
-            String routeParam = ((SlotKeyRoute) route).getSlotKey();
-            return new DirectRouteArgs(true, routeType, routeParam);
+            GlideString slotKey = ((SlotKeyRoute) route).getBinarySlotKey();
+            return new DirectRouteArgs(true, routeType, slotKey == null ? null : slotKey.getBytes());
         }
         if (route instanceof SlotIdRoute) {
             // Offset by 100 to distinguish from SlotKeyRoute on the native side
             int routeType = 100 + ((SlotIdRoute) route).getSlotType().ordinal();
-            String routeParam = Integer.toString(((SlotIdRoute) route).getSlotId());
+            byte[] routeParam =
+                    Integer.toString(((SlotIdRoute) route).getSlotId()).getBytes(StandardCharsets.US_ASCII);
             return new DirectRouteArgs(true, routeType, routeParam);
         }
         if (route instanceof ByAddressRoute) {
             String hostPort =
                     ((ByAddressRoute) route).getHost() + ":" + ((ByAddressRoute) route).getPort();
-            return new DirectRouteArgs(true, -1, hostPort);
+            return new DirectRouteArgs(true, -1, hostPort.getBytes(StandardCharsets.UTF_8));
         }
         throw new RequestException(
                 String.format("Unknown type of route: %s", route.getClass().getSimpleName()));

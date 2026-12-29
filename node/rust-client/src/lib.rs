@@ -656,7 +656,7 @@ fn parse_route_bytes(
             let slot_addr = get_slot_addr(&slot_key_route.slot_type)?;
             Ok(Some(RoutingInfo::SingleNode(
                 SingleNodeRoutingInfo::SpecificNode(Route::new(
-                    redis::cluster_topology::get_slot(slot_key_route.slot_key.as_bytes()),
+                    redis::cluster_topology::get_slot(&slot_key_route.slot_key),
                     slot_addr,
                 )),
             )))
