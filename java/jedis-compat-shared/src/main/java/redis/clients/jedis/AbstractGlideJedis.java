@@ -929,9 +929,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Authenticate with the server. The connection keeps the new credentials, reconnects included,
-     * until the next AUTH. Unless the server rejects the AUTH, a pooled connection is marked {@link
-     * #isBroken() broken} and is destroyed instead of being lent again.
+     * Authenticate with the server, keeping the credentials across reconnects until the next AUTH,
+     * and mark a pooled connection {@link #isBroken() broken} unless the server rejects it.
      *
      * @param password the password
      * @return "OK" if successful
@@ -942,9 +941,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Authenticate with username and password. The connection keeps the new user, reconnects
-     * included, until the next AUTH. Unless the server rejects the AUTH, a pooled connection is
-     * marked {@link #isBroken() broken} and is destroyed instead of being lent again.
+     * Authenticate with username and password, keeping the user across reconnects until the next
+     * AUTH, and mark a pooled connection {@link #isBroken() broken} unless the server rejects it.
      *
      * @param user the username
      * @param password the password
@@ -956,8 +954,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Sends AUTH. Any outcome except a server error reply ({@link RequestException}) may have changed
-     * the user, and the pool does not restore it, so a pooled connection is marked broken.
+     * Sends AUTH and marks a pooled connection broken unless the server rejected it, since the pool
+     * does not restore the user.
      */
     private String sendAuth(String... args) {
         checkNotClosed();
