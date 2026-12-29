@@ -990,7 +990,8 @@ impl<C> Connections<C> {
         let is_closed = |node: &AsyncClusterNode<C>| {
             node.user_connection
                 .conn
-                .peek()
+                .clone()
+                .now_or_never()
                 .is_some_and(|conn| conn.is_closed())
         };
         let mut retry = HashSet::new();
@@ -10021,6 +10022,45 @@ pub(super) mod refresh_task_resolution_tests {
                 assert!(refresh.is_none());
             }
         }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test]
+    async fn topology_refresh_replaces_a_closed_unpolled_connection() {
+        let address = "127.0.0.1:6390";
+        let core = core_with_single_node(6390, recording_node(6390));
+        let socket = RecordingConnection::new(6391);
+        let user_connection = ConnectionDetails {
+            conn: socket.clone(),
+            ip: None,
+            az: None,
+        }
+        .into_future();
+        socket.closed.store(true, Ordering::SeqCst);
+        assert!(socket.is_closed());
+        assert!(user_connection.conn.peek().is_none());
+
+        let new_connections = ConnectionsMap(DashMap::new());
+        new_connections
+            .0
+            .insert(address.to_owned(), ClusterNode::new(user_connection, None));
+        let slots = SlotMap::new(
+            vec![Slot::new(0, 16383, address.to_owned(), vec![])],
+            HashMap::new(),
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        let retry = core.conn_lock.write().replace_topology(
+            slots,
+            new_connections,
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+            1,
+        );
+
+        let published = core.conn_lock.read().node_for_address(address).unwrap();
+        let socket = published.user_connection.conn.await;
+        assert!(!socket.is_closed(), "published user must be open");
+        assert_eq!(socket.port, 6390);
+        assert!(retry.is_empty());
     }
 
     #[cfg(feature = "rdma")]
