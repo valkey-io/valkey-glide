@@ -2214,7 +2214,7 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
         checkNotClosed();
         try {
             if (sortingParams == null) {
-                return sort(key);
+                return Arrays.asList(baseClient.sortReadOnly(key).get());
             }
 
             // Convert Jedis AbstractSortingParams<?> to GLIDE SortOptions
@@ -4377,13 +4377,14 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
     public List<byte[]> sortReadonly(byte[] key, AbstractSortingParams<?> sortingParams) {
         checkNotClosed();
         try {
+            GlideString[] results;
             if (sortingParams == null) {
-                return sort(key);
+                results = baseClient.sortReadOnly(GlideString.of(key)).get();
+            } else {
+                // Convert Jedis AbstractSortingParams<?> to GLIDE SortOptionsBinary
+                SortOptionsBinary options = convertSortingParamsBinary(sortingParams);
+                results = baseClient.sortReadOnly(GlideString.of(key), options).get();
             }
-
-            // Convert Jedis AbstractSortingParams<?> to GLIDE SortOptionsBinary
-            SortOptionsBinary options = convertSortingParamsBinary(sortingParams);
-            GlideString[] results = baseClient.sortReadOnly(GlideString.of(key), options).get();
             return Arrays.stream(results).map(GlideString::getBytes).collect(Collectors.toList());
         } catch (InterruptedException | ExecutionException e) {
             throw new JedisException("SORT_RO operation failed", e);

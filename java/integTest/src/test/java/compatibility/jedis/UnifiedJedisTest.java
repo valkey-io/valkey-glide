@@ -6,11 +6,17 @@ import static glide.TestConfiguration.STANDALONE_HOSTS;
 import static org.junit.jupiter.api.Assertions.*;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.nio.charset.StandardCharsets;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import redis.clients.jedis.DefaultJedisClientConfig;
+import redis.clients.jedis.HostAndPort;
+import redis.clients.jedis.Jedis;
 import redis.clients.jedis.UnifiedJedis;
 import redis.clients.jedis.args.BitCountOption;
 import redis.clients.jedis.args.BitOP;
@@ -1432,6 +1438,36 @@ public class UnifiedJedisTest {
                             || e.getMessage().contains("SORT")
                             || e.getMessage().contains("no such key"),
                     "Binary SORT with params to destination method should exist");
+        }
+    }
+
+    /**
+     * With null sorting params, sortReadonly must send SORT_RO, not SORT (issue #8560). The user may
+     * run every command except SORT, so sending SORT fails with NOPERM.
+     */
+    @Test
+    void sort_readonly_with_null_params_sends_sort_ro() {
+        assumeTrue(SERVER_VERSION.isGreaterThanOrEqualTo("7.0.0"), "SORT_RO requires Valkey 7.0.0+");
+        String user = "sort_ro_only_" + UUID.randomUUID().toString().replace("-", "");
+        String password = "pw_" + UUID.randomUUID();
+        String key = "sort_ro_null_params_" + UUID.randomUUID();
+        try (Jedis admin = new Jedis(valkeyHost, valkeyPort)) {
+            admin.rpush(key, "3", "1", "2");
+            admin.aclSetUser(user, "on", ">" + password, "~*", "&*", "+@all", "-sort");
+            try (UnifiedJedis reader =
+                    new UnifiedJedis(
+                            new HostAndPort(valkeyHost, valkeyPort),
+                            DefaultJedisClientConfig.builder().user(user).password(password).build())) {
+                assertEquals(Arrays.asList("1", "2", "3"), reader.sortReadonly(key, null));
+
+                List<byte[]> binary = reader.sortReadonly(key.getBytes(StandardCharsets.UTF_8), null);
+                assertEquals(3, binary.size());
+                assertArrayEquals("1".getBytes(StandardCharsets.UTF_8), binary.get(0));
+                assertArrayEquals("3".getBytes(StandardCharsets.UTF_8), binary.get(2));
+            } finally {
+                admin.aclDelUser(user);
+                admin.del(key);
+            }
         }
     }
 
