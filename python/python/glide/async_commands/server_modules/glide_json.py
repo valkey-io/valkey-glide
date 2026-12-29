@@ -17,6 +17,7 @@ Examples:
         [{"a": 1.0, "b" :2}] # JSON object retrieved from the key `doc` using json.loads()
 
 """
+
 from typing import List, Optional, Union, cast
 
 from glide.async_commands.core import ConditionalChange
