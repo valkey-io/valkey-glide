@@ -8,9 +8,10 @@
 #    "!**/*.md" + "!**/THIRD_PARTY_LICENSES*" so docs and attribution files
 #    inside a code tree (node/DEVELOPER.md) skip too. GitHub evaluates triggers
 #    before any job, so those lines can't read this file.
-# 3. codeql.yml, git-secrets-scan.yml and semgrep.yml stay ungated. codeql: its
-#    merge gate is a code_scanning rule needing a real SARIF upload, so a skipped
-#    analyze job would hang the check forever. git-secrets: no push/schedule trigger (PR time
+# 3. codeql.yml, git-secrets-scan.yml and semgrep.yml don't use this file. codeql:
+#    its merge gate is a code_scanning rule needing a real SARIF upload, so it never
+#    skips a whole PR. Its own changes job drops only the languages a PR doesn't
+#    touch and always runs the actions analysis. git-secrets: no push/schedule trigger (PR time
 #    is its only scan) and it scans .md too, so gating would let a secret in docs
 #    merge unscanned. semgrep: a reusable workflow called by other GLIDE repos,
 #    which lack this file and can't grant the gate's pull-requests: read.
