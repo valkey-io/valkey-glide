@@ -1176,10 +1176,10 @@ func ExampleClusterClient_InvokeScriptReadOnlyWithClusterOptions() {
 	// Create a read-only Lua script
 	script := options.NewScript("return ARGV[1]")
 
-	// Send it to all primaries with one argument
+	// Send it to a random node with one argument
 	clusterScriptOptions := options.NewClusterScriptOptions()
 	clusterScriptOptions.Args = []string{"Hello"}
-	clusterScriptOptions.Route = config.AllPrimaries
+	clusterScriptOptions.Route = config.RandomRoute
 
 	result, err := client.InvokeScriptReadOnlyWithClusterOptions(context.Background(), *script, *clusterScriptOptions)
 	if err != nil {
@@ -1187,11 +1187,7 @@ func ExampleClusterClient_InvokeScriptReadOnlyWithClusterOptions() {
 		return
 	}
 
-	// The result holds one reply per node; print the first one.
-	for _, value := range result.MultiValue() {
-		fmt.Println(value)
-		break
-	}
+	fmt.Println(result.SingleValue())
 
 	// Output:
 	// Hello

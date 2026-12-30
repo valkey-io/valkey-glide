@@ -3433,7 +3433,7 @@ func (client *ClusterClient) InvokeScriptReadOnlyWithClusterOptions(
 	)
 }
 
-// invokeScriptWithRoute runs a script with `args` on `route` and wraps a multi-node reply per node.
+// invokeScriptWithRoute runs a script with `args` on `route` and wraps the reply, per node for a multi-node route.
 func (client *ClusterClient) invokeScriptWithRoute(
 	ctx context.Context,
 	script options.Script,
@@ -3453,8 +3453,11 @@ func (client *ClusterClient) invokeScriptWithRoute(
 		}
 		return models.CreateClusterMultiValue[any](data), nil
 	}
-
-	return models.CreateClusterSingleValue[any](response), nil
+	data, err := handleAnyResponse(response)
+	if err != nil {
+		return models.CreateEmptyClusterValue[any](), err
+	}
+	return models.CreateClusterSingleValue[any](data), nil
 }
 
 // Checks existence of scripts in the script cache by their SHA1 digest.
