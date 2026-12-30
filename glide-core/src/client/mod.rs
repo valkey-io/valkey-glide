@@ -1642,16 +1642,19 @@ impl Client {
             // Bounded like an eager creation: a server that accepts the connection but never
             // answers would otherwise hold the write lock, and every queued command, forever.
             let timeout = creation_timeout(&config);
-            let created =
-                tokio::time::timeout(timeout, self.connect_lazy_config(config, push_sender))
-                    .await
-                    .unwrap_or_else(|_| {
-                        Err(RedisError::from((
-                            ErrorKind::IoError,
-                            "Lazy connect failed",
-                            "connection attempt timed out".to_string(),
-                        )))
-                    });
+            // Boxed: this await state would otherwise be part of every command's future.
+            let created = Box::pin(tokio::time::timeout(
+                timeout,
+                self.connect_lazy_config(config, push_sender),
+            ))
+            .await
+            .unwrap_or_else(|_| {
+                Err(RedisError::from((
+                    ErrorKind::IoError,
+                    "Lazy connect failed",
+                    "connection attempt timed out".to_string(),
+                )))
+            });
             // kill() waits for this attempt: the command that waited through it fails as
             // closed, and a connection the attempt opened is dropped, which closes it.
             if self.killed.load(Ordering::Acquire) {
