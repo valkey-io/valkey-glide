@@ -1417,8 +1417,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createClient(
                 // material. The error is thrown as a Java exception so the caller can
                 // inspect it.
                 log::error!("Failed to create client.");
-                // Throw so the caller receives the actual error detail rather than a generic
-                // ClosingException("Connection refused") from handle==0.
+                // Throw so the caller gets the actual error detail, not the generic
+                // ClosingException("Failed to create client") that ConnectionManager throws
+                // when the handle is 0.
                 let class = jni_client::creation_exception_class(&e);
                 let msg = jni_client::creation_error_message(&e);
                 match env.exception_check() {
