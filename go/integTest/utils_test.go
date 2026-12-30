@@ -147,6 +147,26 @@ func CreateLongRunningLuaScript(timeout int, readonly bool) string {
 	return code.String()
 }
 
+// lowerBusyReplyThreshold sets lua-time-limit (called busy-reply-threshold since 7.0) to 100 ms on every node the
+// client's CONFIG SET reaches, and restores the old value when the test ends. While a script runs, the server reads
+// no other command until the script has run this long, 5 s by default. That matches the default request timeout, so
+// a SCRIPT KILL sent just after the script starts can lose its OK to the client timeout.
+// The cleanup keeps the t passed in because testify swaps suite.T() before cleanups run.
+func lowerBusyReplyThreshold(t *testing.T, client interface {
+	ConfigGet(ctx context.Context, parameters []string) (map[string]string, error)
+	ConfigSet(ctx context.Context, parameters map[string]string) (string, error)
+},
+) {
+	old, err := client.ConfigGet(context.Background(), []string{"lua-time-limit"})
+	require.NoError(t, err)
+	_, err = client.ConfigSet(context.Background(), map[string]string{"lua-time-limit": "100"})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		_, err := client.ConfigSet(context.Background(), old)
+		assert.NoError(t, err)
+	})
+}
+
 // This function wrapper makes it more convenient to generate context with timeouts
 // and performs timeout checking.
 //
