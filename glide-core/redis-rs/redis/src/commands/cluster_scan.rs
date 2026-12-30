@@ -41,9 +41,12 @@
 //! - Invalid routing scenarios
 
 use crate::aio::ConnectionLike;
-use crate::cluster_async::{ClusterConnInner, Connect, InnerCore, RefreshPolicy};
+use crate::cluster_async::{
+    ClusterConnInner, Connect, InnerCore, InternalSingleNodeRouting, RefreshPolicy,
+};
 use crate::cluster_routing::SlotAddr;
 use crate::cluster_topology::SLOT_SIZE;
+use crate::types::RetryMethod;
 use crate::{cmd, from_redis_value, ErrorKind, RedisError, RedisResult, Value};
 use std::sync::Arc;
 use strum_macros::{Display, EnumString};
@@ -435,7 +438,7 @@ impl ScanState {
         // meaning that we could safely update the scanned slots map with the slots owned by the node.
         // Epoch change means that some slots are new, and we can't determine which slots been there from the beginning and which are new.
         let mut scanned_slots_map = new_scanned_slots_map.unwrap_or(self.scanned_slots_map);
-        let next_slot = next_slot(&scanned_slots_map).unwrap_or(0);
+        let next_slot = next_slot(&scanned_slots_map, 0);
         match next_address_to_scan(
             &core,
             next_slot,
@@ -518,7 +521,7 @@ enum NextNodeResult {
 
 /// Determines the next node address to scan within the cluster.
 ///
-/// This asynchronous function iterates through cluster slots to find the next available
+/// This function iterates through cluster slots to find the next available
 /// node responsible for scanning. If a slot is not covered and `allow_non_covered_slots`
 /// is enabled, it marks the slot as scanned and proceeds to the next one. The process
 /// continues until a valid address is found or all slots have been scanned.
@@ -526,7 +529,7 @@ enum NextNodeResult {
 /// # Arguments
 ///
 /// * `core` - Reference to the cluster's inner core connection.
-/// * `slot` - The current slot number to scan.
+/// * `slot` - The first slot not yet scanned. Every slot before it must already be marked in `scanned_slots_map`.
 /// * `scanned_slots_map` - Mutable reference to the bitmap tracking scanned slots.
 /// * `allow_non_covered_slots` - Flag indicating whether to allow scanning of uncovered slots.
 ///
@@ -563,36 +566,36 @@ where
         } else if allow_non_covered_slots {
             // Mark the current slot as scanned
             mark_slot_as_scanned(scanned_slots_map, slot);
-            slot = next_slot(scanned_slots_map).unwrap();
+            // Every slot before this one is already scanned, so search from here. Starting
+            // from slot 0 for each skipped slot would make skipping n slots cost O(n²).
+            slot = next_slot(scanned_slots_map, slot);
         } else {
             // Error if slots are not covered and scanning is not allowed
             return Err(RedisError::from((
-                    ErrorKind::NotAllSlotsCovered,
-                    "Could not find an address covering a slot, SCAN operation cannot continue \n 
-                    If you want to continue scanning even if some slots are not covered, set allow_non_covered_slots to true \n 
-                    Note that this may lead to incomplete scanning, and the SCAN operation lose its all guarantees ",
-                )));
+                ErrorKind::NotAllSlotsCovered,
+                "Could not find an address covering a slot, SCAN operation cannot continue. \
+                 To keep scanning when some slots are not covered, set allow_non_covered_slots \
+                 to true. This may lead to incomplete scanning, and the SCAN operation loses all \
+                 its guarantees.",
+            )));
         }
     }
 }
 
-/// Get the next slot to be scanned based on the scanned slots map.
-/// If all slots have been scanned, the method returns [`END_OF_SCAN`].
-fn next_slot(scanned_slots_map: &SlotsBitsArray) -> Option<u16> {
-    let all_slots_scanned = scanned_slots_map.iter().all(|&word| word == u64::MAX);
-    if all_slots_scanned {
-        return Some(END_OF_SCAN);
-    }
-    for (i, slot) in scanned_slots_map.iter().enumerate() {
-        let mut mask = 1;
-        for j in 0..BITS_PER_U64 {
-            if (slot & mask) == 0 {
-                return Some(i as u16 * BITS_PER_U64 + j);
-            }
-            mask <<= 1;
+/// Get the first slot at or after `from` that has not been scanned yet.
+/// If all of them have been scanned, the method returns [`END_OF_SCAN`].
+fn next_slot(scanned_slots_map: &SlotsBitsArray, from: u16) -> u16 {
+    let first_word = usize::from(from / BITS_PER_U64);
+    for (i, &word) in scanned_slots_map.iter().enumerate().skip(first_word) {
+        let mut unscanned = !word;
+        if i == first_word {
+            unscanned &= u64::MAX << (from % BITS_PER_U64);
+        }
+        if unscanned != 0 {
+            return i as u16 * BITS_PER_U64 + unscanned.trailing_zeros() as u16;
         }
     }
-    None
+    END_OF_SCAN
 }
 
 /// Performs a cluster-wide `SCAN` operation.
@@ -634,6 +637,10 @@ where
     let scan_state = match scan_state_cursor.state_from_wrapper() {
         Some(state) => state,
         None => match ScanState::initiate_scan(&core, allow_non_covered_slots).await {
+            // No slot is covered, so there is no node to send SCAN to.
+            Ok(state) if state.scan_status == ScanStateStage::Finished => {
+                return Ok((ScanStateRC::create_finished(), Vec::new()));
+            }
             Ok(state) => state,
             Err(err) => {
                 // Early return if initiating the scan fails
@@ -691,30 +698,26 @@ async fn send_scan<C>(
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
 {
-    if let Some(conn_future) = core
-        .connection_for_address(&scan_state.address_in_scan)
-        .await
-    {
-        let mut conn = conn_future.await;
-        let mut scan_command = cmd("SCAN");
-        scan_command.arg(scan_state.cursor);
-        if let Some(match_pattern) = cluster_scan_args.match_pattern.as_ref() {
-            scan_command.arg("MATCH").arg(match_pattern);
-        }
-        if let Some(count) = cluster_scan_args.count {
-            scan_command.arg("COUNT").arg(count);
-        }
-        if let Some(object_type) = &cluster_scan_args.object_type {
-            scan_command.arg("TYPE").arg(object_type.to_string());
-        }
-        conn.req_packed_command(&scan_command).await
-    } else {
-        Err(RedisError::from((
-            ErrorKind::ConnectionNotFoundForRoute,
-            "Cluster scan failed. No connection available for address: ",
-            format!("{}", scan_state.address_in_scan),
-        )))
+    // Look the connection up as the request path does, so a SCAN sent while the node
+    // is being reconnected waits for the reconnect instead of failing.
+    let (_, mut conn) = ClusterConnInner::get_connection(
+        InternalSingleNodeRouting::ByAddress(scan_state.address_in_scan.to_string()),
+        core,
+        None,
+    )
+    .await?;
+    let mut scan_command = cmd("SCAN");
+    scan_command.arg(scan_state.cursor);
+    if let Some(match_pattern) = cluster_scan_args.match_pattern.as_ref() {
+        scan_command.arg("MATCH").arg(match_pattern);
     }
+    if let Some(count) = cluster_scan_args.count {
+        scan_command.arg("COUNT").arg(count);
+    }
+    if let Some(object_type) = &cluster_scan_args.object_type {
+        scan_command.arg("TYPE").arg(object_type.to_string());
+    }
+    conn.req_packed_command(&scan_command).await
 }
 
 /// Checks if the error is retryable during scanning.
@@ -745,7 +748,7 @@ async fn next_scan_state<C>(
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
 {
-    let next_slot = next_slot(&scan_state.scanned_slots_map).unwrap_or(0);
+    let next_slot = next_slot(&scan_state.scanned_slots_map, 0);
     let mut scanned_slots_map = scan_state.scanned_slots_map;
     match next_address_to_scan(
         core,
@@ -754,7 +757,17 @@ where
         cluster_scan_args.allow_non_covered_slots,
     ) {
         Ok(NextNodeResult::Address(new_address)) => {
-            let new_epoch = core.address_epoch(&new_address).await.unwrap_or(0);
+            // A node that just failed often can't report its epoch yet. Keep the one already
+            // read, so the node isn't scanned twice for an epoch change that didn't happen.
+            let known_epoch = if new_address == scan_state.address_in_scan {
+                scan_state.address_epoch
+            } else {
+                0
+            };
+            let new_epoch = core
+                .address_epoch(&new_address)
+                .await
+                .unwrap_or(known_epoch);
             Ok(Some(ScanState::new(
                 0,
                 scanned_slots_map,
@@ -780,31 +793,40 @@ async fn try_scan<C>(
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
 {
+    let retry_params = core.get_cluster_param(|params| params.retry_params.clone());
     let mut new_scan_state = scan_state.clone();
+    let mut retry = 0;
 
     loop {
-        match send_scan(&new_scan_state, cluster_scan_args, core.clone()).await {
+        let err = match send_scan(&new_scan_state, cluster_scan_args, core.clone()).await {
             Ok(scan_response) => {
                 let (new_cursor, new_keys) = from_redis_value::<(u64, Vec<Value>)>(&scan_response)?;
                 return Ok(((new_cursor, new_keys), new_scan_state));
             }
-            Err(err) if is_scanwise_retryable_error(&err) => {
-                ClusterConnInner::check_topology_and_refresh_if_diff(
-                    core.clone(),
-                    &RefreshPolicy::NotThrottable,
-                )
-                .await?;
-
-                if let Some(next_scan_state) =
-                    next_scan_state(&core, &new_scan_state, cluster_scan_args).await?
-                {
-                    new_scan_state = next_scan_state;
-                } else {
-                    return Ok(((0, Vec::new()), ScanState::create_finished_state()));
-                }
-            }
+            Err(err) if is_scanwise_retryable_error(&err) => err,
             Err(err) => return Err(err),
+        };
+        let topology_changed = ClusterConnInner::check_topology_and_refresh_if_diff(
+            core.clone(),
+            &RefreshPolicy::NotThrottable,
+        )
+        .await?;
+
+        let Some(next) = next_scan_state(&core, &new_scan_state, cluster_scan_args).await? else {
+            return Ok(((0, Vec::new()), ScanState::create_finished_state()));
+        };
+        // Following a topology change is free; retrying the same node again counts
+        // against the client's retries, and backs off only where the request path does.
+        if !topology_changed && next.address_in_scan == new_scan_state.address_in_scan {
+            if retry >= retry_params.number_of_retries {
+                return Err(err);
+            }
+            retry += 1;
+            if err.retry_method() == RetryMethod::WaitAndRetry {
+                tokio::time::sleep(retry_params.wait_time_for_retry(retry)).await;
+            }
         }
+        new_scan_state = next;
     }
 }
 
@@ -865,6 +887,56 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn send_scan_waits_for_its_node_to_reconnect() {
+        use crate::cluster_async::refresh_task_resolution_tests::{
+            complete_refresh, core_with_non_idempotent_resolver, insert_in_progress_refresh,
+        };
+        use futures::FutureExt;
+
+        let core = core_with_non_idempotent_resolver();
+        let address = "resolved-node:6381";
+        insert_in_progress_refresh(&core, address, false);
+        let state = ScanState::new(
+            0,
+            [0; BITS_ARRAY_SIZE as usize],
+            Arc::new(address.to_owned()),
+            0,
+            ScanStateStage::InProgress,
+        );
+        let args = ClusterScanArgs::default();
+        let mut scan = Box::pin(send_scan(&state, &args, core.clone()));
+        assert!(
+            (&mut scan).now_or_never().is_none(),
+            "SCAN should wait for the reconnect instead of failing"
+        );
+
+        complete_refresh(&core, address, 6381);
+        scan.await.expect("SCAN sent once the node reconnected");
+    }
+
+    #[tokio::test]
+    async fn scan_with_no_covered_slot_skips_topology_checks() {
+        use crate::cluster_async::refresh_task_resolution_tests::core_with_non_idempotent_resolver;
+        use futures::FutureExt;
+
+        // The core's slot map is empty, so no slot is covered and there is no node to
+        // scan. A topology refresh is in progress, so a topology check would wait for it.
+        let core = core_with_non_idempotent_resolver();
+        let _refresh = core.topology_refresh_lock.lock().await;
+        let args = ClusterScanArgs::builder()
+            .allow_non_covered_slots(true)
+            .build();
+
+        let (cursor, keys) = cluster_scan(core.clone(), args)
+            .now_or_never()
+            .expect("the scan should finish without checking the topology")
+            .unwrap();
+
+        assert!(cursor.is_finished());
+        assert!(keys.is_empty());
+    }
+
+    #[tokio::test]
     async fn test_next_slot() {
         let scan_state = ScanState::new(
             0,
@@ -873,8 +945,52 @@ mod tests {
             1,
             ScanStateStage::InProgress,
         );
-        let next_slot = next_slot(&scan_state.scanned_slots_map);
+        let next_slot = next_slot(&scan_state.scanned_slots_map, 0);
 
-        assert_eq!(next_slot, Some(0));
+        assert_eq!(next_slot, 0);
+    }
+
+    #[test]
+    fn next_slot_steps_over_fully_scanned_words() {
+        // After the first of three primaries finishes, slots 0 to 5460 are scanned.
+        let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
+        for slot in 0..=5460 {
+            mark_slot_as_scanned(&mut scanned_slots_map, slot);
+        }
+
+        assert_eq!(next_slot(&scanned_slots_map, 0), 5461);
+        // The skip loop searches from each slot it marks.
+        for from in 5440..=5460 {
+            assert_eq!(next_slot(&scanned_slots_map, from), 5461, "from {from}");
+        }
+
+        // Slot 5440 is the only unscanned slot in its word, and it is the word's bit 0.
+        let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
+        for slot in (0..=5503).filter(|&slot| slot != 5440) {
+            mark_slot_as_scanned(&mut scanned_slots_map, slot);
+        }
+        assert_eq!(next_slot(&scanned_slots_map, 0), 5440);
+    }
+
+    #[test]
+    fn skipping_non_covered_slots_only_searches_forward() {
+        use crate::cluster_async::refresh_task_resolution_tests::core_with_non_idempotent_resolver;
+
+        // The core's slot map is empty, so every slot is non-covered. Slot 3 is left
+        // unscanned: a skip that searches from slot 0 again would mark it. Slot 63 is
+        // already scanned, so the unscanned slots in word 0 do not run up to its last bit;
+        // if they did, `count_zeros()` would pick the same slot as `trailing_zeros()`.
+        let core = core_with_non_idempotent_resolver();
+        let mut scanned_slots_map = [0; BITS_ARRAY_SIZE as usize];
+        for slot in [0, 1, 2, 63] {
+            mark_slot_as_scanned(&mut scanned_slots_map, slot);
+        }
+
+        let result = next_address_to_scan(&core, 4, &mut scanned_slots_map, true).unwrap();
+
+        assert_eq!(result, NextNodeResult::AllSlotsCompleted);
+        let mut expected = [u64::MAX; BITS_ARRAY_SIZE as usize];
+        expected[0] &= !(1 << 3);
+        assert_eq!(scanned_slots_map, expected);
     }
 }

@@ -32,6 +32,17 @@ pub trait PubSubSynchronizer: Send + Sync {
         address: String,
     );
 
+    /// Whether `channel` is already recorded as current on `address`. Lets the push
+    /// path skip `add_current_subscriptions` (and its write lock) for every message.
+    fn is_current_subscription(
+        &self,
+        _subscription_type: PubSubSubscriptionKind,
+        _channel: &[u8],
+        _address: &str,
+    ) -> bool {
+        false
+    }
+
     /// Remove channels from current (actual) subscriptions
     fn remove_current_subscriptions(
         &self,
@@ -72,6 +83,16 @@ pub trait PubSubSynchronizer: Send + Sync {
     /// This is async because it may involve blocking waits and message delivery.
     async fn intercept_pubsub_command(&self, _cmd: &Cmd) -> Option<RedisResult<Value>> {
         None
+    }
+
+    /// Cheap synchronous pre-filter for [`Self::intercept_pubsub_command`], given
+    /// the command's uppercased name (`Routable::command()` bytes; empty for a
+    /// command with no arguments). Returning `false` promises that
+    /// `intercept_pubsub_command` would return `None` for this command, so a
+    /// caller may skip the (boxed) async call. The default is `true` (always ask),
+    /// so existing implementations keep their behaviour.
+    fn may_intercept_pubsub_command(&self, _cmd_name: &[u8]) -> bool {
+        true
     }
 
     /// Wait for subscriptions to synchronize.

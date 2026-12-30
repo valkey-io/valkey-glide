@@ -6,6 +6,7 @@ use futures::future::{BoxFuture, join_all};
 use glide_core::client::Client;
 #[cfg(not(feature = "mock-pubsub"))]
 use glide_core::client::ClientWrapper;
+use glide_core::client::rdma_connection::GlideConnection;
 #[cfg(not(feature = "mock-pubsub"))]
 use glide_core::pubsub::synchronizer::GlidePubSubSynchronizer;
 #[cfg(not(feature = "mock-pubsub"))]
@@ -199,7 +200,7 @@ impl RedisCluster {
         Some(line[prefix.len()..].to_string())
     }
 
-    fn parse_start_script_output(output: &str, _errors: &str) -> (String, Vec<ValkeyServerInfo>) {
+    fn parse_start_script_output(output: &str, errors: &str) -> (String, Vec<ValkeyServerInfo>) {
         let prefixes = vec!["CLUSTER_FOLDER", "SERVERS_JSON"];
         let mut values = std::collections::HashMap::<String, String>::new();
         let lines: Vec<&str> = output.split('\n').map(|line| line.trim()).collect();
@@ -215,8 +216,11 @@ impl RedisCluster {
             }
         }
 
-        let cluster_folder = values.get("CLUSTER_FOLDER").unwrap();
-        let cluster_nodes_json = values.get("SERVERS_JSON").unwrap();
+        let (Some(cluster_folder), Some(cluster_nodes_json)) =
+            (values.get("CLUSTER_FOLDER"), values.get("SERVERS_JSON"))
+        else {
+            panic!("cluster_manager.py start failed:\n{errors}");
+        };
         let servers: Vec<ValkeyServerInfo> = serde_json::from_str(cluster_nodes_json).unwrap();
         (cluster_folder.clone(), servers)
     }
@@ -396,42 +400,11 @@ pub async fn setup_cluster_with_replicas(
     ClusterTestBasics { cluster, client }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_start_script_output() {
-        let script_output = r#"
-INFO:root:## Executing cluster_manager.py with the following args:
-  Namespace(host='127.0.0.1', tls=False, auth=None, log='info', logfile=None, action='start', cluster_mode=True, folder_path='/Users/user/glide-for-redis/utils/clusters', ports=None, shard_count=3, replica_count=2, prefix='redis-cluster', load_module=None)
-INFO:root:2024-11-05 16:05:44.024796+00:00 Starting script for cluster /Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS
-LOG_FILE=/Users/user/glide-for-redis/utils/cluspters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS/cluster_manager.log
-SERVERS_JSON=[{"host": "127.0.0.1", "port": 39163, "pid": 59428, "is_primary": true}, {"host": "127.0.0.1", "port": 23178, "pid": 59436, "is_primary": true}, {"host": "127.0.0.1", "port": 25186, "pid": 59453, "is_primary": true}, {"host": "127.0.0.1", "port": 52500, "pid": 59432, "is_primary": false}, {"host": "127.0.0.1", "port": 48252, "pid": 59461, "is_primary": false}, {"host": "127.0.0.1", "port": 19544, "pid": 59444, "is_primary": false}, {"host": "127.0.0.1", "port": 37455, "pid": 59440, "is_primary": false}, {"host": "127.0.0.1", "port": 9282, "pid": 59449, "is_primary": false}, {"host": "127.0.0.1", "port": 19843, "pid": 59457, "is_primary": false}]
-INFO:root:Created Cluster Redis in 24.8926 seconds
-CLUSTER_FOLDER=/Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS
-CLUSTER_NODES=127.0.0.1:39163,127.0.0.1:23178,127.0.0.1:25186,127.0.0.1:52500,127.0.0.1:48252,127.0.0.1:19544,127.0.0.1:37455,127.0.0.1:9282,127.0.0.1:19843
-        "#;
-        let (folder, servers) = RedisCluster::parse_start_script_output(script_output, "");
-        assert_eq!(servers.len(), 9);
-        assert_eq!(
-            folder,
-            "/Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS"
-        );
-
-        let server_0 = servers.first().unwrap();
-        assert_eq!(server_0.pid, 59428);
-        assert_eq!(server_0.port, 39163);
-        assert_eq!(server_0.host, "127.0.0.1");
-        assert!(server_0.is_primary);
-    }
-}
-
 /// Holds all components needed for pubsub topology test setup.
 /// The `client_holder` keeps the Arc alive so the weak reference in the synchronizer remains valid.
 #[cfg(not(feature = "mock-pubsub"))]
 pub struct PubSubTestSetup {
-    pub connection: ClusterConnection,
+    pub connection: ClusterConnection<GlideConnection>,
     pub synchronizer: Arc<dyn PubSubSynchronizer>,
     pub client_holder: Arc<TokioRwLock<ClientWrapper>>,
     pub glide_client: Client,
@@ -477,8 +450,8 @@ impl PubSubTestSetup {
             .build()
             .expect("Failed to build cluster client for topology test");
 
-        let connection = client
-            .get_async_connection(None, Some(synchronizer.clone()), None, None)
+        let connection: ClusterConnection<GlideConnection> = client
+            .get_generic_async_connection(None, Some(synchronizer.clone()), None, None)
             .await
             .expect("Failed to get async connection for topology test");
 
@@ -562,7 +535,7 @@ pub struct ClusterNodeInfo {
 
 impl ClusterTopology {
     /// Get cluster topology from a connection.
-    pub async fn from_connection(connection: &mut ClusterConnection) -> Self {
+    pub async fn from_connection(connection: &mut ClusterConnection<GlideConnection>) -> Self {
         Self::try_from_connection(connection)
             .await
             .expect("Failed to get CLUSTER NODES")
@@ -571,7 +544,7 @@ impl ClusterTopology {
     /// Try to get cluster topology, returning an error instead of panicking.
     /// Useful in retry loops where transient errors (e.g. connection recovery) are expected.
     pub async fn try_from_connection(
-        connection: &mut ClusterConnection,
+        connection: &mut ClusterConnection<GlideConnection>,
     ) -> Result<Self, redis::RedisError> {
         let nodes_output = connection
             .route_command(
@@ -692,7 +665,7 @@ impl ClusterTopology {
 
 /// Migrate a slot from one node to another using CLUSTER SETSLOT commands.
 pub async fn migrate_slot(
-    connection: &mut ClusterConnection,
+    connection: &mut ClusterConnection<GlideConnection>,
     slot: u16,
     to_node_id: &str,
     all_node_addresses: &[(String, u16)],
@@ -729,7 +702,7 @@ pub async fn migrate_slot(
 /// Migrate a channel's slot to a different node than its current owner.
 /// Returns Some(target_node_id) if migration was performed, None if not possible.
 pub async fn migrate_channel_to_different_node(
-    connection: &mut ClusterConnection,
+    connection: &mut ClusterConnection<GlideConnection>,
     topology: &ClusterTopology,
     slot: u16,
 ) -> Option<String> {
@@ -774,7 +747,7 @@ pub async fn migrate_channel_to_different_node(
 /// Migrate multiple channels to different nodes than their current owners.
 /// Returns count of successful migrations.
 pub async fn migrate_channels_to_different_nodes(
-    connection: &mut ClusterConnection,
+    connection: &mut ClusterConnection<GlideConnection>,
     topology: &ClusterTopology,
     channels_with_slots: &[(Vec<u8>, u16)],
     delay_between_migrations: Duration,
@@ -813,7 +786,7 @@ pub async fn migrate_channels_to_different_nodes(
 /// Trigger a failover on a replica node.
 /// Returns true if failover was initiated successfully.
 pub async fn trigger_failover(
-    connection: &mut ClusterConnection,
+    connection: &mut ClusterConnection<GlideConnection>,
     replica: &ClusterNodeInfo,
 ) -> bool {
     let cmd = redis::cmd("CLUSTER").arg("FAILOVER").to_owned();
@@ -849,7 +822,7 @@ pub async fn trigger_failover(
 
 /// Wait for a node to become primary.
 pub async fn wait_for_node_to_become_primary(
-    connection: &mut ClusterConnection,
+    connection: &mut ClusterConnection<GlideConnection>,
     node_id: &str,
     timeout: Duration,
 ) -> bool {
@@ -897,6 +870,38 @@ pub async fn wait_for_pubsub_state(
                 return true;
             }
         } else if expected_channels.is_empty() {
+            return true;
+        }
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// Wait until every given subscription is active on an address different from the one it
+/// had in `subs_before`. `wait_for_pubsub_state` cannot be used for this: it passes as soon
+/// as the channel is subscribed anywhere, including the old address, before the synchronizer
+/// has reacted to a topology change.
+#[cfg(not(feature = "mock-pubsub"))]
+pub async fn wait_for_subscriptions_to_move(
+    setup: &PubSubTestSetup,
+    subs_before: &HashMap<String, PubSubSubscriptionInfo>,
+    subscriptions: &[(&[u8], PubSubSubscriptionKind)],
+    timeout: Duration,
+) -> bool {
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        let subs_after = setup.get_subscriptions_by_address();
+        let all_moved = subscriptions.iter().all(|(channel, kind)| {
+            let (changed, _, _) = verify_subscription_addresses_changed(
+                subs_before,
+                &subs_after,
+                std::slice::from_ref(&channel.to_vec()),
+                *kind,
+            );
+            changed == 1
+        });
+        if all_moved {
             return true;
         }
 
@@ -1024,4 +1029,44 @@ pub fn verify_subscription_addresses_changed(
     }
 
     (changed, unchanged, not_found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_start_script_output() {
+        let script_output = r#"
+INFO:root:## Executing cluster_manager.py with the following args:
+  Namespace(host='127.0.0.1', tls=False, auth=None, log='info', logfile=None, action='start', cluster_mode=True, folder_path='/Users/user/glide-for-redis/utils/clusters', ports=None, shard_count=3, replica_count=2, prefix='redis-cluster', load_module=None)
+INFO:root:2024-11-05 16:05:44.024796+00:00 Starting script for cluster /Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS
+LOG_FILE=/Users/user/glide-for-redis/utils/cluspters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS/cluster_manager.log
+SERVERS_JSON=[{"host": "127.0.0.1", "port": 39163, "pid": 59428, "is_primary": true}, {"host": "127.0.0.1", "port": 23178, "pid": 59436, "is_primary": true}, {"host": "127.0.0.1", "port": 25186, "pid": 59453, "is_primary": true}, {"host": "127.0.0.1", "port": 52500, "pid": 59432, "is_primary": false}, {"host": "127.0.0.1", "port": 48252, "pid": 59461, "is_primary": false}, {"host": "127.0.0.1", "port": 19544, "pid": 59444, "is_primary": false}, {"host": "127.0.0.1", "port": 37455, "pid": 59440, "is_primary": false}, {"host": "127.0.0.1", "port": 9282, "pid": 59449, "is_primary": false}, {"host": "127.0.0.1", "port": 19843, "pid": 59457, "is_primary": false}]
+INFO:root:Created Cluster Redis in 24.8926 seconds
+CLUSTER_FOLDER=/Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS
+CLUSTER_NODES=127.0.0.1:39163,127.0.0.1:23178,127.0.0.1:25186,127.0.0.1:52500,127.0.0.1:48252,127.0.0.1:19544,127.0.0.1:37455,127.0.0.1:9282,127.0.0.1:19843
+        "#;
+        let (folder, servers) = RedisCluster::parse_start_script_output(script_output, "");
+        assert_eq!(servers.len(), 9);
+        assert_eq!(
+            folder,
+            "/Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS"
+        );
+
+        let server_0 = servers.first().unwrap();
+        assert_eq!(server_0.pid, 59428);
+        assert_eq!(server_0.port, 39163);
+        assert_eq!(server_0.host, "127.0.0.1");
+        assert!(server_0.is_primary);
+    }
+
+    #[test]
+    #[should_panic(expected = "to know all hosts")]
+    fn test_parse_start_script_output_reports_script_errors() {
+        RedisCluster::parse_start_script_output(
+            "",
+            "Exception: Timeout exceeded trying to wait for server 127.0.0.1:6379 to know all hosts.",
+        );
+    }
 }
