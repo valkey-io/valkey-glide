@@ -711,7 +711,9 @@ struct SharedPipeWriter {
     /// [`Self::push_frame`] writes a reply to it directly when nothing is ahead of it.
     pipe_fd: i32,
     /// Set by the flush thread, under `buffer`'s lock, when it takes frames to write, and
-    /// cleared once they are in the pipe. While it is set, a new frame queues behind them.
+    /// cleared once they are all in the pipe. While it is set, a new frame queues behind them,
+    /// so a direct write never overtakes them or lands inside a frame bigger than `PIPE_BUF`
+    /// (a large pubsub message) that the flush thread is still writing in pieces.
     flushing: AtomicBool,
     /// Requests spawned to answer through this pipe and not answered yet. It only decides
     /// whether a reply is written directly, so it needs no ordering with other memory.
