@@ -2480,6 +2480,91 @@ mod standalone_client_tests {
         });
     }
 
+    /// A server that rejects the client's certificate fails client creation at once with
+    /// the server's TLS alert, instead of retrying until `connection_timeout` runs out.
+    /// Covers a client that sends no certificate and one whose certificate is from a CA
+    /// the server doesn't trust.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_rejected_client_certificate_fails_client_creation_at_once(
+        #[values(false, true)] untrusted_client_cert: bool,
+    ) {
+        block_on_all(async move {
+            let server_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
+            let tls_paths = build_tls_file_paths(&server_tempdir);
+            let ca_cert = tls_paths.read_ca_cert_as_bytes();
+            let port = get_available_port();
+            let server = RedisServer::new_with_addr_tls_modules_and_spawner(
+                redis::ConnectionAddr::TcpTls {
+                    host: IP_ADDRESS_V4.to_string(),
+                    port,
+                    insecure: false,
+                    tls_params: None,
+                },
+                Some(tls_paths.clone()),
+                &[],
+                true,
+                |cmd| cmd.spawn().expect("Failed to spawn server"),
+            );
+            // Listening, so the time bound below measures only the failed creation. The
+            // server requires a client certificate, so the readiness check sends a trusted one.
+            let trusted_client = redis::retrieve_tls_certificates(redis::TlsCertificates {
+                client_tls: Some(redis::ClientTlsConfig {
+                    client_cert: tls_paths.read_redis_cert_as_bytes(),
+                    client_key: tls_paths.read_redis_key_as_bytes(),
+                }),
+                root_cert: Some(ca_cert.clone()),
+            })
+            .expect("Failed to load the trusted client certificate");
+            wait_for_server_to_become_ready(&redis::ConnectionAddr::TcpTls {
+                host: IP_ADDRESS_V4.to_string(),
+                port,
+                insecure: false,
+                tls_params: Some(trusted_client),
+            })
+            .await;
+
+            let mut request = create_connection_request(
+                &[server.get_client_addr()],
+                &TestConfiguration {
+                    use_tls: true,
+                    shared_server: false,
+                    root_certs: vec![ca_cert],
+                    ..Default::default()
+                },
+            );
+            // Kept until the end of the test, so the certificate files stay on disk.
+            let client_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
+            if untrusted_client_cert {
+                let other_ca = build_tls_file_paths(&client_tempdir);
+                request.client_cert = other_ca.read_redis_cert_as_bytes().into();
+                request.client_key = other_ca.read_redis_key_as_bytes().into();
+            }
+            request.connection_timeout = 5_000;
+
+            let start = std::time::Instant::now();
+            let err = match GlideClient::new(request.into(), None).await {
+                Ok(_) => panic!("client creation should fail"),
+                Err(err) => err,
+            };
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(2),
+                "creation should fail at once, took {elapsed:?}: {err}"
+            );
+            let expected_alert = if untrusted_client_cert {
+                "UnknownCA"
+            } else {
+                "CertificateRequired"
+            };
+            assert!(
+                err.to_string().contains(expected_alert),
+                "the error should name the server's TLS alert, got: {err}"
+            );
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]

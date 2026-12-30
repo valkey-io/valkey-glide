@@ -1215,7 +1215,12 @@ impl MultiplexedConnection {
                     result?;
                     driver
                 }
-                futures_util::future::Either::Right(((), _)) => {
+                futures_util::future::Either::Right(((), auth)) => {
+                    // The driver stops when the connection fails, after failing the setup
+                    // command in flight with the cause, such as the TLS alert of a server
+                    // that rejects the client certificate. Report that cause. The
+                    // connection is closed, so the setup finishes at once.
+                    auth.await?;
                     return Err(RedisError::from((
                         crate::ErrorKind::IoError,
                         "Multiplexed connection driver unexpectedly terminated",
