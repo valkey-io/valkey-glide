@@ -5801,7 +5801,7 @@ export function runBaseTests(config: {
                 ]);
 
                 // Now it should throw a NOSCRIPT error
-                await expect(client.invokeScript(script2)).rejects.toThrowError(
+                await expect(client.invokeScript(script2)).rejects.toThrow(
                     /^NOSCRIPT /,
                 );
             }, protocol);
@@ -10535,7 +10535,7 @@ export function runBaseTests(config: {
                     };
                     await expect(
                         client.flushall({ route: replicaRoute }),
-                    ).rejects.toThrowError();
+                    ).rejects.toThrow();
                 }
             }, protocol);
         },
