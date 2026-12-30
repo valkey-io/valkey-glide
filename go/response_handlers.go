@@ -1580,6 +1580,7 @@ func handleNodeFunctionStatsResponse(response *C.struct_CommandResponse) (models
 	return internal.ConvertNodeFunctionStats(nodeMap), nil
 }
 
+// parseFunctionStatsMap reads a FUNCTION STATS reply into a map and frees the reply.
 func parseFunctionStatsMap(response *C.struct_CommandResponse) (map[string]any, error) {
 	defer C.free_command_response(response)
 
