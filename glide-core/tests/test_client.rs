@@ -6690,56 +6690,60 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// Start a TLS standalone server, or a 3-primary TLS cluster, that requires a
+    /// client certificate signed by the CA in `tls_paths`, and return it with the
+    /// addresses to connect to.
+    async fn start_mtls_backing(
+        use_cluster: bool,
+        tls_paths: &TlsFilePaths,
+    ) -> (BackingServer, Vec<redis::ConnectionAddr>) {
+        if use_cluster {
+            let cluster = RedisCluster::new_with_mtls(3, 0, tls_paths.clone());
+            let addresses = cluster.get_server_addresses();
+            return (BackingServer::Cluster(Some(cluster)), addresses);
+        }
+        let server = RedisServer::new_with_addr_tls_modules_and_spawner(
+            redis::ConnectionAddr::TcpTls {
+                host: "127.0.0.1".to_string(),
+                port: get_available_port(),
+                insecure: false,
+                tls_params: None,
+            },
+            Some(tls_paths.clone()),
+            &[],
+            true,
+            |cmd| cmd.spawn().expect("Failed to spawn server"),
+        );
+        let addresses = vec![server.get_client_addr()];
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        (BackingServer::Standalone(Some(server)), addresses)
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
     fn test_mtls_cert_rotation_reconnect(#[values(false, true)] use_cluster: bool) {
         block_on_all(async move {
-            // TODO #6532: the cluster arm is skipped because the Rust cluster
-            // harness (tests/utilities/cluster.rs, `execute_cluster_script`) never
-            // passes `--tls-auth-clients` to cluster_manager.py, which defaults it
-            // off, so a cluster started here cannot enforce client-cert auth. Once
-            // the harness passes the flag through, run the full rotation+reconnect
-            // flow here for use_cluster == true instead of returning early.
-            if use_cluster {
-                println!(
-                    "Skipping cluster arm: the Rust cluster harness does not pass \
-                     --tls-auth-clients, so this cluster does not require client \
-                     certs; cluster mTLS cert rotation is exercised in redis-rs \
-                     test_cluster_async::mtls_test"
-                );
-                return;
-            }
-
             let tempdir = tempfile::tempdir().expect("Failed to create temp dir");
             let tls_paths = build_tls_file_paths(&tempdir);
 
             let client_cert = tempdir.path().join("client.crt");
             let client_key = tempdir.path().join("client.key");
 
-            rotate_client_cert_and_key(&tls_paths, &client_cert, &client_key);
+            rotate_client_cert_and_key_with_cn(&tls_paths, &client_cert, &client_key, "alice");
 
-            let server = RedisServer::new_with_addr_tls_modules_and_spawner(
-                redis::ConnectionAddr::TcpTls {
-                    host: "127.0.0.1".to_string(),
-                    port: get_available_port(),
-                    insecure: false,
-                    tls_params: None,
-                },
-                Some(tls_paths.clone()),
-                &[],
-                true,
-                |cmd| cmd.spawn().expect("Failed to spawn server"),
-            );
-
-            let server_addr = server.get_client_addr();
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let (server, addresses) = start_mtls_backing(use_cluster, &tls_paths).await;
 
             let ca_cert_bytes = tls_paths.read_ca_cert_as_bytes();
 
             let configuration = TestConfiguration {
                 use_tls: true,
                 shared_server: false,
+                cluster_mode: if use_cluster {
+                    ClusterMode::Enabled
+                } else {
+                    ClusterMode::Disabled
+                },
                 client_cert_path: Some(client_cert.to_string_lossy().to_string()),
                 client_key_path: Some(client_key.to_string_lossy().to_string()),
                 root_certs: vec![ca_cert_bytes],
@@ -6747,16 +6751,53 @@ pub(crate) mod shared_client_tests {
                 ..Default::default()
             };
 
-            let connection_request =
-                create_connection_request(std::slice::from_ref(&server_addr), &configuration);
+            let connection_request = create_connection_request(&addresses, &configuration);
 
             let client = Client::new(connection_request.into(), None)
                 .await
                 .expect("Failed to create mTLS client");
-            let mut test_basics = TestBasics {
-                server: BackingServer::Standalone(Some(server)),
-                client,
-            };
+            let mut test_basics = TestBasics { server, client };
+
+            // `CLIENT INFO` goes to a random node in cluster mode; pin both reads to
+            // the key's primary so the client ids come from the same server.
+            // Standalone ignores the route.
+            let client_info_route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                Route::new(get_slot(b"mtls_test_key"), SlotAddr::Master),
+            ));
+
+            // Both certificates come from the same CA, so the server accepts either.
+            // On Valkey 9.0+, `tls-auth-clients-user CN` logs each new connection in
+            // as the user named by its certificate's CN, so `ACL WHOAMI` shows which
+            // certificate a reconnect presented.
+            let cn_names_user = version_greater_or_equal(&mut test_basics.client, "9.0.0").await;
+            if cn_names_user {
+                let all_nodes = RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllNodes,
+                    Some(redis::cluster_routing::ResponsePolicy::AllSucceeded),
+                ));
+                for user in ["alice", "bob"] {
+                    let mut cmd = redis::cmd("ACL");
+                    cmd.arg("SETUSER")
+                        .arg(user)
+                        .arg("on")
+                        .arg("nopass")
+                        .arg("~*")
+                        .arg("&*")
+                        .arg("+@all");
+                    test_basics
+                        .client
+                        .send_command(&mut cmd, Some(all_nodes.clone()))
+                        .await
+                        .expect("ACL SETUSER should succeed");
+                }
+                let mut cmd = redis::cmd("CONFIG");
+                cmd.arg("SET").arg("tls-auth-clients-user").arg("CN");
+                test_basics
+                    .client
+                    .send_command(&mut cmd, Some(all_nodes))
+                    .await
+                    .expect("CONFIG SET tls-auth-clients-user should succeed");
+            }
 
             let mut set_cmd = redis::cmd("SET");
             set_cmd.arg("mtls_test_key").arg("value_before_rotation");
@@ -6782,7 +6823,7 @@ pub(crate) mod shared_client_tests {
             client_info_cmd.arg("CLIENT").arg("INFO");
             let initial_info_response = test_basics
                 .client
-                .send_command(&mut client_info_cmd, None)
+                .send_command(&mut client_info_cmd, Some(client_info_route.clone()))
                 .await
                 .expect("CLIENT INFO should succeed");
             let initial_info = match initial_info_response {
@@ -6796,7 +6837,7 @@ pub(crate) mod shared_client_tests {
             let initial_client_id =
                 extract_client_id(&initial_info).expect("Failed to extract initial client ID");
 
-            rotate_client_cert_and_key(&tls_paths, &client_cert, &client_key);
+            rotate_client_cert_and_key_with_cn(&tls_paths, &client_cert, &client_key, "bob");
 
             tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 
@@ -6807,7 +6848,10 @@ pub(crate) mod shared_client_tests {
                 let mut client = test_basics.client.clone();
                 let mut cmd = redis::Cmd::new();
                 cmd.arg("CLIENT").arg("INFO");
-                let response = client.send_command(&mut cmd, None).await.ok()?;
+                let response = client
+                    .send_command(&mut cmd, Some(client_info_route.clone()))
+                    .await
+                    .ok()?;
                 match response {
                     Value::BulkString(bytes) => Some(String::from_utf8_lossy(&bytes).to_string()),
                     Value::VerbatimString { text, .. } => Some(text),
@@ -6823,6 +6867,24 @@ pub(crate) mod shared_client_tests {
                 "Client ID should differ after reconnect (was {}, now {})",
                 initial_client_id, new_client_id
             );
+
+            if cn_names_user {
+                let whoami = retry(|| async {
+                    let mut client = test_basics.client.clone();
+                    let mut cmd = redis::cmd("ACL");
+                    cmd.arg("WHOAMI");
+                    let response = client
+                        .send_command(&mut cmd, Some(client_info_route.clone()))
+                        .await
+                        .ok()?;
+                    Some(reply_as_string(response))
+                })
+                .await;
+                assert_eq!(
+                    whoami, "bob",
+                    "the reconnect must present the rotated certificate"
+                );
+            }
 
             let mut set_cmd2 = redis::cmd("SET");
             set_cmd2.arg("mtls_test_key").arg("value_after_rotation");
@@ -6851,16 +6913,11 @@ pub(crate) mod shared_client_tests {
     /// so a scoped connection that drops the parent's `tls_params` fails the
     /// handshake twice over: it offers no client certificate, and it verifies the
     /// server against system roots rather than the test CA.
-    ///
-    /// Standalone only, for the same reason as `test_mtls_cert_rotation_reconnect`
-    /// (see TODO #6532): the Rust cluster harness never passes
-    /// `--tls-auth-clients` to `cluster_manager.py`, which defaults it off, so a
-    /// cluster started here cannot require client certificates.
     #[cfg(feature = "proto")]
     #[rstest]
     #[serial_test::serial]
-    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_scope_inherits_parent_mtls_cert_material() {
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_scope_inherits_parent_mtls_cert_material(#[values(false, true)] use_cluster: bool) {
         block_on_all(async move {
             let tempdir = tempfile::tempdir().expect("Failed to create temp dir");
             let tls_paths = build_tls_file_paths(&tempdir);
@@ -6869,24 +6926,16 @@ pub(crate) mod shared_client_tests {
             let client_key = tempdir.path().join("client.key");
             rotate_client_cert_and_key(&tls_paths, &client_cert, &client_key);
 
-            let server = RedisServer::new_with_addr_tls_modules_and_spawner(
-                redis::ConnectionAddr::TcpTls {
-                    host: "127.0.0.1".to_string(),
-                    port: get_available_port(),
-                    insecure: false,
-                    tls_params: None,
-                },
-                Some(tls_paths.clone()),
-                &[],
-                true,
-                |cmd| cmd.spawn().expect("Failed to spawn server"),
-            );
-            let server_addr = server.get_client_addr();
-            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let (backing, addresses) = start_mtls_backing(use_cluster, &tls_paths).await;
 
             let configuration = TestConfiguration {
                 use_tls: true,
                 shared_server: false,
+                cluster_mode: if use_cluster {
+                    ClusterMode::Enabled
+                } else {
+                    ClusterMode::Disabled
+                },
                 client_cert_path: Some(client_cert.to_string_lossy().to_string()),
                 client_key_path: Some(client_key.to_string_lossy().to_string()),
                 root_certs: vec![tls_paths.read_ca_cert_as_bytes()],
@@ -6895,14 +6944,12 @@ pub(crate) mod shared_client_tests {
             };
 
             let client = Client::new(
-                create_connection_request(std::slice::from_ref(&server_addr), &configuration)
-                    .into(),
+                create_connection_request(&addresses, &configuration).into(),
                 None,
             )
             .await
             .expect("Failed to create mTLS client");
 
-            let backing = BackingServer::Standalone(Some(server));
             let bytes = scope_request_bytes(&backing, &configuration);
             let key = generate_random_string(10);
             let routing_slot = glide_core::pool::slot_for_key(key.as_bytes());
@@ -6927,7 +6974,6 @@ pub(crate) mod shared_client_tests {
     }
 
     /// `ACL WHOAMI` / `CLIENT INFO`-style single-line reply as a `String`.
-    #[cfg(feature = "proto")]
     fn reply_as_string(value: Value) -> String {
         match value {
             Value::BulkString(bytes) => String::from_utf8_lossy(&bytes).to_string(),
