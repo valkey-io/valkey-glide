@@ -95,11 +95,18 @@ pub(crate) fn convert_to_expected_type(
         },
         ExpectedReturnType::MapOfStringToDouble => match value {
             Value::Nil => Ok(value),
-            Value::Map(map) => convert_inner_map_by_type(
-                map,
-                Some(ExpectedReturnType::BulkString),
-                Some(ExpectedReturnType::Double),
-            ),
+            Value::Map(map) => {
+                let result = map
+                    .into_iter()
+                    .map(|(key, inner_value)| {
+                        let key_str = convert_to_expected_type(key, Some(ExpectedReturnType::BulkString))?;
+                        let value_converted = convert_to_expected_type(inner_value, Some(ExpectedReturnType::Double))?;
+                        Ok((key_str, value_converted))
+                    })
+                    .collect::<RedisResult<_>>();
+
+                result.map(Value::Map)
+            }
             Value::Array(array) => convert_array_to_map_by_type(
                 array,
                 Some(ExpectedReturnType::BulkString),
