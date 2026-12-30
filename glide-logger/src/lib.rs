@@ -109,6 +109,8 @@ impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for LazyRollingFileAppe
     type Writer = RollingWriter<'a>;
     fn make_writer(&'a self) -> Self::Writer {
         let file_appender = self.file_appender.get_or_init(|| {
+            // `RollingFileAppender::new` panics when the log file can't be created.
+            let _creating = CreatingLogFile::enter();
             RollingFileAppender::new(
                 self.rotation.clone(),
                 self.directory.clone(),
@@ -281,31 +283,32 @@ fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
-        // A panic raised inside a log call (for example a log file that cannot be created)
-        // must not be logged again: the logger is half way through that call and would block.
-        if !IN_LOG_CALL.get() {
+        // A panic raised while this thread creates the log file must not be logged again:
+        // logging would wait forever on that half-created file. This covers every log event,
+        // from a `log_*` call or straight from `tracing` (as in redis-rs).
+        if !CREATING_LOG_FILE.get() {
             log_error("panic", info.to_string());
         }
     }));
 }
 
 thread_local! {
-    static IN_LOG_CALL: Cell<bool> = const { Cell::new(false) };
+    static CREATING_LOG_FILE: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Marks this thread as inside a log call until dropped, also when the call unwinds.
-struct InLogCall;
+/// Marks this thread as creating the log file until dropped, also when the creation unwinds.
+struct CreatingLogFile;
 
-impl InLogCall {
+impl CreatingLogFile {
     fn enter() -> Self {
-        IN_LOG_CALL.set(true);
-        InLogCall
+        CREATING_LOG_FILE.set(true);
+        CreatingLogFile
     }
 }
 
-impl Drop for InLogCall {
+impl Drop for CreatingLogFile {
     fn drop(&mut self) {
-        IN_LOG_CALL.set(false);
+        CREATING_LOG_FILE.set(false);
     }
 }
 
@@ -320,7 +323,6 @@ macro_rules! create_log {
             };
             let message_ref = message.as_ref();
             let identifier_ref = log_identifier.as_ref();
-            let _in_log_call = InLogCall::enter();
             event!(
                 tracing::Level::$uppercase_level,
                 "{identifier_ref} - {message_ref}"

@@ -1,7 +1,7 @@
 /**
  * Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
  */
-use glide_logger::{Level, init, log_error};
+use glide_logger::{Level, init};
 use std::{
     fs, panic,
     sync::{
@@ -37,13 +37,14 @@ fn panic_hook_logs_the_panic_and_its_location() {
     assert!(logged.contains(&format!("{}:{line}:", file!())), "{logged}");
 
     // A panic raised by the logger itself, here a log file whose parent is a regular file,
-    // must not block the hook.
+    // must not block the hook, also for an event sent straight through `tracing`, as redis-rs
+    // does, rather than through `log_*`.
     let not_a_dir = dir.join("not-a-dir");
     fs::write(&not_a_dir, "").unwrap();
     init(Some(Level::Error), not_a_dir.join("x.log").to_str());
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
-        let _ = panic::catch_unwind(|| log_error("test", "first line"));
+        let _ = panic::catch_unwind(|| tracing::error!(target: "redis", "first line"));
         done.send(()).unwrap();
     });
     let result = finished.recv_timeout(Duration::from_secs(10));
