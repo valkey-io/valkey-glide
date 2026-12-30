@@ -2138,6 +2138,84 @@ mod pool_credential_provider_tests {
         assert!((1..=5).contains(&calls), "provider called {calls} times");
     }
 
+    /// Fails the first call for each provider id, then returns credentials.
+    unsafe extern "C-unwind" fn recovering_provider(
+        client_id: usize,
+        access_key_id_buf: *mut u8,
+        access_key_id_buf_len: usize,
+        access_key_id_len: *mut usize,
+        secret_access_key_buf: *mut u8,
+        secret_access_key_buf_len: usize,
+        secret_access_key_len: *mut usize,
+        _session_token_buf: *mut u8,
+        _session_token_buf_len: usize,
+        session_token_len: *mut usize,
+        expires_at_epoch_millis: *mut i64,
+    ) -> u8 {
+        {
+            let mut seen = SEEN_IDS.lock().unwrap();
+            let first = !seen.contains(&client_id);
+            seen.push(client_id);
+            if first {
+                return 0;
+            }
+        }
+        let key = b"key";
+        if key.len() > access_key_id_buf_len || key.len() > secret_access_key_buf_len {
+            return 0;
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(key.as_ptr(), access_key_id_buf, key.len());
+            std::ptr::copy_nonoverlapping(key.as_ptr(), secret_access_key_buf, key.len());
+            *access_key_id_len = key.len();
+            *secret_access_key_len = key.len();
+            *session_token_len = 0;
+            *expires_at_epoch_millis = 0;
+        }
+        1
+    }
+
+    /// After a create fails and the retry seats a client, the pool creates
+    /// further clients, so the seat ended the backoff.
+    #[rstest::rstest]
+    #[case::try_acquire(CreatePath::TryAcquire, PROVIDER_ID + 6)]
+    #[case::acquire_blocking(CreatePath::AcquireBlocking, PROVIDER_ID + 7)]
+    fn a_pool_creates_more_clients_after_a_failed_create_recovers(
+        #[case] path: CreatePath,
+        #[case] provider_id: usize,
+    ) {
+        // A lazy request fetches a token at create and connects to nothing.
+        let pool_id = create_with(
+            &request(true, false, true),
+            0,
+            Some(recovering_provider),
+            provider_id,
+        ) as u64;
+        assert!(glide_pool_try_acquire(pool_id) < 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while glide_pool_metrics(pool_id).total != 0 {
+            assert!(Instant::now() < deadline, "the first create never failed");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        let acquire = || {
+            if matches!(path, CreatePath::AcquireBlocking) {
+                return glide_pool_acquire_blocking(pool_id, 5_000);
+            }
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                let lease = glide_pool_try_acquire(pool_id);
+                if lease >= 0 || Instant::now() >= deadline {
+                    return lease;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(acquire() >= 0, "the retry created no client");
+        assert!(acquire() >= 0, "the pool created no second client");
+        glide_pool_destroy(pool_id);
+    }
+
     static STALLED_CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     static STALLED_RELEASED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
