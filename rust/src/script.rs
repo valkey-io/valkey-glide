@@ -1,5 +1,6 @@
 // Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
-//! Lua script helper (`Script`): SHA-caching `EVALSHA` with `EVAL` fallback.
+//! Lua script helper (`Script`): SHA-caching `EVALSHA` that loads the script with `SCRIPT LOAD`
+//! and retries when the server does not have it cached.
 //!
 //!
 //! ```rust,no_run
@@ -197,11 +198,11 @@ impl ScriptInvocation<'_> {
         self
     }
 
-    /// Executes the script using [`EVALSHA`], with automatic fallback to
-    /// [`EVAL`] if the script is not cached on the server.
+    /// Executes the script using [`EVALSHA`]. If the node does not have the script cached yet,
+    /// it is loaded with [`SCRIPT LOAD`] and invoked again.
     ///
     /// [`EVALSHA`]: https://valkey.io/commands/evalsha/
-    /// [`EVAL`]: https://valkey.io/commands/eval/
+    /// [`SCRIPT LOAD`]: https://valkey.io/commands/script-load/
     pub async fn invoke_async<C: ScriptInvoke, T: FromValkeyValue>(
         &self,
         con: &C,
@@ -230,11 +231,7 @@ impl ScriptInvocation<'_> {
         T::from_owned_valkey_value(value)
     }
 
-    /// Executes the script on a **blocking** connection using [`EVALSHA`],
-    /// with automatic fallback to [`EVAL`] if the script is not cached on the server.
-    ///
-    /// [`EVALSHA`]: https://valkey.io/commands/evalsha/
-    /// [`EVAL`]: https://valkey.io/commands/eval/
+    /// [`Self::invoke_async`] on a **blocking** connection.
     #[cfg(feature = "sync")]
     pub fn invoke<C: ScriptInvokeSync, T: FromValkeyValue>(&self, con: &C) -> ValkeyResult<T> {
         let value = con.glide_invoke_script(&self.script.hash, &self.keys, &self.args, false)?;
