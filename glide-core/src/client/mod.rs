@@ -1652,6 +1652,11 @@ impl Client {
                             "connection attempt timed out".to_string(),
                         )))
                     });
+            // kill() waits for this attempt: the command that waited through it fails as
+            // closed, and a connection the attempt opened is dropped, which closes it.
+            if self.killed.load(Ordering::Acquire) {
+                return Err(client_closed());
+            }
             let (wrapper, cert_material) = match created {
                 Ok(created) => created,
                 Err(err) => {
@@ -1696,6 +1701,9 @@ impl Client {
     /// It does not wait for other requests in flight: a blocking command
     /// (`XREADGROUP ... BLOCK`, `BLPOP`, ...) is cut off and the server discards it. Pending
     /// requests fail with `ClientClosed`. The client must not be used afterwards.
+    ///
+    /// During a lazy client's first connect it waits for that attempt to end, which takes at
+    /// most the connection timeout plus 500 ms.
     pub async fn kill(&self) {
         // Set first: a lazy client that has not connected yet checks this flag under the
         // write lock in get_or_initialize_client and refuses to connect.
@@ -9346,6 +9354,60 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), kill)
             .await
             .expect("the kill ends once the SET has");
+    }
+
+    /// A command waiting on a lazy client's first connect fails as closed once `kill()` has
+    /// run, not with the error of the attempt it waited through.
+    #[tokio::test]
+    async fn kill_during_a_lazy_connect_fails_its_command_as_closed() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        // The attempt waits on INFO REPLICATION until it gives up.
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"INFO",
+                received: received.clone(),
+                release: Arc::new(Notify::new()),
+                closed: Arc::new(Notify::new()),
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            ..Default::default()
+        };
+        let bound = super::creation_timeout(&request);
+        let client = Client::new(request, None).await.expect("a lazy client");
+        let mut sender = client.clone();
+        let ping =
+            tokio::spawn(async move { sender.send_command(&mut redis::cmd("PING"), None).await });
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .expect("the attempt sends INFO");
+
+        // Polled once: the kill is marked, and it waits for the attempt.
+        let kill = client.kill();
+        tokio::pin!(kill);
+        assert!(futures::poll!(&mut kill).is_pending());
+        let reply = tokio::time::timeout(bound * 2, ping)
+            .await
+            .expect("the attempt gives up")
+            .expect("the PING task does not panic");
+        assert_eq!(
+            reply.map_err(|err| err.kind()),
+            Err(redis::ErrorKind::ClientClosed)
+        );
+        tokio::time::timeout(Duration::from_secs(1), kill)
+            .await
+            .expect("the kill ends with the attempt");
     }
 
     /// The standalone request future holds its in-flight slot for as long as the
