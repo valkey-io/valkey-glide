@@ -25,7 +25,7 @@ This file provides AI agents with the minimum but sufficient context to work pro
 **ffi/:** Builds as `staticlib` + `rlib` + `cdylib` (`[lib] crate-type` in `ffi/Cargo.toml`) — it's the one crate here meant to be linked into non-Rust binaries. Consumed by the Go (CGO) and both Python (CFFI) bindings; Java and Node do **not** go through `ffi/` (JNI and NAPI link `glide-core` more directly through their own Rust glue in `java/src/` and `node/rust-client/`).
 **glide-telemetry:** OpenTelemetry span/metrics export, consumed by `glide-core`'s `telemetry` support and the native Rust client.
 **glide-logger:** The only crate with zero internal dependencies; a shared logger used by every other crate including `ffi/`.
-**MSRV / edition:** `glide-core`, `ffi`, `glide-telemetry`, `glide-logger` don't pin a `rust-version` yet (`# TODO #7175` in each) and are `edition = "2024"`. The redis-rs fork is different: it pins `rust-version = "1.71"` and `edition = "2021"` (and is BSD-3-Clause, not Apache-2.0 — matters for `cargo deny` and new-file headers in that tree). Don't assume a shared MSRV floor.
+**MSRV / edition:** `glide-core`, `ffi`, `glide-telemetry`, `glide-logger` don't pin a `rust-version` yet (`# TODO #7175` in each) and are `edition = "2024"`. The redis-rs fork is different: it pins `rust-version = "1.95"` (the Rust client's MSRV) and `edition = "2021"` (and is BSD-3-Clause, not Apache-2.0 — matters for `cargo deny` and new-file headers in that tree). Don't assume a shared MSRV floor.
 
 ## Build and Test Rules (Agents)
 
@@ -174,7 +174,7 @@ glide-logger/
 ## Quick Facts for Reasoners
 
 **Crates:** `glide-core` (`glide_core`), `glide-core-engine` (redis-rs fork, lib `redis`), `glide-ffi`, `glide-telemetry`, `glide-logger` — independent crates, no cargo workspace
-**MSRV:** not yet pinned (`# TODO #7175` in each `Cargo.toml`) — unlike `rust/`, which pins 1.94.1
+**MSRV:** not yet pinned (`# TODO #7175` in each `Cargo.toml`) — unlike `rust/` and the redis-rs fork, which pin 1.95
 **Consumed by:** Go + both Python clients via `ffi/`; Node via `node/rust-client/`; Java via `java/src/`; the native Rust client directly
 **RESP2/3 normalization:** `glide-core/src/client/value_conversion.rs`
 **Test caveats:** `glide-core` needs feature flags (`proto,socket-layer,standalone_heartbeat`); `glide-telemetry`/`glide-logger` need `--test-threads=1`; `ffi/miri-tests/` runs under Miri (nightly)

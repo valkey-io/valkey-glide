@@ -12,8 +12,8 @@ homepage = "https://valkey.io/valkey-glide/"
 repository = "https://github.com/valkey-io/valkey-glide"
 
 # Build
-# TODO #7175: Align rust-version and edition with the Rust client.
-rust-version = "1.71"
+# TODO #7175: Align the edition with the Rust client.
+rust-version = "1.95"
 edition = "2021"
 
 [package.metadata.docs.rs]
