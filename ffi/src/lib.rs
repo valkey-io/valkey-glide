@@ -575,7 +575,8 @@ mod tests_foreign_callbacks {
     fn assert_in_forked_child(check: impl FnOnce() -> bool) {
         let child = unsafe { libc::fork() };
         if child == 0 {
-            unsafe { libc::_exit(if check() { 0 } else { 1 }) };
+            let passed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(check));
+            unsafe { libc::_exit(if passed.unwrap_or(false) { 0 } else { 1 }) };
         }
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
