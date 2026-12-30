@@ -3036,12 +3036,18 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createMonitorClient
                 });
 
             let monitor = jni_client::get_runtime()
-                .block_on(glide_core::client::MonitorClient::new(
-                    &address,
-                    redis_connection_info,
-                    tls_mode,
-                    on_line,
-                ))
+                .block_on(async {
+                    let tls_params =
+                        glide_core::client::MonitorClient::tls_params(&proto_request).await?;
+                    glide_core::client::MonitorClient::new_with_tls_params(
+                        &address,
+                        redis_connection_info,
+                        tls_mode,
+                        tls_params,
+                        on_line,
+                    )
+                    .await
+                })
                 .map_err(|e| FFIError::Logger(format!("Failed to create MonitorClient: {e}")))?;
 
             let id = NEXT_MONITOR_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

@@ -194,10 +194,18 @@ impl MonitorClient {
         Ok(())
     }
 
-    pub async fn new(
+    /// The mock engine has no `TlsConnParams`; the FFI only passes the value through.
+    pub async fn tls_params(
+        _request: &crate::connection_request::ConnectionRequest,
+    ) -> redis::RedisResult<Option<()>> {
+        Ok(None)
+    }
+
+    pub async fn new_with_tls_params(
         _address: &NodeAddress,
         _redis_connection_info: redis::RedisConnectionInfo,
         _tls_mode: TlsMode,
+        _tls_params: Option<()>,
         _on_line: MonitorLineCallback,
     ) -> redis::RedisResult<Self> {
         Ok(MonitorClient)

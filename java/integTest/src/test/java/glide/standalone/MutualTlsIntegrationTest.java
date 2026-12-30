@@ -2,10 +2,13 @@
 package glide.standalone;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import glide.TestUtilities;
 import glide.api.GlideClient;
+import glide.api.MonitorClient;
+import glide.api.models.commands.MonitorMsg;
 import glide.api.models.configuration.AdvancedGlideClientConfiguration;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.NodeAddress;
@@ -16,10 +19,13 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.List;
+import java.util.UUID;
 import java.util.concurrent.ExecutionException;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * Integration tests that verify mutual TLS behaviour end to end.
@@ -36,6 +42,7 @@ public class MutualTlsIntegrationTest {
     private static byte[] clientCert;
     private static byte[] clientKey;
     private static byte[] caCert;
+    private static Path tlsDir;
 
     @BeforeAll
     static void setup() throws IOException, InterruptedException {
@@ -51,7 +58,7 @@ public class MutualTlsIntegrationTest {
         List<NodeAddress> nodes = mtlsCluster.getNodesAddr();
         nodeAddr = nodes.get(0);
 
-        Path tlsDir =
+        tlsDir =
                 Paths.get(System.getProperty("user.dir"))
                         .getParent()
                         .getParent()
@@ -88,6 +95,39 @@ public class MutualTlsIntegrationTest {
 
         try (GlideClient client = GlideClient.createClient(config).get()) {
             assertEquals("PONG", client.ping().get());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void testMonitorClientCertAcceptedByServerRequiringOne(boolean pathBased) throws Exception {
+        TlsAdvancedConfiguration.TlsAdvancedConfigurationBuilder tls =
+                TlsAdvancedConfiguration.builder().rootCertificates(caCert);
+        if (pathBased) {
+            tls.useMutualTlsWithReload(
+                    tlsDir.resolve("server.crt").toString(), tlsDir.resolve("server.key").toString());
+        } else {
+            tls.useMutualTls(clientCert, clientKey);
+        }
+        GlideClientConfiguration config =
+                GlideClientConfiguration.builder()
+                        .address(nodeAddr)
+                        .useTLS(true)
+                        .advancedConfiguration(
+                                AdvancedGlideClientConfiguration.builder()
+                                        .tlsAdvancedConfiguration(tls.build())
+                                        .build())
+                        .build();
+        String key = "monitor-mtls-" + UUID.randomUUID();
+
+        try (MonitorClient monitor = MonitorClient.create(config);
+                GlideClient client = GlideClient.createClient(config).get()) {
+            client.set(key, "value").get();
+            MonitorMsg msg = monitor.getMonitorMessage(10000);
+            while (msg != null && !msg.getArgs().contains(key)) {
+                msg = monitor.getMonitorMessage(10000);
+            }
+            assertNotNull(msg, "the monitor should receive the SET");
         }
     }
 

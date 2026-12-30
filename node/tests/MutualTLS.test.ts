@@ -8,6 +8,7 @@ import { ValkeyCluster } from "../../utils/TestUtils.js";
 import {
     GlideClient,
     GlideClusterClient,
+    GlideMonitorClient,
     Logger,
     ProtocolVersion,
 } from "../build-ts";
@@ -103,6 +104,52 @@ describe("mTLS integration", () => {
                 expect(result).toBe("PONG");
             } finally {
                 await client.close();
+            }
+        },
+        TIMEOUT,
+    );
+
+    it(
+        "monitor client with cert+key receives commands from server requiring client cert",
+        async () => {
+            const config = {
+                ...getClientConfigurationOption(
+                    mtlsCluster.getAddresses(),
+                    ProtocolVersion.RESP2,
+                    { requestTimeout: TLS_REQUEST_TIMEOUT },
+                ),
+                useTLS: true,
+                advancedConfiguration: {
+                    tlsAdvancedConfiguration: {
+                        rootCertificates: caCertData,
+                        mutualTls: {
+                            kind: "bytes" as const,
+                            clientCertificate: clientCert,
+                            clientKey: clientKey,
+                        },
+                    },
+                },
+            };
+            const monitor = await GlideMonitorClient.create(config);
+
+            try {
+                const client = await GlideClient.createClient(config);
+
+                try {
+                    const key = `monitor_mtls_${Date.now()}`;
+                    await client.set(key, "value");
+                    let line = await monitor.getNextMessage();
+
+                    while (line.command.toLowerCase() !== "set") {
+                        line = await monitor.getNextMessage();
+                    }
+
+                    expect(line.args[0]).toBe(key);
+                } finally {
+                    client.close();
+                }
+            } finally {
+                await monitor.close();
             }
         },
         TIMEOUT,

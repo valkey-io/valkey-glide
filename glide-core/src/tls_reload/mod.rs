@@ -328,7 +328,7 @@ impl redis::CertParamsProvider for CertReloadHandle {
 /// what makes torn rotations recoverable: if the cert is new but the key is still
 /// the old one, `validate_client_tls_params` rejects the pair and the caller keeps
 /// last-known-good.
-async fn load_and_validate(
+pub(crate) async fn load_and_validate(
     cert_path: &Path,
     key_path: &Path,
     root_cert: Option<&[u8]>,
