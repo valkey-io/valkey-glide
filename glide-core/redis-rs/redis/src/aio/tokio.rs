@@ -630,8 +630,8 @@ mod tests {
     }
 
     /// Keepalive is on, with the first probe after 60 s idle and then one
-    /// every 10 s, on every platform. The OS default on Linux is 2 hours, and
-    /// on Windows an empty `TcpKeepalive` sent 0 ms for both values.
+    /// every 10 s, on every platform. An empty `TcpKeepalive` would leave Linux
+    /// at its 2-hour default and send 0 ms for both values on Windows.
     #[cfg(feature = "keep-alive")]
     #[tokio::test]
     async fn test_connect_tcp_sets_keepalive_timing() {
