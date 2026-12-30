@@ -3,8 +3,8 @@
 """
 Async client-instance pool — FFI-based, backed by shared Rust pool.
 
-Same architecture as Python sync, Go, and Java pools. Uses the unified
-glide_pool_create with AsyncClient type. Responses route through the
+Same architecture as Python sync, Go, and Java pools. Uses
+glide_pool_create_with_credential_provider with AsyncClient type. Responses route through the
 shared async pipe (same as normal GlideClient.create() clients).
 """
 

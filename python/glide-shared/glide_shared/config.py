@@ -609,7 +609,8 @@ class IamAuthConfig:
             AWS credential source. Clients and client pools use it instead of
             the default AWS credential chain. A pool shares one provider across
             all its clients, so it must be safe to call from several threads.
-            A pool runs at most ``max_size`` calls of it at a time. A call
+            A pool runs at most ``max_size`` calls of it at a time, plus one
+            for the connectivity probe of each ``create()`` call. A call
             counts until it returns, even after its fetch timed out, and while
             ``max_size`` calls are running, new fetches fail at once.
             The sync pool needs a synchronous provider. The async pool accepts

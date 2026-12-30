@@ -373,7 +373,7 @@ pub unsafe extern "C" fn glide_pool_create_with_credential_provider(
             glide_logger::log_error(
                 "pool",
                 "A credential provider was supplied but the pool's connection request \
-                 contains no IAM configuration.",
+                 does not parse or contains no IAM configuration.",
             );
             return POOL_ERROR_INVALID_CONFIG;
         }
