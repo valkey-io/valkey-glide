@@ -15,7 +15,7 @@ pub(crate) enum ExpectedReturnType<'a> {
         &'a Option<ExpectedReturnType<'a>>,
         Option<&'a (dyn Fn(&Value) -> bool + Sync)>,
     ),
-    /// `{string: double}` map, used by sorted-set replies `WITHSCORES`.
+    /// `{string: double}` map for sorted-set replies with scores (ZPOPMIN, ZPOPMAX, WITHSCORES).
     MapOfStringToDouble,
     /// An array whose elements are each converted to `element_type`.
     Array {
@@ -2476,7 +2476,7 @@ mod tests {
             key_type: &Some(BulkString),
             value_type: &None,
         });
-        let scores = Some(ExpectedReturnType::MapOfStringToDouble);
+        let scores = Some(MapOfStringToDouble);
         let pairs = Some(ArrayOfPairs(&None));
         let member_scores = Some(ArrayOfPairs(&Some(Double)));
         let rank = Some(ZRankReturnType);
