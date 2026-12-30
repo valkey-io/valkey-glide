@@ -28,6 +28,7 @@ from tests.utils.cluster import ValkeyCluster
 from tests.utils.pubsub_test_utils import sync_pubsub_test_clients  # noqa: F401
 from tests.utils.utils import (
     DEFAULT_SYNC_TEST_LOG_LEVEL,
+    DEFAULT_TEST_CONNECTION_TIMEOUT_MS,
     INITIAL_PASSWORD,
     NEW_PASSWORD,
     USERNAME,
@@ -223,7 +224,7 @@ def create_sync_client(
     client_name: Optional[str] = None,
     protocol: ProtocolVersion = ProtocolVersion.RESP3,
     request_timeout: Optional[int] = 1000,
-    connection_timeout: Optional[int] = 10000,  # 10 seconds for test client creation
+    connection_timeout: Optional[int] = DEFAULT_TEST_CONNECTION_TIMEOUT_MS,
     cluster_mode_pubsub: Optional[
         GlideClusterClientConfiguration.PubSubSubscriptions
     ] = None,

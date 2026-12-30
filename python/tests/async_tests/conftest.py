@@ -25,6 +25,7 @@ from glide_shared.exceptions import ClosingError
 
 from tests.utils.cluster import ValkeyCluster
 from tests.utils.utils import (
+    DEFAULT_TEST_CONNECTION_TIMEOUT_MS,
     DEFAULT_TEST_LOG_LEVEL,
     INITIAL_PASSWORD,
     NEW_PASSWORD,
@@ -271,7 +272,7 @@ async def create_client(
     client_name: Optional[str] = None,
     protocol: ProtocolVersion = ProtocolVersion.RESP3,
     request_timeout: Optional[int] = 1000,
-    connection_timeout: Optional[int] = 10000,  # 10 seconds for test client creation
+    connection_timeout: Optional[int] = DEFAULT_TEST_CONNECTION_TIMEOUT_MS,
     cluster_mode_pubsub: Optional[
         GlideClusterClientConfiguration.PubSubSubscriptions
     ] = None,

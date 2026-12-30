@@ -21,6 +21,8 @@ import uuid
 
 import pytest
 from glide import (
+    AdvancedGlideClientConfiguration,
+    AdvancedGlideClusterClientConfiguration,
     CompressionBackend,
     CompressionConfiguration,
     GlideClient,
@@ -31,6 +33,7 @@ from glide import (
 )
 from packaging import version
 
+from tests.utils.utils import DEFAULT_TEST_CONNECTION_TIMEOUT_MS
 from tests.utils.utils import get_standalone_address as _get_standalone_address
 from tests.utils.utils import require_cluster_addresses
 
@@ -75,6 +78,9 @@ async def _create_client(cluster_mode: bool, **extra_config):  # type: ignore[re
     if cluster_mode:
         cluster_cfg = GlideClusterClientConfiguration(
             addresses=require_cluster_addresses(),
+            advanced_config=AdvancedGlideClusterClientConfiguration(
+                connection_timeout=DEFAULT_TEST_CONNECTION_TIMEOUT_MS
+            ),
             **extra_config,
         )
         return await GlideClusterClient.create(cluster_cfg)
@@ -82,6 +88,9 @@ async def _create_client(cluster_mode: bool, **extra_config):  # type: ignore[re
         _skip_standalone_if_unavailable()
         standalone_cfg = GlideClientConfiguration(
             addresses=[_get_standalone_address()],
+            advanced_config=AdvancedGlideClientConfiguration(
+                connection_timeout=DEFAULT_TEST_CONNECTION_TIMEOUT_MS
+            ),
             **extra_config,
         )
         return await GlideClient.create(standalone_cfg)
