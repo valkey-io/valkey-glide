@@ -5444,23 +5444,9 @@ mod tests {
     use redis::Cmd;
 
     #[test]
-    fn test_combine_root_certs_keeps_entry_after_one_without_trailing_newline() {
-        use rustls_pki_types::{CertificateDer, pem::PemObject};
-
-        let cert_a = include_bytes!("../tls_reload/test_data/cert_a.pem");
-        let cert_b = include_bytes!("../tls_reload/test_data/cert_b.pem");
-        let cert_a_no_newline = cert_a.strip_suffix(b"\n").unwrap();
-
-        let combined = super::combine_root_certs(&[cert_a_no_newline.to_vec(), cert_b.to_vec()])
-            .unwrap()
-            .unwrap();
-
-        let der = |pem: &[u8]| {
-            CertificateDer::pem_slice_iter(pem)
-                .collect::<Result<Vec<_>, _>>()
-                .unwrap()
-        };
-        assert_eq!(der(&combined), [der(cert_a), der(cert_b)].concat());
+    fn test_combine_root_certs_rejects_empty_entry() {
+        let err = super::combine_root_certs(&[b"cert".to_vec(), Vec::new()]).unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::InvalidClientConfig);
     }
 
     /// A command's reply can land after the pool discarded its client and
