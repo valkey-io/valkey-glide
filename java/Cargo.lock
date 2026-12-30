@@ -1075,6 +1075,7 @@ name = "glide-telemetry"
 version = "0.1.2"
 dependencies = [
  "glide-logger",
+ "libc",
  "once_cell",
  "opentelemetry",
  "opentelemetry-otlp",

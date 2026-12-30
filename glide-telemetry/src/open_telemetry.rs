@@ -1,10 +1,13 @@
 use crate::Telemetry;
 use glide_logger::log_warn;
 use once_cell::sync::OnceCell;
+use opentelemetry::global::{BoxedSpan, BoxedTracer};
+use opentelemetry::metrics::{Counter, Gauge, Meter, MeterProvider};
 use opentelemetry::trace::{
-    Span, SpanContext, SpanId, SpanKind, TraceContextExt, TraceFlags, TraceId, TraceState,
+    Span, SpanContext, SpanId, SpanKind, TraceContextExt, TraceFlags, TraceId, TraceState, Tracer,
+    TracerProvider,
 };
-use opentelemetry::{global, trace::Tracer};
+use opentelemetry::{Context, global};
 use opentelemetry_otlp::{MetricExporter, Protocol, WithExportConfig};
 use opentelemetry_sdk::error::OTelSdkError;
 use opentelemetry_sdk::metrics::SdkMeterProvider;
@@ -16,10 +19,12 @@ use opentelemetry_sdk::trace::{
 };
 use std::io::{Error, ErrorKind};
 use std::path::PathBuf;
+use std::ptr;
 use std::str::FromStr;
 #[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicPtr, Ordering};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use thiserror::Error;
 use url::Url;
@@ -200,7 +205,7 @@ fn parse_endpoint(endpoint: &str) -> Result<GlideOpenTelemetrySignalsExporter, E
 
 #[derive(Clone, Debug)]
 struct GlideSpanInner {
-    span: Arc<RwLock<opentelemetry::global::BoxedSpan>>,
+    span: Arc<RwLock<BoxedSpan>>,
     #[cfg(test)]
     reference_count: Arc<AtomicUsize>,
 }
@@ -208,13 +213,7 @@ struct GlideSpanInner {
 impl GlideSpanInner {
     /// Create new span with no parent.
     pub fn new(name: &str) -> Self {
-        let tracer = global::tracer(TRACE_SCOPE);
-        let span = Arc::new(RwLock::new(
-            tracer
-                .span_builder(name.to_string())
-                .with_kind(SpanKind::Client)
-                .start(&tracer),
-        ));
+        let span = Arc::new(RwLock::new(Context::map_current(|cx| start_span(name, cx))));
 
         GlideSpanInner {
             span,
@@ -235,13 +234,7 @@ impl GlideSpanInner {
         let parent_context =
             opentelemetry::Context::new().with_remote_span_context(parent_span_ctx);
 
-        let tracer = global::tracer(TRACE_SCOPE);
-        let span = Arc::new(RwLock::new(
-            tracer
-                .span_builder(name.to_string())
-                .with_kind(SpanKind::Client)
-                .start_with_context(&tracer, &parent_context),
-        ));
+        let span = Arc::new(RwLock::new(start_span(name, &parent_context)));
         Ok(GlideSpanInner {
             span,
             #[cfg(test)]
@@ -284,13 +277,7 @@ impl GlideSpanInner {
         let parent_context =
             opentelemetry::Context::new().with_remote_span_context(remote_span_context);
 
-        let tracer = global::tracer(TRACE_SCOPE);
-        let span = Arc::new(RwLock::new(
-            tracer
-                .span_builder(name.to_string())
-                .with_kind(SpanKind::Client)
-                .start_with_context(&tracer, &parent_context),
-        ));
+        let span = Arc::new(RwLock::new(start_span(name, &parent_context)));
         Ok(GlideSpanInner {
             span,
             #[cfg(test)]
@@ -623,27 +610,273 @@ fn build_otlp_span_processor(
 #[derive(Clone)]
 pub struct GlideOpenTelemetry {}
 
-static TIMEOUT_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = OnceLock::new();
-static RETRIES_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = OnceLock::new();
-static MOVED_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = OnceLock::new();
-static SUBSCRIPTION_OUT_OF_SYNC_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> =
-    OnceLock::new();
-static SUBSCRIPTION_LAST_SYNC_GAUGE: OnceLock<opentelemetry::metrics::Gauge<u64>> = OnceLock::new();
-static POOL_HIT_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = OnceLock::new();
-static POOL_MISS_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = OnceLock::new();
-static SCOPE_ACQUIRE_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = OnceLock::new();
-static SCOPE_RELEASE_COUNTER: OnceLock<opentelemetry::metrics::Counter<u64>> = OnceLock::new();
+/// The configuration of the first successful [`GlideOpenTelemetry::initialise`].
+static OTEL: OnceCell<GlideOpenTelemetryConfig> = OnceCell::new();
 
-/// Holds the tracer provider so it can be flushed/shut down explicitly.
-/// `opentelemetry::global::shutdown_tracer_provider` was removed in 0.32, so
-/// shutdown now goes through the owned [`SdkTracerProvider`].
-static TRACER_PROVIDER: OnceLock<SdkTracerProvider> = OnceLock::new();
+/// Points to the slot that holds this process's [`Pipeline`]. Null until `initialise`.
+///
+/// `fork()` copies only the calling thread, so a child inherits a pipeline
+/// whose export threads and tasks do not exist there, and nothing it records
+/// would be exported. On Linux the slot has a page of its own, marked
+/// `MADV_WIPEONFORK`, so the kernel clears it in every forked child. Elsewhere,
+/// and wherever `mmap` or `madvise` fails, a `pthread_atfork` child handler
+/// clears it. A child that finds the slot clear builds its own pipeline from
+/// the saved configuration and leaks the inherited one, whose locks and
+/// threads are in an undefined state.
+static PIPELINE_SLOT: AtomicPtr<AtomicPtr<Pipeline>> = AtomicPtr::new(ptr::null_mut());
 
-/// Keeps the meter provider available for explicit shutdown and export.
-static METER_PROVIDER: OnceLock<SdkMeterProvider> = OnceLock::new();
+/// What exports this process's telemetry.
+#[derive(Default)]
+struct Pipeline {
+    tracer: Option<BoxedTracer>,
+    tracer_provider: Option<SdkTracerProvider>,
+    meter_provider: Option<SdkMeterProvider>,
+    instruments: Option<Instruments>,
+    /// Stops the runtime a forked child starts for its OTLP exporters. Last,
+    /// so the providers above shut down while that runtime still runs.
+    _stop_export_runtime: Option<tokio::sync::oneshot::Sender<()>>,
+}
 
-/// Singleton instance of GlideOpenTelemetry. Ensures that telemetry setup happens only once across the application.
-static OTEL: OnceCell<RwLock<GlideOpenTelemetry>> = OnceCell::new();
+/// The instruments GLIDE records its metrics with.
+struct Instruments {
+    timeouts: Counter<u64>,
+    retries: Counter<u64>,
+    moved: Counter<u64>,
+    subscription_out_of_sync: Counter<u64>,
+    subscription_last_sync: Gauge<u64>,
+    pool_hits: Counter<u64>,
+    pool_misses: Counter<u64>,
+    scope_acquires: Counter<u64>,
+    scope_releases: Counter<u64>,
+}
+
+/// This process's pipeline, or `None` before `initialise`.
+#[inline]
+fn pipeline() -> Option<&'static Pipeline> {
+    // Safety: a published slot and a published pipeline are never freed.
+    let slot = unsafe { PIPELINE_SLOT.load(Ordering::Acquire).as_ref() }?;
+    match unsafe { slot.load(Ordering::Acquire).as_ref() } {
+        Some(pipeline) => Some(pipeline),
+        None => build_in_forked_child(slot),
+    }
+}
+
+#[inline]
+fn instruments() -> Option<&'static Instruments> {
+    pipeline()?.instruments.as_ref()
+}
+
+/// Build this forked child's pipeline. Concurrent callers get one pipeline; a
+/// caller that loses the race drops the one it built.
+#[cold]
+fn build_in_forked_child(slot: &'static AtomicPtr<Pipeline>) -> Option<&'static Pipeline> {
+    // Unset only if the fork came while another thread was initialising.
+    let config = OTEL.get()?;
+    let pipeline = Pipeline::build(config, true).unwrap_or_else(|e| {
+        log_warn(
+            "opentelemetry",
+            format!("Failed to rebuild telemetry in a forked child, which exports none: {e}"),
+        );
+        Pipeline::default()
+    });
+    let fresh = Box::into_raw(Box::new(pipeline));
+    match slot.compare_exchange(ptr::null_mut(), fresh, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => Some(unsafe { &*fresh }),
+        Err(winner) => {
+            // Safety: `fresh` was never published.
+            drop(unsafe { Box::from_raw(fresh) });
+            Some(unsafe { &*winner })
+        }
+    }
+}
+
+/// Publish the parent's pipeline. Runs once, inside `initialise`.
+fn publish_pipeline(pipeline: Pipeline) -> Result<(), GlideOTELError> {
+    #[cfg(unix)]
+    {
+        extern "C" fn clear_in_child() {
+            // Safety: a published slot is never freed.
+            if let Some(slot) = unsafe { PIPELINE_SLOT.load(Ordering::Acquire).as_ref() } {
+                slot.store(ptr::null_mut(), Ordering::Release);
+            }
+        }
+        // Registered before the slot is published, so every child of a fork
+        // that starts later runs it.
+        if unsafe { libc::pthread_atfork(None, None, Some(clear_in_child)) } != 0 {
+            return Err(GlideOTELError::Other(
+                "Failed to register the OpenTelemetry fork handler".to_owned(),
+            ));
+        }
+    }
+    let slot = new_pipeline_slot();
+    slot.store(Box::into_raw(Box::new(pipeline)), Ordering::Release);
+    PIPELINE_SLOT.store(ptr::from_ref(slot).cast_mut(), Ordering::Release);
+    Ok(())
+}
+
+fn new_pipeline_slot() -> &'static AtomicPtr<Pipeline> {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        let len = libc::sysconf(libc::_SC_PAGESIZE) as usize;
+        let page = libc::mmap(
+            ptr::null_mut(),
+            len,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        );
+        if page != libc::MAP_FAILED {
+            // A new anonymous page is all zeros, so the slot starts null. If
+            // madvise fails, the fork handler still clears it.
+            libc::madvise(page, len, libc::MADV_WIPEONFORK);
+            return &*page.cast::<AtomicPtr<Pipeline>>();
+        }
+    }
+    Box::leak(Box::new(AtomicPtr::new(ptr::null_mut())))
+}
+
+/// Start a GLIDE span on this process's pipeline, or on the global tracer
+/// provider when traces are not configured.
+fn start_span(name: &str, parent: &Context) -> BoxedSpan {
+    match pipeline().and_then(|pipeline| pipeline.tracer.as_ref()) {
+        Some(tracer) => tracer
+            .span_builder(name.to_string())
+            .with_kind(SpanKind::Client)
+            .start_with_context(tracer, parent),
+        None => {
+            let tracer = global::tracer(TRACE_SCOPE);
+            tracer
+                .span_builder(name.to_string())
+                .with_kind(SpanKind::Client)
+                .start_with_context(&tracer, parent)
+        }
+    }
+}
+
+/// Start a current-thread runtime on a thread of its own, running until the
+/// returned sender is dropped.
+fn start_export_runtime()
+-> Result<(tokio::runtime::Handle, tokio::sync::oneshot::Sender<()>), GlideOTELError> {
+    let failed = |e: &dyn std::fmt::Display| {
+        GlideOTELError::Other(format!(
+            "Failed to start the OpenTelemetry export runtime: {e}"
+        ))
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let (send, receive) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("glide-otel".to_string())
+        .spawn(move || {
+            match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(runtime) => {
+                    let _ = send.send(Ok(runtime.handle().clone()));
+                    let _ = runtime.block_on(stopped);
+                }
+                Err(e) => {
+                    let _ = send.send(Err(e));
+                }
+            }
+        })
+        .map_err(|e| failed(&e))?;
+    let handle = receive
+        .recv()
+        .map_err(|e| failed(&e))?
+        .map_err(|e| failed(&e))?;
+    Ok((handle, stop))
+}
+
+impl Pipeline {
+    /// Build a pipeline for `config`. The OTLP exporters spawn their batch
+    /// tasks on the current Tokio runtime; `in_forked_child` gives them a
+    /// runtime of their own, since the parent's runtime threads are gone.
+    fn build(
+        config: &GlideOpenTelemetryConfig,
+        in_forked_child: bool,
+    ) -> Result<Self, GlideOTELError> {
+        let trace_exporter = config.traces.as_ref().map(|t| &t.trace_exporter);
+        let metrics_exporter = config.metrics.as_ref().map(|m| &m.metrics_exporter);
+        let export_runtime = (in_forked_child
+            && [trace_exporter, metrics_exporter]
+                .into_iter()
+                .flatten()
+                .any(|exporter| !matches!(exporter, GlideOpenTelemetrySignalsExporter::File(_))))
+        .then(start_export_runtime)
+        .transpose()?;
+        let (tracer_provider, meter_provider) = {
+            let _entered = export_runtime.as_ref().map(|(handle, _)| handle.enter());
+            let tracer_provider = trace_exporter
+                .map(|exporter| {
+                    GlideOpenTelemetry::build_tracer_provider(config.flush_interval_ms, exporter)
+                })
+                .transpose()?;
+            let meter_provider = metrics_exporter
+                .map(|exporter| {
+                    GlideOpenTelemetry::build_meter_provider(config.flush_interval_ms, exporter)
+                })
+                .transpose()?;
+            (tracer_provider, meter_provider)
+        };
+        Ok(Pipeline {
+            tracer: tracer_provider
+                .as_ref()
+                .map(|provider| BoxedTracer::new(Box::new(provider.tracer(TRACE_SCOPE)))),
+            instruments: meter_provider
+                .as_ref()
+                .map(|provider| Instruments::new(&provider.meter(TRACE_SCOPE))),
+            tracer_provider,
+            meter_provider,
+            _stop_export_runtime: export_runtime.map(|(_, stop)| stop),
+        })
+    }
+}
+
+impl Instruments {
+    fn new(meter: &Meter) -> Self {
+        let counter = |name: &'static str, description: &'static str| {
+            meter
+                .u64_counter(name)
+                .with_description(description)
+                .with_unit("1")
+                .build()
+        };
+        Instruments {
+            timeouts: counter(TIMEOUT_ERROR_METRIC, "Number of timeout errors encountered"),
+            retries: counter(RETRIES_METRIC, "Number of retry attempts made"),
+            moved: counter(MOVED_ERROR_METRIC, "Number of moved errors encountered"),
+            subscription_out_of_sync: counter(
+                SUBSCRIPTION_OUT_OF_SYNC_METRIC,
+                "Number of times subscriptions were detected as out of sync",
+            ),
+            subscription_last_sync: meter
+                .u64_gauge(SUBSCRIPTION_LAST_SYNC_TIMESTAMP_METRIC)
+                .with_description(
+                    "Unix timestamp (in milliseconds) of the last time subscriptions were in sync",
+                )
+                .with_unit("ms")
+                .build(),
+            pool_hits: counter(
+                "glide.pool.hits",
+                "Number of pool acquire hits (client found in idle)",
+            ),
+            pool_misses: counter(
+                "glide.pool.misses",
+                "Number of pool acquire misses (no idle client)",
+            ),
+            scope_acquires: counter(
+                "glide.scope.acquires",
+                "Number of scope connections acquired",
+            ),
+            scope_releases: counter(
+                "glide.scope.releases",
+                "Number of scope connections released",
+            ),
+        }
+    }
+}
 
 /// Our interface to OpenTelemetry
 impl GlideOpenTelemetry {
@@ -745,23 +978,17 @@ impl GlideOpenTelemetry {
     pub fn initialise(config: GlideOpenTelemetryConfig) -> Result<(), GlideOTELError> {
         OTEL.get_or_try_init(|| {
             Self::validate_config(config.clone())?;
-
-            if let Some(traces_config) = config.traces.as_ref() {
-                Self::initialise_trace_exporter(
-                    config.flush_interval_ms,
-                    &traces_config.trace_exporter,
-                )?;
+            let pipeline = Pipeline::build(&config, false)?;
+            // GLIDE records through `pipeline()`; the globals stay set for code that reads them.
+            if let Some(provider) = &pipeline.tracer_provider {
+                global::set_text_map_propagator(TraceContextPropagator::new());
+                global::set_tracer_provider(provider.clone());
             }
-
-            if let Some(metrics_config) = config.metrics.as_ref() {
-                Self::initialise_metrics_exporter(
-                    config.flush_interval_ms,
-                    &metrics_config.metrics_exporter,
-                )?;
-                Self::init_metrics()?;
+            if let Some(provider) = &pipeline.meter_provider {
+                global::set_meter_provider(provider.clone());
             }
-
-            Ok::<RwLock<GlideOpenTelemetry>, GlideOTELError>(RwLock::new(GlideOpenTelemetry {}))
+            publish_pipeline(pipeline)?;
+            Ok::<_, GlideOTELError>(config)
         })?;
 
         Ok(())
@@ -803,11 +1030,11 @@ impl GlideOpenTelemetry {
         Ok(())
     }
 
-    /// Initialize the trace exporter based on the configuration
-    fn initialise_trace_exporter(
+    /// Build the tracer provider for the configured trace exporter.
+    fn build_tracer_provider(
         flush_interval_ms: Duration,
         trace_exporter: &GlideOpenTelemetrySignalsExporter,
-    ) -> Result<(), GlideOTELError> {
+    ) -> Result<SdkTracerProvider, GlideOTELError> {
         let batch_config = opentelemetry_sdk::trace::BatchConfigBuilder::default()
             .with_scheduled_delay(flush_interval_ms)
             .build();
@@ -883,20 +1110,14 @@ impl GlideOpenTelemetry {
             }
         };
 
-        global::set_text_map_propagator(TraceContextPropagator::new());
-        // Keep a clone so the provider can be flushed/shut down explicitly later;
-        // `global::shutdown_tracer_provider` was removed in opentelemetry 0.32.
-        let _ = TRACER_PROVIDER.set(provider.clone());
-        global::set_tracer_provider(provider);
-
-        Ok(())
+        Ok(provider)
     }
 
-    /// Initialize the metrics exporter based on the configuration
-    fn initialise_metrics_exporter(
+    /// Build the meter provider for the configured metrics exporter.
+    fn build_meter_provider(
         flush_interval_ms: Duration,
         metrics_exporter: &GlideOpenTelemetrySignalsExporter,
-    ) -> Result<(), GlideOTELError> {
+    ) -> Result<SdkMeterProvider, GlideOTELError> {
         let env_protocol = protocol_from_env(OtelSignal::Metrics);
         // The async-runtime `PeriodicReader<E>` is generic over the exporter
         // type, so the file and OTLP readers are distinct concrete types. Build
@@ -963,236 +1184,78 @@ impl GlideOpenTelemetry {
             }
         };
 
-        let _ = METER_PROVIDER.set(meter_provider.clone());
-        global::set_meter_provider(meter_provider);
-
-        Ok(())
-    }
-
-    /// Initialize metrics counters
-    fn init_metrics() -> Result<(), GlideOTELError> {
-        let meter = global::meter(TRACE_SCOPE);
-
-        // Create timeout error counter
-        TIMEOUT_COUNTER
-            .set(
-                meter
-                    .u64_counter(TIMEOUT_ERROR_METRIC)
-                    .with_description("Number of timeout errors encountered")
-                    .with_unit("1")
-                    .build(),
-            )
-            .map_err(|_| {
-                GlideOTELError::Other(
-                    "OpenTelemetry error: Failed to initialize timeout counter".to_owned(),
-                )
-            })?;
-
-        // Create retries counter
-        RETRIES_COUNTER
-            .set(
-                meter
-                    .u64_counter(RETRIES_METRIC)
-                    .with_description("Number of retry attempts made")
-                    .with_unit("1")
-                    .build(),
-            )
-            .map_err(|_| {
-                GlideOTELError::Other(
-                    "OpenTelemetry error: Failed to initialize retries counter".to_owned(),
-                )
-            })?;
-
-        // Create moved counter
-        MOVED_COUNTER
-            .set(
-                meter
-                    .u64_counter(MOVED_ERROR_METRIC)
-                    .with_description("Number of moved errors encountered")
-                    .with_unit("1")
-                    .build(),
-            )
-            .map_err(|_| {
-                GlideOTELError::Other(
-                    "OpenTelemetry error: Failed to initialize moved counter".to_owned(),
-                )
-            })?;
-        // Create subscription out of sync counter
-        SUBSCRIPTION_OUT_OF_SYNC_COUNTER
-            .set(
-                meter
-                    .u64_counter(SUBSCRIPTION_OUT_OF_SYNC_METRIC)
-                    .with_description("Number of times subscriptions were detected as out of sync")
-                    .with_unit("1")
-                    .build(),
-            )
-            .map_err(|_| {
-                GlideOTELError::Other(
-                    "OpenTelemetry error: Failed to initialize subscription out of sync counter"
-                        .to_owned(),
-                )
-            })?;
-
-        // Create subscription last sync timestamp gauge
-        SUBSCRIPTION_LAST_SYNC_GAUGE
-            .set(
-                meter
-                    .u64_gauge(SUBSCRIPTION_LAST_SYNC_TIMESTAMP_METRIC)
-                    .with_description("Unix timestamp (in milliseconds) of the last time subscriptions were in sync")
-                    .with_unit("ms")
-                    .build(),
-            )
-            .map_err(|_| {
-                GlideOTELError::Other(
-                    "OpenTelemetry error: Failed to initialize subscription last sync gauge".to_owned(),
-                )
-            })?;
-
-        // Pool hit counter
-        let _ = POOL_HIT_COUNTER.set(
-            meter
-                .u64_counter("glide.pool.hits")
-                .with_description("Number of pool acquire hits (client found in idle)")
-                .with_unit("1")
-                .build(),
-        );
-
-        // Pool miss counter
-        let _ = POOL_MISS_COUNTER.set(
-            meter
-                .u64_counter("glide.pool.misses")
-                .with_description("Number of pool acquire misses (no idle client)")
-                .with_unit("1")
-                .build(),
-        );
-
-        // Scope acquire counter
-        let _ = SCOPE_ACQUIRE_COUNTER.set(
-            meter
-                .u64_counter("glide.scope.acquires")
-                .with_description("Number of scope connections acquired")
-                .with_unit("1")
-                .build(),
-        );
-
-        // Scope release counter
-        let _ = SCOPE_RELEASE_COUNTER.set(
-            meter
-                .u64_counter("glide.scope.releases")
-                .with_description("Number of scope connections released")
-                .with_unit("1")
-                .build(),
-        );
-
-        Ok(())
+        Ok(meter_provider)
     }
 
     /// Record a timeout error
     ///
-    /// If OpenTelemetry is not initialized, this method will do nothing.
+    /// If metrics are not configured, this method does nothing.
     pub fn record_timeout_error() -> Result<(), GlideOTELError> {
-        if GlideOpenTelemetry::is_initialized() {
-            TIMEOUT_COUNTER
-                .get()
-                .ok_or_else(|| {
-                    GlideOTELError::Other(
-                        "OpenTelemetry error: Timeout counter not initialized".to_owned(),
-                    )
-                })?
-                .add(1, &[]);
+        if let Some(instruments) = instruments() {
+            instruments.timeouts.add(1, &[]);
         }
         Ok(())
     }
 
     /// Record a retry attempt
     ///
-    /// If OpenTelemetry is not initialized, this method will do nothing.
+    /// If metrics are not configured, this method does nothing.
     pub fn record_retry_attempt() -> Result<(), GlideOTELError> {
-        if GlideOpenTelemetry::is_initialized() {
-            RETRIES_COUNTER
-                .get()
-                .ok_or_else(|| {
-                    GlideOTELError::Other(
-                        "OpenTelemetry error: Retries counter not initialized".to_string(),
-                    )
-                })?
-                .add(1, &[]);
+        if let Some(instruments) = instruments() {
+            instruments.retries.add(1, &[]);
         }
         Ok(())
     }
 
     /// Record a moved error
     ///
-    /// If OpenTelemetry is not initialized, this method will do nothing.
+    /// If metrics are not configured, this method does nothing.
     pub fn record_moved_error() -> Result<(), GlideOTELError> {
-        if GlideOpenTelemetry::is_initialized() {
-            MOVED_COUNTER
-                .get()
-                .ok_or_else(|| {
-                    GlideOTELError::Other(
-                        "OpenTelemetry error: Moved counter not initialized".to_string(),
-                    )
-                })?
-                .add(1, &[]);
+        if let Some(instruments) = instruments() {
+            instruments.moved.add(1, &[]);
         }
         Ok(())
     }
 
     /// Record that subscriptions are out of sync
     ///
-    /// If OpenTelemetry is not initialized, this method will do nothing.
+    /// If metrics are not configured, this method only updates the in-process statistics.
     pub fn record_subscription_out_of_sync() -> Result<(), GlideOTELError> {
         Telemetry::incr_subscription_out_of_sync();
-        if GlideOpenTelemetry::is_initialized() {
-            SUBSCRIPTION_OUT_OF_SYNC_COUNTER
-                .get()
-                .ok_or_else(|| {
-                    GlideOTELError::Other(
-                        "OpenTelemetry error: Subscription out of sync counter not initialized"
-                            .to_string(),
-                    )
-                })?
-                .add(1, &[]);
+        if let Some(instruments) = instruments() {
+            instruments.subscription_out_of_sync.add(1, &[]);
         }
         Ok(())
     }
 
     /// Record a pool acquire hit (client found in idle list).
     pub fn record_pool_hit() -> Result<(), GlideOTELError> {
-        if GlideOpenTelemetry::is_initialized()
-            && let Some(counter) = POOL_HIT_COUNTER.get()
-        {
-            counter.add(1, &[]);
+        if let Some(instruments) = instruments() {
+            instruments.pool_hits.add(1, &[]);
         }
         Ok(())
     }
 
     /// Record a pool acquire miss (no idle client available).
     pub fn record_pool_miss() -> Result<(), GlideOTELError> {
-        if GlideOpenTelemetry::is_initialized()
-            && let Some(counter) = POOL_MISS_COUNTER.get()
-        {
-            counter.add(1, &[]);
+        if let Some(instruments) = instruments() {
+            instruments.pool_misses.add(1, &[]);
         }
         Ok(())
     }
 
     /// Record a scope connection acquire.
     pub fn record_scope_acquire() -> Result<(), GlideOTELError> {
-        if GlideOpenTelemetry::is_initialized()
-            && let Some(counter) = SCOPE_ACQUIRE_COUNTER.get()
-        {
-            counter.add(1, &[]);
+        if let Some(instruments) = instruments() {
+            instruments.scope_acquires.add(1, &[]);
         }
         Ok(())
     }
 
     /// Record a scope connection release.
     pub fn record_scope_release() -> Result<(), GlideOTELError> {
-        if GlideOpenTelemetry::is_initialized()
-            && let Some(counter) = SCOPE_RELEASE_COUNTER.get()
-        {
-            counter.add(1, &[]);
+        if let Some(instruments) = instruments() {
+            instruments.scope_releases.add(1, &[]);
         }
         Ok(())
     }
@@ -1201,7 +1264,7 @@ impl GlideOpenTelemetry {
     ///
     /// Records the current system time as a Unix timestamp in milliseconds.
     ///
-    /// If OpenTelemetry is not initialized, this method will do nothing.
+    /// If metrics are not configured, this method only updates the in-process statistics.
     pub fn update_subscription_last_sync_timestamp() -> Result<(), GlideOTELError> {
         let timestamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1210,16 +1273,8 @@ impl GlideOpenTelemetry {
 
         Telemetry::update_subscription_last_sync_timestamp(timestamp);
 
-        if GlideOpenTelemetry::is_initialized() {
-            SUBSCRIPTION_LAST_SYNC_GAUGE
-                .get()
-                .ok_or_else(|| {
-                    GlideOTELError::Other(
-                        "OpenTelemetry error: Subscription last sync gauge not initialized"
-                            .to_string(),
-                    )
-                })?
-                .record(timestamp, &[]);
+        if let Some(instruments) = instruments() {
+            instruments.subscription_last_sync.record(timestamp, &[]);
         }
         Ok(())
     }
@@ -1248,24 +1303,29 @@ impl GlideOpenTelemetry {
         Ok(receive)
     }
 
-    /// Shut down the tracer and meter providers, flushing pending telemetry.
+    /// Shut down this process's tracer and meter providers, flushing pending telemetry.
     ///
-    /// Traces and metrics share a single five-second deadline. OTLP exporters
-    /// need the Tokio runtime used by [`Self::initialise`] to keep running.
-    /// Calling this on that runtime's only thread or in a forked child can
-    /// prevent export until the deadline expires. In that case shutdown
+    /// Traces and metrics share a single five-second deadline. In the process
+    /// that called [`Self::initialise`], OTLP exporters need the Tokio runtime
+    /// it ran on to keep running. Calling this on that runtime's only thread
+    /// can prevent export until the deadline expires. In that case shutdown
     /// returns without guaranteeing delivery of pending telemetry.
     pub fn shutdown() {
         use std::sync::mpsc::RecvTimeoutError;
 
+        let Some(pipeline) = pipeline() else {
+            return;
+        };
         // An async exporter may need the same runtime thread that called shutdown.
         // Start both providers before waiting so they share one deadline.
         let deadline = std::time::Instant::now() + Duration::from_secs(SHUTDOWN_TIMEOUT_SECS);
-        let traces = TRACER_PROVIDER
-            .get()
+        let traces = pipeline
+            .tracer_provider
+            .as_ref()
             .map(|provider| Self::start_shutdown("traces", move || provider.shutdown()));
-        let metrics = METER_PROVIDER
-            .get()
+        let metrics = pipeline
+            .meter_provider
+            .as_ref()
             .map(|provider| Self::start_shutdown("metrics", move || provider.shutdown()));
 
         for (signal, pending) in [("traces", traces), ("metrics", metrics)] {
@@ -1442,6 +1502,56 @@ mod tests {
             // Verify Root_Span_2 has 2 events
             assert_eq!(root_span_2["events"].as_array().unwrap().len(), 2); // we expect 2 events
         });
+    }
+
+    /// Run `fork` and require the child to see the pipeline slot clear.
+    #[cfg(target_os = "linux")]
+    fn assert_slot_clear_in_child(fork: impl FnOnce() -> libc::pid_t) {
+        let pid = fork();
+        assert!(pid >= 0, "fork failed");
+        if pid == 0 {
+            // Only atomic loads and _exit: the child must not touch locks
+            // the parent's other threads may hold.
+            let slot = unsafe { &*PIPELINE_SLOT.load(Ordering::Acquire) };
+            let clear = slot.load(Ordering::Acquire).is_null();
+            unsafe { libc::_exit(if clear { 0 } else { 1 }) };
+        }
+        let mut status = 0;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0,
+            "the child inherited the parent's pipeline (raw wait status {status})"
+        );
+    }
+
+    /// A raw `clone()` runs no `pthread_atfork` handlers, so only the
+    /// wipe-on-fork page can clear the slot in this child.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_wipe_on_fork_page_clears_the_pipeline_slot() {
+        shared_runtime().block_on(init_otel()).unwrap();
+        assert_slot_clear_in_child(|| unsafe {
+            libc::syscall(libc::SYS_clone, libc::SIGCHLD, 0, 0, 0, 0) as libc::pid_t
+        });
+    }
+
+    /// Where the page is not wiped on fork (macOS, or a failed `madvise`),
+    /// the fork handler clears the slot.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_fork_handler_clears_the_pipeline_slot() {
+        shared_runtime().block_on(init_otel()).unwrap();
+        let page = PIPELINE_SLOT.load(Ordering::Acquire).cast::<libc::c_void>();
+        let len = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        assert_eq!(
+            unsafe { libc::madvise(page, len, libc::MADV_KEEPONFORK) },
+            0
+        );
+        assert_slot_clear_in_child(|| unsafe { libc::fork() });
+        assert_eq!(
+            unsafe { libc::madvise(page, len, libc::MADV_WIPEONFORK) },
+            0
+        );
     }
 
     #[test]

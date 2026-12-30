@@ -109,6 +109,41 @@ fn first_data_point(json: &serde_json::Value) -> &serde_json::Value {
     &json["scope_metrics"][0]["metrics"][0]["data_points"][0]
 }
 
+/// Processes appending to the same file, such as a forked child and its
+/// parent, each write whole lines.
+#[test]
+fn test_concurrent_exports_append_whole_lines() {
+    let (provider, exporter) = provider_with_exporter();
+    provider
+        .meter("test")
+        .u64_counter("concurrent")
+        .build()
+        .add(1, &[]);
+    let metrics = collect_metrics(&provider, &exporter);
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("metrics.json");
+    let (writers, exports) = (8, 200);
+    std::thread::scope(|scope| {
+        for _ in 0..writers {
+            scope.spawn(|| {
+                let exporter = FileMetricExporter::new(path.clone()).unwrap();
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .unwrap();
+                for _ in 0..exports {
+                    runtime.block_on(exporter.export(&metrics)).unwrap();
+                }
+            });
+        }
+    });
+    let content = fs::read_to_string(&path).unwrap();
+    let lines: Vec<&str> = content.lines().collect();
+    assert_eq!(lines.len(), writers * exports);
+    for line in lines {
+        serde_json::from_str::<serde_json::Value>(line).unwrap();
+    }
+}
+
 // ============================================================================
 // Gauge tests (u64 / i64 / f64)
 // ============================================================================
