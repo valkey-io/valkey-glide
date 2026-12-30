@@ -40,7 +40,12 @@ class CommandErrorsTest {
 
     @Test
     void distinguishesAccessErrors() {
-        for (String text : new String[] {"WRONGPASS: invalid user", "NOPERM command denied"}) {
+        for (String text :
+                new String[] {
+                    "WRONGPASS: invalid user",
+                    "NOPERM command denied",
+                    "An error was signalled by the server: - PermissionDenied: command denied"
+                }) {
             RequestException cause = new RequestException(text);
             JedisException error = CommandErrors.translate("AUTH failed", new CompletionException(cause));
             assertEquals(JedisAccessControlException.class, error.getClass());
@@ -57,5 +62,29 @@ class CommandErrorsTest {
         assertEquals(
                 JedisException.class,
                 CommandErrors.translate("GET failed", new TimeoutException("timeout")).getClass());
+    }
+
+    @Test
+    void preservesTranslatedSendCommandErrors() {
+        JedisException error =
+                CommandErrors.translate(
+                        "inner", new ExecutionException(new RequestException("WRONGTYPE bad key")));
+        assertEquals(JedisDataException.class, error.getClass());
+        assertSame(error, CommandErrors.translate("sendCommand", error));
+        assertSame(error, CommandErrors.translate("sendCommand", new CompletionException(error)));
+    }
+
+    @Test
+    void queuedTransportFailuresPreserveTypeAndCause() {
+        Response<String> response = new Response<>(BuilderFactory.STRING);
+        ConnectionException lost = new ConnectionException("lost");
+        response.set(lost);
+        assertSame(lost, assertThrows(JedisConnectionException.class, response::get).getCause());
+        Response<String> delayed = new Response<>(BuilderFactory.STRING);
+        TimeoutException timeout = new TimeoutException("timeout");
+        delayed.set(timeout);
+        JedisException error = assertThrows(JedisException.class, delayed::get);
+        assertEquals(JedisException.class, error.getClass());
+        assertSame(timeout, error.getCause());
     }
 }

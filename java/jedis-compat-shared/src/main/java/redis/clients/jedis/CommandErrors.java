@@ -21,9 +21,14 @@ final class CommandErrors {
                 && cause.getCause() != null) {
             cause = cause.getCause();
         }
+        if (cause instanceof JedisException) {
+            return (JedisException) cause;
+        }
         if (cause instanceof RequestException) {
             String message = cause.getMessage();
-            if (message != null && message.matches("(?s)^(WRONGPASS|NOPERM)(?:[: ].*)?$")) {
+            if (message != null
+                    && (message.matches("(?s)^(WRONGPASS|NOPERM)(?:[: ].*)?$")
+                            || message.startsWith("An error was signalled by the server: - PermissionDenied:"))) {
                 return new JedisAccessControlException(message, cause);
             }
             return new JedisDataException(message, cause);

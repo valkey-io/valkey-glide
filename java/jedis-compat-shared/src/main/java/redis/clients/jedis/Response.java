@@ -1,8 +1,11 @@
 /** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
 package redis.clients.jedis;
 
+import glide.api.models.exceptions.ClosingException;
+import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.GlideException;
 import glide.api.models.exceptions.RequestException;
+import glide.api.models.exceptions.TimeoutException;
 import redis.clients.jedis.exceptions.JedisDataException;
 
 /**
@@ -67,8 +70,11 @@ public class Response<T> {
                 if (data instanceof JedisDataException) {
                     throw (JedisDataException) data;
                 }
-                if (data instanceof RequestException) {
-                    throw CommandErrors.translate("Command failed", (RequestException) data);
+                if (data instanceof RequestException
+                        || data instanceof ConnectionException
+                        || data instanceof ClosingException
+                        || data instanceof TimeoutException) {
+                    throw CommandErrors.translate("Command failed", (GlideException) data);
                 }
                 if (data instanceof GlideException) {
                     throw new JedisDataException(data.toString(), (Throwable) data);

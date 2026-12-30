@@ -1050,7 +1050,8 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
 
             return baseClient.set(key, value, options).get();
         } catch (InterruptedException | ExecutionException e) {
-            throw CommandErrors.translate("SETGET operation failed with AbstractSetParams<?>: " + params, e);
+            throw CommandErrors.translate(
+                    "SETGET operation failed with AbstractSetParams<?>: " + params, e);
         }
     }
 
@@ -4193,7 +4194,8 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
             String result = baseClient.set(GlideString.of(key), GlideString.of(value), options).get();
             return result != null ? result.getBytes() : null;
         } catch (InterruptedException | ExecutionException e) {
-            throw CommandErrors.translate("SETGET operation failed with AbstractSetParams<?>: " + params, e);
+            throw CommandErrors.translate(
+                    "SETGET operation failed with AbstractSetParams<?>: " + params, e);
         }
     }
 
