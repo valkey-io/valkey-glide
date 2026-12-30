@@ -492,14 +492,18 @@ def _apply_requires_search_1_3(request):
 
 # Server settings utils/cluster_manager.py turns on for the servers it starts but
 # a stock server leaves off, so only external endpoints can lack them. Marker ->
-# (probe that needs the setting, error the server gives without it, skip reason).
+# (server version that added the setting, probe that needs it, error the server
+# gives without it, skip reason). Older servers have no such setting, so
+# cluster_manager.py does not pass it to them and they are not probed.
 _SERVER_SETTINGS = {
     "requires_debug_command": (
+        "7.0.0",
         ["DEBUG", "SLEEP", "0"],
         "DEBUG command not allowed",
         "the server rejects DEBUG; start it with --enable-debug-command yes",
     ),
     "requires_cluster_databases": (
+        "9.0.0",
         ["MOVE", "__glide_cluster_databases_probe", "1"],
         "DB index is out of range",
         "the cluster has one database; start it with --cluster-databases 16",
@@ -517,14 +521,15 @@ def _apply_server_settings(request):
         return
     callspec = getattr(request.node, "callspec", None)
     cluster_mode = bool(callspec and callspec.params.get("cluster_mode"))
-    for marker, (probe, rejection, reason) in _SERVER_SETTINGS.items():
+    for marker, (since, probe, rejection, reason) in _SERVER_SETTINGS.items():
         if not request.node.get_closest_marker(marker):
             continue
         key = (marker, cluster_mode)
         if key not in _server_setting_present:
             client = create_sync_client(request, cluster_mode)
             try:
-                client.custom_command(probe)
+                if not sync_check_if_server_version_lt(client, since):
+                    client.custom_command(probe)
                 _server_setting_present[key] = True
             except RequestError as e:
                 if rejection not in str(e):
