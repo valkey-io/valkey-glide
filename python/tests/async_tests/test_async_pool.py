@@ -923,7 +923,7 @@ class TestPoolErrorHandling:
         with pytest.raises(Exception):
             await AsyncClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
 
-    async def test_pool_create_cancelled_mid_probe_closes_pool(self, monkeypatch):
+    async def test_pool_create_interrupted_mid_probe_closes_pool(self, monkeypatch):
         """Cancelling create() while the probe connects still closes the pool."""
         pools = []
         init = AsyncClientPool.__init__
