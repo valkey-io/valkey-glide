@@ -351,12 +351,15 @@ func (p *ClientPool) Close() {
 		return
 	}
 	p.closed = true
-	C.glide_pool_destroy(C.uint64_t(p.poolID))
+		// Detach before destroying: destroy drops the connections, and an in-flight
+	// command could then report a disconnect error before we fail it with a
+	// ClosingError. The pool still holds its own adapter references here.
 	for _, pooled := range p.pooledCache {
 		// Not closeOnce: a PooledClient.Close in progress waits on p.mu.
 		pooled.detach()
 	}
 	p.pooledCache = nil
+	C.glide_pool_destroy(C.uint64_t(p.poolID))
 }
 
 // NewClusterClientPool creates a new client-instance pool for cluster configurations.
