@@ -135,6 +135,7 @@ from tests.utils.utils import (
     build_client_side_cache,
     check_function_list_response,
     check_function_stats_response,
+    sync_wait_for_function_stats,
     compare_maps,
     convert_bytes_to_string_object,
     convert_string_to_bytes_object,
