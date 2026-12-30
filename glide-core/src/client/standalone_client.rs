@@ -1111,6 +1111,9 @@ impl StandaloneClient {
         cmd: &redis::Cmd,
         response_policy: Option<ResponsePolicy>,
     ) -> RedisResult<Value> {
+        if self.inner.nodes.len() > 1 {
+            cluster_routing::check_broadcast(cmd)?;
+        }
         let requests = self
             .inner
             .nodes

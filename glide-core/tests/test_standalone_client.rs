@@ -2176,7 +2176,38 @@ mod standalone_client_tests {
 
     #[rstest]
     #[serial_test::parallel]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_tracking_redirect_is_not_broadcast_to_replicas() {
+        let mocks = create_primary_mock_with_replicas(2);
+        let addresses = get_mock_addresses(&mocks);
+        let connection_request =
+            create_connection_request(addresses.as_slice(), &Default::default());
+        let mut cmd = redis::cmd("CLIENT");
+        cmd.arg("TRACKING").arg("ON").arg("REDIRECT").arg(42);
+        for mock in &mocks {
+            mock.add_response(&cmd, "+OK\r\n".to_string());
+        }
+
+        block_on_all(async {
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            let err = client.send_command(&cmd).await.unwrap_err();
+            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+        });
+
+        for mock in mocks {
+            assert_eq!(mock.get_number_of_received_commands(), 0);
+        }
+    }
+
+    #[rstest]
+    #[serial_test::parallel]
     #[case("ACL", &["SETUSER", "foo"])]
+    #[case("CLIENT", &["TRACKING", "ON"])]
+    #[case("CLIENT", &["TRACKING", "OFF"])]
+    #[case("CLIENT", &["TRACKING", "ON", "BCAST", "PREFIX", "redirect"])]
     #[case("SELECT", &["1"])]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_send_request_to_all_nodes(#[case] command: &str, #[case] arguments: &[&str]) {

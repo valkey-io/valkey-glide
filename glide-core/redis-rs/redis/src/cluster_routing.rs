@@ -728,6 +728,39 @@ impl ResponsePolicy {
     }
 }
 
+/// Reject a redirect before sending it to several servers. Client IDs are
+/// local to each server, so the same ID can identify unrelated clients.
+pub fn check_broadcast(cmd: &impl Routable) -> RedisResult<()> {
+    if !cmd
+        .arg_idx(0)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"CLIENT"))
+        || !cmd
+            .arg_idx(1)
+            .is_some_and(|s| s.eq_ignore_ascii_case(b"TRACKING"))
+    {
+        return Ok(());
+    }
+
+    // CLIENT TRACKING ON [REDIRECT id] [BCAST] [PREFIX prefix] ...
+    // A prefix can itself be the word REDIRECT.
+    let mut index = 3;
+    while let Some(arg) = cmd.arg_idx(index) {
+        if arg.eq_ignore_ascii_case(b"REDIRECT") {
+            return Err((
+                ErrorKind::ClientError,
+                "CLIENT TRACKING REDIRECT requires a single-node route",
+            )
+                .into());
+        }
+        index += if arg.eq_ignore_ascii_case(b"PREFIX") {
+            2
+        } else {
+            1
+        };
+    }
+    Ok(())
+}
+
 fn has_cursor_option<R>(r: &R) -> bool
 where
     R: Routable + ?Sized,

@@ -602,6 +602,7 @@ where
         routing: MultipleNodeRoutingInfo,
         response_policy: Option<ResponsePolicy>,
     ) -> RedisResult<Value> {
+        crate::cluster_routing::check_broadcast(&input)?;
         let mut connections = self.connections.borrow_mut();
         let mut slots = self.slots.borrow_mut();
 

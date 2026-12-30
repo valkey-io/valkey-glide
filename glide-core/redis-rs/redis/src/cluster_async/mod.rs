@@ -4159,6 +4159,8 @@ where
         fan_out_deadline: Option<std::time::Instant>,
     ) -> OperationResult {
         log_trace_lazy!("cluster", "execute_on_multiple_nodes");
+        cluster_routing::check_broadcast(cmd.as_ref())
+            .map_err(|err| (OperationTarget::FanOut, err))?;
 
         fn by_connection<C>(
             (address, conn): ConnectionAndAddress<ConnectionFuture<C>>,
@@ -6558,18 +6560,18 @@ mod pipeline_routing_tests {
     };
 
     #[test]
-    fn test_first_route_is_found() {
+    fn keyless_write_uses_the_primary_for_a_keyed_read() {
         let mut pipeline = crate::Pipeline::new();
         pipeline.atomic();
 
         pipeline
-            .add_command(cmd("FLUSHALL")) // route to all masters
-            .get("foo") // route to slot 12182
+            .add_command(cmd("FLUSHALL")) // requires a primary
+            .get("foo") // chooses slot 12182
             .add_command(cmd("EVAL")); // route randomly
 
         assert_eq!(
             route_for_pipeline(&pipeline),
-            Ok(Some(Route::new(12182, SlotAddr::ReplicaOptional)))
+            Ok(Some(Route::new(12182, SlotAddr::Master)))
         );
     }
 
@@ -6800,14 +6802,55 @@ mod pipeline_routing_tests {
     }
 
     #[test]
-    fn test_return_none_if_no_route_is_found() {
+    fn keyless_write_uses_a_primary() {
         let mut pipeline = crate::Pipeline::new();
         pipeline.atomic();
         pipeline
             .add_command(cmd("FLUSHALL")) // route to all masters
             .add_command(cmd("EVAL")); // route randomly
 
+        let route = route_for_pipeline(&pipeline).unwrap().unwrap();
+        assert_eq!(route.slot_addr(), SlotAddr::Master);
+    }
+
+    #[test]
+    fn function_load_and_dump_require_a_primary_without_pinning_a_slot() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic().cmd("FUNCTION").arg("LOAD").arg("code");
+        pipeline.cmd("FUNCTION").arg("DUMP");
+        let route = route_for_pipeline(&pipeline).unwrap().unwrap();
+        assert_eq!(route.slot_addr(), SlotAddr::Master);
+
+        // A real key still chooses the slot, even when the keyed command is a read.
+        pipeline.get("{foo}key");
+        assert_eq!(
+            route_for_pipeline(&pipeline),
+            Ok(Some(Route::new(12182, SlotAddr::Master)))
+        );
+    }
+
+    #[test]
+    fn function_dump_alone_does_not_require_a_primary() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic().cmd("FUNCTION").arg("DUMP");
         assert_eq!(route_for_pipeline(&pipeline), Ok(None));
+
+        pipeline.get("{foo}key");
+        assert_eq!(
+            route_for_pipeline(&pipeline),
+            Ok(Some(Route::new(12182, SlotAddr::ReplicaOptional)))
+        );
+    }
+
+    #[test]
+    fn random_primary_command_uses_the_existing_slot() {
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.atomic().get("{foo}key");
+        pipeline.cmd("GRAPH.UDF").arg("LIST");
+        assert_eq!(
+            route_for_pipeline(&pipeline),
+            Ok(Some(Route::new(12182, SlotAddr::Master)))
+        );
     }
 
     #[test]
@@ -9166,6 +9209,41 @@ pub(super) mod refresh_task_resolution_tests {
         core: &Arc<InnerCore<RecordingConnection>>,
     ) -> Vec<PendingRequest<RecordingConnection>> {
         std::iter::from_fn(|| core.pending_requests_rx.lock().unwrap().try_recv().ok()).collect()
+    }
+
+    #[tokio::test]
+    async fn tracking_redirect_is_rejected_before_fan_out() {
+        use futures::FutureExt;
+
+        let core = core_with_two_connected_primaries();
+        let mut cmd = crate::cmd("client");
+        cmd.arg("tracking")
+            .arg("on")
+            .arg("optin")
+            .arg("ReDiReCt")
+            .arg(42);
+        let cmd = Arc::new(cmd);
+        let (routing, policy) = multi_node_routing(&cmd);
+        let result =
+            ClusterConnInner::execute_on_multiple_nodes(&cmd, &routing, core.clone(), policy, None)
+                .now_or_never();
+        assert!(matches!(
+            result,
+            Some(Err((_, err))) if err.kind() == ErrorKind::ClientError
+        ));
+        assert!(sent_parts(&core).is_empty());
+
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.add_command(cmd.as_ref().clone());
+        let result = map_pipeline_to_nodes(&pipeline, core.clone(), None).await;
+        assert!(matches!(result, Err((_, err)) if err.kind() == ErrorKind::ClientError));
+
+        let route = InternalSingleNodeRouting::ByAddress("resolved-node:6381".into());
+        let (nodes, _) = map_pipeline_to_nodes(&pipeline, core, Some(route))
+            .await
+            .unwrap();
+        assert_eq!(nodes.len(), 1);
+        assert!(nodes.contains_key("resolved-node:6381"));
     }
 
     #[tokio::test]
