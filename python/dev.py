@@ -228,6 +228,16 @@ def copy_readme_to_package(package_dir: Path) -> None:
     copy2(source, dest)
 
 
+def join_features(*groups: str) -> str:
+    """Joins comma separated Cargo feature lists, dropping empty entries."""
+    return ",".join(
+        feature.strip()
+        for group in groups
+        for feature in group.split(",")
+        if feature.strip()
+    )
+
+
 def install_glide_shared(
     env: Dict[str, str], release: bool = False, ffi_features: str = ""
 ) -> Path:
@@ -279,11 +289,7 @@ def install_glide_shared(
     return ffi_lib_path
 
 
-def build_async_client_wheel(
-    env: Dict[str, str],
-    release: bool,
-    features: Optional[str] = "",
-) -> None:
+def build_async_client_wheel(env: Dict[str, str], release: bool) -> None:
     # 1. Copy shared module
     dest_shared = ASYNC_VENDORED_SHARED_DIR
     if dest_shared.exists():
@@ -297,9 +303,6 @@ def build_async_client_wheel(
     maturin_cmd = ["maturin", "build", "--locked"]
     if release:
         maturin_cmd += ["--release", "--strip"]
-    if features:
-        feature_list = [f.strip() for f in features.split(",") if f.strip()]
-        maturin_cmd += ["--features", ",".join(feature_list)]
 
     run_command(
         maturin_cmd,
@@ -308,13 +311,16 @@ def build_async_client_wheel(
         label="maturin build async wheel",
     )
 
-    # 3. Find and install wheel
-    wheel_dir = cargo_target_dir(GLIDE_ASYNC_DIR) / "wheels"
-    wheel_files = list(wheel_dir.glob("*.whl"))
+    # 3. Find and install wheel. The async wheel builds the glide-shared crate,
+    # so maturin writes it to that crate's target directory.
+    wheel_dir = cargo_target_dir(GLIDE_SHARED_DIR) / "wheels"
+    wheel_files = list(wheel_dir.glob("valkey_glide-*.whl"))
     if not wheel_files:
         raise FileNotFoundError(f"No wheel found in {wheel_dir}")
 
-    wheel_path = wheel_files[0]
+    # The directory can also hold older wheels (other versions or interpreters, or
+    # another checkout's through a shared CARGO_TARGET_DIR); maturin wrote the newest.
+    wheel_path = max(wheel_files, key=lambda wheel: wheel.stat().st_mtime)
     print(f"[INFO] Installing async client wheel: {wheel_path}")
     run_command(
         [
@@ -335,7 +341,6 @@ def build_async_client(
     release: bool,
     no_cache: bool = False,
     wheel: bool = False,
-    features: Optional[str] = None,
     ffi_features: str = "",
 ) -> None:
     print(
@@ -352,16 +357,19 @@ def build_async_client(
     )
     install_glide_shared(env, release=release, ffi_features=ffi_features)
     generate_protobuf_files()
+    # maturin runs from glide-async but builds the glide-shared crate, so resolve a
+    # relative CARGO_TARGET_DIR against that crate, as cargo_target_dir() does.
+    env["CARGO_TARGET_DIR"] = str(cargo_target_dir(GLIDE_SHARED_DIR))
 
     if wheel:
-        return build_async_client_wheel(env, release, features)
+        return build_async_client_wheel(env, release)
 
+    # maturin needs the glide_shared folder that holds the native module it
+    # builds; the glide-shared install above provides the package itself.
+    ASYNC_VENDORED_SHARED_DIR.mkdir(parents=True, exist_ok=True)
     cmd = [str(venv_ctx["python_exe"]), "-m", "maturin", "develop", "--locked"]
     if release:
         cmd += ["--release", "--strip"]
-    if features:
-        feature_list = [f.strip() for f in features.split(",") if f.strip()]
-        cmd += ["--features", ",".join(feature_list)]
 
     run_command(
         cmd,
@@ -410,6 +418,7 @@ def build_sync_client(
     no_cache: bool,
     wheel: bool = False,
     ffi_features: str = "",
+    features: str = "",
 ) -> None:
     print(
         f"[INFO] Building sync client with version={glide_version} in {'release' if release else 'debug'} mode..."
@@ -443,7 +452,7 @@ def build_sync_client(
         return build_sync_client_wheel(env)
 
     libglide_ffi_path = install_glide_shared(
-        env, release=release, ffi_features=ffi_features
+        env, release=release, ffi_features=join_features(ffi_features, features)
     )
     env.update(
         {  # Update it with your GLIDE variables
@@ -488,7 +497,6 @@ def clean_clients(client: ClientTarget) -> None:
 
     # Clean async-only artifacts.
     if client in (ClientTarget.ASYNC, ClientTarget.ALL):
-        _cargo_clean(GLIDE_ASYNC_DIR)
         rmtree(ASYNC_VENDORED_SHARED_DIR, ignore_errors=True)
 
     # Clean sync-only artifacts.
@@ -645,7 +653,9 @@ Examples:
         help="Build the client to wheel and install it from the built wheel.",
     )
     build_parser.add_argument(
-        "--features", help="Comma separated list of features for maturin", default=""
+        "--features",
+        help="Comma separated list of Rust features for the FFI library",
+        default="",
     )
     build_parser.add_argument(
         "--rdma",
@@ -698,6 +708,9 @@ Examples:
         no_cache = args.no_cache
         wheel = args.wheel
         features = args.features
+        if features and wheel and args.client == ClientTarget.SYNC:
+            # setup.py builds the sync wheel's FFI library and only reads --rdma.
+            build_parser.error("--features does not apply to a sync-only --wheel build")
         if not args.rdma:
             ffi_features = ""
         elif release:
@@ -707,11 +720,11 @@ Examples:
         if args.client in (ClientTarget.ASYNC, ClientTarget.ALL):
             print(f"🛠 Building async client ({args.mode} mode)...")
             build_async_client(
-                version, release, no_cache, wheel, features, ffi_features
+                version, release, no_cache, wheel, join_features(ffi_features, features)
             )
         if args.client in (ClientTarget.SYNC, ClientTarget.ALL):
             print(f"🛠 Building sync client ({args.mode} mode)...")
-            build_sync_client(version, release, no_cache, wheel, ffi_features)
+            build_sync_client(version, release, no_cache, wheel, ffi_features, features)
 
     elif args.command == "protobuf":
         print("📦 Generating protobuf Python files...")

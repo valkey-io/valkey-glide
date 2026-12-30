@@ -13,9 +13,12 @@
  */
 
 import { scopeExecute, scopeRelease } from "../build-ts/native";
-import type { GlideString } from "./BaseClient";
-import type { BaseClient } from "./BaseClient";
-import { ConnectionError, RequestError, TimeoutError } from "./Errors";
+import {
+    type BaseClient,
+    type GlideString,
+    getRequestErrorClass,
+} from "./BaseClient";
+import { RequestError } from "./Errors";
 import { acquireScope } from "./ScopeInternal.js";
 
 // ─── Wire Format Serialization ───────────────────────────────────────────────
@@ -102,10 +105,10 @@ function slotForKey(key: Buffer): number {
 // ─── Acquire Errors ──────────────────────────────────────────────────────────
 
 /**
- * The native `scopeAcquire` rejection carries the core's `RequestErrorType`
- * name as a `Name: ` prefix on the message (the napi promise path pins the
- * error's `code` to a napi status, so it cannot carry ours). Strip it and pick
- * the error class every other command path uses for it.
+ * The native `scopeAcquire` rejection carries the core's numeric
+ * `RequestErrorType` as a `<code>: ` prefix on the message (the napi promise
+ * path pins the error's `code` to a napi status, so it cannot carry ours).
+ * Strip it and pick the error class every other command path uses for it.
  *
  * Reads `.message` by shape rather than `instanceof Error`: the rejection is
  * created in the addon's realm, so `instanceof` can be false under test runners
@@ -116,22 +119,14 @@ function toAcquireError(e: unknown): Error {
         typeof e === "object" && e !== null && "message" in e
             ? String((e as { message: unknown }).message)
             : String(e);
-    const sep = message.indexOf(": ");
+    const prefix = /^(\d+): /.exec(message);
 
-    if (sep < 0) {
+    if (!prefix) {
         return new RequestError(message);
     }
 
-    const rest = message.slice(sep + 2);
-
-    switch (message.slice(0, sep)) {
-        case "Timeout":
-            return new TimeoutError(rest);
-        case "Disconnect":
-            return new ConnectionError(rest);
-        default:
-            return new RequestError(rest);
-    }
+    const ErrorClass = getRequestErrorClass(Number(prefix[1]));
+    return new ErrorClass(message.slice(prefix[0].length));
 }
 
 // ─── IsolatedScope ───────────────────────────────────────────────────────────
@@ -188,7 +183,7 @@ export class IsolatedScope {
      * @param timeoutMs - Maximum time to wait for a scope, in milliseconds. Default: 5000.
      * @returns A new IsolatedScope.
      * @throws {TimeoutError} if no scope became available within `timeoutMs`.
-     * @throws {ConnectionError} if the client was closed while waiting.
+     * @throws {ClosingError} if the client was closed while waiting.
      * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
      */
     static async acquire(
@@ -205,7 +200,7 @@ export class IsolatedScope {
      * @param timeoutMs - Maximum time to wait for a scope, in milliseconds. Default: 5000.
      * @returns A new IsolatedScope.
      * @throws {TimeoutError} if no scope became available within `timeoutMs`.
-     * @throws {ConnectionError} if the client was closed while waiting.
+     * @throws {ClosingError} if the client was closed while waiting.
      * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
      */
     static async acquire(

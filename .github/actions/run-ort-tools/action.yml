@@ -11,19 +11,16 @@ runs:
     steps:
         - name: Run ORT tools
           id: ort
-          working-directory: ./ort/
           shell: bash
           env:
               FOLDER: ${{ inputs.folder_path }}
           run: |
-              echo "Running ORT tools for $FOLDER"
-              echo LOCAL_PATH=`basename $FOLDER` >> "$GITHUB_OUTPUT"
-              mkdir $FOLDER/ort_results
-              # Analyzer (analyzer-result.json)
-              ./gradlew cli:run --args="--info analyze -i $FOLDER -o $FOLDER/ort_results -f JSON"
-
-              # NOTICE DEFAULT
-              ./gradlew cli:run --args="--info report -i $FOLDER/ort_results/analyzer-result.json -o $FOLDER/ort_results/ -f PlainTextTemplate"
+              export JAVA_HOME="$ORT_JAVA_HOME"
+              echo "LOCAL_PATH=$(basename "$FOLDER")" >> "$GITHUB_OUTPUT"
+              results="$FOLDER/ort_results"
+              mkdir "$results"
+              ort --info analyze -i "$FOLDER" -o "$results" -f JSON
+              ort --info report -i "$results/analyzer-result.json" -o "$results" -f PlainTextTemplate
 
         - name: Upload ORT results
           if: always()
@@ -32,4 +29,4 @@ runs:
           with:
               name: ort_results-${{ steps.ort.outputs.LOCAL_PATH }}
               path: |
-                  ${{ steps.ort.outputs.LOCAL_PATH }}/ort_results/**
+                  ${{ inputs.folder_path }}/ort_results/**

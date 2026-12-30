@@ -229,7 +229,6 @@ updates:
 
     - package-ecosystem: "cargo"
       directories:
-          - "/python/glide-async"
           - "/python/glide-shared"
       schedule:
           interval: "weekly"
