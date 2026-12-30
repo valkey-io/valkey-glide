@@ -939,7 +939,12 @@ public class JsonTests {
         assertArrayEquals(new Object[] {"a", "b"}, (Object[]) res);
 
         res = Json.objkeys(client, gs(key), gs("$..b")).get();
-        assertArrayEquals(new Object[][] {{gs("a"), gs("b"), gs("c")}, {}}, (Object[][]) res);
+        Object[] objkeysResult = (Object[]) res;
+        assertEquals(2, objkeysResult.length);
+        // First match is the top-level "b" object with keys {a, b, c}
+        assertArrayEquals(new Object[] {gs("a"), gs("b"), gs("c")}, (Object[]) objkeysResult[0]);
+        // Second match is "b.b" = 2.5 (not an object), so empty keys
+        assertArrayEquals(new Object[] {}, (Object[]) objkeysResult[1]);
 
         // without path
         res = Json.objkeys(client, key).get();
