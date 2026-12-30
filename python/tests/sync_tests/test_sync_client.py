@@ -4,12 +4,14 @@
 from __future__ import annotations
 
 import array
+import gc
 import math
 import os
 import re
 import socket
 import threading
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Union, cast
@@ -120,6 +122,7 @@ from glide_sync.sync_commands.script import Script
 from tests.constants import IP_ADDRESS_V4, IP_ADDRESS_V6
 from tests.sync_tests.conftest import create_sync_client
 from tests.utils.cluster import ValkeyCluster
+from tests.utils.pubsub_test_utils import create_pubsub_subscription
 from tests.utils.utils import (
     BGREWRITEAOF_RESPONSES,
     BGSAVE_NOT_CANCELLED_RESPONSE,
@@ -184,6 +187,100 @@ class TestGlideClients:
             assert not client._is_closed
 
         assert client._is_closed
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize("resource_warning_filter", ["always", "error"])
+    def test_unreferenced_client_releases_connection(
+        self,
+        request,
+        cluster_mode,
+        protocol,
+        resource_warning_filter,
+        monkeypatch: pytest.MonkeyPatch,
+    ):
+        """A client dropped without close() is collected and its connection closed,
+        whether its ResourceWarning is reported or raised."""
+        # The fork hook keeps every client alive where os.register_at_fork
+        # exists; without it, as on Windows, nothing else does.
+        monkeypatch.delattr(os, "register_at_fork", raising=False)
+        observer = create_sync_client(
+            request, cluster_mode=cluster_mode, protocol=protocol
+        )
+        client = create_sync_client(
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            client_name="gc_dropped",
+        )
+
+        def dropped_client_gone() -> bool:
+            client_list = observer.custom_command(["CLIENT", "LIST"])
+            assert isinstance(client_list, bytes)
+            return b"name=gc_dropped" not in client_list
+
+        assert not dropped_client_gone()
+        # Under "error" the warning raises inside the finalizer and reaches
+        # sys.unraisablehook, so only the closed connection proves it still ran.
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter(resource_warning_filter, ResourceWarning)
+            del client
+            gc.collect()
+        if resource_warning_filter == "always":
+            assert any(issubclass(w.category, ResourceWarning) for w in caught)
+        sync_wait_for(
+            dropped_client_gone,
+            "the dropped client's connection was not closed",
+        )
+        observer.close()
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_close_during_blocking_command_keeps_push_callback(
+        self, request, cluster_mode, protocol
+    ):
+        """Pushes that reach a subscribed client closed while another thread's
+        blocking command still runs never go to a freed callback."""
+        channel = get_random_string(10)
+        name = f"close_blocked_{channel}"
+        observer = create_sync_client(
+            request, cluster_mode=cluster_mode, protocol=protocol
+        )
+        client = create_sync_client(
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            client_name=name,
+            standalone_mode_pubsub=create_pubsub_subscription(
+                cluster_mode, channels={channel}
+            ),
+        )
+        with ThreadPoolExecutor(1) as pool:
+            blocked = pool.submit(client.blpop, [get_random_string(10)], 2)
+            sync_wait_for(
+                lambda: any(
+                    f"name={name} " in line and "cmd=blpop" in line
+                    for line in cast(bytes, observer.custom_command(["CLIENT", "LIST"]))
+                    .decode()
+                    .splitlines()
+                ),
+                "BLPOP never blocked",
+            )
+            client.close()
+            # Registered with no client, so a call to one is a freed callback reused.
+            stray_calls = []
+            reused = [
+                client._ffi.callback(
+                    "PubSubCallback", lambda *args: stray_calls.append(args)
+                )
+                for _ in range(2000)
+            ]
+            # The blocked connection is still subscribed: each push is delivered.
+            assert [observer.publish("m", channel) for _ in range(20)] == [1] * 20
+            assert blocked.result() is None
+        assert stray_calls == []
+        del reused
+        observer.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

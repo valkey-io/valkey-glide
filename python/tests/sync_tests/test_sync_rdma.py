@@ -1503,13 +1503,14 @@ def test_closing_mid_transfer_keeps_the_callbacks_until_the_client_is_freed():
         weakref.ref(client._credential_provider_callback_ref),
     ]
     alive_at_free = []
+    lib = client._lib
 
     def close_client(core_client):
         gc.collect()
         alive_at_free.append(all(callback() is not None for callback in callbacks))
-        client._lib.client_closes.append(core_client)
+        lib.client_closes.append(core_client)
 
-    client._lib.close_client = close_client
+    lib.close_client = close_client
     transfer = _BlockedTransfer(client, _offline_region(client))
 
     client.close()
@@ -1517,10 +1518,16 @@ def test_closing_mid_transfer_keeps_the_callbacks_until_the_client_is_freed():
     assert all(callback() is not None for callback in callbacks), "still callable"
 
     transfer.finish()
-    assert client._lib.client_closes == [native]
+    assert lib.client_closes == [native]
     assert alive_at_free == [True]
     gc.collect()
-    assert all(callback() is None for callback in callbacks), "released after"
+    pubsub_callback, credential_callback = callbacks
+    assert credential_callback() is None, "released after"
+    # The pubsub callback lives as long as the client: a command still running
+    # on another thread can keep the native client alive past close().
+    del client, transfer
+    gc.collect()
+    assert pubsub_callback() is None, "released with the client"
 
 
 class _FakeCredentialOwner:

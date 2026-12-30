@@ -135,24 +135,26 @@ class _CredentialProviderCallbackOwner:
         _credential_provider_owners.unregister(self.callback_id, self)
 
 
-_unclosed_monitor_callbacks: list[Any] = []
+_unclosed_native_callbacks: list[Any] = []
 
 
-def _close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
-    """Close the native client of a monitor client dropped without close().
+def _close_dropped_native(
+    close, core_client, callbacks, create_pid: int, client_name: str, thread_name: str
+) -> None:
+    """Close the native client of a client dropped without close().
 
-    The core calls ``callback`` until the native close returns, so the close
-    holds a reference to it until then. Closing waits for the monitor task, and
-    a garbage collection inside a monitor callback runs this finalizer on that
-    task's thread, so the close runs on a new thread.
+    The core calls ``callbacks`` until the native close returns, so the close
+    holds a reference to them until then. Closing waits for the core's tasks,
+    and a garbage collection inside one of those callbacks runs this finalizer
+    on that task's thread, so the close runs on a new thread.
     """
     if create_pid != os.getpid():
         return
     # finally: under -W error::ResourceWarning the warning raises, and a
-    # finalizer does not run twice, so the monitor would never close.
+    # finalizer does not run twice, so the client would never close.
     try:
         warnings.warn(
-            "MonitorClient was garbage-collected without being closed; closing "
+            f"{client_name} was garbage-collected without being closed; closing "
             "its connection. Close it, or use it as a context manager.",
             ResourceWarning,
             stacklevel=2,
@@ -160,19 +162,45 @@ def _close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
     finally:
         try:
             threading.Thread(
-                target=_close_monitor_client,
-                args=(lib, core_client, callback),
-                name="glide-monitor-cleanup",
+                target=_close_native,
+                args=(close, core_client, callbacks),
+                name=thread_name,
                 daemon=True,
             ).start()
         except RuntimeError:
-            # No thread to close on: the monitor stays open, so its callback
+            # No thread to close on: the client stays open, so its callbacks
             # must live for the rest of the process.
-            _unclosed_monitor_callbacks.append(callback)
+            _unclosed_native_callbacks.append(callbacks)
 
 
-def _close_monitor_client(lib, core_client, _callback) -> None:
-    lib.close_monitor_client(core_client)
+def _close_native(close, core_client, _callbacks) -> None:
+    close(core_client)
+
+
+def _close_dropped_monitor(lib, core_client, callback, create_pid: int) -> None:
+    """Close the native client of a monitor client dropped without close()."""
+    _close_dropped_native(
+        lib.close_monitor_client,
+        core_client,
+        callback,
+        create_pid,
+        "MonitorClient",
+        "glide-monitor-cleanup",
+    )
+
+
+def _close_dropped_client(
+    lib, core_client, callbacks, create_pid: int, client_name: str
+) -> None:
+    """Close the native client of a sync client dropped without close()."""
+    _close_dropped_native(
+        lib.close_client,
+        core_client,
+        callbacks,
+        create_pid,
+        client_name,
+        "glide-client-cleanup",
+    )
 
 
 ENCODING = "utf-8"

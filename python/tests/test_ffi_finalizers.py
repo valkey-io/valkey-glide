@@ -2,6 +2,7 @@
 
 import gc
 import threading
+import warnings
 from contextlib import ExitStack
 from types import SimpleNamespace
 
@@ -12,6 +13,7 @@ from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.cluster_scan_cursor import ClusterScanCursor
 from glide_shared.logger import Level, Logger
 from glide_shared.script import Script
+from glide_sync.glide_client import GlideClient
 from glide_sync.isolated_scope import IsolatedScope
 
 
@@ -152,3 +154,25 @@ def test_cursor_finalizer_removes_while_cffi_is_locked(with_error, logger_ffi):
         if with_error
         else []
     )
+
+
+def test_sync_client_finalizer_closes_while_cffi_is_locked():
+    glide_ffi = _GlideFFI()
+    closed = []
+    library = _TestLibrary(glide_ffi.lib, close_client=closed.append)
+
+    def dropped_client():
+        client = GlideClient.__new__(GlideClient)
+        client._lib = library
+        client._core_client = "core-client"
+        client._close_when_collected()
+        return client
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", ResourceWarning)
+        _collect_with_cffi_locked(dropped_client, glide_ffi.ffi)
+    for thread in threading.enumerate():
+        if thread.name == "glide-client-cleanup":
+            thread.join(timeout=10)
+
+    assert closed == ["core-client"]
