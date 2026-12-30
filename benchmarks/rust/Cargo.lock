@@ -1102,7 +1102,7 @@ dependencies = [
  "strum_macros",
  "thiserror 2.0.27",
  "tokio",
- "tokio-retry2 0.6.2",
+ "tokio-retry2 0.9.1",
  "urlencoding",
  "uuid",
  "versions",
@@ -1636,9 +1636,9 @@ checksum = "f9f8bd3e56ce4dfc153cf470fffbfa98c7620958b312ca5c3a4b8d5181fd13c6"
 
 [[package]]
 name = "lru"
-version = "0.18.5"
+version = "0.19.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef9ac18847474e638e3702b76c65d4eb93428471a74778ef0f1be711717f89b5"
+checksum = "a73e2c2d89a95379363dcc3c623d9775d3b198f7c381291b665d6976a3828b8a"
 dependencies = [
  "hashbrown 0.17.1",
 ]
@@ -2261,7 +2261,7 @@ dependencies = [
  "glide-core-engine",
  "glide-logger",
  "itoa",
- "rand 0.8.8",
+ "rand 0.10.3",
  "serde_json",
  "tikv-jemallocator",
  "time",
@@ -2824,9 +2824,9 @@ dependencies = [
 
 [[package]]
 name = "tokio-retry2"
-version = "0.6.2"
+version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e05e40fd65880de11383bbc693d3c636045ed1b5010ef1265a1d2b41d73334a1"
+checksum = "0266d56e57e6b29becbfce5daa6add8730941ca8192ddd7c24d25bf90c32a743"
 dependencies = [
  "pin-project",
  "rand 0.9.5",
