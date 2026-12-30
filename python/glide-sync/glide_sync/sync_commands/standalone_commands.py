@@ -1552,7 +1552,8 @@ class StandaloneCommands(CoreCommands):
                 exist. The keys include `b"flags"` (a set), `b"passwords"` (a list of
                 password hashes), `b"commands"`, `b"keys"` and `b"channels"`, and, since
                 Valkey 7.0, `b"selectors"` (a list of dicts with the same three rule
-                keys). The shape is the same on RESP2 and RESP3.
+                keys). Before Valkey 7.0, `b"keys"` and `b"channels"` are lists of
+                patterns. The shape is the same on RESP2 and RESP3.
 
         Examples:
             >>> client.acl_getuser("user1")

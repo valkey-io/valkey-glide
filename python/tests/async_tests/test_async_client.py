@@ -10962,8 +10962,10 @@ class TestCommands:
         user = cast(Dict[bytes, Any], await glide_client.acl_getuser(acl_user))
         assert isinstance(user, dict)
         assert b"on" in user[b"flags"] and isinstance(user[b"flags"], set)
-        assert user[b"keys"] == b"~key*"
-        if not await check_if_server_version_lt(glide_client, "7.0.0"):
+        if await check_if_server_version_lt(glide_client, "7.0.0"):
+            assert user[b"keys"] == [b"key*"]
+        else:
+            assert user[b"keys"] == b"~key*"
             assert user[b"selectors"][0][b"keys"] == b"~sel*"
         if isinstance(glide_client, GlideClusterClient):
             # ACL SETUSER runs on every node, and each node replies in the same shape.
