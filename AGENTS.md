@@ -126,7 +126,7 @@ cargo fmt --all -- --check
 
 **Rust — core and shared crates (`glide-core/`, `ffi/`, `glide-telemetry/`, `glide-logger/`):**
 
-See [glide-core/AGENTS.md](./glide-core/AGENTS.md) for per-crate test invocations (several require `-- --test-threads=1`) and the Miri UB tests under `ffi/miri-tests/`. The same lint gate below runs in each of `rust/`, `glide-core/`, `ffi/`, `glide-telemetry/`, `glide-logger/`, `benchmarks/rust/`, and the embedded Rust glue in `java/`, `node/rust-client/`, `python/glide-async/` (Go has no Rust directory of its own; its CI re-checks `ffi/` directly). The one exception is `glide-core/redis-rs/redis/` (the vendored engine fork), which uses a lighter gate — see glide-core/AGENTS.md.
+See [glide-core/AGENTS.md](./glide-core/AGENTS.md) for per-crate test invocations (several require `-- --test-threads=1`) and the Miri UB tests under `ffi/miri-tests/`. The same lint gate below runs in each of `rust/`, `glide-core/`, `ffi/`, `glide-telemetry/`, `glide-logger/`, `benchmarks/rust/`, and the embedded Rust glue in `java/`, `node/rust-client/`, `python/glide-shared/` (Go has no Rust directory of its own; its CI re-checks `ffi/` directly). The one exception is `glide-core/redis-rs/redis/` (the vendored engine fork), which uses a lighter gate — see glide-core/AGENTS.md.
 
 ```bash
 cargo fmt --all -- --check

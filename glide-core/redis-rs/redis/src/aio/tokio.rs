@@ -17,6 +17,7 @@ use tokio::{
 
 use crate::connection::create_rustls_config;
 use crate::tls::TlsConnParams;
+use crate::types::is_tls_cert_error;
 use crate::{ErrorKind, RedisError};
 use std::sync::{Arc, RwLock};
 use tokio_rustls::{client::TlsStream, TlsConnector};
@@ -47,14 +48,6 @@ fn invalidate_if_stale(cache: &'static TlsConfigCache, expected: &Arc<rustls::Cl
             *guard = None;
         }
     }
-}
-
-/// Check if an I/O error is a TLS certificate verification failure.
-/// Uses typed downcasting to avoid fragile string matching.
-fn is_tls_cert_error(err: &io::Error) -> bool {
-    err.get_ref()
-        .and_then(|e| e.downcast_ref::<rustls::Error>())
-        .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)))
 }
 
 /// Retrieve or initialize a cached TLS configuration.
