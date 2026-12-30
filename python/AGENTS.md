@@ -116,8 +116,8 @@ protoc --plugin=protoc-gen-mypy=.env/bin/protoc-gen-mypy -Iprotobuf=../glide-cor
 ### Test Execution Options
 
 ```bash
-# Run with existing endpoints (start them with --enable-debug-command yes and, for a
-# Valkey 9.0+ cluster, --cluster-databases 16, or the tests that need them skip)
+# Run with existing endpoints (start 7.0+ servers with --enable-debug-command yes and
+# a Valkey 9.0+ cluster with --cluster-databases 16, or the tests that need them skip)
 python3 dev.py test --args --cluster-endpoints=localhost:7000 --standalone-endpoints=localhost:6379
 
 # Run with TLS (the harness starts its own TLS servers; this is the only mode that

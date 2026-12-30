@@ -56,9 +56,9 @@ def pytest_addoption(parser):
         action="store",
         help="""Comma-separated list of cluster mode endpoints in the format host1:port1,host2:port2,...
             Note: The cluster will be flushed between tests. Tests marked
-            requires_debug_command or requires_cluster_databases skip unless the
-            servers run with --enable-debug-command yes and, on Valkey 9.0+,
-            --cluster-databases 16.
+            requires_debug_command or requires_cluster_databases skip unless 7.0+
+            servers run with --enable-debug-command yes and Valkey 9.0+ servers
+            with --cluster-databases 16.
             Example:
                 pytest -v --cluster-endpoints=127.0.0.1:6379
                 pytest -v --cluster-endpoints=127.0.0.1:6379,127.0.0.1:6380
@@ -71,7 +71,7 @@ def pytest_addoption(parser):
         action="store",
         help="""Comma-separated list of standalone endpoints in the format host1:port1,host2:port2,...
             Note: The servers will be flushed between tests. Tests marked
-            requires_debug_command skip unless the servers run with
+            requires_debug_command skip unless 7.0+ servers run with
             --enable-debug-command yes.
             Example:
                 pytest -v --standalone-endpoints=127.0.0.1:6379

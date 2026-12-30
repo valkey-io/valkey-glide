@@ -270,7 +270,7 @@ python3 dev.py test --args \
   --standalone-endpoints=localhost:6379
 ```
 
-The servers the harness starts run with `--enable-debug-command yes`, and on Valkey 9.0+ the cluster also runs with `--cluster-databases 16`.
+The servers the harness starts run with `--enable-debug-command yes` on 7.0+, and on Valkey 9.0+ the cluster also runs with `--cluster-databases 16`.
 Start existing servers the same way to run every test; otherwise the tests marked `requires_debug_command` or `requires_cluster_databases` skip and say which setting is missing.
 
 ## Manually Running Tests
