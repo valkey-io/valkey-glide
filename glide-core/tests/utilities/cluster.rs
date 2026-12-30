@@ -200,7 +200,7 @@ impl RedisCluster {
         Some(line[prefix.len()..].to_string())
     }
 
-    fn parse_start_script_output(output: &str, _errors: &str) -> (String, Vec<ValkeyServerInfo>) {
+    fn parse_start_script_output(output: &str, errors: &str) -> (String, Vec<ValkeyServerInfo>) {
         let prefixes = vec!["CLUSTER_FOLDER", "SERVERS_JSON"];
         let mut values = std::collections::HashMap::<String, String>::new();
         let lines: Vec<&str> = output.split('\n').map(|line| line.trim()).collect();
@@ -216,8 +216,11 @@ impl RedisCluster {
             }
         }
 
-        let cluster_folder = values.get("CLUSTER_FOLDER").unwrap();
-        let cluster_nodes_json = values.get("SERVERS_JSON").unwrap();
+        let (Some(cluster_folder), Some(cluster_nodes_json)) =
+            (values.get("CLUSTER_FOLDER"), values.get("SERVERS_JSON"))
+        else {
+            panic!("cluster_manager.py start failed:\n{errors}");
+        };
         let servers: Vec<ValkeyServerInfo> = serde_json::from_str(cluster_nodes_json).unwrap();
         (cluster_folder.clone(), servers)
     }
@@ -395,37 +398,6 @@ pub async fn setup_cluster_with_replicas(
     };
     let client = create_cluster_client(cluster.as_ref(), configuration).await;
     ClusterTestBasics { cluster, client }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_parse_start_script_output() {
-        let script_output = r#"
-INFO:root:## Executing cluster_manager.py with the following args:
-  Namespace(host='127.0.0.1', tls=False, auth=None, log='info', logfile=None, action='start', cluster_mode=True, folder_path='/Users/user/glide-for-redis/utils/clusters', ports=None, shard_count=3, replica_count=2, prefix='redis-cluster', load_module=None)
-INFO:root:2024-11-05 16:05:44.024796+00:00 Starting script for cluster /Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS
-LOG_FILE=/Users/user/glide-for-redis/utils/cluspters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS/cluster_manager.log
-SERVERS_JSON=[{"host": "127.0.0.1", "port": 39163, "pid": 59428, "is_primary": true}, {"host": "127.0.0.1", "port": 23178, "pid": 59436, "is_primary": true}, {"host": "127.0.0.1", "port": 25186, "pid": 59453, "is_primary": true}, {"host": "127.0.0.1", "port": 52500, "pid": 59432, "is_primary": false}, {"host": "127.0.0.1", "port": 48252, "pid": 59461, "is_primary": false}, {"host": "127.0.0.1", "port": 19544, "pid": 59444, "is_primary": false}, {"host": "127.0.0.1", "port": 37455, "pid": 59440, "is_primary": false}, {"host": "127.0.0.1", "port": 9282, "pid": 59449, "is_primary": false}, {"host": "127.0.0.1", "port": 19843, "pid": 59457, "is_primary": false}]
-INFO:root:Created Cluster Redis in 24.8926 seconds
-CLUSTER_FOLDER=/Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS
-CLUSTER_NODES=127.0.0.1:39163,127.0.0.1:23178,127.0.0.1:25186,127.0.0.1:52500,127.0.0.1:48252,127.0.0.1:19544,127.0.0.1:37455,127.0.0.1:9282,127.0.0.1:19843
-        "#;
-        let (folder, servers) = RedisCluster::parse_start_script_output(script_output, "");
-        assert_eq!(servers.len(), 9);
-        assert_eq!(
-            folder,
-            "/Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS"
-        );
-
-        let server_0 = servers.first().unwrap();
-        assert_eq!(server_0.pid, 59428);
-        assert_eq!(server_0.port, 39163);
-        assert_eq!(server_0.host, "127.0.0.1");
-        assert!(server_0.is_primary);
-    }
 }
 
 /// Holds all components needed for pubsub topology test setup.
@@ -1057,4 +1029,44 @@ pub fn verify_subscription_addresses_changed(
     }
 
     (changed, unchanged, not_found)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_start_script_output() {
+        let script_output = r#"
+INFO:root:## Executing cluster_manager.py with the following args:
+  Namespace(host='127.0.0.1', tls=False, auth=None, log='info', logfile=None, action='start', cluster_mode=True, folder_path='/Users/user/glide-for-redis/utils/clusters', ports=None, shard_count=3, replica_count=2, prefix='redis-cluster', load_module=None)
+INFO:root:2024-11-05 16:05:44.024796+00:00 Starting script for cluster /Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS
+LOG_FILE=/Users/user/glide-for-redis/utils/cluspters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS/cluster_manager.log
+SERVERS_JSON=[{"host": "127.0.0.1", "port": 39163, "pid": 59428, "is_primary": true}, {"host": "127.0.0.1", "port": 23178, "pid": 59436, "is_primary": true}, {"host": "127.0.0.1", "port": 25186, "pid": 59453, "is_primary": true}, {"host": "127.0.0.1", "port": 52500, "pid": 59432, "is_primary": false}, {"host": "127.0.0.1", "port": 48252, "pid": 59461, "is_primary": false}, {"host": "127.0.0.1", "port": 19544, "pid": 59444, "is_primary": false}, {"host": "127.0.0.1", "port": 37455, "pid": 59440, "is_primary": false}, {"host": "127.0.0.1", "port": 9282, "pid": 59449, "is_primary": false}, {"host": "127.0.0.1", "port": 19843, "pid": 59457, "is_primary": false}]
+INFO:root:Created Cluster Redis in 24.8926 seconds
+CLUSTER_FOLDER=/Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS
+CLUSTER_NODES=127.0.0.1:39163,127.0.0.1:23178,127.0.0.1:25186,127.0.0.1:52500,127.0.0.1:48252,127.0.0.1:19544,127.0.0.1:37455,127.0.0.1:9282,127.0.0.1:19843
+        "#;
+        let (folder, servers) = RedisCluster::parse_start_script_output(script_output, "");
+        assert_eq!(servers.len(), 9);
+        assert_eq!(
+            folder,
+            "/Users/user/glide-for-redis/utils/clusters/redis-cluster-2024-11-05T16-05-44Z-2bz4YS"
+        );
+
+        let server_0 = servers.first().unwrap();
+        assert_eq!(server_0.pid, 59428);
+        assert_eq!(server_0.port, 39163);
+        assert_eq!(server_0.host, "127.0.0.1");
+        assert!(server_0.is_primary);
+    }
+
+    #[test]
+    #[should_panic(expected = "to know all hosts")]
+    fn test_parse_start_script_output_reports_script_errors() {
+        RedisCluster::parse_start_script_output(
+            "",
+            "Exception: Timeout exceeded trying to wait for server 127.0.0.1:6379 to know all hosts.",
+        );
+    }
 }

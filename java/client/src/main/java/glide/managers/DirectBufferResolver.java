@@ -6,19 +6,21 @@ import glide.utils.BufferUtils;
 import java.math.BigInteger;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashMap;
 
 /**
- * Decodes the zero-copy {@link ByteBuffer} the native layer hands back for responses above the 16
- * KB threshold. Every response path shares this one decoder so no two of them can drift apart.
+ * Decodes the {@link ByteBuffer} the native layer hands back for responses above the 16 KB
+ * threshold (a heap buffer over a {@code byte[]} copy of the bytes). Every response path shares
+ * this one decoder so no two of them can drift apart.
  */
 public final class DirectBufferResolver {
 
     private DirectBufferResolver() {}
 
     /**
-     * Decode a direct buffer into the same object a smaller response would have produced: a {@link
-     * String} or {@link GlideString} for a bulk value, an {@code Object[]} for an array, or a {@link
+     * Decode the buffer into the same object a smaller response would have produced: a {@link String}
+     * or {@link GlideString} for a bulk value, an {@code Object[]} for an array, or a {@link
      * LinkedHashMap} for a map.
      */
     public static Object normalizeDirectBuffer(ByteBuffer buffer, boolean expectUtf8Response) {
@@ -38,9 +40,22 @@ public final class DirectBufferResolver {
         }
         // Bulk string bytes
         if (expectUtf8Response) {
+            if (dup.hasArray()) {
+                return new String(
+                        dup.array(),
+                        dup.arrayOffset() + dup.position(),
+                        dup.remaining(),
+                        StandardCharsets.UTF_8);
+            }
             // Decode UTF-8 directly from buffer
             return BufferUtils.decodeUtf8(dup);
         } else {
+            if (dup.hasArray()
+                    && dup.arrayOffset() == 0
+                    && dup.position() == 0
+                    && dup.remaining() == dup.array().length) {
+                return GlideString.gs(dup.array());
+            }
             byte[] bytes = new byte[dup.remaining()];
             dup.get(bytes);
             return GlideString.gs(bytes);
@@ -161,8 +176,8 @@ public final class DirectBufferResolver {
 
     /**
      * Deserialize a ByteBuffer containing a serialized array back to Object[]. This handles
-     * DirectByteBuffer responses for large data (>16KB). Format uses Redis-like protocol: '*' +
-     * array_len(4 bytes BE) + elements Each element: type_marker + data
+     * ByteBuffer responses for large data (>16KB). Format uses Redis-like protocol: '*' + array_len(4
+     * bytes BE) + elements Each element: type_marker + data
      *
      * <p>This method includes defense-in-depth validation to protect against malformed buffers from
      * the native layer (due to bugs or memory corruption).
