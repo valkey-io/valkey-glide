@@ -7203,20 +7203,18 @@ class CoreCommands(Protocol):
         Examples:
             Assume "key" contains a set with 130 members:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.sscan("key", "0", match="*")
-            ...     new_cursor = str(result [0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.sscan("key", cursor, match="*")
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor:  48
+            Cursor:  b'48'
             Members: [b'3', b'118', b'120', b'86', b'76', b'13', b'61', b'111', b'55', b'45']
-            Cursor: 24
+            Cursor:  b'24'
             Members: [b'38', b'109', b'11', b'119', b'34', b'24', b'40', b'57', b'20', b'17']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'47', b'122', b'1', b'53', b'10', b'14', b'80']
         """
         args: List[TEncodable] = [key, cursor]
@@ -7270,38 +7268,34 @@ class CoreCommands(Protocol):
         Examples:
             Assume "key" contains a sorted set with multiple members:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.zscan("key", "0", match="*", count=5)
-            ...     new_cursor = str(result [0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.zscan("key", cursor, match="*", count=5)
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor: 123
+            Cursor:  b'123'
             Members: [b'value 163', b'163', b'value 114', b'114', b'value 25', b'25', b'value 82', b'82', b'value 64', b'64']
-            Cursor: 47
+            Cursor:  b'47'
             Members: [b'value 39', b'39', b'value 127', b'127', b'value 43', b'43', b'value 139', b'139', b'value 211', b'211']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'value 55', b'55', b'value 24', b'24', b'value 90', b'90', b'value 113', b'113']
 
             Using no-score:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.zscan("key", "0", match="*", count=5, no_scores=True)
-            ...     new_cursor = str(result[0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.zscan("key", cursor, match="*", count=5, no_scores=True)
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor: 123
+            Cursor:  b'123'
             Members: [b'value 163', b'value 114', b'value 25', b'value 82', b'value 64']
-            Cursor: 47
+            Cursor:  b'47'
             Members: [b'value 39', b'value 127', b'value 43', b'value 139', b'value 211']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'value 55', b'value 24', b'value 90', b'value 113']
         """
         args: List[TEncodable] = [key, cursor]
@@ -7356,38 +7350,34 @@ class CoreCommands(Protocol):
         Examples:
             Assume "key" contains a hash with multiple members:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.hscan("key", "0", match="*", count=3)
-            ...     new_cursor = str(result [0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.hscan("key", cursor, match="*", count=3)
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor: 1
+            Cursor:  b'1'
             Members: [b'field 79', b'value 79', b'field 20', b'value 20', b'field 115', b'value 115']
-            Cursor: 39
+            Cursor:  b'39'
             Members: [b'field 63', b'value 63', b'field 293', b'value 293', b'field 162', b'value 162']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'field 420', b'value 420', b'field 221', b'value 221']
 
             Use no-values:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.hscan("key", "0", match="*", count=3, no_values=True)
-            ...     new_cursor = str(result [0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.hscan("key", cursor, match="*", count=3, no_values=True)
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor: 1
+            Cursor:  b'1'
             Members: [b'field 79',b'field 20', b'field 115']
-            Cursor: 39
+            Cursor:  b'39'
             Members: [b'field 63', b'field 293', b'field 162']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'field 420', b'field 221']
         """
         args: List[TEncodable] = [key, cursor]
