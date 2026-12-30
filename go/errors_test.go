@@ -5,6 +5,7 @@ package glide
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -52,4 +53,15 @@ func TestExec_BatchErrorUnwrapsArgumentErrors(t *testing.T) {
 	var configurationError *ConfigurationError
 	require.ErrorAs(t, err, &configurationError)
 	assert.Equal(t, "invalid weights", configurationError.Error())
+}
+
+func ExampleBatchError_Unwrap() {
+	var err error = NewBatchError([]error{NewConfigurationError("invalid weights")})
+
+	var configurationError *ConfigurationError
+	if errors.As(err, &configurationError) {
+		fmt.Println(configurationError)
+	}
+
+	// Output: invalid weights
 }
