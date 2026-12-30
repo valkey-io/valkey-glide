@@ -930,6 +930,34 @@ public class ConnectionTests {
         }
     }
 
+    @SneakyThrows
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    public void close_lets_the_commands_sent_before_it_reach_the_server(boolean clusterMode) {
+        String key = "close-sent-" + UUID.randomUUID();
+        try (BaseClient observer =
+                clusterMode
+                        ? GlideClusterClient.createClient(commonClusterClientConfig().build()).get()
+                        : GlideClient.createClient(commonClientConfig().build()).get()) {
+            BaseClient client =
+                    clusterMode
+                            ? GlideClusterClient.createClient(commonClusterClientConfig().build()).get()
+                            : GlideClient.createClient(commonClientConfig().build()).get();
+            int sent = 1000;
+            for (int i = 0; i < sent; i++) {
+                client.incr(key);
+            }
+            client.close();
+
+            // close() fails their futures at once, but each command still runs.
+            waitFor(
+                    () -> String.valueOf(sent).equals(observer.get(key).get()),
+                    "the commands sent before close() did not all reach the server",
+                    5000);
+            observer.del(new String[] {key}).get();
+        }
+    }
+
     /** Matches the CLIENT LIST lines of the connections named {@code name}. */
     private static Predicate<String> named(String name) {
         return line -> line.contains(" name=" + name + " ");

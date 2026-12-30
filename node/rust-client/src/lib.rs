@@ -333,6 +333,20 @@ enum WorkerMessage {
     GetCacheMetrics(GetCacheMetricsMessage),
 }
 
+impl WorkerMessage {
+    /// A blocking command, or a batch with one, which `close()` cuts off instead of waiting for.
+    fn is_blocking(&self) -> bool {
+        match self {
+            WorkerMessage::Command(msg) => glide_core::client::is_blocking_command(&msg.cmd),
+            WorkerMessage::Batch(msg) => msg
+                .commands
+                .iter()
+                .any(glide_core::client::is_blocking_command),
+            _ => false,
+        }
+    }
+}
+
 struct SingleCommandMessage {
     callback_idx: u32,
     cmd: redis::Cmd,
@@ -1091,6 +1105,7 @@ pub(crate) async fn create_handle_for_client(
                 &worker_inflight,
                 &response_buffer_worker,
                 &wake_tsfn_worker,
+                false,
             );
         }
 
@@ -1116,7 +1131,10 @@ fn run_worker_message(
     worker_inflight: &Arc<AtomicIsize>,
     response_buffer_worker: &Arc<ResponseBuffer>,
     wake_tsfn_worker: &std::sync::Weak<ThreadsafeFunction<(), (), (), Status, false>>,
+    track: bool,
 ) {
+    // Counted before the task is spawned, so the kill after the message loop waits for it.
+    let unfinished = (track && !msg.is_blocking()).then(|| client.track_request());
     match msg {
         WorkerMessage::Command(cmd_msg) => {
             let mut client_clone = client.clone();
@@ -1129,6 +1147,7 @@ fn run_worker_message(
             let wake = wake_tsfn_worker.clone();
 
             task::spawn_local(async move {
+                let _unfinished = unfinished;
                 // RAII guard: refreshes activity and clears the blocking flag on all exit
                 // paths (normal completion, early return, and task cancellation/drop).
                 let unmark_guard = pool_blocking_ids
@@ -1163,6 +1182,7 @@ fn run_worker_message(
             let wake = wake_tsfn_worker.clone();
 
             task::spawn_local(async move {
+                let _unfinished = unfinished;
                 // RAII guard: refreshes activity and clears the blocking flag on all exit
                 // paths (normal completion, early return, and task cancellation/drop).
                 let unmark_guard = pool_ids
@@ -1201,6 +1221,7 @@ fn run_worker_message(
             let wake = wake_tsfn_worker.clone();
 
             task::spawn_local(async move {
+                let _unfinished = unfinished;
                 // RAII guard: refreshes activity and clears the blocking flag on all exit
                 // paths (normal completion, early return, and task cancellation/drop).
                 let unmark_guard = pool_ids
@@ -1230,6 +1251,7 @@ fn run_worker_message(
             let wake = wake_tsfn_worker.clone();
 
             task::spawn_local(async move {
+                let _unfinished = unfinished;
                 let cursor_result = if scan_msg.cursor.is_empty() {
                     Ok(ScanStateRC::new())
                 } else {
@@ -1271,6 +1293,7 @@ fn run_worker_message(
             let wake = wake_tsfn_worker.clone();
 
             task::spawn_local(async move {
+                let _unfinished = unfinished;
                 let result = client_clone
                     .update_connection_password(pwd_msg.password, pwd_msg.immediate_auth)
                     .await;
@@ -1291,6 +1314,7 @@ fn run_worker_message(
             let wake = wake_tsfn_worker.clone();
 
             task::spawn_local(async move {
+                let _unfinished = unfinished;
                 let result = client_clone.refresh_iam_token().await.map(|()| Value::Okay);
                 let response = build_response(callback_idx, result, None);
                 inflight.fetch_add(1, Ordering::Release);
@@ -1309,6 +1333,7 @@ fn run_worker_message(
             let wake = wake_tsfn_worker.clone();
 
             task::spawn_local(async move {
+                let _unfinished = unfinished;
                 let result = get_cache_metrics(&client_clone, metrics_msg.metrics_type);
                 let response = build_response(callback_idx, result, None);
                 inflight.fetch_add(1, Ordering::Release);
@@ -1707,13 +1732,15 @@ pub fn create_direct_client<'a>(
                 &worker_inflight,
                 &response_buffer_worker,
                 &wake_tsfn_worker,
+                true,
             );
         }
 
         // Message loop has exited (channel closed by handle.close()).
-        // Close the sockets now. In-flight tasks still hold Client clones, and a blocking
-        // command would otherwise keep the connection attached to the server until it
-        // replies, delivering data (stream entries, list elements) to a closed client.
+        // Close the sockets once the non-blocking commands sent before close() have ended.
+        // In-flight tasks still hold Client clones, and a blocking command would otherwise
+        // keep the connection attached to the server until it replies, delivering data
+        // (stream entries, list elements) to a closed client.
         client.kill().await;
 
         release_worker_pool();

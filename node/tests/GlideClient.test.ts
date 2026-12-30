@@ -2912,4 +2912,36 @@ describe("GlideClient", () => {
         },
         TIMEOUT,
     );
+
+    it(
+        "close lets the commands sent before it reach the server",
+        async () => {
+            const config = getClientConfigurationOption(
+                cluster.getAddresses(),
+                ProtocolVersion.RESP3,
+            );
+            const observer = await GlideClient.createClient(config);
+            const closed = await GlideClient.createClient(config);
+            const key = getRandomKey();
+
+            try {
+                const sent = Array.from({ length: 100 }, () =>
+                    closed.incr(key),
+                );
+                closed.close();
+                await Promise.allSettled(sent);
+
+                // close() settles their promises at once, but each command still runs.
+                await waitFor(
+                    async () => (await observer.get(key)) === "100",
+                    "the commands sent before close() did not all reach the server",
+                );
+            } finally {
+                closed.close();
+                await observer.del([key]);
+                observer.close();
+            }
+        },
+        TIMEOUT,
+    );
 });

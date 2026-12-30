@@ -33,7 +33,7 @@ use redis::{
 use regex::Regex;
 pub use standalone_client::StandaloneClient;
 use std::io;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock, Weak};
 use std::thread;
 use std::thread::JoinHandle;
@@ -586,6 +586,10 @@ pub struct ClientShared {
     /// Set by `kill()`. A lazy client checks it before connecting so a command queued
     /// before `close()` cannot open a connection afterwards.
     killed: AtomicBool,
+    /// Requests the bindings counted with `track_request` and that have not finished yet.
+    unfinished_requests: AtomicUsize,
+    /// Notified when `unfinished_requests` drops to zero.
+    no_unfinished_requests: Notify,
     /// Lazy connect attempts that failed. A command reads it before it waits for the client,
     /// so one that waited through a failed attempt fails with that attempt's error instead
     /// of starting another: commands queued behind an attempt share it.
@@ -713,6 +717,18 @@ pub enum SlotAddressError {
     /// map is write-locked (mid-topology-refresh), and the non-blocking lookup
     /// declined to wait. Only `try_address_for_slot` returns this.
     TopologyLocked,
+}
+
+/// A request [`Client::track_request`] counts as unfinished until this drops.
+#[must_use = "the request counts as unfinished only while this is held"]
+pub struct UnfinishedRequest(Arc<ClientShared>);
+
+impl Drop for UnfinishedRequest {
+    fn drop(&mut self) {
+        if self.0.unfinished_requests.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.no_unfinished_requests.notify_waiters();
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -981,8 +997,8 @@ fn get_timeout_from_cmd_arg(
 /// timeout or dropped connection, its pooled client is discarded rather than
 /// reused, and its scoped connection is treated as poisoned.
 pub fn is_blocking_command(cmd: &Cmd) -> bool {
-    let command = cmd.command().unwrap_or_default();
-    is_blocking_cmd_named(cmd, &command)
+    // The name on the stack: the bindings check the commands they accept.
+    is_blocking_cmd_named(cmd, name_bytes(&CmdName::of(cmd)))
 }
 
 /// [`is_blocking_command`] with the uppercased command name (`Routable::command()`
@@ -1674,16 +1690,37 @@ impl Client {
         Ok(guard.clone()) // ✅ Return clone of the now-initialized wrapper
     }
 
-    /// Closes the underlying connections immediately.
+    /// Closes the underlying connections once the requests counted with
+    /// [`Self::track_request`] have ended.
     ///
-    /// Unlike dropping the client, this does not wait for in-flight requests: a blocking
-    /// command (`XREADGROUP ... BLOCK`, `BLPOP`, ...) is cut off and the server discards it.
-    /// Pending requests fail with `ClientClosed`. The client must not be used afterwards.
+    /// It does not wait for other requests in flight: a blocking command
+    /// (`XREADGROUP ... BLOCK`, `BLPOP`, ...) is cut off and the server discards it. Pending
+    /// requests fail with `ClientClosed`. The client must not be used afterwards.
     pub async fn kill(&self) {
         // Set first: a lazy client that has not connected yet checks this flag under the
         // write lock in get_or_initialize_client and refuses to connect.
         self.killed.store(true, Ordering::Release);
+        // Each tracked request ends within its request timeout.
+        loop {
+            // Registered before the count is read, so a request that ends between the two
+            // still wakes it.
+            let none_left = self.no_unfinished_requests.notified();
+            if self.unfinished_requests.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            none_left.await;
+        }
         self.internal_client.read().await.kill();
+    }
+
+    /// Counts a request as unfinished until the returned guard drops. [`Self::kill`] lets
+    /// every unfinished request end before it closes the connections, so a command sent just
+    /// before a close still reaches the server. A binding takes one when it accepts a request,
+    /// before it hands the request to another task, and not for a blocking command, which
+    /// `kill()` is meant to cut off.
+    pub fn track_request(&self) -> UnfinishedRequest {
+        self.unfinished_requests.fetch_add(1, Ordering::Relaxed);
+        UnfinishedRequest(Arc::clone(&self.shared))
     }
 
     /// A request that [`Self::kill`] cut off fails as a closed client, not as a disconnect
@@ -4438,6 +4475,8 @@ impl Client {
                     multi_active: Arc::new(AtomicBool::new(false)),
                     is_cluster: request.cluster_mode_enabled,
                     killed: AtomicBool::new(false),
+                    unfinished_requests: AtomicUsize::new(0),
+                    no_unfinished_requests: Notify::new(),
                     lazy_connect_failures: AtomicU64::new(0),
                     read_only: request.read_only,
                     search_coordinator: request.search_coordinator,
@@ -5437,6 +5476,8 @@ impl Client {
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
                 killed: AtomicBool::new(false),
+                unfinished_requests: AtomicUsize::new(0),
+                no_unfinished_requests: Notify::new(),
                 lazy_connect_failures: AtomicU64::new(0),
                 read_only: false,
                 search_coordinator: false,
@@ -5530,6 +5571,8 @@ pub fn create_test_glide_client() -> Client {
             multi_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             is_cluster: false,
             killed: AtomicBool::new(false),
+            unfinished_requests: AtomicUsize::new(0),
+            no_unfinished_requests: Notify::new(),
             lazy_connect_failures: AtomicU64::new(0),
             read_only: false,
             search_coordinator: false,
@@ -6843,6 +6886,8 @@ mod tests {
                 multi_active: Arc::new(AtomicBool::new(false)),
                 is_cluster: false,
                 killed: AtomicBool::new(false),
+                unfinished_requests: std::sync::atomic::AtomicUsize::new(0),
+                no_unfinished_requests: tokio::sync::Notify::new(),
                 lazy_connect_failures: AtomicU64::new(0),
                 read_only: false,
                 search_coordinator: false,
@@ -9246,6 +9291,61 @@ mod tests {
         );
         let logged = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
         assert!(logged.is_empty(), "a close logged a warning: {logged}");
+    }
+
+    /// `kill()` lets a request counted with `track_request` end before it closes the
+    /// connections, so the request gets its reply instead of failing as closed.
+    #[tokio::test]
+    async fn kill_waits_for_a_tracked_request() {
+        use std::sync::Arc;
+        use tokio::sync::Notify;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"SET",
+                received: received.clone(),
+                release: release.clone(),
+                closed: Arc::new(Notify::new()),
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            ..Default::default()
+        };
+        let client = Client::new(request, None).await.expect("connects");
+        let mut sender = client.clone();
+        let tracked = client.track_request();
+        let set = tokio::spawn(async move {
+            let _tracked = tracked;
+            sender
+                .send_command(redis::cmd("SET").arg("key").arg("value"), None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the SET");
+
+        // Polled once: the kill waits for the SET.
+        let kill = client.kill();
+        tokio::pin!(kill);
+        assert!(futures::poll!(&mut kill).is_pending());
+        release.notify_one();
+        let reply = tokio::time::timeout(Duration::from_secs(5), set)
+            .await
+            .expect("the SET gets its reply")
+            .expect("the SET task does not panic");
+        assert_eq!(reply, Ok(redis::Value::Okay));
+        tokio::time::timeout(Duration::from_secs(1), kill)
+            .await
+            .expect("the kill ends once the SET has");
     }
 
     /// The standalone request future holds its in-flight slot for as long as the
