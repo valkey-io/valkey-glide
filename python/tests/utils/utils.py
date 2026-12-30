@@ -2578,12 +2578,15 @@ def assert_memory_stats_fields(stats: MemoryStats, server_version: str) -> None:
         assert stats.overhead_db_hashtable_rehashing is None
 
 
-def get_standalone_address() -> NodeAddress:
+def get_standalone_address(use_tls: bool = False) -> NodeAddress:
     """Get the standalone server address from conftest (CI) or fallback to localhost.
 
     Use in tests that run both with conftest (CI) and without (--noconftest local).
     When conftest ran without a standalone server (``--cluster-endpoints`` alone),
     the test is skipped instead of reaching ``localhost:6379``.
+
+    ``use_tls`` picks the TLS standalone server, the one ``create_client`` uses
+    under ``--tls``.
 
     Call from inside a test body or fixture; at module scope ``pytest.skip``
     raises rather than skips.
@@ -2591,7 +2594,7 @@ def get_standalone_address() -> NodeAddress:
     import pytest
 
     try:
-        cluster = pytest.standalone_cluster  # type: ignore[attr-defined]
+        cluster = pytest.standalone_tls_cluster if use_tls else pytest.standalone_cluster  # type: ignore[attr-defined]
         addr = cluster.nodes_addr[0]
         return NodeAddress(addr.host, addr.port, unix_socket_path=addr.unix_socket_path)
     except (AttributeError, IndexError):

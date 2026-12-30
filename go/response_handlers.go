@@ -361,15 +361,13 @@ func handle2DFloat64OrNullArrayResponse(response *C.struct_CommandResponse) ([][
 	if err != nil {
 		return nil, err
 	}
-	// Unlike internal.Convert2DArrayOfFloat, a nil row is an error here.
-	rows := array.([]any)
-	res := make([][]float64, 0, len(rows))
-	for _, row := range rows {
-		converted, err := internal.ConvertArrayOf[float64](row)
-		if err != nil {
-			return nil, err
-		}
-		res = append(res, converted.([]float64))
+	converted, err := internal.Convert2DArrayOfFloat(array)
+	if err != nil {
+		return nil, err
+	}
+	res, ok := converted.([][]float64)
+	if !ok {
+		return nil, fmt.Errorf("unexpected type: %T", converted)
 	}
 	return res, nil
 }
