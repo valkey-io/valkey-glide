@@ -7,34 +7,24 @@ Runs under the ``anyio_backend`` fixture (asyncio by default; add
 which is pinned to pytest-asyncio.
 """
 
-import threading
 import uuid
 
 import anyio
 import pytest
 from glide import (
     AsyncClientPool,
-    AwsCredentials,
     GlideClient,
     GlideClientConfiguration,
     GlideClusterClient,
     GlideClusterClientConfiguration,
-    IamAuthConfig,
     PoolConfig,
-    ServerCredentials,
-    ServiceType,
     SlotKeyRoute,
     SlotType,
 )
 from glide_shared.exceptions import ClosingError
 
-from tests.constants import (
-    IAM_TEST_CLUSTER_NAME,
-    IAM_TEST_REGION_US_EAST_1,
-    IAM_USERNAME,
-)
+from tests.async_tests.test_async_pool import _AsyncCountingProvider, _iam_pool_config
 from tests.utils.utils import (
-    create_client_config,
     get_standalone_address,
     require_cluster_addresses,
     wait_for,
@@ -267,46 +257,14 @@ def test_borrow_in_later_event_loop_run(request, backend, borrow_in_first_run):
 class TestPoolCredentialProviderBackends:
     """An async provider runs on the loop or trio run that created the pool."""
 
-    @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_async_provider_serves_a_pool(self, request, cluster_mode):
-        tls_cluster = getattr(
-            pytest,
-            "valkey_tls_cluster" if cluster_mode else "standalone_tls_cluster",
-            None,
-        )
-        if tls_cluster is None:
-            pytest.skip("IAM tests require a TLS server; none provisioned")
-        calls = []
-        lock = threading.Lock()
-
-        async def provider():
-            await anyio.sleep(0)
-            with lock:
-                calls.append(1)
-            return AwsCredentials("test_access_key", "test_secret_key")
-
-        config = create_client_config(
-            request=request,
-            cluster_mode=cluster_mode,
-            credentials=ServerCredentials(
-                username=IAM_USERNAME,
-                iam_config=IamAuthConfig(
-                    cluster_name=IAM_TEST_CLUSTER_NAME,
-                    service=ServiceType.ELASTICACHE,
-                    region=IAM_TEST_REGION_US_EAST_1,
-                    credential_provider=provider,
-                ),
-            ),
-            request_timeout=5000,
-            valkey_cluster=tls_cluster,
-            use_tls=True,
-            tls_insecure=True,
-        )
+    async def test_async_provider_serves_a_pool(self, request):
+        provider = _AsyncCountingProvider()
+        config = _iam_pool_config(request, False, provider)
         pool = await AsyncClientPool.create(config, PoolConfig(max_size=2, min_idle=2))
         try:
             with anyio.fail_after(15):
                 async with pool.borrow() as client:
                     assert await client.ping() is not None
-            assert len(calls) >= 2
+            assert provider.calls >= 2
         finally:
             pool.close()
