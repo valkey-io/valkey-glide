@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/valkey-io/valkey-glide/go/v2"
+	"github.com/valkey-io/valkey-glide/go/v2/models"
 )
 
 // TestShardedPubSubManyChannels tests sharded pubsub with multiple channels
@@ -70,17 +71,28 @@ func (suite *GlideTestSuite) TestShardedPubSubCoexistence() {
 
 	time.Sleep(100 * time.Millisecond)
 
+	// The client delivers each incoming message on its own goroutine, so two
+	// messages published back to back can be enqueued in either order. Publish
+	// msg2 only after msg1 has been received to make the order deterministic.
 	publisher.Publish(ctx, channel, "msg1", true)
+
+	select {
+	case msg1 := <-queue.WaitForMessage():
+		assert.Equal(suite.T(), "msg1", msg1.Message)
+	case <-time.After(5 * time.Second):
+		suite.T().Fatal("Timeout waiting for msg1")
+	}
+
 	publisher.Publish(ctx, channel, "msg2", true)
 
-	time.Sleep(200 * time.Millisecond)
-
-	msg1 := <-queue.WaitForMessage()
-	assert.Equal(suite.T(), "msg1", msg1.Message)
-
-	msg2 := queue.Pop()
-	assert.NotNil(suite.T(), msg2)
-	assert.Equal(suite.T(), "msg2", msg2.Message)
+	var msg2 *models.PubSubMessage
+	assert.Eventually(suite.T(), func() bool {
+		msg2 = queue.Pop()
+		return msg2 != nil
+	}, 5*time.Second, 10*time.Millisecond, "Timeout waiting for msg2")
+	if msg2 != nil {
+		assert.Equal(suite.T(), "msg2", msg2.Message)
+	}
 }
 
 // TestSUnsubscribeShardedChannel tests unsubscribing from sharded channel
