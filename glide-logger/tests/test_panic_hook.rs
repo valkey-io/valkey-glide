@@ -36,22 +36,23 @@ fn panic_hook_logs_the_panic_and_its_location() {
     assert!(logged.contains("boom from the panic hook test"), "{logged}");
     assert!(logged.contains(&format!("{}:{line}:", file!())), "{logged}");
 
-    // A panic raised by the logger itself, here a log file whose parent is a regular file,
-    // must not block the hook, also for an event sent straight through `tracing`, as redis-rs
-    // does, rather than through `log_*`.
+    // With a log file that can't be created (its parent is a regular file), a panic raised by
+    // the logger itself, here for an event sent straight through `tracing` as redis-rs does,
+    // must not block the hook, and an unrelated panic must still unwind instead of aborting.
     let not_a_dir = dir.join("not-a-dir");
     fs::write(&not_a_dir, "").unwrap();
     init(Some(Level::Error), not_a_dir.join("x.log").to_str());
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
         let _ = panic::catch_unwind(|| tracing::error!(target: "redis", "first line"));
+        let _ = panic::catch_unwind(|| panic!("unrelated panic"));
         done.send(()).unwrap();
     });
     let result = finished.recv_timeout(Duration::from_secs(10));
     let _ = fs::remove_dir_all(&dir);
     if result.is_err() {
         // A failing assert would panic into the same stuck hook, so exit instead.
-        eprintln!("a panic inside a log call blocked the panic hook");
+        eprintln!("a panic raised by the logger blocked the panic hook");
         std::process::exit(1);
     }
 }

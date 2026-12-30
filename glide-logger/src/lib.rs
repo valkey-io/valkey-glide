@@ -9,13 +9,14 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tracing::{self, event};
-use tracing_appender::rolling::{RollingFileAppender, RollingWriter, Rotation};
+use tracing_appender::rolling::{InitError, RollingFileAppender, RollingWriter, Rotation};
 use tracing_subscriber::{
     Registry,
     filter::Filtered,
     fmt::{
         Layer,
         format::{DefaultFields, Format},
+        writer::OptionalWriter,
     },
     layer::Layered,
 };
@@ -107,24 +108,37 @@ impl LazyRollingFileAppender {
     // Cold and out of line: every log line runs `make_writer`, so keep file creation out of it.
     #[cold]
     #[inline(never)]
-    fn create_file_appender(&self) -> RollingFileAppender {
-        // `RollingFileAppender::new` panics when the log file can't be created.
-        let _creating = CreatingLogFile::enter();
-        RollingFileAppender::new(
-            self.rotation.clone(),
-            self.directory.clone(),
-            self.filename_prefix.clone(),
-        )
+    fn create_file_appender(&self) -> Result<RollingFileAppender, InitError> {
+        RollingFileAppender::builder()
+            .rotation(self.rotation.clone())
+            .filename_prefix(self.filename_prefix.to_string_lossy())
+            .build(&self.directory)
+    }
+
+    /// Panics as `RollingFileAppender::new` would, except inside the panic hook: a second
+    /// panic there aborts the process, so the line is dropped instead. It runs after
+    /// `get_or_try_init` has returned, so the hook's own log line can retry the cell rather
+    /// than wait on it.
+    #[cold]
+    #[inline(never)]
+    fn file_creation_failed<'a>(err: InitError) -> OptionalWriter<RollingWriter<'a>> {
+        if IN_PANIC_HOOK.get() {
+            return OptionalWriter::none();
+        }
+        panic!("initializing rolling file appender failed: {err:?}");
     }
 }
 
 impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for LazyRollingFileAppender {
-    type Writer = RollingWriter<'a>;
+    type Writer = OptionalWriter<RollingWriter<'a>>;
     fn make_writer(&'a self) -> Self::Writer {
-        let file_appender = self
+        match self
             .file_appender
-            .get_or_init(|| self.create_file_appender());
-        file_appender.make_writer()
+            .get_or_try_init(|| self.create_file_appender())
+        {
+            Ok(file_appender) => OptionalWriter::some(file_appender.make_writer()),
+            Err(err) => Self::file_creation_failed(err),
+        }
     }
 }
 
@@ -290,33 +304,16 @@ fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
-        // A panic raised while this thread creates the log file must not be logged again:
-        // logging would wait forever on that half-created file. This covers every log event,
-        // from a `log_*` call or straight from `tracing` (as in redis-rs).
-        if !CREATING_LOG_FILE.get() {
-            log_error("panic", info.to_string());
-        }
+        // No unwinding to clean up after: a panic inside the hook aborts the process.
+        IN_PANIC_HOOK.set(true);
+        log_error("panic", info.to_string());
+        IN_PANIC_HOOK.set(false);
     }));
 }
 
 thread_local! {
-    static CREATING_LOG_FILE: Cell<bool> = const { Cell::new(false) };
-}
-
-/// Marks this thread as creating the log file until dropped, also when the creation unwinds.
-struct CreatingLogFile;
-
-impl CreatingLogFile {
-    fn enter() -> Self {
-        CREATING_LOG_FILE.set(true);
-        CreatingLogFile
-    }
-}
-
-impl Drop for CreatingLogFile {
-    fn drop(&mut self) {
-        CREATING_LOG_FILE.set(false);
-    }
+    /// Set while the panic hook logs a panic on this thread.
+    static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
 }
 
 macro_rules! create_log {
