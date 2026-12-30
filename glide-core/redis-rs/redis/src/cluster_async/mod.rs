@@ -1979,6 +1979,48 @@ struct PendingRequest<C> {
     info: RequestInfo<C>,
 }
 
+mod answer {
+    use super::{PendingRequest, RedisResult, Response};
+
+    /// Proof that a request's caller was sent its reply. Only [`PendingRequest::answer`] makes
+    /// one, so a recovery outcome that keeps no request can't have dropped its caller's sender
+    /// unanswered, which would hand the caller a "receiver was dropped" error instead.
+    pub(super) struct Answered(());
+
+    impl<C> PendingRequest<C> {
+        /// Sends `msg` to the caller. A caller that already gave up is not waiting for it.
+        pub(super) fn answer(self, msg: RedisResult<Response>) -> Answered {
+            let _ = self.sender.send(msg);
+            Answered(())
+        }
+    }
+}
+use answer::Answered;
+
+/// What a recovery outcome does with the request that asked for it.
+enum RecoveryRequest<C> {
+    /// Send the request again once the recovery has started.
+    Requeue(PendingRequest<C>),
+    /// Nothing: the caller already has its reply.
+    Answered(Answered),
+}
+
+impl<C> RecoveryRequest<C> {
+    fn requeued(&self) -> Option<&PendingRequest<C>> {
+        match self {
+            Self::Requeue(request) => Some(request),
+            Self::Answered(_) => None,
+        }
+    }
+
+    fn into_requeued(self) -> Option<PendingRequest<C>> {
+        match self {
+            Self::Requeue(request) => Some(request),
+            Self::Answered(_) => None,
+        }
+    }
+}
+
 pin_project! {
     struct Request<C> {
         retry_params: RetryParams,
@@ -2039,20 +2081,17 @@ enum Next<C> {
         address: String,
     },
     Reconnect {
-        // if not set, then a reconnect should happen without sending a request afterwards
-        request: Option<PendingRequest<C>>,
+        request: RecoveryRequest<C>,
         target: String,
         mode: ReconnectMode,
     },
     RefreshSlots {
-        // if not set, then a slot refresh should happen without sending a request afterwards
-        request: Option<PendingRequest<C>>,
+        request: RecoveryRequest<C>,
         sleep_duration: Option<Duration>,
         moved_redirect: Option<RedirectNode>,
     },
     ReconnectToInitialNodes {
-        // if not set, then a reconnect should happen without sending a request afterwards
-        request: Option<PendingRequest<C>>,
+        request: RecoveryRequest<C>,
     },
     Done,
 }
@@ -2064,7 +2103,7 @@ impl<C> Next<C> {
             Next::Retry { request } | Next::RetryBusyLoadingError { request, .. } => Some(request),
             Next::Reconnect { request, .. }
             | Next::RefreshSlots { request, .. }
-            | Next::ReconnectToInitialNodes { request } => request.as_ref(),
+            | Next::ReconnectToInitialNodes { request } => request.requeued(),
             Next::Done => None,
         }
     }
@@ -2141,16 +2180,19 @@ where
                         && err.kind() == ErrorKind::AllConnectionsUnavailable)
                 {
                     let retry_method = err.retry_method();
-                    let next = if err.kind() == ErrorKind::AllConnectionsUnavailable {
-                        Next::ReconnectToInitialNodes { request: None }.into()
-                    } else if matches!(
-                        err.retry_method(),
+                    if err.kind() == ErrorKind::AllConnectionsUnavailable {
+                        return self.answer_before_recovery(err, |request| {
+                            Next::ReconnectToInitialNodes { request }
+                        });
+                    }
+                    if matches!(
+                        retry_method,
                         RetryMethod::MovedRedirect | RetryMethod::RefreshSlotsAndRetry
                     ) || matches!(target, OperationTarget::NotFound)
                     {
                         let core = this.core.clone();
                         let moved_redirect = core.resolve_redirect_node(err.redirect_node());
-                        match target {
+                        return match target {
                             // Out of retries, but still replace the connection to the node that
                             // redirects to itself, so that later requests don't reuse it.
                             OperationTarget::Node { address }
@@ -2158,46 +2200,32 @@ where
                                     && core
                                         .is_circular_moved(moved_redirect.as_ref(), &address) =>
                             {
-                                Next::Reconnect {
-                                    request: None,
+                                self.answer_before_recovery(err, |request| Next::Reconnect {
+                                    request,
                                     target: address,
                                     mode: ReconnectMode::Replace,
-                                }
-                                .into()
+                                })
                             }
-                            _ => Next::RefreshSlots {
-                                request: None,
+                            _ => self.answer_before_recovery(err, |request| Next::RefreshSlots {
+                                request,
                                 sleep_duration: None,
                                 moved_redirect,
-                            }
-                            .into(),
-                        }
-                    } else if matches!(retry_method, RetryMethod::Reconnect)
-                        || matches!(retry_method, RetryMethod::ReconnectAndRetry)
+                            }),
+                        };
+                    }
+                    if let (
+                        RetryMethod::Reconnect | RetryMethod::ReconnectAndRetry,
+                        OperationTarget::Node { address },
+                    ) = (retry_method, target)
                     {
-                        if let OperationTarget::Node { address } = target {
-                            Next::Reconnect {
-                                request: None,
-                                target: address,
-                                mode: ReconnectMode::CheckExisting,
-                            }
-                            .into()
-                        } else {
-                            Next::Done.into()
-                        }
-                    } else {
-                        Next::Done.into()
-                    };
-                    if !matches!(next, Poll::Ready(Next::Done)) {
-                        // `poll_flush` enters recovery for `next` when this poll of the requests
-                        // ends, but the caller can send its next command as soon as it has this
-                        // error. Close the fast path first, so that command goes through the
-                        // event loop and its recovery queue instead of a connection the
-                        // recovery may replace.
-                        this.core.close_fast_path();
+                        return self.answer_before_recovery(err, |request| Next::Reconnect {
+                            request,
+                            target: address,
+                            mode: ReconnectMode::CheckExisting,
+                        });
                     }
                     self.respond(Err(err));
-                    return next;
+                    return Next::Done.into();
                 }
                 request.retry = request.retry.saturating_add(1);
                 // Notify diagnostic handle of retry
@@ -2214,7 +2242,7 @@ where
 
                 if err.kind() == ErrorKind::AllConnectionsUnavailable {
                     return Next::ReconnectToInitialNodes {
-                        request: Some(this.request.take().unwrap()),
+                        request: RecoveryRequest::Requeue(this.request.take().unwrap()),
                     }
                     .into();
                 }
@@ -2236,7 +2264,7 @@ where
                             let mut request = this.request.take().unwrap();
                             request.info.reset_routing();
                             return Next::RefreshSlots {
-                                request: Some(request),
+                                request: RecoveryRequest::Requeue(request),
                                 sleep_duration: Some(sleep_duration),
                                 moved_redirect: None,
                             }
@@ -2250,7 +2278,7 @@ where
                         let mut request = this.request.take().unwrap();
                         request.info.reset_routing();
                         return Next::RefreshSlots {
-                            request: Some(request),
+                            request: RecoveryRequest::Requeue(request),
                             sleep_duration: Some(sleep_duration),
                             moved_redirect: None,
                         }
@@ -2302,7 +2330,7 @@ where
                             // Reset routing and reconnect with retry
                             request.info.reset_routing();
                             return Next::Reconnect {
-                                request: Some(request),
+                                request: RecoveryRequest::Requeue(request),
                                 target: address,
                                 mode: ReconnectMode::Replace,
                             }
@@ -2316,7 +2344,7 @@ where
                                 .map(|redirect| Redirect::Moved(redirect.address.clone())),
                         );
                         Next::RefreshSlots {
-                            request: Some(request),
+                            request: RecoveryRequest::Requeue(request),
                             sleep_duration: None,
                             moved_redirect: resolved_redirect_node,
                         }
@@ -2326,7 +2354,7 @@ where
                         let mut request = this.request.take().unwrap();
                         request.info.reset_routing();
                         Next::RefreshSlots {
-                            request: Some(request),
+                            request: RecoveryRequest::Requeue(request),
                             sleep_duration: Some(sleep_duration),
                             moved_redirect: None,
                         }
@@ -2347,25 +2375,24 @@ where
                             5,
                             format!("disconnected from {:?}", address)
                         );
-                        let request = if matches!(retry_method, RetryMethod::ReconnectAndRetry) {
+                        if matches!(retry_method, RetryMethod::ReconnectAndRetry) {
                             let mut request = this.request.take().unwrap();
                             // TODO should we reset the redirect here?
                             request.info.reset_routing();
-                            Some(request)
+                            Next::Reconnect {
+                                request: RecoveryRequest::Requeue(request),
+                                target: address,
+                                mode: ReconnectMode::CheckExisting,
+                            }
+                            .into()
                         } else {
-                            // Not retried, so the caller must get this error instead of a dropped
-                            // sender. The reconnect starts when this poll ends: close the fast
-                            // path first, as for an error with no retries left.
-                            this.core.close_fast_path();
-                            self.respond(Err(err));
-                            None
-                        };
-                        Next::Reconnect {
-                            request,
-                            target: address,
-                            mode: ReconnectMode::CheckExisting,
+                            // Not retried, so the caller gets this error.
+                            self.answer_before_recovery(err, |request| Next::Reconnect {
+                                request,
+                                target: address,
+                                mode: ReconnectMode::CheckExisting,
+                            })
                         }
-                        .into()
                     }
                     RetryMethod::WaitAndRetryOnPrimaryRedirectOnReplica => {
                         Next::RetryBusyLoadingError {
@@ -2389,15 +2416,33 @@ where
 }
 
 impl<C> Request<C> {
-    fn respond(self: Pin<&mut Self>, msg: RedisResult<Response>) {
-        // If `send` errors the receiver has dropped and thus does not care about the message
-        let _ = self
-            .project()
+    fn respond(self: Pin<&mut Self>, msg: RedisResult<Response>) -> Answered {
+        self.project()
             .request
             .take()
             .expect("Result should only be sent once")
-            .sender
-            .send(msg);
+            .answer(msg)
+    }
+}
+
+impl<C> Request<C>
+where
+    C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
+{
+    /// Answers the caller with `err` and returns the recovery `next` builds, which keeps no
+    /// request.
+    fn answer_before_recovery(
+        self: Pin<&mut Self>,
+        err: RedisError,
+        next: impl FnOnce(RecoveryRequest<C>) -> Next<C>,
+    ) -> Poll<Next<C>> {
+        // `poll_flush` enters the recovery when this poll of the requests ends, but the caller can
+        // send its next command as soon as it has `err`. Close the fast path first, so that
+        // command goes through the event loop and its recovery queue instead of a connection the
+        // recovery may replace.
+        self.core.close_fast_path();
+        let answered = self.respond(Err(err));
+        next(RecoveryRequest::Answered(answered)).into()
     }
 }
 
@@ -5338,6 +5383,7 @@ where
                     sleep_duration,
                     moved_redirect,
                 } => {
+                    let request = request.into_requeued();
                     // `poll_flush` enters recovery for this when the poll ends. Close the fast
                     // path now: this loop goes on polling other requests (a retry sent here can
                     // wait for its connection), and a caller whose command arrives meanwhile must
@@ -5388,7 +5434,7 @@ where
                     self.inner.close_fast_path();
                     poll_flush_action = poll_flush_action
                         .change_state(PollFlushAction::Reconnect(HashMap::from([(target, mode)])));
-                    if let Some(request) = request {
+                    if let RecoveryRequest::Requeue(request) = request {
                         let _ = self.inner.pending_requests_tx.send(request);
                     }
                 }
@@ -5397,7 +5443,7 @@ where
                     self.inner.close_fast_path();
                     poll_flush_action = poll_flush_action
                         .change_state(PollFlushAction::ReconnectFromInitialConnections);
-                    if let Some(request) = request {
+                    if let RecoveryRequest::Requeue(request) = request {
                         let _ = self.inner.pending_requests_tx.send(request);
                     }
                 }
@@ -5420,7 +5466,7 @@ where
             Next::Retry { request } | Next::RetryBusyLoadingError { request, .. } => Some(request),
             Next::Reconnect { request, .. }
             | Next::RefreshSlots { request, .. }
-            | Next::ReconnectToInitialNodes { request } => request,
+            | Next::ReconnectToInitialNodes { request } => request.into_requeued(),
             Next::Done => None,
         };
         if let Some(request) = request {
@@ -10090,6 +10136,68 @@ pub(super) mod refresh_task_resolution_tests {
             "nothing is re-sent"
         );
         assert!(matches!(connection.state, ConnectionState::PollComplete));
+    }
+
+    /// A request out of retries gets the error that ended it, and the recovery that error calls
+    /// for still starts.
+    #[tokio::test]
+    async fn request_out_of_retries_gets_its_error_and_starts_recovery() {
+        #[derive(Debug, PartialEq)]
+        enum Recovery {
+            InitialNodes,
+            SlotRefresh,
+            Reconnect(ReconnectMode),
+        }
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        let error = |kind, detail: &str| RedisError::from((kind, "test error", detail.to_owned()));
+        let cases = [
+            (
+                error(ErrorKind::AllConnectionsUnavailable, ""),
+                Recovery::InitialNodes,
+            ),
+            (
+                error(ErrorKind::Moved, "1 127.0.0.1:7001"),
+                Recovery::SlotRefresh,
+            ),
+            (
+                error(ErrorKind::Moved, "1 127.0.0.1:7000"),
+                Recovery::Reconnect(ReconnectMode::Replace),
+            ),
+            (
+                error(ErrorKind::FatalSendError, ""),
+                Recovery::Reconnect(ReconnectMode::CheckExisting),
+            ),
+        ];
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        for (err, expected) in cases {
+            let case = format!("{err}");
+            let kind = err.kind();
+            let mut connection = connection_inner(core.clone(), ConnectionState::PollComplete);
+            let (mut request, mut receiver) = pending_request(get_cmd());
+            request.retry = RetryParams::default().number_of_retries;
+            connection
+                .in_flight_requests
+                .push(in_flight(&core, Some(request), address, Err(err)));
+
+            let started = match connection.poll_complete(&mut cx) {
+                Poll::Ready(PollFlushAction::ReconnectFromInitialConnections) => {
+                    Recovery::InitialNodes
+                }
+                Poll::Ready(PollFlushAction::RebuildSlots) => Recovery::SlotRefresh,
+                Poll::Ready(PollFlushAction::Reconnect(nodes)) if nodes.len() == 1 => {
+                    Recovery::Reconnect(nodes[address])
+                }
+                _ => panic!("{case}: no recovery started"),
+            };
+            assert_eq!(started, expected, "{case}");
+            match receiver.try_recv() {
+                Ok(Err(got)) => assert_eq!(got.kind(), kind, "{case}: {got}"),
+                Ok(Ok(_)) => panic!("{case}: the request succeeded"),
+                Err(err) => panic!("{case}: no answer ({err:?})"),
+            }
+        }
     }
 
     /// A request kept for a reconnect or a busy-loading retry reads queued for the
