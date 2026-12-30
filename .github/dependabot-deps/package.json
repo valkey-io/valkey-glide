@@ -4,6 +4,6 @@
     "description": "Dependencies for the dependabot management workflow",
     "dependencies": {
         "@octokit/rest": "20.0.2",
-        "semver": "7.5.4"
+        "semver": "7.8.6"
     }
 }
