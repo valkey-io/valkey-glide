@@ -12226,6 +12226,7 @@ class TestSyncScripts:
         assert re.match(r"^NOSCRIPT No matching script\.", str(exc_info.value))
 
     @pytest.mark.skip_if_version_below("7.0.0")
+    @pytest.mark.requires_tcp
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
     def test_sync_invoke_script_ro_runs_on_a_replica(
