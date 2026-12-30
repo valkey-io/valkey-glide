@@ -65,6 +65,7 @@ import redis.clients.jedis.resps.StreamInfo;
 import redis.clients.jedis.resps.StreamPendingEntry;
 import redis.clients.jedis.resps.StreamPendingSummary;
 import redis.clients.jedis.resps.Tuple;
+import redis.clients.jedis.util.CompareCondition;
 import redis.clients.jedis.util.KeyValue;
 
 /**
@@ -762,6 +763,31 @@ public class JedisTest {
         assertEquals(2, result, "UNLINK should return 2 for two deleted keys");
         assertNull(jedis.get(key1), "Key1 should not exist after unlink");
         assertNull(jedis.get(key2), "Key2 should not exist after unlink");
+    }
+
+    @Test
+    void delex_command() {
+        // Server-side DELEX semantics are covered by SharedCommandTests; this verifies that each
+        // delex overload forwards the condition and maps the reply to 1/0.
+        assumeTrue(
+                SERVER_VERSION.isGreaterThanOrEqualTo("9.2.0"), "DELEX requires Valkey 9.2.0 or higher");
+
+        // String key: IFNE on a matching value keeps the key, IFEQ deletes it
+        String key = UUID.randomUUID().toString();
+        jedis.set(key, "value");
+        assertEquals(0, jedis.delex(key, CompareCondition.valueNe("value")));
+        assertEquals("value", jedis.get(key));
+        assertEquals(1, jedis.delex(key, CompareCondition.valueEq("value")));
+        assertFalse(jedis.exists(key));
+
+        // Binary key and value: non-UTF-8 bytes are sent unchanged
+        byte[] rawKey = {(byte) 0xC3, (byte) 0x28, (byte) 0xFF, 0x00, 0x7F};
+        byte[] rawValue = {(byte) 0xFF, (byte) 0xFE, 0x00, (byte) 0x80};
+        jedis.set(rawKey, rawValue);
+        assertEquals(0, jedis.delex(rawKey, CompareCondition.valueNe(rawValue)));
+        assertArrayEquals(rawValue, jedis.get(rawKey));
+        assertEquals(1, jedis.delex(rawKey, CompareCondition.valueEq(rawValue)));
+        assertFalse(jedis.exists(rawKey));
     }
 
     @Test
@@ -2521,6 +2547,62 @@ public class JedisTest {
     }
 
     @Test
+    void hsetex_key_condition() {
+        // Server-side NX/XX semantics are covered by SharedCommandTests; this verifies that every
+        // Jedis hsetex overload forwards the key condition.
+        assumeTrue(
+                SERVER_VERSION.isGreaterThanOrEqualTo("9.1.0"),
+                "HSETEX key-level NX/XX condition requires Valkey 9.1.0 or higher");
+
+        // String, single field: NX succeeds on a new key, then fails once the key exists
+        String key = UUID.randomUUID().toString();
+        HSetExParams nx = HSetExParams.hSetExParams().nx();
+        assertEquals(1, jedis.hsetex(key, nx, "field1", "value1"));
+        assertEquals(0, jedis.hsetex(key, nx, "field1", "should_not_be_set"));
+        assertEquals("value1", jedis.hget(key, "field1"));
+
+        // String, map: XX fails on a missing key without creating it, then succeeds on an existing key
+        String missingKey = UUID.randomUUID().toString();
+        HSetExParams xx = HSetExParams.hSetExParams().xx();
+        assertEquals(0, jedis.hsetex(missingKey, xx, createMap("field1", "value1")));
+        assertFalse(jedis.exists(missingKey), "XX must not create a missing key");
+        assertEquals(1, jedis.hsetex(key, xx, createMap("field1", "updated_value")));
+        assertEquals("updated_value", jedis.hget(key, "field1"));
+
+        // Binary, single field: NX fails on an existing key, XX fails on a missing key
+        byte[] binaryKey = key.getBytes(StandardCharsets.UTF_8);
+        byte[] binaryMissingKey = UUID.randomUUID().toString().getBytes(StandardCharsets.UTF_8);
+        byte[] field = "field1".getBytes(StandardCharsets.UTF_8);
+        byte[] value = "binary_value".getBytes(StandardCharsets.UTF_8);
+        assertEquals(0, jedis.hsetex(binaryKey, nx, field, value));
+        assertEquals(0, jedis.hsetex(binaryMissingKey, xx, field, value));
+        assertFalse(jedis.exists(binaryMissingKey), "XX must not create a missing key");
+        assertEquals("updated_value", jedis.hget(key, "field1"));
+
+        // Binary, map: NX succeeds on a new key, XX succeeds on an existing key
+        Map<byte[], byte[]> binaryHash = new HashMap<>();
+        binaryHash.put(field, value);
+        assertEquals(1, jedis.hsetex(binaryMissingKey, nx, binaryHash));
+        assertArrayEquals(value, jedis.hget(binaryMissingKey, field));
+        assertEquals(0, jedis.hsetex(binaryMissingKey, nx, binaryHash));
+        assertEquals(1, jedis.hsetex(binaryKey, xx, binaryHash));
+        assertArrayEquals(value, jedis.hget(binaryKey, field));
+
+        // NX combined with FNX and expiry: all three options reach the server in a valid order
+        String combinedKey = UUID.randomUUID().toString();
+        HSetExParams combined = HSetExParams.hSetExParams().ex(60).fnx().nx();
+        assertEquals(1, jedis.hsetex(combinedKey, combined, "field1", "value1"));
+        List<Long> ttl = jedis.httl(combinedKey, "field1");
+        assertEquals(1, ttl.size());
+        assertTrue(ttl.get(0) > 0 && ttl.get(0) <= 60, "Field should have the requested TTL");
+
+        // XX combined with FXX: key condition passes but field condition fails, so nothing changes
+        HSetExParams xxFxx = HSetExParams.hSetExParams().xx().fxx();
+        assertEquals(0, jedis.hsetex(combinedKey, xxFxx, "missing_field", "value"));
+        assertFalse(jedis.hexists(combinedKey, "missing_field"));
+    }
+
+    @Test
     void hgetex_command() {
         assumeTrue(
                 SERVER_VERSION.isGreaterThanOrEqualTo("7.9.0")
@@ -2957,6 +3039,20 @@ public class JedisTest {
                 value1, getResult.get(0), "Binary HGETEX should return correct value for field1");
         assertArrayEquals(
                 value2, getResult.get(1), "Binary HGETEX should return correct value for field2");
+
+        // Binary HSETEX must send non-UTF-8 bytes unchanged
+        byte[] rawKey = {(byte) 0xC3, (byte) 0x28, (byte) 0xFF, 0x00, 0x7F};
+        byte[] rawField1 = {(byte) 0xFE, (byte) 0x80, 0x01};
+        byte[] rawField2 = {(byte) 0xA0, (byte) 0xA1};
+        byte[] rawValue = {(byte) 0xFF, (byte) 0xFE, 0x00, (byte) 0x80};
+        jedis.del(rawKey);
+        assertEquals(1, jedis.hsetex(rawKey, params, rawField1, rawValue));
+        Map<byte[], byte[]> rawHash = new HashMap<>();
+        rawHash.put(rawField2, rawValue);
+        assertEquals(1, jedis.hsetex(rawKey, params, rawHash));
+        assertArrayEquals(rawValue, jedis.hget(rawKey, rawField1));
+        assertArrayEquals(rawValue, jedis.hget(rawKey, rawField2));
+        jedis.del(rawKey);
     }
 
     @Test

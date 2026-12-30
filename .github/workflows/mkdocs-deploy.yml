@@ -9,7 +9,7 @@ on:
 
 jobs:
     build-and-deploy-docs:
-        runs-on: ubuntu-latest
+        runs-on: ubuntu-24.04
         if: github.repository_owner == 'valkey-io'
 
         steps:
@@ -28,3 +28,8 @@ jobs:
 
             - name: Install dependencies and build docs
               run: ./docs/build-docs.sh gh-deploy --force
+
+            - name: Ensure documentation generation leaves the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: MkDocs Node and Python documentation generation

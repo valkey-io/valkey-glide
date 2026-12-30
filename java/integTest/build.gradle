@@ -395,8 +395,8 @@ if (project.hasProperty('testJava8') && project.testJava8 == 'true') {
     tasks.named('test', Test).configure {
         javaLauncher = javaToolchains.launcherFor {
             languageVersion = JavaLanguageVersion.of(8)
-            if (project.hasProperty('java8Vendor')) {
-                vendor = JvmVendorSpec.matching(project.java8Vendor)
+            if (System.getenv("GITHUB_ACTIONS") == "true" && !System.getenv("GLIDE_CONTAINER_BUILD")) {
+                vendor = JvmVendorSpec.AMAZON // the Corretto 8 setup-java installs
             }
         }
     }
@@ -404,8 +404,8 @@ if (project.hasProperty('testJava8') && project.testJava8 == 'true') {
     tasks.named('pubsubTest', Test).configure {
         javaLauncher = javaToolchains.launcherFor {
             languageVersion = JavaLanguageVersion.of(8)
-            if (project.hasProperty('java8Vendor')) {
-                vendor = JvmVendorSpec.matching(project.java8Vendor)
+            if (System.getenv("GITHUB_ACTIONS") == "true" && !System.getenv("GLIDE_CONTAINER_BUILD")) {
+                vendor = JvmVendorSpec.AMAZON // the Corretto 8 setup-java installs
             }
         }
     }

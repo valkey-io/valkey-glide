@@ -87,10 +87,17 @@ class SlotIdRoute(Route):
         slot_id (int): Slot number. There are 16384 slots in a Valkey cluster, and each shard
             manages a slot range. Unless the slot is known, it's better to route using
             `SlotType.PRIMARY`
+
+    Raises:
+        RequestError: If `slot_id` is outside 0 to 16383.
     """
 
     def __init__(self, slot_type: SlotType, slot_id: int) -> None:
         super().__init__()
+        if not 0 <= slot_id <= 16383:
+            raise RequestError(
+                f"Invalid slot ID: {slot_id}. Slot ID must be between 0 and 16383"
+            )
         self.slot_type = slot_type
         self.slot_id = slot_id
 
