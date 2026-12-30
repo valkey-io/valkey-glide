@@ -475,8 +475,9 @@ impl ForeignCallbacks {
                 extern "C" fn reset() {
                     FOREIGN_CALLBACKS.reset();
                 }
-                unsafe { libc::pthread_atfork(None, None, Some(reset)) };
-                RESET_IN_FORKED_CHILD.store(true, Ordering::Release);
+                if unsafe { libc::pthread_atfork(None, None, Some(reset)) } == 0 {
+                    RESET_IN_FORKED_CHILD.store(true, Ordering::Release);
+                }
             }
         }
         thread_local! {
