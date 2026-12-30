@@ -5937,7 +5937,7 @@ class Batch(BaseBatch):
         args = [source, destination]
         if destinationDB is not None:
             args.extend(["DB", str(destinationDB)])
-        if replace is not None:
+        if replace:
             args.append("REPLACE")
 
         return self.append_command(RequestType.Copy, args)
@@ -6074,7 +6074,7 @@ class ClusterBatch(BaseBatch):
         args = [source, destination]
         if destinationDB is not None:
             args.extend(["DB", str(destinationDB)])
-        if replace is not None:
+        if replace:
             args.append("REPLACE")
 
         return self.append_command(RequestType.Copy, args)

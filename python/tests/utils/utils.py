@@ -2291,6 +2291,9 @@ def helper1(
     if not check_version_lt(version, "6.2.0"):
         transaction.copy(key, key2, replace=True)
         args.append(True)
+        # The destination exists now, so the copy must not overwrite it.
+        transaction.copy(key, key2, replace=False)
+        args.append(False)
 
     if not check_version_lt(version, "7.0.0"):
         transaction.expiretime(key)
