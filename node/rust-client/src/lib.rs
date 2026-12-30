@@ -1688,7 +1688,9 @@ pub fn create_direct_client<'a>(
         // scheduling.
         task::spawn_local(async move {
             while let Some(push_info) = push_receiver.recv().await {
-                if !forward_push_to_js(&push_info) {
+                // After close(), a command the kill cut off reports a disconnection, which is
+                // expected and has no one to reach.
+                if response_buffer_push.is_closed() || !forward_push_to_js(&push_info) {
                     continue;
                 }
                 let push_value = Value::Push {
