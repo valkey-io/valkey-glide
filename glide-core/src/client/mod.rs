@@ -19,7 +19,7 @@ use once_cell::sync::OnceCell;
 use redis::aio::ConnectionLike;
 use redis::cache::{
     get_or_create_cache,
-    glide_cache::{CachedKeyType, GlideCache},
+    glide_cache::{CacheScope, CachedKeyType, GlideCache},
 };
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{
@@ -531,6 +531,10 @@ pub struct ClientShared {
     // Tracks the current database selected at runtime (updated on SELECT and RESET).
     // Used by scope connections to inherit the parent's current database.
     current_database: Arc<AtomicU32>,
+    // Database changes (SELECT, RESET, a batch holding either) sent and not yet recorded
+    // in `current_database`. While one is in flight, reads skip the client-side cache
+    // (see `Client::cache_scope`).
+    db_changes_in_flight: AtomicU32,
     // Set before dispatching any SELECT (single or batch) or batch RESET; cleared
     // only by a successful release reset. `current_database` can under-report the
     // live db — a SELECT can apply on the connection even when the call errors or
@@ -1084,6 +1088,15 @@ fn needs_post_hook(upper_name: &[u8]) -> bool {
     )
 }
 
+/// A database change in flight, counted in `db_changes_in_flight` until dropped.
+struct DbChangeInFlight(Arc<ClientShared>);
+
+impl Drop for DbChangeInFlight {
+    fn drop(&mut self) {
+        self.0.db_changes_in_flight.fetch_sub(1, Ordering::Release);
+    }
+}
+
 fn get_request_timeout(cmd: &Cmd, default_timeout: Duration) -> RedisResult<Option<Duration>> {
     let command = cmd.command().unwrap_or_default();
     get_request_timeout_named(cmd, &command, default_timeout)
@@ -1198,16 +1211,41 @@ impl Client {
     }
 
     /// Records the database the connection is on after a `SELECT` or `RESET` the
-    /// server applied, for scope connections and the pool's release check. The
-    /// client-side cache is keyed by key name only, so its entries hold values from
-    /// the previous database: flush it, for every client that shares the cache.
-    /// `flush_all_server_assisted` also cancels in-flight fills, so a read that ran
-    /// in the previous database can't put its value back.
+    /// server applied, for scope connections, the pool's release check and the
+    /// client-side cache. Cache entries carry the database they were read from, so
+    /// the cache keeps them for the clients that share it (see `cache_scope`).
     fn set_current_database(&self, db: u32) {
-        if let Some(cache) = &self.client_side_cache {
-            cache.flush_all_server_assisted();
-        }
         self.shared.current_database.store(db, Ordering::Release);
+    }
+
+    /// The scope a read takes before it is routed, or `None` to skip the client-side
+    /// cache. The cache matches entries filled in the scope's database only, since
+    /// clients that share it (every client of a pool does) can be on different ones.
+    /// While a database change waits for its reply, a read can run in either
+    /// database, so it skips the cache.
+    fn cache_scope(&self) -> Option<CacheScope> {
+        let cache = self.client_side_cache.as_ref()?;
+        // First: `begin_db_change` counts the change before it moves the generation,
+        // so a read that sees the new generation also sees the change below.
+        let fill_generation = cache.core().fill_generation();
+        if self.db_changes_in_flight.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        CacheScope::new(
+            self.current_database.load(Ordering::Acquire),
+            fill_generation,
+        )
+    }
+
+    /// Counts a database change until the guard drops, after the change is recorded.
+    /// It also cancels the cache fills in flight: a read that took its scope before
+    /// the change can still be sent after it, and run in the new database.
+    fn begin_db_change(&self) -> DbChangeInFlight {
+        self.db_changes_in_flight.fetch_add(1, Ordering::AcqRel);
+        if let Some(cache) = &self.client_side_cache {
+            cache.cancel_pending_fills();
+        }
+        DbChangeInFlight(self.shared.clone())
     }
 
     /// Updates the stored database ID for different client types.
@@ -1517,9 +1555,7 @@ impl Client {
         // https://valkey.io/commands/reset/
         //
         // TRACKED - glide-core updates these so reconnections restore the post-RESET state:
-        //   SELECTs database 0                       -> update_stored_database_id(0),
-        //                                               and set_current_database(0) flushes
-        //                                               the client-side cache
+        //   SELECTs database 0                       -> update_stored_database_id(0)
         //   Clears client name                       -> update_stored_client_name(None)
         //   Sets protocol to RESP2                   -> update_stored_protocol(RESP2)
         //   Aborts Pub/Sub subscription state        -> remove_desired_subscriptions(all kinds)
@@ -2155,6 +2191,9 @@ impl Client {
         // Only the connection-state post-hooks need a `Client` clone (they update
         // client-side state after the reply); every other command skips it.
         let self_clone = needs_post_hook(name).then(|| self.clone());
+        // Held until the post-hook below has recorded the new database.
+        let _db_change = matches!(name, b"SELECT" | b"RESET").then(|| self.begin_db_change());
+        cmd.set_cache_scope(self.cache_scope());
 
         // Blocking commands have artificially long latencies; exclude from tracker.
         let is_blocking_cmd = is_blocking_cmd_named(cmd, name);
@@ -2691,7 +2730,12 @@ impl Client {
         {
             return None;
         }
-        match cache.get(key, CachedKeyType::String)? {
+        // As in `cache_scope`, without the fill generation: a peek fills nothing.
+        if self.db_changes_in_flight.load(Ordering::Acquire) != 0 {
+            return None;
+        }
+        let db = self.current_database.load(Ordering::Acquire);
+        match cache.get_in_db(key, CachedKeyType::String, db)? {
             Value::BulkString(bytes) => Some(bytes),
             _ => None,
         }
@@ -2941,6 +2985,8 @@ impl Client {
             if !db_changes.is_empty() {
                 self.shared.db_maybe_dirty.store(true, Ordering::Release);
             }
+            // Held until the batch's database change is recorded below.
+            let _db_change = (!db_changes.is_empty()).then(|| self.begin_db_change());
             let client = self.get_or_initialize_client().await?;
             let command_count = pipeline.cmd_iter().count();
             // The offset is set to command_count + 1 to account for:
@@ -3073,6 +3119,8 @@ impl Client {
             if !db_changes.is_empty() {
                 self.shared.db_maybe_dirty.store(true, Ordering::Release);
             }
+            // Held until the batch's database change is recorded below.
+            let _db_change = (!db_changes.is_empty()).then(|| self.begin_db_change());
             let client = self.get_or_initialize_client().await?;
 
             let command_count = pipeline.cmd_iter().count();
@@ -4334,6 +4382,7 @@ impl Client {
                         ))
                     }),
                     current_database: Arc::new(AtomicU32::new(request.database_id as u32)),
+                    db_changes_in_flight: AtomicU32::new(0),
                     db_maybe_dirty: Arc::new(AtomicBool::new(false)),
                     unresettable: Arc::new(AtomicBool::new(false)),
                     multi_seen: Arc::new(AtomicBool::new(false)),
@@ -5067,8 +5116,7 @@ impl Client {
     /// Record a batch `SELECT` or `RESET`'s db, mirroring the single-command
     /// `handle_select_command` so all three db trackers stay in step: the reconnect
     /// db (through the standalone or cluster client), the OTel `db_namespace`, and
-    /// `current_database` (read by scope connections, and flushing the client-side
-    /// cache).
+    /// `current_database` (read by scope connections and the client-side cache).
     ///
     /// A standalone batch ran the change on the primary only. The standalone
     /// client records it without the `internal_client` write lock and selects the
@@ -5330,6 +5378,7 @@ impl Client {
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),
+                db_changes_in_flight: AtomicU32::new(0),
                 db_maybe_dirty: Arc::new(AtomicBool::new(false)),
                 unresettable: Arc::new(AtomicBool::new(false)),
                 multi_seen: Arc::new(AtomicBool::new(false)),
@@ -5420,6 +5469,7 @@ pub fn create_test_glide_client() -> Client {
             latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
             circuit_breaker: None,
             current_database: Arc::new(AtomicU32::new(0)),
+            db_changes_in_flight: AtomicU32::new(0),
             db_maybe_dirty: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             unresettable: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             multi_seen: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -6730,6 +6780,7 @@ mod tests {
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),
+                db_changes_in_flight: AtomicU32::new(0),
                 db_maybe_dirty: Arc::new(AtomicBool::new(false)),
                 unresettable: Arc::new(AtomicBool::new(false)),
                 multi_seen: Arc::new(AtomicBool::new(false)),

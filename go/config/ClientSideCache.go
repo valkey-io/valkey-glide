@@ -107,7 +107,6 @@ type ClientSideCache struct {
 // created with the same ClientSideCache instance.
 //   - Clients with different ClientSideCache instances will have separate caches,
 //     even if the configurations are identical.
-//   - Clients using different db's cannot share the same cache.
 //   - Clients using different ACL users cannot share the same cache.
 //
 // Parameters:

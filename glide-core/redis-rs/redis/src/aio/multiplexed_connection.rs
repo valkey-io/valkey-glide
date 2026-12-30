@@ -1620,11 +1620,20 @@ impl MultiplexedConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cache::{glide_cache::CacheConfig, lru_cache::new_lru_cache};
+    use crate::cache::{
+        glide_cache::{CacheConfig, CacheScope},
+        lru_cache::new_lru_cache,
+    };
     use futures::channel::mpsc as futures_mpsc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::{Context, Poll};
     use std::time::Duration;
+
+    /// `cmd` reading database 0 through `cache`, as glide-core sends it.
+    fn in_db0(mut cmd: Cmd, cache: &dyn GlideCache) -> Cmd {
+        cmd.set_cache_scope(CacheScope::new(0, cache.core().fill_generation()));
+        cmd
+    }
 
     /// Turns an item a test stream's channel carries into a read-stream item:
     /// a reply is `Ok(Ok(..))`, and an `Err` is a read error, which ends the
@@ -1765,6 +1774,7 @@ mod tests {
             .await
             .unwrap();
 
+        let command = in_db0(command, &*cache);
         let request = tokio::spawn(async move { connection.send_packed_command(&command).await });
         command_rx.recv().await.expect("command must be sent");
 
@@ -2719,6 +2729,7 @@ mod tests {
         });
         let mut cached = crate::cmd("GET");
         cached.arg("key");
+        let cached = in_db0(cached, &*cache);
         cache.set_cached_cmd(&cached, Value::BulkString(b"value".to_vec().into()));
         assert_eq!(cache.entry_count(), 1);
 
@@ -2790,6 +2801,7 @@ mod tests {
             *self.entries_at_notify.lock().unwrap() = Some(self.cache.entry_count());
             let mut cmd = crate::cmd("GET");
             cmd.arg("new-key");
+            let cmd = in_db0(cmd, &*self.cache);
             self.cache
                 .set_cached_cmd(&cmd, Value::BulkString(b"new".to_vec().into()));
         }
@@ -2858,6 +2870,7 @@ mod tests {
         });
         let mut cached = crate::cmd("GET");
         cached.arg("key");
+        let cached = in_db0(cached, &*cache);
         cache.set_cached_cmd(&cached, Value::BulkString(b"old".to_vec().into()));
 
         let entries_at_notify = Arc::new(std::sync::Mutex::new(None));
@@ -2908,11 +2921,10 @@ mod tests {
             .await
             .unwrap();
 
-        let request = tokio::spawn(async move {
-            let mut command = crate::cmd("GET");
-            command.arg("key");
-            connection.send_packed_command(&command).await
-        });
+        let mut command = crate::cmd("GET");
+        command.arg("key");
+        let command = in_db0(command, &*cache);
+        let request = tokio::spawn(async move { connection.send_packed_command(&command).await });
         command_rx.recv().await.expect("command must be sent");
 
         // The reply and the close reach the driver together. Whichever runs first, the

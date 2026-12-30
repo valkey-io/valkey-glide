@@ -74,7 +74,6 @@ class ClientSideCache:
 
         - Clients with different ``ClientSideCache`` instances will have separate caches,
           even if the configurations are identical.
-        - Clients using different DBs cannot share the same cache.
         - Clients using different ACL users cannot share the same cache.
 
         Args:
