@@ -2244,18 +2244,6 @@ func (suite *GlideTestSuite) TestFunctionStatsWithoutRoute() {
 		assert.Equal(t, int64(2), nodeStats.Engines["LUA"].LibraryCount)
 	}
 
-	// A non-atomic batch without a route also sends FUNCTION STATS to every node
-	batchResult, err := client.Exec(context.Background(), *pipeline.NewClusterBatch(false).FunctionStats(), true)
-	suite.NoError(err)
-	suite.Require().IsType(map[string]models.FunctionStatsResult{}, batchResult[0])
-	batchStats := batchResult[0].(map[string]models.FunctionStatsResult)
-	suite.Len(batchStats, len(stats))
-	for _, nodeStats := range batchStats {
-		assert.Empty(t, nodeStats.RunningScript.Name)
-		assert.Equal(t, int64(3), nodeStats.Engines["LUA"].FunctionCount)
-		assert.Equal(t, int64(2), nodeStats.Engines["LUA"].LibraryCount)
-	}
-
 	// Flush all functions
 	result, err = client.FunctionFlushSync(context.Background())
 	suite.verifyOK(result, err)
@@ -2268,6 +2256,27 @@ func (suite *GlideTestSuite) TestFunctionStatsWithoutRoute() {
 		assert.Equal(t, int64(0), nodeStats.Engines["LUA"].FunctionCount)
 		assert.Equal(t, int64(0), nodeStats.Engines["LUA"].LibraryCount)
 	}
+}
+
+// A non-atomic cluster batch without a route sends FUNCTION STATS to every node, so it returns the same
+// map of node addresses to stats as the direct call.
+func (suite *GlideTestSuite) TestFunctionStatsInUnroutedBatch() {
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
+
+	client := suite.defaultClusterClient()
+
+	stats, err := client.FunctionStats(context.Background())
+	suite.NoError(err)
+
+	batchResult, err := client.Exec(context.Background(), *pipeline.NewClusterBatch(false).FunctionStats(), true)
+	suite.NoError(err)
+	suite.Require().IsType(map[string]models.FunctionStatsResult{}, batchResult[0])
+	batchStats := batchResult[0].(map[string]models.FunctionStatsResult)
+	suite.NotEmpty(batchStats)
+	for _, nodeStats := range batchStats {
+		suite.Contains(nodeStats.Engines, "LUA")
+	}
+	suite.Equal(stats, batchStats)
 }
 
 func (suite *GlideTestSuite) TestFunctionStatsWithRoute() {
