@@ -2417,7 +2417,7 @@ mod closed_scope_connection_tests {
 
 #[cfg(test)]
 mod client_pool_marking_tests {
-    use super::{CREATE_BACKOFF_MAX, ClientPool, PoolConfig};
+    use super::{CREATE_BACKOFF_BASE, ClientPool, PoolConfig};
     use crate::client::Client as GlideClient;
     use std::time::{Duration, Instant};
 
@@ -2657,7 +2657,32 @@ mod client_pool_marking_tests {
             pool.release_reservation();
         }
         let wait = pool.create_retry_at.expect("a backoff is pending") - Instant::now();
-        assert!(wait <= CREATE_BACKOFF_MAX, "the next create waits {wait:?}");
+        assert!(
+            wait <= Duration::from_secs(2),
+            "the next create waits {wait:?}"
+        );
+    }
+
+    /// A seated client also resets the step count, so the next failed create
+    /// waits the first step again.
+    #[tokio::test]
+    async fn a_failure_after_a_seated_client_waits_the_first_step() {
+        let mut pool = warmup_pool(4, 0);
+        for _ in 0..3 {
+            pool.create_retry_at = pool.create_retry_at.map(|_| Instant::now());
+            pool.total_count += 1;
+            pool.release_reservation();
+        }
+        pool.total_count += 1;
+        pool.add_client_reserved(lazy_client().await);
+
+        pool.total_count += 1;
+        pool.release_reservation();
+        let wait = pool.create_retry_at.expect("a backoff is pending") - Instant::now();
+        assert!(
+            wait <= CREATE_BACKOFF_BASE,
+            "the next create waits {wait:?}"
+        );
     }
 
     /// Creates that fail while a backoff is pending (warmup, or creates started
