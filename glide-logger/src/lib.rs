@@ -51,6 +51,8 @@ type FileReload = Handle<
 pub struct Reloads {
     console_reload: RwLock<reload::Handle<InnerFiltered, Registry>>,
     file_reload: RwLock<FileReload>,
+    /// False when the application had already set its own global subscriber.
+    owns_subscriber: bool,
 }
 
 pub struct InitiateOnce {
@@ -66,7 +68,8 @@ pub static INITIATE_ONCE: InitiateOnce = InitiateOnce {
 /// reload-subscriber `enabled` check when the level is disabled — the common hot-path case
 /// (e.g. per-command trace/debug logs while running at the default Warn level). Updated by
 /// `init` whenever the effective level changes; set as an UPPER BOUND on the true effective
-/// level so it can never suppress a log that should be emitted.
+/// level so it can never suppress a log that should be emitted. When the application owns the
+/// subscriber, GLIDE's level doesn't filter anything, so the cache holds the most verbose level.
 pub static CURRENT_MAX_VERBOSITY: AtomicUsize = AtomicUsize::new(0);
 
 /// Maps `tracing::Level` to the verbosity ordering used by `CURRENT_MAX_VERBOSITY`.
@@ -258,16 +261,17 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
         // Use try_init() instead of init() to gracefully handle the case where
         // a tracing subscriber has already been set by the application.
         // This allows applications to control their own logging configuration.
-        tracing_subscriber::registry()
+        let owns_subscriber = tracing_subscriber::registry()
             .with(stdout_layer)
             .with(file_layer)
             .with(targets_filter)
             .try_init()
-            .ok(); // Ignore the error if subscriber already set
+            .is_ok();
 
         let reloads: Reloads = Reloads {
             console_reload: RwLock::new(stdout_reload),
             file_reload: RwLock::new(file_reload),
+            owns_subscriber,
         };
         reloads
     });
@@ -310,6 +314,7 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
     // Publish the effective max verbosity for the cheap lazy-macro gate.
     CURRENT_MAX_VERBOSITY.store(
         match level {
+            _ if !reloads.owns_subscriber => 5,
             Level::Off => 0,
             Level::Error => 1,
             Level::Warn => 2,
@@ -357,8 +362,8 @@ create_log!(log_error, ERROR);
 /// Logs `identifier - message` with typed fields, in tracing's field syntax
 /// (`key = value`, `key = %display`, `key = ?debug`). The level is `TRACE`, `DEBUG`, `INFO`, `WARN`
 /// or `ERROR`. JSON log lines (`GLIDE_LOG_FORMAT=json`) and an application's own tracing subscriber
-/// get each field as its own value. For `INFO`, `DEBUG` and `TRACE`, nothing is evaluated while
-/// GLIDE's level is below them. `WARN` and `ERROR` skip that check, as `log_warn` and `log_error` do.
+/// get each field as its own value. Nothing is evaluated while GLIDE's level is below `level`. When
+/// the application owns the tracing subscriber, its filter decides instead.
 ///
 /// Usage:
 /// ```ignore
@@ -368,11 +373,8 @@ create_log!(log_error, ERROR);
 macro_rules! log_with_fields {
     ($level:ident, $identifier:expr, $message:expr, $($fields:tt)+) => {{
         $crate::init_if_needed();
-        // WARN and ERROR skip the level cache, which holds GLIDE's own level, so an application's
-        // own subscriber still gets them. `event!` asks the subscriber with the event's own fields.
-        if $crate::tracing::Level::$level <= $crate::tracing::Level::WARN
-            || $crate::level_may_be_enabled($crate::tracing::Level::$level)
-        {
+        // `event!` asks the subscriber with the event's own fields.
+        if $crate::level_may_be_enabled($crate::tracing::Level::$level) {
             // The target of the `log_*` functions' events, so the same filter applies from any crate.
             $crate::tracing::event!(
                 target: "glide_logger",

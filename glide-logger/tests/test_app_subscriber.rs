@@ -3,7 +3,7 @@
  */
 // Its own test binary: the application's subscriber has to be the process's global subscriber,
 // installed before GLIDE's `init`, and a process can set that only once.
-use glide_logger::{Level, init, log_with_fields};
+use glide_logger::{Level, init, log_trace_lazy, log_with_fields};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
 use tracing::field::{Field, Visit};
@@ -36,13 +36,14 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Recorder {
 }
 
 #[test]
-fn application_subscriber_gets_typed_fields_whatever_glide_level() {
+fn application_subscriber_gets_what_its_filter_enables_whatever_glide_level() {
     let events = Arc::new(Mutex::new(Vec::new()));
-    // Accepts only events that carry an `address` field.
+    // Accepts WARN and ERROR events only when they carry an `address` field, and every INFO, DEBUG
+    // and TRACE event.
     tracing_subscriber::registry()
         .with(
             Recorder(events.clone()).with_filter(filter::filter_fn(|meta| {
-                meta.fields().field("address").is_some()
+                meta.fields().field("address").is_some() || *meta.level() > tracing::Level::WARN
             })),
         )
         .init();
@@ -61,9 +62,16 @@ fn application_subscriber_gets_typed_fields_whatever_glide_level() {
         "Gave up",
         address = "127.0.0.1:6379"
     );
+    log_with_fields!(
+        DEBUG,
+        "connection creation",
+        "Retrying",
+        address = "127.0.0.1:6379"
+    );
+    log_trace_lazy!("connection creation", "Connected");
 
     let events = events.lock().unwrap();
-    assert_eq!(events.len(), 2, "Events: {events:?}");
+    assert_eq!(events.len(), 4, "Events: {events:?}");
     assert_eq!(events[0]["address"], "127.0.0.1:6379");
     assert_eq!(events[0]["attempts"], 3);
 }
