@@ -7888,8 +7888,8 @@ mod tests {
     #[test]
     fn kill_prevents_lazy_client_from_connecting() {
         // A command queued before close() must not open the lazy connection after kill().
-        // Without the killed flag this would connect to 127.0.0.1:6379 (or fail with a
-        // connection error), never with ClientClosed.
+        // Without the killed flag this would try to connect to the test client's dead port
+        // and fail with a connection error, never with ClientClosed.
         let mut client = create_test_client();
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
