@@ -1704,7 +1704,13 @@ impl Client {
     ///
     /// During a lazy client's first connect it waits for that attempt to end, which takes at
     /// most the connection timeout plus 500 ms.
+    ///
+    /// A pool-managed client is left open: its pool lends it to the next borrower and closes
+    /// it when it discards it.
     pub async fn kill(&self) {
+        if self.is_pool_managed.load(Ordering::Acquire) {
+            return;
+        }
         // Set first: a lazy client that has not connected yet checks this flag under the
         // write lock in get_or_initialize_client and refuses to connect.
         self.killed.store(true, Ordering::Release);
@@ -9299,6 +9305,30 @@ mod tests {
         );
         let logged = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
         assert!(logged.is_empty(), "a close logged a warning: {logged}");
+    }
+
+    /// A pool owns its clients, so killing a pool-managed client, as closing a borrower's
+    /// handle does, leaves the connection the pool lends on open.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn kill_leaves_a_pool_managed_client_connected(#[values(false, true)] cluster: bool) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(serve_as_a_primary(listener));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: cluster,
+            ..Default::default()
+        };
+        let mut client = Client::new(request, None).await.expect("connects");
+        client.mark_pool_managed();
+        client.kill().await;
+        let reply = client.send_command(&mut redis::cmd("PING"), None).await;
+        assert!(reply.is_ok(), "PING after a borrower's close: {reply:?}");
     }
 
     /// `kill()` lets a request counted with `track_request` end before it closes the
