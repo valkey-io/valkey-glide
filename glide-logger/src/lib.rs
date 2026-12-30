@@ -103,20 +103,27 @@ impl LazyRollingFileAppender {
             filename_prefix: filename_prefix.as_ref().to_path_buf(),
         }
     }
+
+    // Cold and out of line: every log line runs `make_writer`, so keep file creation out of it.
+    #[cold]
+    #[inline(never)]
+    fn create_file_appender(&self) -> RollingFileAppender {
+        // `RollingFileAppender::new` panics when the log file can't be created.
+        let _creating = CreatingLogFile::enter();
+        RollingFileAppender::new(
+            self.rotation.clone(),
+            self.directory.clone(),
+            self.filename_prefix.clone(),
+        )
+    }
 }
 
 impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for LazyRollingFileAppender {
     type Writer = RollingWriter<'a>;
     fn make_writer(&'a self) -> Self::Writer {
-        let file_appender = self.file_appender.get_or_init(|| {
-            // `RollingFileAppender::new` panics when the log file can't be created.
-            let _creating = CreatingLogFile::enter();
-            RollingFileAppender::new(
-                self.rotation.clone(),
-                self.directory.clone(),
-                self.filename_prefix.clone(),
-            )
-        });
+        let file_appender = self
+            .file_appender
+            .get_or_init(|| self.create_file_appender());
         file_appender.make_writer()
     }
 }
