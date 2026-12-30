@@ -9053,9 +9053,15 @@ mod tests {
             read_from: (unanswered == b"READONLY").then_some(ReadFrom::PreferReplica),
             ..Default::default()
         };
+        let bound = super::creation_timeout(&request);
         let mut client = Client::new(request, None).await.expect("a lazy client");
 
-        let reply = client.send_command(&mut redis::cmd("PING"), None).await;
+        let reply = tokio::time::timeout(
+            bound * 2,
+            client.send_command(&mut redis::cmd("PING"), None),
+        )
+        .await
+        .expect("the lazy connect gives up");
         assert!(reply.is_err(), "PING without a connection: {reply:?}");
         tokio::time::timeout(Duration::from_secs(1), closed.notified())
             .await
