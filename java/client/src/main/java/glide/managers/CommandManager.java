@@ -81,6 +81,11 @@ public class CommandManager {
         this.coreClient = coreClient;
     }
 
+    /** See {@link GlideCoreClient#tryGetCached(byte[], boolean)}. */
+    public byte[] tryGetCached(byte[] key, boolean requireUtf8) {
+        return coreClient.tryGetCached(key, requireUtf8);
+    }
+
     /**
      * Apply a response handler with cleanup on exception. If the handler throws, the stored object in
      * JniResponseRegistry is removed to prevent memory leaks.
