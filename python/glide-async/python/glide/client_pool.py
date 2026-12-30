@@ -56,6 +56,11 @@ class PoolConfig:
     idle_timeout_ms: int = 300_000
     request_timeout_ms: int = 5_000
     acquire_timeout_s: float = 5.0
+    """Maximum time to wait when pool is exhausted (seconds).
+    After a client create fails, the pool waits 100 ms, doubling up to 2 s
+    while creates keep failing, before it tries another create. An acquire with a
+    shorter timeout than that wait can time out before the pool tries again,
+    even when the cause has cleared."""
     abandon_timeout_ms: int = 300_000
     """Maximum inactivity time for a borrowed client before the pool reclaims it (ms).
     The timer resets on every command sent. The abandon monitor skips clients

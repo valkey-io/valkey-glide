@@ -457,6 +457,9 @@ impl ClientPool {
     /// first failure) count as the same step. Without it, a waiting acquire
     /// would start the next create at once, and a create that fails at once (a
     /// failing credential provider) would repeat for the whole acquire timeout.
+    /// The pool learns that the cause cleared only from the next create, so it
+    /// recovers up to 2 s after the cause does, and an acquire that ends inside
+    /// a wait times out without trying one.
     pub fn release_reservation(&mut self) {
         self.total_count = self.total_count.saturating_sub(1);
         self.create_retry_base = self.total_count;
