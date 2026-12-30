@@ -455,17 +455,20 @@ impl ForeignCallbacks {
 
     /// Starts a callback, or returns `None` once callbacks are stopped.
     fn start(&self) -> Option<RunningForeignCallback<'_>> {
+        // A forked child keeps the count of the parent's running callbacks, whose threads it does
+        // not have, so its stop would wait for callbacks that never end. A flag, not a `Once`, so
+        // a fork during the registration cannot leave the child blocked on it; registering twice
+        // is harmless.
         #[cfg(unix)]
         {
-            static RESET_IN_FORKED_CHILD: std::sync::Once = std::sync::Once::new();
-            RESET_IN_FORKED_CHILD.call_once(|| {
-                // A forked child keeps the count of the parent's running callbacks, whose threads
-                // it does not have, so its stop would wait for callbacks that never end.
+            static RESET_IN_FORKED_CHILD: AtomicBool = AtomicBool::new(false);
+            if !RESET_IN_FORKED_CHILD.load(Ordering::Acquire) {
                 extern "C" fn reset() {
                     FOREIGN_CALLBACKS.0.store(0, Ordering::Release);
                 }
                 unsafe { libc::pthread_atfork(None, None, Some(reset)) };
-            });
+                RESET_IN_FORKED_CHILD.store(true, Ordering::Release);
+            }
         }
         if self.0.fetch_add(1, Ordering::AcqRel) & Self::STOPPED != 0 {
             self.0.fetch_sub(1, Ordering::AcqRel);
