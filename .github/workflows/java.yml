@@ -171,6 +171,7 @@ jobs:
             # Before anything uses memory: see utils/prewarm_macos_mbufs.py (#4902).
             - name: Pre-grow the macOS socket buffer pool
               if: ${{ matrix.host.OS == 'macos' }}
+              continue-on-error: true
               run: python3 utils/prewarm_macos_mbufs.py
 
             - name: Output Matrix Parameters for this job
