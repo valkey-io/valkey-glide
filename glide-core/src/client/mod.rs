@@ -8857,6 +8857,59 @@ mod tests {
         );
     }
 
+    /// A reconnect whose post-connect `PING` is held by the peer must time out
+    /// and dial again. The second held `PING` shows the first probe timed out
+    /// and the reconnect loop retried instead of waiting on the reply forever.
+    #[tokio::test]
+    async fn reconnect_probe_times_out_and_retries() {
+        use super::reconnecting_connection::{ReconnectReason, ReconnectingConnection};
+        use tokio::sync::Notify;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"PING",
+                received: received.clone(),
+                release: Arc::new(Notify::new()),
+            }),
+        ));
+        let address = NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port,
+            unix_socket_path: None,
+        };
+        let Ok(connection) = ReconnectingConnection::new(
+            &address,
+            redis::RetryStrategy::default(),
+            redis::RedisConnectionInfo::default(),
+            TlsMode::NoTls,
+            None,
+            false,
+            Duration::from_millis(300),
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("connects");
+        };
+        let initial = connection.try_get_live().expect("connected");
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, &initial);
+        for probe in ["first", "second"] {
+            tokio::time::timeout(Duration::from_secs(10), received.notified())
+                .await
+                .unwrap_or_else(|_| panic!("the {probe} probe never arrived"));
+        }
+    }
+
     /// A permit whose slot was moved onto the command (`attach_slot_to`, the RDMA
     /// transfer path) keeps the slot held by the command after `dispatch`
     /// returns, until the command is dropped, as before the slot moved into the
