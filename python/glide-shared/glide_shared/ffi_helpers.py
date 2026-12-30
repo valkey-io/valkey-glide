@@ -9,7 +9,7 @@ import warnings
 import weakref
 from contextlib import contextmanager
 from enum import IntEnum
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 from glide_shared._glide_ffi import GlideFFI as _GlideFFI_singleton
 
@@ -114,6 +114,9 @@ class _CredentialProviderCallbackOwner:
             self.provider_owner_ref = None
         self._lock = threading.Lock()
         self._closed = False
+        # What the provider raised on its last call, or None once a call
+        # succeeds. A pool names it when an acquire times out.
+        self.last_error: Optional[BaseException] = None
         _credential_provider_owners.register(callback_id, self)
 
     def event_loop(self) -> Any:
@@ -832,16 +835,35 @@ def _get_credential_provider_trampoline(ffi: Any) -> Any:
             if owner is None or not owner.is_open():
                 return _CREDENTIAL_CALLBACK_FAILURE
             try:
-                return _invoke_credential_provider_owner(ffi, owner, buffers)
-            except BaseException:
+                status = _invoke_credential_provider_owner(ffi, owner, buffers)
+            except BaseException as error:
+                owner.last_error = error
                 import logging
 
                 logging.getLogger(__name__).warning("IAM credential provider failed")
                 return _CREDENTIAL_CALLBACK_FAILURE
+            if status == _CREDENTIAL_CALLBACK_SUCCESS:
+                owner.last_error = None
+            return status
 
         callback = ffi.callback("CredentialProviderCallback", trampoline)
         _credential_provider_trampolines[ffi_id] = (ffi, callback)
         return callback
+
+
+def pool_exhausted_error(timeout: float, credential_owner: Any) -> TimeoutError:
+    """The error a pool raises when no client came free within ``timeout``.
+
+    When the pool's credential provider raised on its last call, the message
+    says so and that exception is the cause.
+    """
+    cause = credential_owner.last_error if credential_owner is not None else None
+    message = f"Pool exhausted: could not acquire client within {timeout}s"
+    if cause is not None:
+        message += "; the credential provider failed on its last call"
+    error = TimeoutError(message)
+    error.__cause__ = cause
+    return error
 
 
 def create_credential_provider_callback(

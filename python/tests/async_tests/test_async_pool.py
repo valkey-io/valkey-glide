@@ -1025,6 +1025,32 @@ class TestAsyncPoolCredentialProvider:
         finally:
             pool.close()
 
+    async def test_a_timeout_names_a_failing_provider(self):
+        """An acquire timeout has the failing provider's exception as its cause."""
+        failure = RuntimeError("no credentials")
+
+        def provider():
+            raise failure
+
+        timeouts = []
+
+        async def _timeout_has_the_failure_as_cause():
+            with pytest.raises(TimeoutError) as info:
+                await pool.acquire(timeout=0)
+            timeouts.append(info.value)
+            return info.value.__cause__ is failure
+
+        pool = AsyncClientPool(
+            _unconnected_iam_config(provider), PoolConfig(max_size=1, min_idle=1)
+        )
+        try:
+            await wait_for(
+                _timeout_has_the_failure_as_cause, "the timeout never had that cause"
+            )
+            assert "credential provider" in str(timeouts[-1])
+        finally:
+            pool.close()
+
     async def test_async_provider_without_a_running_loop_is_rejected(self):
         async def _provider():
             return AwsCredentials("a", "b")

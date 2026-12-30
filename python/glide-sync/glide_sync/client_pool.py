@@ -36,6 +36,7 @@ from glide_shared.exceptions import ClosingError, ConfigurationError
 from glide_shared.ffi_helpers import (
     _is_credential_provider_executing,
     create_credential_provider_callback,
+    pool_exhausted_error,
 )
 
 from ._ffi_instance import _SYNC_FFI
@@ -262,7 +263,9 @@ class ClientPool:
             borrow gets a new one, even of the same connection.
 
         Raises:
-            TimeoutError: If no client available within timeout.
+            TimeoutError: If no client available within timeout. When the
+                credential provider raised on its last call, that exception
+                is the cause.
             RuntimeError: If pool is closed or invalid.
             ClosingError: If the pool was created before a fork().
         """
@@ -282,9 +285,7 @@ class ClientPool:
         if client_id == -2:
             raise RuntimeError("Invalid pool_id — pool was destroyed")
 
-        raise TimeoutError(
-            f"Pool exhausted: could not acquire client within {timeout}s"
-        )
+        raise pool_exhausted_error(timeout, self._credential_owner)
 
     def _release_borrow(self, client_id: int) -> None:
         if self._create_pid == os.getpid():

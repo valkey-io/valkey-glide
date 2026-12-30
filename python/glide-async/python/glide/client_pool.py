@@ -29,6 +29,7 @@ from glide_shared.exceptions import ClosingError, ConfigurationError
 from glide_shared.ffi_helpers import (
     _is_credential_provider_executing,
     create_credential_provider_callback,
+    pool_exhausted_error,
 )
 
 from .glide_client import (
@@ -283,9 +284,7 @@ class AsyncClientPool:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(
-                    f"Pool exhausted: could not acquire client within {timeout}s"
-                )
+                raise pool_exhausted_error(timeout, self._credential_owner)
 
             # Yield to event loop — allows pipe reader to process release responses
             await anyio.sleep(min(backoff, remaining))

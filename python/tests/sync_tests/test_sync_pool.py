@@ -853,6 +853,40 @@ class TestPoolCredentialProvider:
         finally:
             pool.close()
 
+    @pytest.mark.parametrize("recovers", [False, True])
+    def test_a_timeout_names_the_provider_error_of_its_last_call(self, recovers):
+        """An acquire timeout has the provider's exception as its cause while
+        the provider's last call failed, and none once a call succeeded."""
+        failure = RuntimeError("no credentials")
+        calls = []
+
+        def provider():
+            calls.append(None)
+            if len(calls) == 1 or not recovers:
+                raise failure
+            return AwsCredentials("test_access_key", "test_secret_key")
+
+        expected = None if recovers else failure
+        timeouts = []
+
+        def _timeout_has_the_expected_cause():
+            with pytest.raises(TimeoutError) as info:
+                pool.acquire(timeout=0)
+            timeouts.append(info.value)
+            return len(calls) > int(recovers) and info.value.__cause__ is expected
+
+        pool = ClientPool(
+            _unconnected_iam_config(provider), PoolConfig(max_size=1, min_idle=1)
+        )
+        try:
+            sync_wait_for(
+                _timeout_has_the_expected_cause, "the timeout never had that cause"
+            )
+            names_provider = "credential provider" in str(timeouts[-1])
+            assert names_provider is not recovers
+        finally:
+            pool.close()
+
 
 class TestPoolRdmaRejection:
     """Pool creation should reject configs with RDMA."""
