@@ -311,6 +311,7 @@ pub fn cmd_name_from_bytes(bytes: &[u8]) -> &'static str {
         10 => match_upper(
             bytes,
             &[
+                (b"EVALSHA_RO", "EVALSHA_RO"),
                 (b"EXPIRETIME", "EXPIRETIME"),
                 (b"HPEXPIREAT", "HPEXPIREAT"),
                 (b"HRANDFIELD", "HRANDFIELD"),
@@ -1316,6 +1317,7 @@ mod tests {
         assert_eq!(cmd_name_from_bytes(b"EXPIREAT"), "EXPIREAT");
         assert_eq!(cmd_name_from_bytes(b"PEXPIREAT"), "PEXPIREAT");
         assert_eq!(cmd_name_from_bytes(b"INCRBYFLOAT"), "INCRBYFLOAT");
+        assert_eq!(cmd_name_from_bytes(b"EVALSHA_RO"), "EVALSHA_RO");
         assert_eq!(cmd_name_from_bytes(b"unknowncmd"), "UNKNOWN");
     }
 
