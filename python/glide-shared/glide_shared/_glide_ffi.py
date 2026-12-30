@@ -48,10 +48,6 @@ LIB_FILE = find_libglide_ffi(CURR_DIR)
 _STOP_CALLBACKS_AT_EXIT_TIMEOUT_MS = 1000
 
 
-def _stop_foreign_callbacks(lib) -> None:
-    lib.stop_foreign_callbacks(_STOP_CALLBACKS_AT_EXIT_TIMEOUT_MS)
-
-
 class _GlideFFI:
     """
     FFI manager. Each instance parses the whole cdef, so glide_shared and the
@@ -604,13 +600,6 @@ class _GlideFFI:
         for name in dir(self._lib):
             getattr(self._lib, name)
 
-        # Before 3.13.8, CPython ends a native thread that calls into it after
-        # finalization starts with pthread_exit, which aborts the process inside
-        # the library. Stop its callbacks while they can still run. Every
-        # instance loads the same library, so one registration serves them all.
-        atexit.unregister(_stop_foreign_callbacks)
-        atexit.register(_stop_foreign_callbacks, self._lib)
-
     @property
     def ffi(self):
         """Access to the FFI instance for creating C types and buffers."""
@@ -624,3 +613,9 @@ class _GlideFFI:
 
 # Singleton instance accessor
 GlideFFI = _GlideFFI()
+
+# Before 3.13.8, CPython ends a native thread that calls into it after
+# finalization starts with pthread_exit, which aborts the process inside the
+# library. Stop its callbacks while they can still run. Every _GlideFFI loads
+# the same library, so this one registration serves them all.
+atexit.register(GlideFFI.lib.stop_foreign_callbacks, _STOP_CALLBACKS_AT_EXIT_TIMEOUT_MS)
