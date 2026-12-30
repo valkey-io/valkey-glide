@@ -690,28 +690,29 @@ fn build_in_forked_child(slot: &'static AtomicPtr<Pipeline>) -> Option<&'static 
     }
 }
 
-/// Publish the parent's pipeline. Runs once, inside `initialise`.
-fn publish_pipeline(pipeline: Pipeline) -> Result<(), GlideOTELError> {
-    #[cfg(unix)]
-    {
-        extern "C" fn clear_in_child() {
-            // Safety: a published slot is never freed.
-            if let Some(slot) = unsafe { PIPELINE_SLOT.load(Ordering::Acquire).as_ref() } {
-                slot.store(ptr::null_mut(), Ordering::Release);
-            }
-        }
-        // Registered before the slot is published, so every child of a fork
-        // that starts later runs it.
-        if unsafe { libc::pthread_atfork(None, None, Some(clear_in_child)) } != 0 {
-            return Err(GlideOTELError::Other(
-                "Failed to register the OpenTelemetry fork handler".to_owned(),
-            ));
+/// Make forked children clear the pipeline slot. `initialise` runs this before
+/// it publishes the slot, so every child of a fork that starts later runs it.
+#[cfg(unix)]
+fn clear_pipeline_slot_in_forked_children() -> Result<(), GlideOTELError> {
+    extern "C" fn clear() {
+        // Safety: a published slot is never freed.
+        if let Some(slot) = unsafe { PIPELINE_SLOT.load(Ordering::Acquire).as_ref() } {
+            slot.store(ptr::null_mut(), Ordering::Release);
         }
     }
+    match unsafe { libc::pthread_atfork(None, None, Some(clear)) } {
+        0 => Ok(()),
+        _ => Err(GlideOTELError::Other(
+            "Failed to register the OpenTelemetry fork handler".to_owned(),
+        )),
+    }
+}
+
+/// Publish the parent's pipeline. Runs once, inside `initialise`.
+fn publish_pipeline(pipeline: Pipeline) {
     let slot = new_pipeline_slot();
     slot.store(Box::into_raw(Box::new(pipeline)), Ordering::Release);
     PIPELINE_SLOT.store(ptr::from_ref(slot).cast_mut(), Ordering::Release);
-    Ok(())
 }
 
 fn new_pipeline_slot() -> &'static AtomicPtr<Pipeline> {
@@ -978,6 +979,8 @@ impl GlideOpenTelemetry {
     pub fn initialise(config: GlideOpenTelemetryConfig) -> Result<(), GlideOTELError> {
         OTEL.get_or_try_init(|| {
             Self::validate_config(config.clone())?;
+            #[cfg(unix)]
+            clear_pipeline_slot_in_forked_children()?;
             let pipeline = Pipeline::build(&config, false)?;
             // GLIDE records through `pipeline()`; the globals stay set for code that reads them.
             if let Some(provider) = &pipeline.tracer_provider {
@@ -987,7 +990,7 @@ impl GlideOpenTelemetry {
             if let Some(provider) = &pipeline.meter_provider {
                 global::set_meter_provider(provider.clone());
             }
-            publish_pipeline(pipeline)?;
+            publish_pipeline(pipeline);
             Ok::<_, GlideOTELError>(config)
         })?;
 
