@@ -9175,6 +9175,79 @@ mod tests {
         );
     }
 
+    /// A request that `kill()` cuts off is logged as the close it is, not as a node failure:
+    /// the user closed the client, so nothing is logged at warning level.
+    #[rstest::rstest]
+    #[tokio::test]
+    async fn request_cut_off_by_kill_logs_no_warning(#[values(false, true)] cluster: bool) {
+        use std::sync::{Arc, Mutex};
+        use tokio::sync::Notify;
+        #[derive(Clone, Default)]
+        struct Capture(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"BLPOP",
+                received: received.clone(),
+                release: Arc::new(Notify::new()),
+                closed: Arc::new(Notify::new()),
+            }),
+        ));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: cluster,
+            ..Default::default()
+        };
+        let client = Client::new(request, None).await.expect("connects");
+        let mut sender = client.clone();
+        let blpop = tokio::spawn(async move {
+            sender
+                .send_command(redis::cmd("BLPOP").arg("key").arg(0), None)
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the BLPOP");
+
+        // This test's tasks, the client's included, run on this thread.
+        let capture = Capture::default();
+        let writer = capture.clone();
+        let _logs = tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish(),
+        );
+        client.kill().await;
+        let reply = tokio::time::timeout(Duration::from_secs(5), blpop)
+            .await
+            .expect("the kill ends the BLPOP")
+            .expect("the BLPOP task does not panic");
+        assert_eq!(
+            reply.map_err(|err| err.kind()),
+            Err(redis::ErrorKind::ClientClosed)
+        );
+        let logged = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
+        assert!(logged.is_empty(), "a close logged a warning: {logged}");
+    }
+
     /// The standalone request future holds its in-flight slot for as long as the
     /// request is outstanding, not only up to the write: while the server holds
     /// the reply one slot is taken, and it comes back once the reply arrives.

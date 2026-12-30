@@ -2266,11 +2266,21 @@ where
                     }
                 };
 
-                log_warn_rate_limited!(
-                    "cluster",
-                    5,
-                    format!("Received request error {} on node {:?}.", err, address)
-                );
+                // A closed client's connections were killed on purpose; its requests are
+                // cut off, not failing. Checked only off the success path.
+                let closed = this.core.conn_lock.read().closed;
+                if closed {
+                    log_debug_lazy!(
+                        "cluster",
+                        format!("Request cut off by close on node {:?}: {}", address, err)
+                    );
+                } else {
+                    log_warn_rate_limited!(
+                        "cluster",
+                        5,
+                        format!("Received request error {} on node {:?}.", err, address)
+                    );
+                }
 
                 let retry_method = match err.retry_method() {
                     // The error does not say whether the server got the command. If
@@ -2345,11 +2355,13 @@ where
                         self.poll(cx)
                     }
                     RetryMethod::Reconnect | RetryMethod::ReconnectAndRetry => {
-                        log_warn_rate_limited!(
-                            "cluster",
-                            5,
-                            format!("disconnected from {:?}", address)
-                        );
+                        if !closed {
+                            log_warn_rate_limited!(
+                                "cluster",
+                                5,
+                                format!("disconnected from {:?}", address)
+                            );
+                        }
                         let request = if matches!(retry_method, RetryMethod::ReconnectAndRetry) {
                             let mut request = this.request.take().unwrap();
                             // TODO should we reset the redirect here?
