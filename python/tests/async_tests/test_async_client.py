@@ -13592,11 +13592,9 @@ class TestScripts:
             else await GlideClient.create(config)
         )
         try:
-            # Verify client can connect and execute commands
             await assert_connected(client)
             assert await client.set(key, "value") == "OK"
             assert await client.get(key) == b"value"
-            # Clean up test key
             await client.delete([key])
         finally:
             await client.close()

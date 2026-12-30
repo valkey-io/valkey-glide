@@ -13656,11 +13656,9 @@ class TestSyncScripts:
             else GlideClient.create(config)
         )
         try:
-            # Verify client can connect and execute commands
             assert_connected_sync(client)
             assert client.set(key, "value") == "OK"
             assert client.get(key) == b"value"
-            # Clean up test key
             client.delete([key])
         finally:
             client.close()
