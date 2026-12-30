@@ -115,7 +115,8 @@ class _CredentialProviderCallbackOwner:
         self._lock = threading.Lock()
         self._closed = False
         # What the provider raised on its last call, or None once a call
-        # succeeds. A pool names it when an acquire times out.
+        # succeeds. A pool names it when an acquire times out. It is kept
+        # without its traceback, whose frames can hold the credentials.
         self.last_error: Optional[BaseException] = None
         _credential_provider_owners.register(callback_id, self)
 
@@ -837,7 +838,7 @@ def _get_credential_provider_trampoline(ffi: Any) -> Any:
             try:
                 status = _invoke_credential_provider_owner(ffi, owner, buffers)
             except BaseException as error:
-                owner.last_error = error
+                owner.last_error = error.with_traceback(None)
                 import logging
 
                 logging.getLogger(__name__).warning("IAM credential provider failed")

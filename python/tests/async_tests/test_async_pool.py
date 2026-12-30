@@ -1025,7 +1025,7 @@ class TestAsyncPoolCredentialProvider:
         finally:
             pool.close()
 
-    async def test_a_timeout_names_a_failing_provider(self):
+    async def test_a_timeout_names_the_provider_error_of_its_last_call(self):
         """An acquire timeout has the failing provider's exception as its cause."""
         failure = RuntimeError("no credentials")
 
