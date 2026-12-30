@@ -1289,7 +1289,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @see #close()
      */
     public void connect() {
-        checkNotClosed();
+        checkConnectionOpen();
         this.ensureInitialized();
         // No implementation required - connection is established in constructor.
         // This method exists solely for Jedis API compatibility.
@@ -1573,6 +1573,10 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @see <a href="https://valkey.io/commands/multi/">valkey.io</a>
      */
     public synchronized Transaction multi() {
+        return new Transaction(this);
+    }
+
+    synchronized void beginTransaction() {
         checkConnectionOpen();
         ensureInitialized();
 
@@ -1582,8 +1586,6 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
         // Transaction owns the batch until exec or discard resets the state.
         inTransaction = true;
-
-        return new Transaction(this);
     }
 
     /**

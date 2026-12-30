@@ -4876,6 +4876,12 @@ public class JedisTest {
                 transaction.set(key, "queued");
                 assertThrows(IllegalStateException.class, () -> jedis.get(key));
                 transaction.exec();
+
+                transaction.multi();
+                jedis.connect();
+                assertThrows(IllegalStateException.class, () -> jedis.set(key, "outside"));
+                transaction.set(key, "discarded");
+                transaction.discard();
             }
             assertEquals("queued", jedis.get(key));
         } finally {
