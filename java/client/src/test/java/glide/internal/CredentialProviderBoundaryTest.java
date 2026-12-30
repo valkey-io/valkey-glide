@@ -13,6 +13,7 @@ import connection_request.ConnectionRequestOuterClass.ServiceType;
 import connection_request.ConnectionRequestOuterClass.TlsMode;
 import glide.api.models.configuration.AwsCredentials;
 import glide.api.models.configuration.GlideCredentialProvider;
+import glide.api.models.exceptions.ConfigurationError;
 import glide.ffi.resolvers.GlidePoolResolver;
 import glide.ffi.resolvers.NativeUtils;
 import java.util.concurrent.CompletableFuture;
@@ -104,6 +105,21 @@ public class CredentialProviderBoundaryTest {
                     0, GlideNativeBridge.createClient(lazyIamRequest(key), null, provider), "key=" + key);
         }
         assertEquals(0, invocations.get());
+    }
+
+    @Test
+    void directCreateThrowsConfigurationErrorWhenTheCoreRejectsTheSettings() {
+        // The builder would reject this library name first; raw bytes leave it to the core.
+        byte[] request = lazyRequest().setLibName("bad name").build().toByteArray();
+
+        ConfigurationError error =
+                assertThrows(
+                        ConfigurationError.class, () -> GlideNativeBridge.createClient(request, null, null));
+        assertTrue(
+                error
+                        .getMessage()
+                        .startsWith("Failed to create glide-core client: configuration error: library name"),
+                error.getMessage());
     }
 
     @Test
