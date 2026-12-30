@@ -40,7 +40,7 @@ use std::str;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{
     ffi::{CString, c_void},
     os::raw::{c_char, c_double, c_ulong},
@@ -1061,58 +1061,13 @@ struct CredentialCallbackResult {
     expires_at_millis: i64,
 }
 
-/// Calls of one pool's credential provider that have not returned, counted across every client
-/// of the pool. A timed-out call keeps its count until it returns, so a provider that never
-/// returns holds at most `limit` blocked workers for the pool.
-#[derive(Clone)]
-pub(crate) struct SharedProviderCalls {
-    running: Arc<AtomicUsize>,
-    limit: usize,
-}
-
-impl SharedProviderCalls {
-    pub(crate) fn new(limit: usize) -> Self {
-        Self {
-            running: Arc::new(AtomicUsize::new(0)),
-            limit,
-        }
-    }
-
-    /// Counts one call, unless `limit` calls are already running.
-    fn enter(&self) -> Option<SharedProviderCallGuard> {
-        let mut running = self.running.load(Ordering::Acquire);
-        loop {
-            if running >= self.limit {
-                return None;
-            }
-            match self.running.compare_exchange_weak(
-                running,
-                running + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Some(SharedProviderCallGuard(Arc::clone(&self.running))),
-                Err(now) => running = now,
-            }
-        }
-    }
-}
-
-/// Ends one counted call when the callback returns or unwinds; see
-/// [`CredentialProviderInvocationGuard`].
-struct SharedProviderCallGuard(Arc<AtomicUsize>);
-
-impl Drop for SharedProviderCallGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Release);
-    }
-}
-
-/// A client's custom credential provider: the callback and, for a pooled client, the calls the
-/// pool's clients share.
+/// A client's custom credential provider: the callback and, for a pooled client, one permit per
+/// call of the pool's provider that has not returned, shared by every client of the pool. A
+/// timed-out call keeps its permit until it returns, so a provider that never returns holds at
+/// most `max_size` blocked workers for the pool.
 pub(crate) type ClientCredentialProvider = (
     NonNullCredentialProviderCallback,
-    Option<SharedProviderCalls>,
+    Option<Arc<tokio::sync::Semaphore>>,
 );
 
 /// Wraps a C `CredentialProviderCallback` function pointer as a `glide_core::iam::CredentialsProvider`.
@@ -1120,7 +1075,7 @@ struct FFICredentialsProvider {
     callback: NonNullCredentialProviderCallback,
     client_id: usize,
     invocation_in_progress: Arc<AtomicBool>,
-    shared_calls: Option<SharedProviderCalls>,
+    shared_calls: Option<Arc<tokio::sync::Semaphore>>,
 }
 // SAFETY: The callback is a C function pointer safe to share across threads. The only mutable
 // provider state is synchronized through `invocation_in_progress` and `shared_calls`.
@@ -1346,8 +1301,8 @@ impl FFICredentialsProvider {
         // invoke the foreign callback a second time without interacting with this gate.
         let _invocation_guard =
             CredentialProviderInvocationGuard(Arc::clone(&self.invocation_in_progress));
-        let _shared_call_guard = match &self.shared_calls {
-            Some(shared_calls) => Some(shared_calls.enter().ok_or_else(|| {
+        let _shared_call_permit = match &self.shared_calls {
+            Some(calls) => Some(Arc::clone(calls).try_acquire_owned().map_err(|_| {
                 Self::credentials_error(
                     "Too many calls of the pool's credential provider are still running",
                 )

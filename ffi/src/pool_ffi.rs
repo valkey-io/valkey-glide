@@ -157,7 +157,7 @@ fn get_pool_client_types() -> &'static dashmap::DashMap<u64, ClientType> {
 type PoolCredentialProvider = (
     NonNullCredentialProviderCallback,
     usize,
-    SharedProviderCalls,
+    Arc<tokio::sync::Semaphore>,
 );
 
 /// Maps pool_id → credential provider, for pools created with
@@ -251,7 +251,7 @@ pub unsafe extern "C" fn glide_pool_create(
     client_type: *const ClientType,
 ) -> i64 {
     unsafe {
-        pool_create_impl(
+        glide_pool_create_with_credential_provider(
             max_size,
             min_idle,
             idle_timeout_ms,
@@ -261,6 +261,7 @@ pub unsafe extern "C" fn glide_pool_create(
             connection_request_len,
             client_type,
             None,
+            0,
         )
     }
 }
@@ -305,44 +306,10 @@ pub unsafe extern "C" fn glide_pool_create_with_credential_provider(
     credential_provider: CredentialProviderCallback,
     credential_provider_id: usize,
 ) -> i64 {
-    unsafe {
-        pool_create_impl(
-            max_size,
-            min_idle,
-            idle_timeout_ms,
-            request_timeout_ms,
-            abandon_timeout_ms,
-            connection_request_ptr,
-            connection_request_len,
-            client_type,
-            credential_provider.map(|callback| {
-                (
-                    callback,
-                    credential_provider_id,
-                    SharedProviderCalls::new(max_size as usize),
-                )
-            }),
-        )
-    }
-}
-
-/// Shared body of the pool create entry points.
-///
-/// # Safety
-/// The [`glide_pool_create`] contract applies.
-// Mirrors the C entry points' argument lists, which cannot be grouped.
-#[allow(clippy::too_many_arguments)]
-unsafe fn pool_create_impl(
-    max_size: u32,
-    min_idle: u32,
-    idle_timeout_ms: u64,
-    request_timeout_ms: u64,
-    abandon_timeout_ms: u64,
-    connection_request_ptr: *const u8,
-    connection_request_len: usize,
-    client_type: *const ClientType,
-    credential_provider: Option<PoolCredentialProvider>,
-) -> i64 {
+    let credential_provider: Option<PoolCredentialProvider> = credential_provider.map(|callback| {
+        let calls = Arc::new(tokio::sync::Semaphore::new(max_size as usize));
+        (callback, credential_provider_id, calls)
+    });
     let connection_request = if connection_request_ptr.is_null() || connection_request_len == 0 {
         Vec::new()
     } else {
@@ -372,18 +339,6 @@ unsafe fn pool_create_impl(
                 );
                 return POOL_ERROR_UNSUPPORTED_CONFIG;
             }
-            if credential_provider.is_some()
-                && r.authentication_info
-                    .as_ref()
-                    .is_none_or(|auth| auth.iam_credentials.is_none())
-            {
-                glide_logger::log_error(
-                    "pool",
-                    "A credential provider was supplied but the pool's connection request \
-                     contains no IAM configuration.",
-                );
-                return POOL_ERROR_INVALID_CONFIG;
-            }
             // Reject pubsub subscriptions in pool config — pool state reset on release
             // sends DISCARD + SELECT to clean connection state, but cannot UNSUBSCRIBE
             // from channels/patterns. A subscribed connection enters a special mode where
@@ -406,12 +361,19 @@ unsafe fn pool_create_impl(
                 );
                 return POOL_ERROR_UNSUPPORTED_CONFIG;
             }
-        } else if credential_provider.is_some() {
-            // Bytes that do not parse hold no IAM configuration either.
+        }
+        // Bytes that do not parse hold no IAM configuration either.
+        if credential_provider.is_some()
+            && req
+                .as_ref()
+                .ok()
+                .and_then(|r| r.authentication_info.as_ref())
+                .is_none_or(|auth| auth.iam_credentials.is_none())
+        {
             glide_logger::log_error(
                 "pool",
                 "A credential provider was supplied but the pool's connection request \
-                 does not parse.",
+                 contains no IAM configuration.",
             );
             return POOL_ERROR_INVALID_CONFIG;
         }
