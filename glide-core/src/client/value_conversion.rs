@@ -1622,6 +1622,17 @@ fn convert_inner_map_by_type(
     result.map(Value::Map)
 }
 
+/// The number of pairs a map built from `array` holds, so it can be allocated once. A flat array
+/// (`[k1, v1, k2, v2, ...]`, as in a RESP2 HGETALL reply) holds one pair per two elements; an
+/// array of pairs (`[[k1, v1], [k2, v2], ...]`) holds one pair per element. Nil entries, which
+/// are skipped, only make this an overestimate.
+fn map_capacity(array: &[Value]) -> usize {
+    match array.first() {
+        Some(Value::Array(_)) => array.len(),
+        _ => array.len() / 2,
+    }
+}
+
 /// Converts the given array into a map, and converts key-value elements using the specified types.
 ///
 /// `array` Aa 2-dimensional array. Each entry of the array has two values: the first
@@ -1635,7 +1646,7 @@ fn convert_array_to_map_by_type(
     key_type: Option<ExpectedReturnType>,
     value_type: Option<ExpectedReturnType>,
 ) -> RedisResult<Value> {
-    let mut map = Vec::new();
+    let mut map = Vec::with_capacity(map_capacity(&array));
     let mut iterator = array.into_iter();
     while let Some(key) = iterator.next() {
         match key {
@@ -2505,6 +2516,49 @@ pub(crate) fn get_value_type<'a>(value: &Value) -> &'a str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A map built from an array is allocated once, at its final size, for both a flat RESP2
+    /// reply and an array of pairs. Growing it pair by pair would end at capacity 1024.
+    #[test]
+    fn convert_array_to_map_allocates_the_map_once() {
+        const PAIRS: usize = 1000;
+        let untyped = Some(ExpectedReturnType::Map {
+            key_type: &None,
+            value_type: &None,
+        });
+        let flat: Vec<Value> = (0..PAIRS)
+            .flat_map(|i| {
+                [
+                    Value::BulkString(format!("field{i}").into_bytes().into()),
+                    Value::BulkString(format!("value{i}").into_bytes().into()),
+                ]
+            })
+            .collect();
+        let pairs: Vec<Value> = (0..PAIRS)
+            .map(|i| {
+                Value::Array(vec![
+                    Value::BulkString(format!("field{i}").into_bytes().into()),
+                    Value::BulkString(format!("value{i}").into_bytes().into()),
+                ])
+            })
+            .collect();
+
+        for array in [flat, pairs] {
+            let Value::Map(map) = convert_to_expected_type(Value::Array(array), untyped).unwrap()
+            else {
+                panic!("expected a map");
+            };
+            assert_eq!(map.len(), PAIRS);
+            assert_eq!(map.capacity(), PAIRS);
+            assert_eq!(
+                map[PAIRS - 1],
+                (
+                    Value::BulkString(format!("field{}", PAIRS - 1).into_bytes().into()),
+                    Value::BulkString(format!("value{}", PAIRS - 1).into_bytes().into()),
+                )
+            );
+        }
+    }
 
     #[test]
     fn regression_reply_option_boundaries() {
