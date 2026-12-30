@@ -1624,10 +1624,11 @@ fn convert_inner_map_by_type(
 
 /// The number of pairs a map built from `array` holds, so it can be allocated once. A flat array
 /// (`[k1, v1, k2, v2, ...]`, as in a RESP2 HGETALL reply) holds one pair per two elements; an
-/// array of pairs (`[[k1, v1], [k2, v2], ...]`) holds one pair per element. Nil entries, which
-/// are skipped, only make this an overestimate.
+/// array of pairs (`[[k1, v1], [k2, v2], ...]`) holds one pair per element. The shape is taken
+/// from the first non-nil element, because an array of pairs can start with nil (an XAUTOCLAIM
+/// reply below Valkey 7.0); nil entries, which are skipped, then only make this an overestimate.
 fn map_capacity(array: &[Value]) -> usize {
-    match array.first() {
+    match array.iter().find(|value| !matches!(value, Value::Nil)) {
         Some(Value::Array(_)) => array.len(),
         _ => array.len() / 2,
     }
@@ -2558,6 +2559,26 @@ mod tests {
                 )
             );
         }
+    }
+
+    /// An array of pairs that starts with nil, as an XAUTOCLAIM reply below Valkey 7.0 can, is
+    /// still sized as an array of pairs, so its map does not reallocate.
+    #[test]
+    fn convert_array_to_map_with_leading_nil_reserves_every_pair() {
+        let pair = |i: usize| {
+            Value::Array(vec![
+                Value::BulkString(format!("{i}-0").into_bytes().into()),
+                Value::BulkString(format!("value{i}").into_bytes().into()),
+            ])
+        };
+        let array = vec![Value::Nil, pair(1), pair(2), pair(3)];
+        assert_eq!(map_capacity(&array), 4);
+
+        let Value::Map(map) = convert_array_to_map_by_type(array, None, None).unwrap() else {
+            panic!("expected a map");
+        };
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.capacity(), 4);
     }
 
     #[test]
