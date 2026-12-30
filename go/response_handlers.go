@@ -1581,6 +1581,8 @@ func handleNodeFunctionStatsResponse(response *C.struct_CommandResponse) (models
 }
 
 func parseFunctionStatsMap(response *C.struct_CommandResponse) (map[string]any, error) {
+	defer C.free_command_response(response)
+
 	if err := checkResponseType(response, C.Map, false); err != nil {
 		return nil, err
 	}
