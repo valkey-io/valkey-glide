@@ -27,7 +27,7 @@ ext {
 dependencies {
     implementation project(':client')
 
-    api group: 'org.apache.commons', name: 'commons-pool2', version: '2.13.1'
+    api group: 'org.apache.commons', name: 'commons-pool2', version: '2.12.1'
 
     implementation group: 'org.apache.commons', name: 'commons-lang3', version: '3.22.0'
 

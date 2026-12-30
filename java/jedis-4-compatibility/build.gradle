@@ -33,7 +33,7 @@ dependencies {
     implementation project(':client')
 
     // Apache Commons Pool 2 for connection pooling - part of public API
-    api group: 'org.apache.commons', name: 'commons-pool2', version: '2.13.1'
+    api group: 'org.apache.commons', name: 'commons-pool2', version: '2.12.1'
 
     // Apache Commons Lang 3 for utility classes like Pair
     implementation group: 'org.apache.commons', name: 'commons-lang3', version: '3.22.0'
