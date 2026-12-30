@@ -125,9 +125,123 @@ mod standalone_client_tests {
         });
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum CountOut {
+        NodeNeverConnected,
+        CreationCancelled,
+        DroppedWhileReconnecting,
+        Reconnected,
+    }
+
+    /// A connection leaves the telemetry count once, and only if it was counted:
+    /// a node that never connected, a creation cancelled after one node connected,
+    /// a client dropped after its reconnect counted the connection out, and a
+    /// connection that reconnected each end where they started.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_connection_leaves_the_telemetry_count_once(
+        #[values(
+            CountOut::NodeNeverConnected,
+            CountOut::CreationCancelled,
+            CountOut::DroppedWhileReconnecting,
+            CountOut::Reconnected
+        )]
+        case: CountOut,
+    ) {
+        block_on_all(async move {
+            let server = RedisServer::new(ServerType::Tcp { tls: false });
+            wait_for_server_to_become_ready(&server.get_client_addr()).await;
+            let mut addresses = vec![server.get_client_addr()];
+            if matches!(
+                case,
+                CountOut::NodeNeverConnected | CountOut::CreationCancelled
+            ) {
+                // Accepts and never answers, so its node never connects and holds
+                // creation open until the connection timeout.
+                let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let port = silent.local_addr().unwrap().port();
+                addresses.push(redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port));
+                tokio::spawn(async move {
+                    let mut held = Vec::new();
+                    while let Ok((stream, _)) = silent.accept().await {
+                        held.push(stream);
+                    }
+                });
+            }
+            // Headroom: other tests leave the global count low, and a decrement
+            // past zero saturates, which would hide a double count-out.
+            glide_core::Telemetry::incr_total_connections(10);
+            let before = glide_core::Telemetry::total_connections();
+            let count_reaches = |n| {
+                retry_until_timeout(
+                    move || async move {
+                        (glide_core::Telemetry::total_connections() == n).then_some(())
+                    },
+                    std::time::Duration::from_secs(5),
+                )
+            };
+
+            let request = create_connection_request(&addresses, &Default::default());
+            let create = tokio::spawn(StandaloneClient::create_client(
+                request.into(),
+                None,
+                None,
+                None,
+            ));
+            match case {
+                CountOut::NodeNeverConnected => drop(create.await.unwrap().unwrap()),
+                CountOut::CreationCancelled => {
+                    count_reaches(before + 1).await;
+                    create.abort();
+                    let _ = create.await;
+                }
+                CountOut::DroppedWhileReconnecting => {
+                    let client = create.await.unwrap().unwrap();
+                    drop(server);
+                    // The reconnect counts the dropped connection out.
+                    count_reaches(before).await;
+                    drop(client);
+                }
+                CountOut::Reconnected => {
+                    let mut client = create.await.unwrap().unwrap();
+                    let mut client_id = redis::Cmd::new();
+                    client_id.arg("CLIENT").arg("ID");
+                    let first: i64 = redis::from_owned_redis_value(
+                        client.send_command(&client_id).await.unwrap(),
+                    )
+                    .unwrap();
+                    kill_connection_via_addr(&server.get_client_addr(), None).await;
+                    // A send on the killed connection fails and reconnects.
+                    retry_until_timeout(
+                        || {
+                            let mut client = client.clone();
+                            let client_id = client_id.clone();
+                            async move {
+                                let id = client.send_command(&client_id).await.ok()?;
+                                (redis::from_owned_redis_value::<i64>(id).ok()? != first)
+                                    .then_some(())
+                            }
+                        },
+                        std::time::Duration::from_secs(5),
+                    )
+                    .await;
+                    // The reconnect counted the connection out and in again.
+                    count_reaches(before + 1).await;
+                    drop(client);
+                }
+            }
+
+            let after = glide_core::Telemetry::total_connections();
+            glide_core::Telemetry::decr_total_connections(10);
+            assert_eq!(after, before, "the count moved by the client's connections");
+        });
+    }
+
     /// A killed node doesn't reconnect, and its connection leaves the telemetry
-    /// count once across the kill, the failed send's reconnect and the client's drop.
-    /// A-B: drops by 2 without `reconnect`'s early return for a dropped node.
+    /// count once across the kill, a failed send and the client's drop.
+    /// A-B: drops by 2 only without both the `counted` flag and the `was_dropped`
+    /// check in `mark_as_dropped`.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
@@ -2286,8 +2400,9 @@ mod standalone_client_tests {
             let server = RedisServer::new_with_tls(true, Some(tls_paths));
 
             let server_addr = server.get_client_addr();
-            // Skip wait_for_server_to_become_ready since it uses default OS verifier
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await; // Give server time to start
+            // The address skips certificate verification (`insecure: true`), so the
+            // readiness check doesn't need the custom root certificate.
+            wait_for_server_to_become_ready(&server_addr).await;
 
             // Create connection request with custom root certificate
             let mut connection_request = create_connection_request(
@@ -2311,27 +2426,27 @@ mod standalone_client_tests {
         });
     }
 
+    /// A server certificate the client doesn't trust fails client creation at once with
+    /// the certificate error, instead of retrying until `connection_timeout` runs out.
+    /// Covers custom root certificates from another CA and the platform's root
+    /// certificates, which don't include the test CA.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_tls_connection_fails_with_wrong_root_cert() {
+    fn test_untrusted_server_certificate_fails_client_creation_at_once(
+        #[values(true, false)] custom_root_certs: bool,
+    ) {
         block_on_all(async move {
-            // Create a TLS server with one set of certificates
             let server_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
-            let server_tls_paths = build_tls_file_paths(&server_tempdir);
-
-            // Create different CA certificate for client
-            let client_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
-            let client_tls_paths = build_tls_file_paths(&client_tempdir);
-            let wrong_ca_cert_bytes = client_tls_paths.read_ca_cert_as_bytes();
-
-            let server = RedisServer::new_with_tls(true, Some(server_tls_paths));
-
+            let server =
+                RedisServer::new_with_tls(true, Some(build_tls_file_paths(&server_tempdir)));
             let server_addr = server.get_client_addr();
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Listening, so the time bound below measures only the failed creation and not
+            // retries of a refused connection. The address skips certificate verification
+            // (`insecure: true`), so the readiness check doesn't need the test CA.
+            wait_for_server_to_become_ready(&server_addr).await;
 
-            // Try to connect with wrong root certificate
-            let mut connection_request = create_connection_request(
+            let mut request = create_connection_request(
                 &[server_addr],
                 &TestConfiguration {
                     use_tls: true,
@@ -2339,24 +2454,28 @@ mod standalone_client_tests {
                     ..Default::default()
                 },
             );
-            connection_request.tls_mode = glide_core::connection_request::TlsMode::SecureTls.into();
-            connection_request.root_certs = vec![wrong_ca_cert_bytes.into()];
-            // Use minimal retries to fail fast
-            connection_request.connection_retry_strategy =
-                Some(glide_core::connection_request::ConnectionRetryStrategy {
-                    number_of_retries: 1,
-                    factor: 1,
-                    exponent_base: 1,
-                    ..Default::default()
-                })
-                .into();
+            request.tls_mode = glide_core::connection_request::TlsMode::SecureTls.into();
+            // Kept until the end of the test, so the certificate files stay on disk.
+            let client_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
+            if custom_root_certs {
+                let other_ca = build_tls_file_paths(&client_tempdir).read_ca_cert_as_bytes();
+                request.root_certs = vec![other_ca.into()];
+            }
+            request.connection_timeout = 5_000;
 
-            // Connection should fail due to certificate mismatch
-            let client_result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let start = std::time::Instant::now();
+            let err = match GlideClient::new(request.into(), None).await {
+                Ok(_) => panic!("client creation should fail"),
+                Err(err) => err,
+            };
+            let elapsed = start.elapsed();
             assert!(
-                client_result.is_err(),
-                "Expected connection to fail with wrong root certificate"
+                elapsed < std::time::Duration::from_secs(2),
+                "creation should fail at once, took {elapsed:?}: {err}"
+            );
+            assert!(
+                err.to_string().contains("certificate"),
+                "the error should name the certificate failure, got: {err}"
             );
         });
     }
@@ -2509,7 +2628,8 @@ mod standalone_client_tests {
             );
 
             let server_addr = server.get_client_addr();
-            // Skip wait_for_server_to_become_ready since it uses default OS verifier
+            // Skip wait_for_server_to_become_ready: the server requires a client
+            // certificate (`tls_auth_clients`), which the readiness check doesn't send.
             tokio::time::sleep(std::time::Duration::from_millis(200)).await; // Give server time to start
 
             // Create connection request with custom root certificate

@@ -178,29 +178,14 @@ jobs:
                       throw "Failed to build glide-ffi"
                   }
                   Copy-Item "ffi\target\release\glide_ffi.dll" "python\glide-async\python\glide_shared"
-
-                  $sharedWheels = Join-Path $env:RUNNER_TEMP "glide-shared-wheels"
-                  & "$env:TARGET_PYTHON" -m build --wheel --outdir $sharedWheels "python\glide-shared"
-                  if ($LASTEXITCODE -ne 0) {
-                      throw "Failed to build glide-shared"
-                  }
-                  $sharedWheel = Get-ChildItem "$sharedWheels\*.whl"
-                  & "$env:TARGET_PYTHON" -c "import sys, zipfile; wheel, dest = sys.argv[1:]; archive = zipfile.ZipFile(wheel); matches = [name for name in archive.namelist() if name.startswith('glide_shared/_fast_response') and name.endswith('.pyd')]; assert matches, 'Shared wheel is missing _fast_response*.pyd'; [archive.extract(name, dest) for name in matches]" $sharedWheel.FullName "python\glide-async\python"
-                  if ($LASTEXITCODE -ne 0) {
-                      throw "Failed to extract the shared native extension"
-                  }
               env:
                   GLIDE_NAME: GlidePy
                   GLIDE_VERSION: ${{ env.BUILD_VERSION }}
-                  MATURIN_PEP517_ARGS: --locked
-                  TARGET_PYTHON: ${{ steps.target_python.outputs.python-path }}
 
             - name: Build Python Async client wheel
               shell: pwsh
               run: '& "$env:TARGET_PYTHON" -m build --wheel --outdir python\glide-async\wheels python\glide-async'
               env:
-                  GLIDE_NAME: GlidePy
-                  GLIDE_VERSION: ${{ env.BUILD_VERSION }}
                   MATURIN_PEP517_ARGS: --locked
                   TARGET_PYTHON: ${{ steps.target_python.outputs.python-path }}
 

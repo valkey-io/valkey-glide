@@ -17,7 +17,10 @@ use futures::FutureExt;
 use glide_logger::{log_debug, log_error, log_info, log_warn, log_warn_rate_limited};
 use once_cell::sync::OnceCell;
 use redis::aio::ConnectionLike;
-use redis::cache::{get_or_create_cache, glide_cache::GlideCache};
+use redis::cache::{
+    get_or_create_cache,
+    glide_cache::{CachedKeyType, GlideCache},
+};
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{
     MultipleNodeRoutingInfo, ResponsePolicy, Routable, Route, RoutingInfo, SingleNodeRoutingInfo,
@@ -518,6 +521,9 @@ pub struct ClientShared {
     pubsub_synchronizer: Arc<dyn PubSubSynchronizer>,
     // Optional client-side cache
     client_side_cache: Option<Arc<dyn GlideCache>>,
+    // Whether the cache is server-assisted (CLIENT TRACKING). Its invalidation pushes race a
+    // read from `peek_cached_string`, so that peek declines.
+    server_assisted_cache: bool,
     // Per-client latency tracker for timeout diagnostics
     latency_tracker: Arc<crate::timeout_watchdog::LatencyTracker>,
     // Optional Client-wide circuit breaker
@@ -1705,8 +1711,9 @@ impl Client {
     }
 
     /// Internal command execution logic. Borrows the command for the request's
-    /// lifetime (no per-command `Cmd` clone or `Arc`, except the partial-results
-    /// copy in `fan_out`); the returned future is still `Send`.
+    /// lifetime (no per-command `Cmd` clone or `Arc`, except the cluster copy in
+    /// `shared_cmd` when the event loop routes it); the returned future is still
+    /// `Send`.
     ///
     /// `self_clone` is needed only by the connection-state post-hooks (CLIENT
     /// SETNAME, SELECT, AUTH, HELLO, RESET; see [`needs_post_hook`]); the caller
@@ -1714,8 +1721,9 @@ impl Client {
     /// `cmd_name` is `Routable::command()` of `cmd` (`None` iff `cmd` has no
     /// arguments), computed once by the caller. `search_coordinator` is the
     /// client's flag, passed by value because `self_clone` is `None` for most
-    /// commands. `fan_out` is set only for a partial-results fan-out: a shared
-    /// copy of `cmd` for redis-rs, and the fan-out deadline.
+    /// commands. `shared_cmd` receives the copy of a cluster `cmd` that redis-rs
+    /// routes, if it makes one, so the caller can read that copy's watchdog fields.
+    /// `fan_out_deadline` is set only for a partial-results fan-out.
     #[allow(clippy::too_many_arguments)]
     async fn execute_command_owned(
         self_clone: Option<Client>,
@@ -1723,7 +1731,8 @@ impl Client {
         cmd_name: Option<&[u8]>,
         routing: Option<RoutingInfo>,
         search_coordinator: bool,
-        fan_out: Option<(Arc<Cmd>, Instant)>,
+        shared_cmd: &OnceLock<Arc<Cmd>>,
+        fan_out_deadline: Option<Instant>,
         client: ClientWrapper,
         compression_manager: Option<Arc<CompressionManager>>,
     ) -> RedisResult<Value> {
@@ -1759,12 +1768,19 @@ impl Client {
                         })
                         .unwrap_or(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random))
                 };
-                match fan_out {
-                    None => client.route_command(cmd, final_routing).await,
-                    Some((shared_cmd, deadline)) => {
+                match fan_out_deadline {
+                    // The fast path sends `cmd` itself; only the event loop gets a copy.
+                    None => {
+                        client
+                            .route_command_with_event_loop_copy(cmd, final_routing, shared_cmd)
+                            .await
+                    }
+                    // redis-rs takes a fan-out's command as a shared `Arc`, whose
+                    // watchdog fields its per-node requests update.
+                    Some(deadline) => {
                         client
                             .route_command_with_fan_out_deadline(
-                                shared_cmd,
+                                shared_cmd.get_or_init(|| Arc::new(cmd.clone())).clone(),
                                 final_routing,
                                 Some(deadline),
                             )
@@ -2135,8 +2151,8 @@ impl Client {
         cmd.set_is_blocking(is_blocking_cmd);
         // No per-command `Cmd` clone (its `data` and `args` Vecs were two
         // allocations, plus a tracker refcount bump): the request borrows the
-        // caller's `Cmd` for its whole lifetime (a partial-results fan-out makes
-        // one shared copy below). The clone used to reset the watchdog
+        // caller's `Cmd` for its whole lifetime (a cluster command makes one shared
+        // copy only when the event loop routes it). The clone used to reset the watchdog
         // diagnostics fields; reset them here instead, so a reused `Cmd` starts
         // each send as Queued with zero retries.
         cmd.watchdog_phase
@@ -2157,8 +2173,8 @@ impl Client {
             partial_results = routing.as_ref().is_some_and(fans_out);
         }
 
-        // Captured by the timeout path for watchdog-informed CB decisions.
-        let mut timeout_cause: Option<crate::timeout_watchdog::TimeoutCause> = None;
+        // The watchdog's diagnosis of a timeout, for the circuit breaker's error counts.
+        let mut timeout_kind: Option<&'static str> = None;
 
         let result = match request_timeout {
             Some(duration) => {
@@ -2174,18 +2190,14 @@ impl Client {
                 let cmd_start = Instant::now();
 
                 let mut watchdog_duration = duration;
-                let mut fan_out = None;
+                let mut fan_out_deadline = None;
                 if partial_results {
                     let margin = partial_results_margin(duration);
-                    // redis-rs takes a fan-out's command as a shared `Arc`, whose
-                    // watchdog fields its per-node requests update.
-                    fan_out = Some((Arc::new(owned_cmd.clone()), cmd_start + duration - margin));
+                    fan_out_deadline = Some(cmd_start + duration - margin);
                     watchdog_duration += margin;
                 }
-                // The execute future borrows the command, so the timeout arm can
-                // still read its watchdog fields; no `Arc::new(Cmd)` per command. For
-                // a partial-results fan-out it reads the shared copy instead.
-                let diag_cmd: &Cmd = fan_out.as_ref().map_or(owned_cmd, |(shared, _)| &**shared);
+                // Read by the timeout arm in place of `owned_cmd` once it holds a copy.
+                let shared_cmd = OnceLock::new();
 
                 let timeout_rx = crate::timeout_watchdog::TimeoutWatchdog::global()
                     .register(watchdog_duration, cmd_start);
@@ -2201,7 +2213,8 @@ impl Client {
                     cmd_name.as_ref().map(CmdName::as_bytes),
                     routing,
                     self.shared.search_coordinator,
-                    fan_out.clone(),
+                    &shared_cmd,
+                    fan_out_deadline,
                     client,
                     compression_manager,
                 );
@@ -2228,6 +2241,7 @@ impl Client {
                             Ok(()) => {
                                 // Build diagnostic event on the consumer side (rare timeout path)
                                 let actual_elapsed = cmd_start.elapsed();
+                                let diag_cmd: &Cmd = shared_cmd.get().map_or(owned_cmd, |shared| &**shared);
                                 let (phase, node, retry_count, command) = {
                                     let p = diag_cmd.watchdog_phase.load(Ordering::Acquire);
                                     let n: String = routing_for_diag
@@ -2268,7 +2282,6 @@ impl Client {
                                         node: node.clone(),
                                     }
                                 };
-                                timeout_cause = Some(cause.clone());
                                 let event = crate::timeout_watchdog::TimeoutEvent {
                                     cause,
                                     command,
@@ -2285,6 +2298,7 @@ impl Client {
                                     retry_count,
                                 };
 
+                                timeout_kind = Some(event.kind());
                                 log_warn_rate_limited!(
                                     "timeout_watchdog",
                                     2,
@@ -2299,17 +2313,18 @@ impl Client {
                 result
             }
             None => {
-                let execute = Self::execute_command_owned(
+                Self::execute_command_owned(
                     self_clone,
                     owned_cmd,
                     cmd_name.as_ref().map(CmdName::as_bytes),
                     routing,
                     self.shared.search_coordinator,
+                    &OnceLock::new(),
                     None,
                     client,
                     compression_manager,
-                );
-                execute.await
+                )
+                .await
             }
         };
         self.track_blocking_failure(|| is_blocking_cmd, &result);
@@ -2350,17 +2365,7 @@ impl Client {
                     };
                     if counts {
                         let kind_str = if e.is_timeout() {
-                            match &timeout_cause {
-                                Some(crate::timeout_watchdog::TimeoutCause::SystemOverload {
-                                    ..
-                                }) => "TimeoutSystemOverload",
-                                Some(
-                                    crate::timeout_watchdog::TimeoutCause::ClientBackpressure {
-                                        ..
-                                    },
-                                ) => "TimeoutClientBackpressure",
-                                _ => "TimeoutServerUnresponsive",
-                            }
+                            timeout_kind.unwrap_or("TimeoutServerUnresponsive")
                         } else {
                             match e.kind() {
                                 ErrorKind::FatalSendError => "FatalSendError",
@@ -2652,6 +2657,38 @@ impl Client {
             .try_read()
             .map(|client| matches!(&*client, ClientWrapper::Lazy(_)))
             .unwrap_or(true)
+    }
+
+    /// Returns the cached value for `GET key`, or `None` to send the command as usual (which
+    /// counts the miss and fills the cache). A hit uses no connection, so it is served whatever
+    /// the in-flight limit, the circuit breaker or the connection state.
+    /// Declines for a server-assisted cache (an invalidation push can race the read, so it could
+    /// return a value another client already overwrote), while compression is on (the cache holds
+    /// compressed bytes), while the client is lazy, pooled or discarded, and while a raw MULTI is
+    /// open.
+    /// Call [`Self::record_cache_hit`] once the value is served.
+    pub fn peek_cached_string(&self, key: &[u8]) -> Option<bytes::Bytes> {
+        let cache = self.client_side_cache.as_ref()?;
+        if self.server_assisted_cache
+            || self.is_compression_enabled()
+            || self.is_pool_managed.load(Ordering::Acquire)
+            || self.pool_discarded.load(Ordering::Acquire)
+            || self.multi_active.load(Ordering::Acquire)
+            || self.is_lazy()
+        {
+            return None;
+        }
+        match cache.get(key, CachedKeyType::String)? {
+            Value::BulkString(bytes) => Some(bytes),
+            _ => None,
+        }
+    }
+
+    /// Counts a hit for a value returned by [`Self::peek_cached_string`].
+    pub fn record_cache_hit(&self) {
+        if let Some(cache) = &self.client_side_cache {
+            cache.increment_hit();
+        }
     }
 
     /// Returns the cache hit rate (hits / total requests).
@@ -4183,6 +4220,10 @@ impl Client {
                 config.enable_metrics,
             )
         });
+        let server_assisted_cache = request
+            .client_side_cache
+            .as_ref()
+            .is_some_and(|config| config.server_assisted);
 
         tokio::time::timeout(client_creation_timeout, async move {
             // Create shared, thread-safe wrapper for the internal client that starts as lazy
@@ -4238,6 +4279,7 @@ impl Client {
                     compression_manager: compression_manager.clone(),
                     pubsub_synchronizer: pubsub_synchronizer.clone(),
                     client_side_cache,
+                    server_assisted_cache,
                     #[cfg(feature = "rdma")]
                     rdma_fabric: rdma_fabric.clone(),
                     #[cfg(feature = "rdma")]
@@ -5270,6 +5312,7 @@ impl Client {
                 compression_manager: None,
                 pubsub_synchronizer,
                 client_side_cache: None,
+                server_assisted_cache: false,
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),
@@ -5359,6 +5402,7 @@ pub fn create_test_glide_client() -> Client {
             compression_manager: None,
             pubsub_synchronizer,
             client_side_cache: None,
+            server_assisted_cache: false,
             latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
             circuit_breaker: None,
             current_database: Arc::new(AtomicU32::new(0)),
@@ -6668,6 +6712,7 @@ mod tests {
                 compression_manager: None,
                 pubsub_synchronizer,
                 client_side_cache: None,
+                server_assisted_cache: false,
                 latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(64)),
                 circuit_breaker: None,
                 current_database: Arc::new(AtomicU32::new(0)),
