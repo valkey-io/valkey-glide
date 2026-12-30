@@ -6,20 +6,22 @@ use crate::cluster_slotmap::ReadFromReplicaStrategy;
 use crate::{
     aio::{ConnectionLike, DisconnectNotifier},
     client::GlideConnectionOptions,
-    cluster::get_connection_info,
+    cluster::{get_connection_info_for_resolved_address, parse_cluster_address},
     cluster_client::ClusterParams,
     ErrorKind, RedisError, RedisResult,
 };
-use std::net::{Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 
 use futures::prelude::*;
 use futures_util::{future::BoxFuture, join};
-use tracing::warn;
+use tracing::{debug, warn};
 
 pub(crate) type ConnectionFuture<C> = futures::future::Shared<BoxFuture<'static, C>>;
 /// Cluster node for async connections
 #[doc(hidden)]
 pub type AsyncClusterNode<C> = ClusterNode<ConnectionFuture<C>>;
+
+use crate::cluster::ReadyToDialAddress;
 
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -51,7 +53,7 @@ where
 }
 
 pub(crate) async fn get_or_create_conn<C>(
-    addr: &str,
+    addr: &ReadyToDialAddress,
     node: Option<AsyncClusterNode<C>>,
     params: &ClusterParams,
     conn_type: RefreshConnectionType,
@@ -60,12 +62,79 @@ pub(crate) async fn get_or_create_conn<C>(
 where
     C: ConnectionLike + Send + Clone + Sync + Connect + 'static,
 {
+    get_or_create_conn_deferring_management(
+        addr,
+        node,
+        params,
+        conn_type,
+        glide_connection_options,
+        false,
+    )
+    .await
+    .map(|(node, _)| node)
+}
+
+/// Like [`get_or_create_conn`], but with `defer_management`, an existing node gets only its user
+/// connection checked. If that is healthy, the node is returned as is, with `true`, and the caller
+/// checks or adds its management connection with [`refresh_management_connection_until`], so that a
+/// slow or hanging management connection can't cost the node its user connection.
+pub(crate) async fn get_or_create_conn_deferring_management<C>(
+    addr: &ReadyToDialAddress,
+    node: Option<AsyncClusterNode<C>>,
+    params: &ClusterParams,
+    conn_type: RefreshConnectionType,
+    glide_connection_options: GlideConnectionOptions,
+    defer_management: bool,
+) -> RedisResult<(AsyncClusterNode<C>, bool)>
+where
+    C: ConnectionLike + Send + Clone + Sync + Connect + 'static,
+{
     if let Some(node) = node {
         // We won't check whether the DNS address of this node has changed and now points to a new IP.
         // Instead, we depend on managed Redis services to close the connection for refresh if the node has changed.
-        match check_node_connections(&node, params, conn_type, addr).await {
-            None => Ok(node),
-            Some(conn_type) => connect_and_check(
+        let unhealthy = if defer_management && conn_type == RefreshConnectionType::AllConnections {
+            // Both checks start at once, as in `check_node_connections`, but only the user check
+            // is waited for unless it fails.
+            let (user_failed, management_failed) = {
+                let user_check = check_node_connections(
+                    &node,
+                    params,
+                    RefreshConnectionType::OnlyUserConnection,
+                    addr.as_str(),
+                );
+                let management_check = check_node_connections(
+                    &node,
+                    params,
+                    RefreshConnectionType::OnlyManagementConnection,
+                    addr.as_str(),
+                );
+                futures::pin_mut!(user_check, management_check);
+                match future::select(user_check, management_check).await {
+                    future::Either::Left((user, management_check)) => match user {
+                        None => (false, false),
+                        Some(_) => (true, management_check.await.is_some()),
+                    },
+                    future::Either::Right((management, user_check)) => {
+                        (user_check.await.is_some(), management.is_some())
+                    }
+                }
+            };
+            if !user_failed {
+                return Ok((node, true));
+            }
+            // The user connection is reconnected here, with the management connection too if it
+            // is also unhealthy.
+            Some(if management_failed {
+                RefreshConnectionType::AllConnections
+            } else {
+                RefreshConnectionType::OnlyUserConnection
+            })
+        } else {
+            check_node_connections(&node, params, conn_type, addr.as_str()).await
+        };
+        match unhealthy {
+            None => Ok((node, false)),
+            Some(conn_type) => connect_and_check_prepared(
                 addr,
                 params.clone(),
                 None,
@@ -74,10 +143,11 @@ where
                 glide_connection_options,
             )
             .await
-            .get_node(),
+            .get_node()
+            .map(|node| (node, false)),
         }
     } else {
-        connect_and_check(
+        connect_and_check_prepared(
             addr,
             params.clone(),
             None,
@@ -87,6 +157,49 @@ where
         )
         .await
         .get_node()
+        .map(|node| (node, false))
+    }
+}
+
+/// Checks the management connection of `node`, whose user connection is healthy, and replaces it
+/// if it is missing or unhealthy, by `deadline`. If that doesn't finish in time, or the new
+/// connection fails, returns `node` with its user connection only; the next refresh or connection
+/// check tries again.
+///
+/// On a timeout, an existing management connection is dropped too, even though it may only have
+/// been slow: it wasn't verified, and a connection that hangs without closing isn't replaced by
+/// anything else, since the topology check doesn't count a timeout as a broken connection. A
+/// missing one is re-added by a later connection check, once any backoff after earlier failed
+/// dials to the node ends.
+pub(crate) async fn refresh_management_connection_until<C>(
+    addr: &ReadyToDialAddress,
+    node: AsyncClusterNode<C>,
+    params: &ClusterParams,
+    glide_connection_options: GlideConnectionOptions,
+    deadline: tokio::time::Instant,
+) -> AsyncClusterNode<C>
+where
+    C: ConnectionLike + Send + Clone + Sync + Connect + 'static,
+{
+    let user_only = AsyncClusterNode::new(node.user_connection.clone(), None);
+    let refresh = get_or_create_conn(
+        addr,
+        Some(node),
+        params,
+        RefreshConnectionType::OnlyManagementConnection,
+        glide_connection_options,
+    );
+    match tokio::time::timeout_at(deadline, refresh).await {
+        Ok(Ok(node)) => node,
+        // Not expected: with an existing node, only the management connection can fail
+        Ok(Err(_)) => user_only,
+        Err(_) => {
+            debug!(
+                "The management connection for node {} wasn't ready in time; keeping its user connection",
+                addr.as_str()
+            );
+            user_only
+        }
     }
 }
 
@@ -104,7 +217,7 @@ where
 }
 
 pub(crate) async fn connect_and_check_all_connections<C>(
-    addr: &str,
+    addr: &ReadyToDialAddress,
     params: ClusterParams,
     socket_addr: Option<SocketAddr>,
     glide_connection_options: GlideConnectionOptions,
@@ -144,13 +257,15 @@ where
                     user_conn,
                     Some(management_conn),
                 )),
-                Err(err) => failed_management_connection(addr, user_conn.into_future(), err),
+                Err(err) => {
+                    failed_management_connection(addr.as_str(), user_conn.into_future(), err)
+                }
             }
         }
         (Ok(mut connection), Err(err)) | (Err(err), Ok(mut connection)) => {
             // Only a single connection was successfully established. Use it for the user connection
             match setup_user_connection(&mut connection, params).await {
-                Ok(_) => failed_management_connection(addr, connection.into_future(), err),
+                Ok(_) => failed_management_connection(addr.as_str(), connection.into_future(), err),
                 Err(err) => err.into(),
             }
         }
@@ -167,7 +282,7 @@ where
 }
 
 async fn connect_and_check_only_management_conn<C>(
-    addr: &str,
+    addr: &ReadyToDialAddress,
     params: ClusterParams,
     socket_addr: Option<SocketAddr>,
     prev_node: AsyncClusterNode<C>,
@@ -189,6 +304,8 @@ where
         socket_addr,
         true,
         GlideConnectionOptions {
+            #[cfg(feature = "rdma")]
+            rdma_fabric: params.rdma_fabric.clone(),
             push_sender: None,
             disconnect_notifier,
             discover_az,
@@ -202,11 +319,13 @@ where
     )
     .await
     {
-        Err(conn_err) => failed_management_connection(addr, prev_node.user_connection, conn_err),
+        Err(conn_err) => {
+            failed_management_connection(addr.as_str(), prev_node.user_connection, conn_err)
+        }
 
         Ok(mut connection) => {
             if let Err(err) = setup_management_connection(&mut connection.conn).await {
-                return failed_management_connection(addr, prev_node.user_connection, err);
+                return failed_management_connection(addr.as_str(), prev_node.user_connection, err);
             }
 
             ConnectAndCheckResult::Success(ClusterNode {
@@ -271,8 +390,8 @@ impl<C> From<RedisResult<AsyncClusterNode<C>>> for ConnectAndCheckResult<C> {
 }
 
 #[doc(hidden)]
-pub async fn connect_and_check<C>(
-    addr: &str,
+pub async fn connect_and_check_prepared<C>(
+    addr: &ReadyToDialAddress,
     params: ClusterParams,
     socket_addr: Option<SocketAddr>,
     conn_type: RefreshConnectionType,
@@ -330,7 +449,7 @@ where
 }
 
 async fn create_and_setup_user_connection<C>(
-    node: &str,
+    node: &ReadyToDialAddress,
     params: ClusterParams,
     socket_addr: Option<SocketAddr>,
     glide_connection_options: GlideConnectionOptions,
@@ -386,7 +505,7 @@ where
 }
 
 async fn create_connection<C>(
-    node: &str,
+    node: &ReadyToDialAddress,
     params: ClusterParams,
     socket_addr: Option<SocketAddr>,
     is_management: bool,
@@ -397,7 +516,7 @@ where
 {
     let connection_timeout = params.connection_timeout;
     let response_timeout = params.response_timeout;
-    let info = get_connection_info(node, params)?;
+    let info = get_connection_info_for_resolved_address(node.as_str(), params)?;
     // management connection does not require notifications or disconnect notifications
     // or pubsub synchronizer (subscriptions only exist on user connections)
     if is_management {
@@ -456,7 +575,10 @@ where
             match node.management_connection.clone() {
                 Some(connection) => check(connection.conn, timeout, "management").await,
                 None => {
-                    warn!("The management connection for node {} isn't set", address);
+                    // Expected for nodes created from a seed host name with several addresses, which
+                    // only get a user connection, and for nodes whose management connection failed,
+                    // which `failed_management_connection` has already warned about.
+                    debug!("The management connection for node {} isn't set", address);
                     true
                 }
             }
@@ -491,15 +613,5 @@ where
 /// - IPv4/hostname: "<host>:<port>" (e.g., "127.0.0.1:6379")
 /// - IPv6 bracketed: "[<ipv6>]:<port>" (e.g., "[2001:db8::1]:6379")
 pub fn get_host_and_port_from_addr(addr: &str) -> Option<(&str, u16)> {
-    let (host, port_str) = addr.rsplit_once(':')?;
-    let port = port_str.parse::<u16>().ok()?;
-    let host = if host.starts_with('[') && host.ends_with(']') {
-        let inner = host.strip_prefix('[').unwrap().strip_suffix(']').unwrap();
-        inner.parse::<Ipv6Addr>().ok()?;
-        inner
-    } else {
-        host
-    };
-
-    Some((host, port))
+    parse_cluster_address(addr)
 }

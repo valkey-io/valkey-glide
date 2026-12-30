@@ -7,11 +7,11 @@ def get_min_compressed_size() -> int:
     """
     Get the minimum compression size in bytes.
 
-    Returns the minimum size threshold for compression. Values smaller than this
-    will not be compressed.
+    Returns the smallest value accepted for `CompressionConfiguration.min_compression_size`
+    (the 5-byte compression header plus one byte). The default threshold is 64 bytes.
 
     Returns:
-        int: The minimum compression size in bytes (currently 6 bytes: 5-byte header + 1 byte data)
+        int: The smallest accepted `min_compression_size` in bytes (currently 6 bytes: 5-byte header + 1 byte data)
     """
     _glide_ffi = _SYNC_FFI
     return _glide_ffi.lib.get_min_compressed_size()

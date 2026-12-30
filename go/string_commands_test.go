@@ -603,6 +603,84 @@ func ExampleClusterClient_Append() {
 	// my_value
 }
 
+func ExampleClient_DelIfEq() {
+	var client *Client = getExampleClient() // example helper function
+
+	client.Set(context.Background(), "my_key", "my_value")
+	result, err := client.DelIfEq(context.Background(), "my_key", "my_value")
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+	fmt.Println(result)
+
+	// Output: true
+}
+
+func ExampleClusterClient_DelIfEq() {
+	var client *ClusterClient = getExampleClusterClient() // example helper function
+
+	client.Set(context.Background(), "my_key", "my_value")
+	result, err := client.DelIfEq(context.Background(), "my_key", "my_value")
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+	fmt.Println(result)
+
+	// Output: true
+}
+
+func ExampleClient_DelEx() {
+	var client *Client = getExampleClient() // example helper function
+
+	client.Set(context.Background(), "my_key", "my_value")
+	result1, err := client.DelEx(context.Background(), "my_key", options.NewDelexOptionsOnlyIfEquals("other_value"))
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+	result2, err := client.DelEx(context.Background(), "my_key", options.NewDelexOptionsOnlyIfNotEquals("my_value"))
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+	result3, err := client.DelEx(context.Background(), "my_key", options.NewDelexOptionsOnlyIfEquals("my_value"))
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+	fmt.Println(result1)
+	fmt.Println(result2)
+	fmt.Println(result3)
+
+	// Output:
+	// false
+	// false
+	// true
+}
+
+func ExampleClusterClient_DelEx() {
+	var client *ClusterClient = getExampleClusterClient() // example helper function
+
+	client.Set(context.Background(), "my_key", "my_value")
+	result1, err := client.DelEx(context.Background(), "my_key", options.NewDelexOptionsOnlyIfEquals("other_value"))
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+	result2, err := client.DelEx(context.Background(), "my_key", options.NewDelexOptionsOnlyIfNotEquals("my_value"))
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+	result3, err := client.DelEx(context.Background(), "my_key", options.NewDelexOptionsOnlyIfEquals("my_value"))
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+	fmt.Println(result1)
+	fmt.Println(result2)
+	fmt.Println(result3)
+
+	// Output:
+	// false
+	// false
+	// true
+}
+
 func ExampleClient_GetDel() {
 	var client *Client = getExampleClient() // example helper function
 

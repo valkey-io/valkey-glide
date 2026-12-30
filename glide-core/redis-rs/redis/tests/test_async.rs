@@ -1,5 +1,3 @@
-#![allow(unknown_lints, dependency_on_unit_never_type_fallback)]
-
 mod support;
 
 #[cfg(test)]
@@ -688,10 +686,10 @@ mod basic_async {
                 conn.lpush::<&str, &str, ()>("key", "value").await?;
 
                 let res: Result<(String, usize), redis::RedisError> = redis::pipe()
-                .get("key") // WRONGTYPE
-                .llen("key")
-                .query_async(&mut conn)
-                .await;
+                    .get("key") // WRONGTYPE
+                    .llen("key")
+                    .query_async(&mut conn)
+                    .await;
 
                 assert!(res.is_err());
 

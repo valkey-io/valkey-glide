@@ -4,6 +4,7 @@ package utils
 
 import (
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 )
@@ -96,6 +97,24 @@ func TestConcat(t *testing.T) {
 			result := Concat(tt.inputs...)
 			// Use assert.Equal to compare the result with the expected output
 			assert.Equal(t, tt.expected, result, "The result of concatenation should match the expected output")
+		})
+	}
+}
+
+func TestDurationToSecondsString(t *testing.T) {
+	testCases := []struct {
+		duration time.Duration
+		expected string
+	}{
+		{1_000_000 * time.Second, "1000000"},
+		{-1_000_000 * time.Second, "-1000000"},
+		{1500 * time.Millisecond, "1.5"},
+		// d.Seconds() rounds this to a whole number, but d is not a whole number of seconds.
+		{16_777_216*time.Second + time.Nanosecond, "1.6777216e+07"},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.duration.String(), func(t *testing.T) {
+			assert.Equal(t, testCase.expected, DurationToSecondsString(testCase.duration))
 		})
 	}
 }

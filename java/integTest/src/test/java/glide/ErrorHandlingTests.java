@@ -2,6 +2,7 @@
 package glide;
 
 import static glide.TestUtilities.commonClientConfig;
+import static glide.TestUtilities.getFreePort;
 import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -13,7 +14,6 @@ import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.NodeAddress;
 import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.RequestException;
-import java.net.ServerSocket;
 import java.util.concurrent.ExecutionException;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.Test;
@@ -65,13 +65,6 @@ public class ErrorHandlingTests {
                     () -> assertInstanceOf(RequestException.class, exception.getCause()),
                     () ->
                             assertTrue(exception.getCause().getMessage().contains("wrong number of arguments")));
-        }
-    }
-
-    @SneakyThrows
-    private int getFreePort() {
-        try (ServerSocket s = new ServerSocket(0)) {
-            return s.getLocalPort();
         }
     }
 }

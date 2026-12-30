@@ -2,9 +2,11 @@
 package glide.api.commands;
 
 import glide.api.models.ClusterValue;
+import glide.api.models.NodeResult;
 import glide.api.models.commands.FlushMode;
 import glide.api.models.commands.InfoOptions;
 import glide.api.models.commands.InfoOptions.Section;
+import glide.api.models.configuration.RequestRoutingConfiguration.MultiNodeRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
@@ -101,6 +103,63 @@ public interface ServerManagementClusterCommands {
      * }</pre>
      */
     CompletableFuture<ClusterValue<String>> info(Section[] sections, Route route);
+
+    /**
+     * Gets information and statistics about the server from all primary nodes, as each node's reply
+     * or error. Each target node maps to its reply, or to its error if it fails or does not answer
+     * before the request timeout. If every connected node fails, you still get the map, with an error
+     * in every entry. The call itself fails when the client has no connection to any target node, or
+     * when the client is too busy to return the map within the request timeout plus a small margin.
+     * An error entry holds a GlideException subclass.
+     *
+     * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
+     */
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults();
+
+    /**
+     * Gets information and statistics about the server from all primaries or all nodes, as each
+     * node's reply or error. Each target node maps to its reply, or to its error if it fails or does
+     * not answer before the request timeout. If every connected node fails, you still get the map,
+     * with an error in every entry. The call itself fails when the client has no connection to any
+     * target node, or when the client is too busy to return the map within the request timeout plus a
+     * small margin. An error entry holds a GlideException subclass.
+     *
+     * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
+     * @param route <code>ALL_PRIMARIES</code> or <code>ALL_NODES</code>.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
+     */
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(MultiNodeRoute route);
+
+    /**
+     * Gets the requested sections from all primary nodes, as each node's reply or error. Each target
+     * node maps to its reply, or to its error if it fails or does not answer before the request
+     * timeout. If every connected node fails, you still get the map, with an error in every entry.
+     * The call itself fails when the client has no connection to any target node, or when the client
+     * is too busy to return the map within the request timeout plus a small margin. An error entry
+     * holds a GlideException subclass.
+     *
+     * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
+     * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
+     */
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(Section[] sections);
+
+    /**
+     * Gets the requested sections from all primaries or all nodes, as each node's reply or error.
+     * Each target node maps to its reply, or to its error if it fails or does not answer before the
+     * request timeout. If every connected node fails, you still get the map, with an error in every
+     * entry. The call itself fails when the client has no connection to any target node, or when the
+     * client is too busy to return the map within the request timeout plus a small margin. An error
+     * entry holds a GlideException subclass.
+     *
+     * @see <a href="https://valkey.io/commands/info/">valkey.io</a> for details.
+     * @param sections The sections to retrieve. When empty, {@link Section#DEFAULT} is assumed.
+     * @param route <code>ALL_PRIMARIES</code> or <code>ALL_NODES</code>.
+     * @return A map from each node address to its {@link NodeResult}: its reply, or its error.
+     */
+    CompletableFuture<Map<String, NodeResult>> infoWithPartialResults(
+            Section[] sections, MultiNodeRoute route);
 
     /**
      * Rewrites the configuration file with the current configuration.<br>
@@ -420,7 +479,7 @@ public interface ServerManagementClusterCommands {
      * Aborts all in-progress and scheduled background saves.<br>
      * The command will be routed to all primary nodes.
      *
-     * @since Valkey 8.1
+     * @since Valkey 8.1.0
      * @see <a href="https://valkey.io/commands/bgsave/">valkey.io</a> for details.
      * @return A <code>ClusterValue&lt;String&gt;</code> containing status strings.
      * @example
@@ -437,7 +496,7 @@ public interface ServerManagementClusterCommands {
      * Aborts all in-progress and scheduled background saves.<br>
      * The command will be routed to the nodes defined by <code>route</code>.
      *
-     * @since Valkey 8.1
+     * @since Valkey 8.1.0
      * @see <a href="https://valkey.io/commands/bgsave/">valkey.io</a> for details.
      * @param route Specifies the routing configuration for the command. The client will route the
      *     command to the nodes defined by <code>route</code>.
@@ -831,7 +890,7 @@ public interface ServerManagementClusterCommands {
      * <code>timeout</code> is reached, the command returns even if the specified number of replicas
      * were not yet reached.
      *
-     * @since Valkey 7.2 and above.
+     * @since Valkey 7.2.0.
      * @apiNote <code>WAITAOF</code> cannot be used on replica instances. The <code>route</code>
      *     parameter is required in cluster mode to specify which primary node to check. Typically,
      *     you should route to the primary that handled the write operation you want to wait for.

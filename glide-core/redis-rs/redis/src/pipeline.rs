@@ -15,8 +15,17 @@ pub struct Pipeline {
     commands: Vec<Arc<Cmd>>,
     transaction_mode: bool,
     ignored_commands: HashSet<usize>,
+    /// Per-command routes, keyed by command index. Only commands added with
+    /// [`Pipeline::add_command_with_route`] have an entry, so a pipeline without
+    /// routed commands stores nothing.
+    #[cfg(feature = "cluster")]
+    command_routes: std::collections::HashMap<usize, crate::cluster_routing::SingleNodeRoutingInfo>,
     /// The OpenTelemtry span command, to measure the lifetime of the pipeline.
     otel_command_span: Option<GlideSpan>,
+    /// Whether the packed pipeline starts with `ASKING`, before `MULTI` in atomic mode.
+    /// Its reply comes first; the connection discards it, so `offset` and `count` do not
+    /// count it.
+    asking: bool,
 }
 
 /// A pipeline allows you to send multiple commands in one go to the
@@ -53,8 +62,52 @@ impl Pipeline {
             commands: Vec::with_capacity(capacity),
             transaction_mode: false,
             ignored_commands: HashSet::new(),
+            #[cfg(feature = "cluster")]
+            command_routes: std::collections::HashMap::new(),
             otel_command_span: None,
+            asking: false,
         }
+    }
+
+    /// Adds a command that is sent to the node `route` selects, instead of the node its
+    /// keys or default routing would select. Only a non-atomic pipeline on a cluster
+    /// connection uses the route, and only when the pipeline has no pipeline-level route,
+    /// which takes precedence. glide-core's `Client` rejects an atomic pipeline with routed
+    /// commands, and one that also has a pipeline-level route.
+    ///
+    /// The whole pipeline fails if `route` selects no connection. A `MOVED` or `ASK` reply to
+    /// the command is followed like any other redirect.
+    #[cfg(feature = "cluster")]
+    pub fn add_command_with_route(
+        &mut self,
+        cmd: Cmd,
+        route: crate::cluster_routing::SingleNodeRoutingInfo,
+    ) -> &mut Self {
+        self.command_routes.insert(self.commands.len(), route);
+        self.add_command(cmd)
+    }
+
+    /// The route given to the command at `index` with [`Pipeline::add_command_with_route`],
+    /// if any.
+    #[cfg(feature = "cluster")]
+    pub fn command_route(
+        &self,
+        index: usize,
+    ) -> Option<&crate::cluster_routing::SingleNodeRoutingInfo> {
+        self.command_routes.get(&index)
+    }
+
+    /// Whether any command in the pipeline has its own route.
+    #[cfg(feature = "cluster")]
+    pub fn has_command_routes(&self) -> bool {
+        !self.command_routes.is_empty()
+    }
+
+    /// Drops the per-command routes; called by `clear`.
+    #[inline]
+    fn clear_command_routes(&mut self) {
+        #[cfg(feature = "cluster")]
+        self.command_routes.clear();
     }
 
     /// Set the pipeline span
@@ -94,12 +147,36 @@ impl Pipeline {
 
     /// Returns the encoded pipeline commands.
     pub fn get_packed_pipeline(&self) -> Vec<u8> {
-        encode_pipeline(&self.commands, self.transaction_mode)
+        let mut rv = vec![];
+        self.write_packed_pipeline(&mut rv);
+        rv
     }
 
-    #[cfg(feature = "aio")]
     pub(crate) fn write_packed_pipeline(&self, out: &mut Vec<u8>) {
+        if self.asking {
+            cmd("ASKING").write_packed_command(out);
+        }
         write_pipeline(out, &self.commands, self.transaction_mode)
+    }
+
+    /// Returns a copy of this pipeline that sends `ASKING` first, in the same write as the
+    /// commands (before `MULTI` in atomic mode), so that no other request on a shared
+    /// connection can come between them. The reply to `ASKING` comes first, and the
+    /// connection discards it (see `Pipeline::is_asking`), so callers read from the same
+    /// `offset` as without `ASKING`.
+    #[cfg(feature = "cluster-async")]
+    pub(crate) fn with_asking(&self) -> Pipeline {
+        let mut pipeline = self.clone();
+        pipeline.asking = true;
+        pipeline
+    }
+
+    /// Whether the packed pipeline starts with `ASKING`. A connection that writes it must
+    /// discard the first reply, `ASKING`'s, before it reads the pipeline's replies, also when
+    /// that reply is an error.
+    #[cfg(feature = "aio")]
+    pub(crate) fn is_asking(&self) -> bool {
+        self.asking
     }
 
     /// Returns the encoded pipeline as segments for vectored writes.
@@ -108,6 +185,9 @@ impl Pipeline {
     pub fn get_packed_pipeline_segments(&self) -> crate::cmd::SegmentedBytes {
         let mut out = crate::cmd::SegmentedBytes::default();
         let mut scratch = Vec::new();
+        if self.asking {
+            cmd("ASKING").write_packed_segments(&mut out, &mut scratch);
+        }
         if self.transaction_mode {
             cmd("MULTI").write_packed_segments(&mut out, &mut scratch);
             for command in &self.commands {
@@ -374,6 +454,7 @@ macro_rules! implement_pipeline_commands {
             pub fn clear(&mut self) {
                 self.commands.clear();
                 self.ignored_commands.clear();
+                self.clear_command_routes();
             }
 
             #[inline]
@@ -440,5 +521,54 @@ impl PipelineRetryStrategy {
             retry_server_error,
             retry_connection_error,
         }
+    }
+}
+
+#[cfg(all(test, feature = "cluster"))]
+mod command_route_tests {
+    use super::*;
+    use crate::cluster_routing::{Route, SingleNodeRoutingInfo, SlotAddr};
+
+    fn route(slot: u16) -> SingleNodeRoutingInfo {
+        SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master))
+    }
+
+    #[test]
+    fn routes_are_kept_by_command_index() {
+        let mut pipeline = Pipeline::new();
+        pipeline
+            .add_command(cmd("PING"))
+            .add_command_with_route(cmd("CLUSTER").arg("MYID").clone(), route(1))
+            .add_command(cmd("PING"))
+            .add_command_with_route(cmd("CLUSTER").arg("MYID").clone(), route(2));
+
+        assert!(pipeline.has_command_routes());
+        assert_eq!(pipeline.command_route(0), None);
+        assert_eq!(pipeline.command_route(1), Some(&route(1)));
+        assert_eq!(pipeline.command_route(2), None);
+        assert_eq!(pipeline.command_route(3), Some(&route(2)));
+        assert_eq!(pipeline.len(), 4);
+    }
+
+    #[test]
+    fn pipeline_without_routed_commands_has_no_routes() {
+        let mut pipeline = Pipeline::new();
+        pipeline.cmd("PING").cmd("PING");
+        assert!(!pipeline.has_command_routes());
+        assert_eq!(pipeline.command_route(0), None);
+    }
+
+    #[test]
+    fn clone_keeps_routes_and_clear_drops_them() {
+        let mut pipeline = Pipeline::new();
+        pipeline.add_command_with_route(cmd("PING"), route(7));
+
+        let cloned = pipeline.clone();
+        assert_eq!(cloned.command_route(0), Some(&route(7)));
+
+        pipeline.clear();
+        assert!(!pipeline.has_command_routes());
+        pipeline.add_command(cmd("PING"));
+        assert_eq!(pipeline.command_route(0), None);
     }
 }

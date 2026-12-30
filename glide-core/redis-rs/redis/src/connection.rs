@@ -1333,10 +1333,9 @@ impl Connection {
         };
         // shutdown connection on protocol error
         if let Err(e) = &result {
-            let shutdown = match e.as_io_error() {
-                Some(e) => e.kind() == io::ErrorKind::UnexpectedEof,
-                None => false,
-            };
+            // Not just UnexpectedEof: a peer killed with data in flight delivers RST,
+            // which surfaces as ConnectionReset and must also mark the socket closed.
+            let shutdown = e.is_connection_dropped();
             if shutdown {
                 // Notify the PushManager that the connection was lost
                 self.push_manager.try_send_raw(&Value::Push {
@@ -1844,9 +1843,16 @@ pub fn resp3_is_pub_sub_state_cleared(
 }
 
 /// Common logic for checking real cause of hello3 command error
+///
+/// A server without `HELLO` (or with it renamed) replies "unknown command" and
+/// echoes the arguments, which include `AUTH <user> <password>`. That reply must
+/// never be returned as is. Redis before 7.0 quotes the name with backticks;
+/// Redis 7.0+ and Valkey use single quotes.
 pub fn get_resp3_hello_command_error(err: RedisError) -> RedisError {
     if let Some(detail) = err.detail() {
-        if detail.starts_with("unknown command `HELLO`") {
+        if detail.starts_with("unknown command `HELLO`")
+            || detail.starts_with("unknown command 'HELLO'")
+        {
             return (
                 ErrorKind::RESP3NotSupported,
                 "Redis Server doesn't support HELLO command therefore resp3 cannot be used",
@@ -1860,6 +1866,121 @@ pub fn get_resp3_hello_command_error(err: RedisError) -> RedisError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn server_error(reply: &[u8]) -> RedisError {
+        match crate::parse_redis_value(reply) {
+            Ok(Value::ServerError(e)) => e.into(),
+            other => panic!("expected a server error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_hello_unknown_command_hides_the_echoed_password() {
+        for reply in [
+            // Redis 7.0+ and Valkey
+            &b"-ERR unknown command 'HELLO', with args beginning with: '3' 'AUTH' 'app' 's3cretPW' \r\n"[..],
+            // Redis before 7.0
+            &b"-ERR unknown command `HELLO`, with args beginning with: `3`, `AUTH`, `app`, `s3cretPW`, \r\n"[..],
+        ] {
+            let err = get_resp3_hello_command_error(server_error(reply));
+            assert_eq!(err.kind(), ErrorKind::RESP3NotSupported);
+            assert!(!err.to_string().contains("s3cretPW"), "{err}");
+            assert!(!format!("{err:?}").contains("s3cretPW"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn test_hello_other_errors_pass_through_unchanged() {
+        for reply in [
+            &b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"[..],
+            &b"-ERR max number of clients reached\r\n"[..],
+            &b"-NOPROTO unsupported protocol version\r\n"[..],
+        ] {
+            let original = server_error(reply);
+            let (kind, text) = (original.kind(), original.to_string());
+            let err = get_resp3_hello_command_error(original);
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.to_string(), text);
+        }
+    }
+
+    #[test]
+    fn test_read_response_connection_reset_closes_and_notifies() {
+        use std::net::TcpListener;
+        use std::time::Instant;
+
+        let timeout = Duration::from_secs(5);
+        for protocol in [ProtocolVersion::RESP2, ProtocolVersion::RESP3] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let transport = ActualConnection::new(
+                &ConnectionAddr::Tcp(addr.ip().to_string(), addr.port()),
+                Some(timeout),
+            )
+            .unwrap();
+            let deadline = Instant::now() + timeout;
+            let mut peer = loop {
+                match listener.accept() {
+                    Ok((peer, _)) => break peer,
+                    Err(err)
+                        if err.kind() == io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                    {
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) => panic!("test peer did not accept the connection: {err}"),
+                }
+            };
+            // macOS can inherit the listener's nonblocking mode on accepted sockets.
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(timeout)).unwrap();
+
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            // Post-handshake state isolates response handling from setup errors.
+            let mut con = Connection {
+                con: transport,
+                parser: Parser::new(),
+                db: 0,
+                pubsub: false,
+                protocol,
+                push_manager: PushManager::new(Some(tx), None, None),
+            };
+            con.set_read_timeout(Some(timeout)).unwrap();
+            con.set_write_timeout(Some(timeout)).unwrap();
+
+            // Consuming the request before the reset rules out a write-side error.
+            con.send_packed_command(&cmd("PING").get_packed_command())
+                .unwrap();
+            assert_eq!(
+                Parser::new().parse_value(&mut peer).unwrap(),
+                Value::Array(vec![Value::BulkString(b"PING".to_vec().into())])
+            );
+            assert!(con.is_open());
+            assert_eq!(
+                rx.try_recv().unwrap_err(),
+                tokio::sync::mpsc::error::TryRecvError::Empty
+            );
+
+            // An ordinary close can produce EOF, which the old predicate already handled.
+            socket2::SockRef::from(&peer)
+                .set_linger(Some(Duration::ZERO))
+                .unwrap();
+            drop(peer);
+
+            let err = con.recv_response().unwrap_err();
+            assert_eq!(
+                err.as_io_error().map(io::Error::kind),
+                Some(io::ErrorKind::ConnectionReset),
+                "expected a read-side reset for {protocol:?}, got {err}"
+            );
+            assert!(!con.is_open(), "read-side reset left {protocol:?} open");
+            let push = rx
+                .try_recv()
+                .expect("missing disconnection push after reset");
+            assert_eq!(push.kind, PushKind::Disconnection);
+            assert!(push.data.is_empty());
+        }
+    }
 
     #[test]
     fn test_effective_lib_name() {
