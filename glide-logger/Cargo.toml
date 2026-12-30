@@ -24,7 +24,7 @@ tracing-appender = { version = "0.2.3", default-features = false }
 tracing-subscriber = { version = "0.3.17", features = ["json"] }
 
 [dev-dependencies]
-rand = "0.8.5"
+rand = "0.10.3"
 serde_json = "1"
 test-env-helpers = "0.2.2"
 
