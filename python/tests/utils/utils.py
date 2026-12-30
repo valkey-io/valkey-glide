@@ -1,7 +1,9 @@
 import json
 import os
 import random
+import signal
 import string
+import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
@@ -2628,3 +2630,28 @@ def require_cluster_addresses() -> list:
     if cluster is None or len(cluster.nodes_addr) == 0:
         pytest.skip(CLUSTER_ENDPOINTS_UNAVAILABLE_SKIP)
     return [NodeAddress(addr.host, addr.port) for addr in cluster.nodes_addr]
+
+
+def run_in_forked_child(child, timeout_s: int = 30) -> None:
+    """Run `child` in a forked child and fail unless it returns normally.
+
+    The alarm turns a hang in the child into a failure.
+    """
+    pid = os.fork()
+    if pid == 0:
+        code = 1
+        try:
+            # Drop pytest-timeout's inherited handler: it can't run while the
+            # child is stuck in native code, so the alarm would not stop it.
+            signal.signal(signal.SIGALRM, signal.SIG_DFL)
+            signal.alarm(timeout_s)
+            child()
+            code = 0
+        except BaseException:
+            traceback.print_exc()
+        finally:
+            os._exit(code)
+    _, status = os.waitpid(pid, 0)
+    assert (
+        os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
+    ), f"forked child failed (wait status {status})"

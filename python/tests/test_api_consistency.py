@@ -143,6 +143,11 @@ EXCLUDED_TESTS = {
         # Only the sync client registers an os.register_at_fork hook.
         "test_sync_fork_after_failed_create_does_not_reconnect",
         "spy",
+        # Only the sync client reconnects in a forked child, so only it can fail to.
+        "test_sync_fork_failed_reconnect_raises_closing_error",
+        # Async clients check the process on every call, so a client borrowed
+        # before fork() already raises in the child; sync relies on a fork hook.
+        "test_client_borrowed_before_fork_raises_in_child",
         # Only the sync client re-creates itself in a forked child; async fork
         # behaviour is covered by test_fork_safety.py.
         "test_address_resolver_runs_on_the_calling_thread_in_a_forked_child",

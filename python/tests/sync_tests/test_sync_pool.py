@@ -10,10 +10,8 @@ cluster deployments behave identically.
 
 import gc
 import os
-import signal
 import threading
 import time
-import traceback
 import uuid
 
 import pytest
@@ -36,7 +34,9 @@ from glide_sync.client_pool import ClientPool, PoolConfig
 from glide_sync.glide_client import GlideClient, GlideClusterClient
 
 from tests.utils.utils import get_standalone_address as _get_standalone_address
-from tests.utils.utils import require_cluster_addresses, sync_check_if_server_version_lt
+from tests.utils.utils import require_cluster_addresses
+from tests.utils.utils import run_in_forked_child as _run_in_forked_child
+from tests.utils.utils import sync_check_if_server_version_lt
 
 # ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -763,31 +763,6 @@ class TestPoolErrorHandling:
 # ─── Fork safety ──────────────────────────────────────────────────────────────
 
 
-def _run_in_forked_child(child, timeout_s: int = 30) -> None:
-    """Run `child` in a forked child and fail unless it returns normally.
-
-    The alarm turns a hang in the child into a failure.
-    """
-    pid = os.fork()
-    if pid == 0:
-        code = 1
-        try:
-            # Drop pytest-timeout's inherited handler: it can't run while the
-            # child is stuck in native code, so the alarm would not stop it.
-            signal.signal(signal.SIGALRM, signal.SIG_DFL)
-            signal.alarm(timeout_s)
-            child()
-            code = 0
-        except BaseException:
-            traceback.print_exc()
-        finally:
-            os._exit(code)
-    _, status = os.waitpid(pid, 0)
-    assert (
-        os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
-    ), f"forked child failed (wait status {status})"
-
-
 @pytest.mark.parametrize("cluster_mode", [True, False])
 class TestPoolFork:
     def test_new_pool_in_child_after_parent_used_pool(self, cluster_mode):
@@ -866,6 +841,21 @@ class TestPoolFork:
 
             _run_in_forked_child(child)
             borrow.__exit__(None, None, None)
+        finally:
+            pool.close()
+
+    def test_client_borrowed_before_fork_raises_in_child(self, cluster_mode):
+        pool = ClientPool.create(
+            _get_pool_client_config(cluster_mode), PoolConfig(max_size=2, min_idle=1)
+        )
+        try:
+            with pool.borrow(timeout=5) as client:
+
+                def child():
+                    with pytest.raises(ClosingError):
+                        client.get("fork-pool")
+
+                _run_in_forked_child(child)
         finally:
             pool.close()
 

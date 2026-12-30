@@ -44,6 +44,22 @@ def _release_adapter_ref(lib, adapter_ptr, create_pid: int) -> None:
         lib.glide_pool_release_client_ref(adapter_ptr)
 
 
+# Every live pool, so a forked child can close the clients borrowed before the fork.
+_LIVE_POOLS: "weakref.WeakSet[ClientPool]" = weakref.WeakSet()
+
+
+def _close_borrows_in_child() -> None:
+    """Close the inherited borrowed clients, whose adapters run on the parent's runtime."""
+    for pool in list(_LIVE_POOLS):
+        for client in pool._client_cache.values():
+            client._core_client = client._ffi.NULL
+            client._is_closed = True
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_close_borrows_in_child)
+
+
 @dataclass
 class PoolConfig:
     """Configuration for the client-instance pool."""
@@ -92,6 +108,7 @@ class ClientPool:
         "_pool_id",
         "_cache_lock",
         "_create_pid",
+        "__weakref__",
     )
 
     @classmethod
@@ -193,6 +210,7 @@ class ClientPool:
 
         self._pool_id = pool_id
         self._create_pid = os.getpid()
+        _LIVE_POOLS.add(self)
 
     def _check_same_process(self) -> None:
         if self._create_pid != os.getpid():
