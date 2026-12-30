@@ -98,6 +98,9 @@ func (e *BatchError) Error() string {
 		len(e.errors), ErrorsToString(e.errors))
 }
 
+// Unwrap returns the errors held by the batch error, so that [errors.Is] and [errors.As] can reach each of them.
+func (e *BatchError) Unwrap() []error { return e.errors }
+
 func IsError(val any) error {
 	if err, ok := val.(error); ok {
 		return err
