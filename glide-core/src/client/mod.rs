@@ -2086,6 +2086,17 @@ impl Client {
         let multi_was_active = (name_bytes(&cmd_name) == b"MULTI"
             && !(self.is_cluster && matches!(routing, Some(RoutingInfo::MultiNode(_)))))
         .then(|| self.multi_active.load(Ordering::Acquire));
+        // Whether a raw `MULTI` only queues this connection-state command: a
+        // standalone client's, except `RESET`, which runs at once. Read before
+        // the tracking, which closes the transaction on `RESET`.
+        let state_change_queued = needs_post_hook(name_bytes(&cmd_name)).then(|| {
+            !self.is_cluster
+                && name_bytes(&cmd_name) != b"RESET"
+                && self.multi_active.load(Ordering::Acquire)
+        });
+        // Cluster routing is resolved again in `execute_command_owned`; only a
+        // `SELECT` sent to several nodes needs it here.
+        let single_node = matches!(routing, Some(RoutingInfo::SingleNode(_)));
         // The request-timeout lookup in `dispatch` refuses only blocking and WAIT
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());
@@ -2095,7 +2106,75 @@ impl Client {
         {
             self.multi_active.store(was_active, Ordering::Release);
         }
+        if let (Some(false), Err(error)) = (state_change_queued, &result) {
+            self.restore_state_after_failed_change(cmd, error, single_node)
+                .await;
+        }
         result
+    }
+
+    /// A `SELECT`, `RESET`, `AUTH`, `HELLO` or `CLIENT SETNAME` that failed may
+    /// still have run on a connection it was sent to, which is then on a state
+    /// the client didn't record (#8419). The connections go back to the recorded
+    /// state:
+    /// - After a timeout or a reply nested too deeply, the outcome is unknown on
+    ///   every node the command went to, so their connections are replaced, as
+    ///   for a batch that failed as a whole.
+    /// - A `SELECT` sent to several nodes (a cluster, or a standalone client with
+    ///   replicas) that one node rejected or failed on may have run on the
+    ///   others, so every node selects the recorded database again. That costs
+    ///   one round trip, also when every node rejected it (`SELECT 99`), where a
+    ///   reconnect would replace every connection.
+    ///
+    /// Any other error left the state as recorded: the one node it went to
+    /// rejected it, or its connection dropped, and a reconnect restores the
+    /// recorded state. The caller skips a command a raw `MULTI` only queued on a
+    /// standalone client.
+    async fn restore_state_after_failed_change(
+        &mut self,
+        cmd: &Cmd,
+        error: &RedisError,
+        single_node: bool,
+    ) {
+        if outcome_unknown(error) {
+            self.reconnect_to_recorded_state(true).await;
+            return;
+        }
+        if !self.is_select_command(cmd) || single_node || !self.sends_to_several_nodes().await {
+            return;
+        }
+        let mut select = redis::cmd("SELECT");
+        select.arg(self.current_database());
+        match self.send_reset_command(&mut select, None).await {
+            Ok(_) => self.flush_client_side_cache(),
+            // The resync's own outcome is unknown.
+            Err(resync_error) if outcome_unknown(&resync_error) => {
+                self.reconnect_to_recorded_state(true).await
+            }
+            // A node whose connection dropped reconnects on the recorded database.
+            Err(resync_error) => log_warn(
+                "restore_state_after_failed_change",
+                format!("failed to select the recorded database again: {resync_error}"),
+            ),
+        }
+    }
+
+    /// Whether a command sent to every node reaches more than one connection.
+    async fn sends_to_several_nodes(&self) -> bool {
+        match &*self.internal_client.read().await {
+            ClientWrapper::Standalone(client) => client.node_count() > 1,
+            ClientWrapper::Cluster { .. } => true,
+            ClientWrapper::Lazy(_) => false,
+        }
+    }
+
+    /// Reads that ran on a connection the client didn't know the state of may
+    /// have cached another database's values. The cache is keyed by key name
+    /// only; `flush_all_server_assisted` also cancels fills still in flight.
+    fn flush_client_side_cache(&self) {
+        if let Some(cache) = &self.client_side_cache {
+            cache.flush_all_server_assisted();
+        }
     }
 
     /// Send `cmd` with the client and in-flight slot in `permit`.
@@ -5045,26 +5124,28 @@ impl Client {
             batch_state_change_ran(pipeline, multi_open)
         };
         if outcome_unknown(error) && ran {
-            self.reconnect_to_recorded_state().await;
+            self.reconnect_to_recorded_state(false).await;
         }
     }
 
-    /// Replaces the connections a batch's connection-state commands may have
-    /// run on with new ones, set up with the recorded database, credentials,
-    /// protocol and client name: the primary of a standalone client, and every
-    /// node of a cluster. State glide-core doesn't restore on reconnect, such
-    /// as a `WATCH` or an open raw `MULTI`, is lost with the old connection.
+    /// Replaces the connections a connection-state command may have run on with
+    /// new ones, set up with the recorded database, credentials, protocol and
+    /// client name: every node of a cluster, and a standalone client's primary,
+    /// or every node for a command sent to all of them (`every_node`; a batch
+    /// runs on the primary only). State glide-core doesn't restore on reconnect,
+    /// such as a `WATCH` or an open raw `MULTI`, is lost with the old connection.
     /// Requests already sent on the old connections still get their replies.
-    async fn reconnect_to_recorded_state(&self) {
+    async fn reconnect_to_recorded_state(&self, every_node: bool) {
         match self.get_or_initialize_client().await {
-            Ok(ClientWrapper::Standalone(client)) => client.reconnect_primary(),
+            Ok(ClientWrapper::Standalone(client)) => client.reconnect(every_node),
             Ok(ClientWrapper::Cluster { client, .. }) => client.replace_all_connections().await,
-            // The batch initialized the client, so only a client its pool
+            // The command initialized the client, so only a client its pool
             // discarded since then gets here, and it is never used again.
             Ok(ClientWrapper::Lazy(_)) | Err(_) => return,
         }
         // The new connections have no open transaction.
         self.multi_active.store(false, Ordering::Release);
+        self.flush_client_side_cache();
     }
 
     /// Apply each successful connection-state command from a batch in execution
@@ -5143,7 +5224,7 @@ impl Client {
             self.apply_batch_db_change(db).await;
         }
         if state_unknown {
-            self.reconnect_to_recorded_state().await;
+            self.reconnect_to_recorded_state(false).await;
         }
     }
 
