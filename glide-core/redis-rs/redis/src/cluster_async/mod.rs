@@ -816,7 +816,16 @@ pub(crate) struct Connections<C> {
     /// node that keeps refusing the management connection isn't dialed on every connection check.
     /// Cleared on success, and dropped once the node has a management connection or leaves.
     management_dial_backoff: HashMap<String, ManagementDialBackoff>,
+    /// Set by a failed reconnect to the initial nodes, so the next one waits out the reconnect
+    /// backoff. Cleared when one succeeds or the credentials change.
+    initial_reconnect_backoff: Option<InitialReconnectBackoff>,
     container: ConnectionsContainer<C>,
+}
+
+/// When the next reconnect to the initial nodes may dial, and the reconnect backoff delays left.
+struct InitialReconnectBackoff {
+    retry_at: tokio::time::Instant,
+    delays: Box<dyn Iterator<Item = Duration> + Send + Sync>,
 }
 
 /// The first wait after a failed management-connection dial; it doubles with each further failure.
@@ -849,6 +858,7 @@ impl<C> Connections<C> {
             background_refresh: None,
             management_completion_tasks: HashMap::new(),
             management_dial_backoff: HashMap::new(),
+            initial_reconnect_backoff: None,
             container,
         }
     }
@@ -909,6 +919,13 @@ impl<C> Connections<C> {
     fn retain_management_dial_backoff(&mut self, keep: impl Fn(&str) -> bool) {
         self.management_dial_backoff
             .retain(|address, _| keep(address));
+    }
+
+    /// Whether a failed reconnect to the initial nodes is still holding off the next one.
+    fn initial_reconnect_backing_off(&self) -> bool {
+        self.initial_reconnect_backoff
+            .as_ref()
+            .is_some_and(|backoff| tokio::time::Instant::now() < backoff.retry_at)
     }
 }
 
@@ -2199,6 +2216,17 @@ where
                     self.respond(Err(err));
                     return next;
                 }
+                // No connection is left and a failed reconnect to the initial nodes is backing
+                // off: fail at once, as during the reconnect, rather than retry.
+                if err.kind() == ErrorKind::AllConnectionsUnavailable
+                    && this.core.conn_lock.read().initial_reconnect_backing_off()
+                {
+                    self.respond(Err(RedisError::from((
+                        ErrorKind::ClientError,
+                        "Connection in recovery",
+                    ))));
+                    return Next::Done.into();
+                }
                 request.retry = request.retry.saturating_add(1);
                 // Notify diagnostic handle of retry
                 if let CmdArg::Cmd { cmd, .. } = &request.info.cmd {
@@ -2725,8 +2753,15 @@ where
     fn reconnect_to_initial_nodes(inner: Arc<InnerCore<C>>) -> impl Future<Output = ()> {
         let inner = inner.clone();
         Box::pin(async move {
-            if inner.conn_lock.read().closed {
-                return;
+            {
+                let connections = inner.conn_lock.read();
+                // After a failed reconnect, the next one does not dial until the reconnect
+                // backoff passes, and requests fail meanwhile. Otherwise a client whose
+                // reconnects fail at once (rejected credentials, refused connections) dials
+                // every initial node again for each request it sends.
+                if connections.closed || connections.initial_reconnect_backing_off() {
+                    return;
+                }
             }
             Self::refresh_iam_token_in_cluster_params(&inner).await;
             Self::refresh_cert_params_in_cluster_params(&inner).await;
@@ -2744,6 +2779,19 @@ where
                         "cluster",
                         format!("Can't reconnect to initial nodes: `{err}`")
                     );
+                    let strategy = inner
+                        .glide_connection_options
+                        .connection_retry_strategy
+                        .unwrap_or_default();
+                    let mut connections = inner.conn_lock.write();
+                    let backoff = connections
+                        .initial_reconnect_backoff
+                        .get_or_insert_with(|| InitialReconnectBackoff {
+                            retry_at: tokio::time::Instant::now(),
+                            delays: Box::new(strategy.get_infinite_backoff_dur_iterator()),
+                        });
+                    backoff.retry_at =
+                        tokio::time::Instant::now() + backoff.delays.next().unwrap_or_default();
                     return;
                 }
             };
@@ -2752,6 +2800,7 @@ where
                 if connections.closed {
                     return;
                 }
+                connections.initial_reconnect_backoff = None;
                 connections.extend_connection_map(connection_map);
             }
             if let Err(err) = Self::refresh_slots_and_subscriptions_with_retries(
@@ -4506,6 +4555,8 @@ where
             CmdArg::OperationRequest(operation_request) => match operation_request {
                 Operation::UpdateConnectionPassword(password) => {
                     core.set_cluster_param(|params| params.password = password);
+                    // The servers may accept the new credentials: the next reconnect dials at once.
+                    core.conn_lock.write().initial_reconnect_backoff = None;
                     Ok(Response::Single(Value::Okay))
                 }
                 Operation::UpdateConnectionDatabase(database_id) => {
@@ -4518,6 +4569,7 @@ where
                 }
                 Operation::UpdateConnectionUsername(username) => {
                     core.set_cluster_param(|params| params.username = username);
+                    core.conn_lock.write().initial_reconnect_backoff = None;
                     Ok(Response::Single(Value::Okay))
                 }
                 Operation::UpdateConnectionProtocol(protocol) => {
@@ -8171,6 +8223,130 @@ pub(super) mod refresh_task_resolution_tests {
         // its management connection.
         assert!(!validate_and_finish_management_dial(&core, addr).await);
         assert_eq!(management_dial_backoff(&core, addr), None);
+    }
+
+    /// A core whose initial node accepts connections but fails every command, so each reconnect
+    /// to it fails.
+    fn core_with_failing_initial_node() -> Arc<InnerCore<RecordingConnection>> {
+        let seed = format!("redis://127.0.0.1:{FAILING_COMMANDS_PORT}");
+        core_with_node(
+            "127.0.0.1:7000",
+            RecordingConnection { port: 7000 },
+            vec![seed.into_connection_info().unwrap()],
+        )
+    }
+
+    fn initial_reconnect_retry_at<C>(core: &InnerCore<C>) -> Option<tokio::time::Instant> {
+        let connections = core.conn_lock.read();
+        connections
+            .initial_reconnect_backoff
+            .as_ref()
+            .map(|backoff| backoff.retry_at)
+    }
+
+    /// Records a failed reconnect to the initial nodes whose backoff lasts until `retry_at`.
+    fn back_off_initial_reconnect<C>(core: &InnerCore<C>, retry_at: tokio::time::Instant) {
+        core.conn_lock.write().initial_reconnect_backoff = Some(InitialReconnectBackoff {
+            retry_at,
+            delays: Box::new(std::iter::empty()),
+        });
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_failed_reconnect_to_the_initial_nodes_holds_off_the_next_one() {
+        let core = core_with_failing_initial_node();
+
+        ClusterConnInner::reconnect_to_initial_nodes(core.clone()).await;
+        let first = initial_reconnect_retry_at(&core).expect("a failed reconnect backs off");
+        // The first delay of the default reconnect backoff: 200 ms, jittered by 20%.
+        let first_delay = first - tokio::time::Instant::now();
+        assert!(
+            (160..=240).contains(&first_delay.as_millis()),
+            "{first_delay:?}"
+        );
+
+        // Within the backoff, a reconnect does not dial, so the backoff is unchanged.
+        ClusterConnInner::reconnect_to_initial_nodes(core.clone()).await;
+        assert_eq!(initial_reconnect_retry_at(&core), Some(first));
+
+        // Once it passes, the next reconnect dials, fails, and waits the next, longer delay.
+        tokio::time::advance(first_delay).await;
+        ClusterConnInner::reconnect_to_initial_nodes(core.clone()).await;
+        let second_delay = initial_reconnect_retry_at(&core).unwrap() - tokio::time::Instant::now();
+        assert!(
+            (320..=480).contains(&second_delay.as_millis()),
+            "{second_delay:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reconnect_to_the_initial_nodes_that_succeeds_clears_the_backoff() {
+        let core = core_with_node(
+            "127.0.0.1:7000",
+            RecordingConnection { port: 7000 },
+            vec!["redis://127.0.0.1:7001".into_connection_info().unwrap()],
+        );
+        back_off_initial_reconnect(&core, tokio::time::Instant::now());
+
+        ClusterConnInner::reconnect_to_initial_nodes(core.clone()).await;
+        assert_eq!(initial_reconnect_retry_at(&core), None);
+    }
+
+    /// New credentials may be accepted, so the next reconnect dials at once.
+    #[tokio::test]
+    async fn a_credentials_update_lifts_the_initial_reconnect_backoff() {
+        for update in [
+            Operation::UpdateConnectionPassword(Some("new".to_owned())),
+            Operation::UpdateConnectionUsername(Some("new".to_owned())),
+        ] {
+            let core = core_with_failing_initial_node();
+            back_off_initial_reconnect(
+                &core,
+                tokio::time::Instant::now() + Duration::from_secs(60),
+            );
+
+            let info = RequestInfo {
+                cmd: CmdArg::OperationRequest(update),
+            };
+            assert!(ClusterConnInner::try_request(info, core.clone())
+                .await
+                .is_ok());
+            assert_eq!(initial_reconnect_retry_at(&core), None);
+        }
+    }
+
+    /// While a failed reconnect to the initial nodes backs off, a request that finds no
+    /// connection fails at once, as during that reconnect, and asks for no other reconnect.
+    #[tokio::test]
+    async fn a_request_without_connections_fails_at_once_while_the_initial_reconnect_backs_off() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        back_off_initial_reconnect(&core, tokio::time::Instant::now() + Duration::from_secs(60));
+        let mut connection = connection_inner(core.clone(), ConnectionState::PollComplete);
+        let (request, mut receiver) = pending_request(get_cmd());
+        connection.in_flight_requests.push(in_flight(
+            &core,
+            Some(request),
+            address,
+            Err(RedisError::from((
+                ErrorKind::AllConnectionsUnavailable,
+                "test error",
+            ))),
+        ));
+
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        assert!(matches!(
+            connection.poll_complete(&mut cx),
+            Poll::Ready(PollFlushAction::None)
+        ));
+        let err = receiver.try_recv().expect("answered").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ClientError, "{err}");
+        assert!(err.to_string().contains("Connection in recovery"), "{err}");
+        assert!(
+            core.pending_requests_rx.lock().unwrap().try_recv().is_err(),
+            "the request is not retried"
+        );
     }
 
     impl ConnectionLike for RecordingConnection {
