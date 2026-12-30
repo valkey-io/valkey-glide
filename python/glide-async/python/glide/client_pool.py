@@ -85,7 +85,6 @@ class AsyncClientPool:
         "_cache_lock",
         "_is_cluster",
         "_create_pid",
-        "_credential_callback",
         "_credential_owner",
         "__weakref__",  # the credential owner refers to the pool weakly
     )
@@ -200,7 +199,7 @@ class AsyncClientPool:
         # created the pool, as a direct async client does. The owner is held
         # here and closed after glide_pool_destroy.
         event_loop, trio_token = _provider_runtime(credential_provider)
-        self._credential_callback, self._credential_owner = (
+        credential_callback, self._credential_owner = (
             create_credential_provider_callback(
                 self._ffi,
                 credential_provider,
@@ -212,25 +211,20 @@ class AsyncClientPool:
         )
 
         buf = self._ffi.from_buffer(self._conn_req_bytes)
-        pool_args = (
-            self._pool_config.max_size,
-            self._pool_config.min_idle,
-            self._pool_config.idle_timeout_ms,
-            self._pool_config.request_timeout_ms,
-            self._pool_config.abandon_timeout_ms,
-            self._ffi.cast("const uint8_t*", buf),
-            len(self._conn_req_bytes),
-            client_type,
-        )
         try:
-            if self._credential_owner is None:
-                pool_id = self._lib.glide_pool_create(*pool_args)
-            else:
-                pool_id = self._lib.glide_pool_create_with_credential_provider(
-                    *pool_args,
-                    self._credential_callback,
-                    self._credential_owner.callback_id,
-                )
+            # With a NULL provider this is glide_pool_create.
+            pool_id = self._lib.glide_pool_create_with_credential_provider(
+                self._pool_config.max_size,
+                self._pool_config.min_idle,
+                self._pool_config.idle_timeout_ms,
+                self._pool_config.request_timeout_ms,
+                self._pool_config.abandon_timeout_ms,
+                self._ffi.cast("const uint8_t*", buf),
+                len(self._conn_req_bytes),
+                client_type,
+                credential_callback,
+                self._credential_owner.callback_id if self._credential_owner else 0,
+            )
         except BaseException:
             self._close_credential_owner()
             raise
