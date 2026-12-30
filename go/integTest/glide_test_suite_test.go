@@ -3,20 +3,27 @@
 package integTest
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"flag"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"log"
 	"math"
 	"os"
 	"os/exec"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/google/uuid"
@@ -594,6 +601,82 @@ func (suite *GlideTestSuite) SkipIfServerVersionLowerThan(version string, t *tes
 	if compareServerVersions(suite.serverVersion, version) < 0 {
 		t.Skipf("This feature is added in version %s", version)
 	}
+}
+
+func TestCompareServerVersionsOrdersComponentsAsNumbers(t *testing.T) {
+	tests := []struct {
+		left, right string
+		want        int
+	}{
+		{"7.10.0", "7.2.0", 1},
+		{"10.0.0", "7.2.0", 1},
+		{"255.255.255", "9.2.0", 1}, // a server built from the unstable branch
+		{"6.2.14", "7.0.0", -1},
+		{"7.2.0", "7.2.0", 0},
+	}
+	for _, tt := range tests {
+		t.Run(tt.left+" vs "+tt.right, func(t *testing.T) {
+			assert.Equal(t, tt.want, cmp.Compare(compareServerVersions(tt.left, tt.right), 0))
+		})
+	}
+}
+
+// versionLiteral matches a Go string literal that holds a version, such as "7.0.0".
+var versionLiteral = regexp.MustCompile(`^"\d+\.\d+`)
+
+// findStringVersionComparisons returns "file:line" for every <, <=, > or >= with a version string literal on
+// either side. Go orders strings byte by byte, so "10.0.0" < "7.0.0"; versions go through compareServerVersions.
+// It fails the test if there are no Go sources to read, since an empty scan would look like a clean result.
+func findStringVersionComparisons(t *testing.T, sources fs.FS) []string {
+	t.Helper()
+
+	names, err := fs.Glob(sources, "*.go")
+	require.NoError(t, err)
+	require.NotEmpty(t, names, "found no package sources to check")
+
+	isVersion := func(e ast.Expr) bool {
+		lit, ok := e.(*ast.BasicLit)
+		return ok && lit.Kind == token.STRING && versionLiteral.MatchString(lit.Value)
+	}
+	fset := token.NewFileSet()
+	found := []string{}
+	for _, name := range names {
+		contents, err := fs.ReadFile(sources, name)
+		require.NoError(t, err)
+		file, err := parser.ParseFile(fset, name, contents, 0)
+		require.NoError(t, err)
+
+		ast.Inspect(file, func(n ast.Node) bool {
+			if e, ok := n.(*ast.BinaryExpr); ok &&
+				(e.Op == token.LSS || e.Op == token.LEQ || e.Op == token.GTR || e.Op == token.GEQ) &&
+				(isVersion(e.X) || isVersion(e.Y)) {
+				found = append(found, fmt.Sprintf("%s:%d", name, fset.Position(e.OpPos).Line))
+			}
+			return true
+		})
+	}
+	return found
+}
+
+// TestServerVersionsAreNotComparedAsStrings keeps version gates numeric. A string comparison passes on every
+// version CI runs today and silently picks the wrong branch on 10.0.0 or on an unstable build (255.255.255).
+func TestServerVersionsAreNotComparedAsStrings(t *testing.T) {
+	for _, comparison := range findStringVersionComparisons(t, os.DirFS(".")) {
+		t.Errorf("%s compares a server version as a string; use compareServerVersions instead", comparison)
+	}
+}
+
+// TestStringVersionComparisonCheckCatchesAComparison covers the check above, so a change that stops it from
+// matching shows up as a failure here rather than as a clean result.
+func TestStringVersionComparisonCheckCatchesAComparison(t *testing.T) {
+	sources := fstest.MapFS{
+		"string_test.go":   {Data: []byte("package p\n\nvar a = v >= \"7.0.0\"\n")},
+		"reversed_test.go": {Data: []byte("package p\n\nvar b = \"9.2.0\" < v\n")},
+		"numeric_test.go":  {Data: []byte("package p\n\nvar c = compareServerVersions(v, \"7.0.0\") >= 0\n")},
+		"equality_test.go": {Data: []byte("package p\n\nvar d = v == \"7.0.0\"\n")},
+	}
+
+	require.Equal(t, []string{"reversed_test.go:3", "string_test.go:3"}, findStringVersionComparisons(t, sources))
 }
 
 // Expected valid responses for BGSAVE and BGSAVE SCHEDULE.

@@ -309,7 +309,7 @@ func (suite *GlideTestSuite) assertMemoryStatsFields(result models.MemoryStats) 
 	// Before 8.0 this is allocator.active - allocator.allocated. Without jemalloc (macOS),
 	// active is the RAM in use, which can be less than what was allocated, so it can go negative.
 	assert.IsType(t, int64(0), result.AllocatorFragmentationBytes)
-	if suite.serverVersion < "8.0.0" {
+	if compareServerVersions(suite.serverVersion, "8.0.0") < 0 {
 		assert.Equal(t, result.AllocatorActive-result.AllocatorAllocated, result.AllocatorFragmentationBytes)
 	} else {
 		assert.GreaterOrEqual(t, result.AllocatorFragmentationBytes, int64(0))
@@ -340,8 +340,7 @@ func (suite *GlideTestSuite) assertMemoryStatsFields(result models.MemoryStats) 
 	assert.GreaterOrEqual(t, result.RssOverheadRatio, float64(0))
 
 	// Optional Redis 7.0+ fields
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "7.0.0" {
+	if compareServerVersions(suite.serverVersion, "7.0.0") >= 0 {
 		assert.False(t, result.ClusterLinks.IsNil())
 		assert.False(t, result.FunctionsCaches.IsNil())
 	} else {
@@ -350,8 +349,7 @@ func (suite *GlideTestSuite) assertMemoryStatsFields(result models.MemoryStats) 
 	}
 
 	// Optional Valkey 8.0+ fields
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "8.0.0" {
+	if compareServerVersions(suite.serverVersion, "8.0.0") >= 0 {
 		assert.False(t, result.AllocatorMuzzy.IsNil())
 		assert.False(t, result.OverheadDbHashtableLut.IsNil())
 		assert.False(t, result.OverheadDbHashtableRehashing.IsNil())

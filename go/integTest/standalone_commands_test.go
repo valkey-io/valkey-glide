@@ -427,8 +427,7 @@ func (suite *GlideTestSuite) TestInfoStandalone() {
 
 	// info with option or with multiple options
 	sections := []constants.Section{constants.Cpu}
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "7.0.0" {
+	if compareServerVersions(suite.serverVersion, "7.0.0") >= 0 {
 		sections = append(sections, constants.Memory)
 	}
 	info, err := client.InfoWithOptions(context.Background(), options.InfoOptions{Sections: sections})
@@ -440,8 +439,7 @@ func (suite *GlideTestSuite) TestInfoStandalone() {
 	// Valkey 9.2+ fields
 	// ------------------
 
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion < "9.2.0" {
+	if compareServerVersions(suite.serverVersion, "9.2.0") < 0 {
 		return
 	}
 
@@ -855,8 +853,7 @@ func (suite *GlideTestSuite) TestLolwutWithOptions_EmptyArgs() {
 func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_TwoParams() {
 	client := suite.defaultClient()
 	// Test LOLWUT version 9 (available in Valkey 9.0.0+)
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "9.0.0" {
+	if compareServerVersions(suite.serverVersion, "9.0.0") >= 0 {
 		opts := options.NewLolwutOptions(9).SetArgs([]int{30, 4})
 		res, err := client.LolwutWithOptions(context.Background(), *opts)
 		assert.NoError(suite.T(), err)
@@ -870,8 +867,7 @@ func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_TwoParams() {
 func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_FourParams() {
 	client := suite.defaultClient()
 	// Test LOLWUT version 9 (available in Valkey 9.0.0+)
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "9.0.0" {
+	if compareServerVersions(suite.serverVersion, "9.0.0") >= 0 {
 		opts := options.NewLolwutOptions(9).SetArgs([]int{40, 20, 1, 2})
 		res, err := client.LolwutWithOptions(context.Background(), *opts)
 		assert.NoError(suite.T(), err)
