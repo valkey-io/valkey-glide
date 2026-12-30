@@ -11,6 +11,7 @@ import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Dict, List, Mapping, Optional, Union, cast
 
@@ -142,6 +143,7 @@ from tests.utils.utils import (
     create_lua_lib_with_long_running_function,
     delete_acl_username_and_password,
     flatten_cluster_response_lists,
+    frozen_servers,
     generate_lua_lib_code,
     get_first_result,
     get_random_string,
@@ -157,7 +159,6 @@ from tests.utils.utils import (
     sync_low_busy_reply_threshold,
     sync_wait_for,
     sync_wait_for_save_not_in_progress,
-    sync_wait_for_server_blocked,
     trigger_latency_spike_sync,
 )
 
@@ -492,69 +493,45 @@ class TestGlideClients:
         cluster_mode: bool,
         protocol: ProtocolVersion,
     ):
-        client = create_sync_client(
-            request,
-            cluster_mode,
-            protocol=protocol,
-            request_timeout=20000,  # 20 seconds timeout
+        client = create_sync_client(request, cluster_mode, protocol=protocol)
+        # The nodes a DEBUG SLEEP would block: the primary, or every cluster node.
+        if isinstance(client, GlideClusterClient):
+            server_info = client.info([InfoSection.SERVER], AllNodes())
+        else:
+            server_info = client.info([InfoSection.SERVER])
+        client.close()
+        valkey_cluster = (
+            pytest.valkey_cluster if cluster_mode else pytest.standalone_cluster  # type: ignore
         )
-        probe = create_sync_client(
-            request, cluster_mode, protocol=protocol, request_timeout=100
-        )
-        nodes = pytest.valkey_cluster.nodes_addr if cluster_mode else None  # type: ignore
 
-        def run_debug_sleep():
-            """
-            Run a long-running DEBUG SLEEP command.
-            """
-            command = ["DEBUG", "sleep", "3"]
-            if isinstance(client, GlideClusterClient):
-                client.custom_command(command, AllNodes())
-            else:
-                client.custom_command(command)
+        with ThreadPoolExecutor(1) as pool:
+            with frozen_servers(valkey_cluster, server_info):
+                with pytest.raises(ClosingError) as e:
+                    create_sync_client(
+                        request,
+                        cluster_mode,
+                        protocol=protocol,
+                        connection_timeout=100,  # 100 ms
+                        reconnect_strategy=BackoffStrategy(1, 100, 2),
+                    )
+                assert "timed out" in str(e).lower() or "timeout" in str(e).lower()
 
-        def fail_to_connect_to_client():
-            sync_wait_for_server_blocked(probe, nodes)
-            with pytest.raises(ClosingError) as e:
-                create_sync_client(
+                connect = pool.submit(
+                    create_sync_client,
                     request,
                     cluster_mode,
                     protocol=protocol,
-                    connection_timeout=100,  # 100 ms
-                    reconnect_strategy=BackoffStrategy(
-                        1, 100, 2
-                    ),  # needs to be configured so that we wont be connected within 3 seconds bc of default retries
+                    connection_timeout=10000,  # 10-second connection timeout
+                    reconnect_strategy=BackoffStrategy(1, 100, 2),
                 )
-            assert "timed out" in str(e).lower() or "timeout" in str(e).lower()
+                # Still connecting after the 2 s default connection timeout.
+                with pytest.raises(FuturesTimeoutError):
+                    connect.result(timeout=2.5)
+            timeout_client = connect.result()
 
-        def connect_to_client():
-            sync_wait_for_server_blocked(probe, nodes)
-            timeout_client = create_sync_client(
-                request,
-                cluster_mode,
-                protocol=protocol,
-                connection_timeout=10000,  # 10-second connection timeout
-                reconnect_strategy=BackoffStrategy(1, 100, 2),
-            )
-
-            # Ensure the second client can connect and perform a simple operation
-            assert timeout_client.set("key", "value") == "OK"
-            timeout_client.close()
-
-        # Run tests
-        with ThreadPoolExecutor(2) as pool:
-            sleep = pool.submit(run_debug_sleep)
-            fail = pool.submit(fail_to_connect_to_client)
-            sleep.result()
-            fail.result()
-        with ThreadPoolExecutor(2) as pool:
-            sleep = pool.submit(run_debug_sleep)
-            connect = pool.submit(connect_to_client)
-            sleep.result()
-            connect.result()
-
-        probe.close()
-        client.close()
+        # Once the servers answer again, the waiting client is connected and usable
+        assert timeout_client.set("key", "value") == "OK"
+        timeout_client.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

@@ -146,6 +146,7 @@ from tests.utils.utils import (
     create_lua_lib_with_long_running_function,
     delete_acl_username_and_password,
     flatten_cluster_response_lists,
+    frozen_servers,
     generate_lua_lib_code,
     get_first_result,
     get_info,
@@ -160,7 +161,6 @@ from tests.utils.utils import (
     trigger_latency_spike,
     wait_for,
     wait_for_save_not_in_progress,
-    wait_for_server_blocked,
 )
 
 
@@ -525,66 +525,55 @@ class TestGlideClients:
         cluster_mode: bool,
         protocol: ProtocolVersion,
     ):
-        client = await create_client(
-            request,
-            cluster_mode,
-            protocol=protocol,
-            request_timeout=20000,  # 20 seconds timeout
+        client = await create_client(request, cluster_mode, protocol=protocol)
+        # The nodes a DEBUG SLEEP would block: the primary, or every cluster node.
+        if isinstance(client, GlideClusterClient):
+            server_info = await client.info([InfoSection.SERVER], AllNodes())
+        else:
+            server_info = await client.info([InfoSection.SERVER])
+        await client.close()
+        valkey_cluster = (
+            pytest.valkey_cluster if cluster_mode else pytest.standalone_cluster  # type: ignore
         )
-        probe = await create_client(
-            request, cluster_mode, protocol=protocol, request_timeout=100
-        )
-        nodes = pytest.valkey_cluster.nodes_addr if cluster_mode else None  # type: ignore
-
-        async def run_debug_sleep():
-            """
-            Run a long-running DEBUG SLEEP command.
-            """
-            command = ["DEBUG", "sleep", "3"]
-            if isinstance(client, GlideClusterClient):
-                await client.custom_command(command, AllNodes())
-            else:
-                await client.custom_command(command)
-
-        async def fail_to_connect_to_client():
-            await wait_for_server_blocked(probe, nodes)
-            with pytest.raises(ClosingError) as e:
-                await create_client(
-                    request,
-                    cluster_mode,
-                    protocol=protocol,
-                    connection_timeout=100,  # 100 ms
-                    reconnect_strategy=BackoffStrategy(
-                        1, 100, 2
-                    ),  # needs to be configured so that we wont be connected within 3 seconds bc of default retries
-                )
-            assert "timed out" in str(e).lower() or "timeout" in str(e).lower()
+        connected: List[TGlideClient] = []
+        done = anyio.Event()
 
         async def connect_to_client():
-            await wait_for_server_blocked(probe, nodes)
-            timeout_client = await create_client(
-                request,
-                cluster_mode,
-                protocol=protocol,
-                connection_timeout=10000,  # 10-second connection timeout
-                reconnect_strategy=BackoffStrategy(1, 100, 2),
-            )
+            try:
+                connected.append(
+                    await create_client(
+                        request,
+                        cluster_mode,
+                        protocol=protocol,
+                        connection_timeout=10000,  # 10-second connection timeout
+                        reconnect_strategy=BackoffStrategy(1, 100, 2),
+                    )
+                )
+            finally:
+                done.set()
 
-            # Ensure the second client can connect and perform a simple operation
-            assert await timeout_client.set("key", "value") == "OK"
-            await timeout_client.close()
-
-        # Run tests
         async with anyio.create_task_group() as tg:
-            tg.start_soon(run_debug_sleep)
-            tg.start_soon(fail_to_connect_to_client)
-        async with anyio.create_task_group() as tg:
-            tg.start_soon(run_debug_sleep)
-            tg.start_soon(connect_to_client)
-        await probe.close()
+            with frozen_servers(valkey_cluster, server_info):
+                with pytest.raises(ClosingError) as e:
+                    await create_client(
+                        request,
+                        cluster_mode,
+                        protocol=protocol,
+                        connection_timeout=100,  # 100 ms
+                        reconnect_strategy=BackoffStrategy(1, 100, 2),
+                    )
+                assert "timed out" in str(e).lower() or "timeout" in str(e).lower()
 
-        # Clean up the main client
-        await client.close()
+                tg.start_soon(connect_to_client)
+                # Still connecting after the 2 s default connection timeout.
+                with anyio.move_on_after(2.5):
+                    await done.wait()
+                assert not done.is_set()
+
+        # Once the servers answer again, the waiting client is connected and usable
+        timeout_client = connected[0]
+        assert await timeout_client.set("key", "value") == "OK"
+        await timeout_client.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
