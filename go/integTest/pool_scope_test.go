@@ -1713,6 +1713,7 @@ func (suite *GlideTestSuite) TestPoolCloseFailsInFlightCommands() {
 	t := suite.T()
 	suite.skipMode(t, false)
 	pool := suite.newPool(t, false, glide.PoolConfig{MaxSize: 1, MinIdle: 1, AcquireTimeout: 10 * time.Second})
+	defer pool.Close()
 	waitForPoolReady(t, pool, 1)
 
 	id, err := pool.Acquire(context.Background())
@@ -1720,6 +1721,10 @@ func (suite *GlideTestSuite) TestPoolCloseFailsInFlightCommands() {
 	client, err := pool.GetClient(id)
 	require.NoError(t, err)
 
+	observer := suite.defaultClient()
+	// Read before BLPOP: a later CLIENT ID on the same connection queues behind it.
+	clientID, err := client.CustomCommand(context.Background(), []string{"CLIENT", "ID"})
+	require.NoError(t, err)
 	done := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -1727,7 +1732,13 @@ func (suite *GlideTestSuite) TestPoolCloseFailsInFlightCommands() {
 		_, err := client.BLPop(ctx, []string{"pool-close-inflight-" + strconv.FormatInt(id, 10)}, 0)
 		done <- err
 	}()
-	time.Sleep(300 * time.Millisecond)
+	// Wait until the server reports this connection blocked in BLPOP, so Close
+	// really hits an in-flight command.
+	require.Eventually(t, func() bool {
+		line, err := observer.CustomCommand(
+			context.Background(), []string{"CLIENT", "LIST", "ID", fmt.Sprint(clientID)})
+		return err == nil && strings.Contains(fmt.Sprint(line), "cmd=blpop ")
+	}, 10*time.Second, 20*time.Millisecond, "BLPOP never became blocked on the server")
 	pool.Close()
 
 	select {
