@@ -16,7 +16,8 @@ from glide_shared.constants import TClusterResponse
 def _to_dict(value: Any) -> Dict[bytes, Any]:
     if isinstance(value, dict):
         return value
-    return dict(zip(value[::2], value[1::2]))
+    fields = iter(value)
+    return dict(zip(fields, fields))
 
 
 def _parse_acl_getuser(response: Any) -> Optional[Dict[bytes, Any]]:
