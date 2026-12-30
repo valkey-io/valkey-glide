@@ -1626,11 +1626,13 @@ fn convert_inner_map_by_type(
 /// (`[k1, v1, k2, v2, ...]`, as in a RESP2 HGETALL reply) holds one pair per two elements; an
 /// array of pairs (`[[k1, v1], [k2, v2], ...]`) holds one pair per element. The shape is taken
 /// from the first non-nil element, because an array of pairs can start with nil (an XAUTOCLAIM
-/// reply below Valkey 7.0); nil entries, which are skipped, then only make this an overestimate.
+/// reply below Valkey 7.0). Leading nils are not counted, and an all-nil array reserves nothing;
+/// nil entries after the first pair, which are skipped, only make this an overestimate.
 fn map_capacity(array: &[Value]) -> usize {
-    match array.iter().find(|value| !matches!(value, Value::Nil)) {
-        Some(Value::Array(_)) => array.len(),
-        _ => array.len() / 2,
+    match array.iter().position(|value| !matches!(value, Value::Nil)) {
+        Some(first) if matches!(array[first], Value::Array(_)) => array.len() - first,
+        Some(_) => array.len() / 2,
+        None => 0,
     }
 }
 
@@ -2562,7 +2564,8 @@ mod tests {
     }
 
     /// An array of pairs that starts with nil, as an XAUTOCLAIM reply below Valkey 7.0 can, is
-    /// still sized as an array of pairs, so its map does not reallocate.
+    /// sized as an array of pairs without its leading nils, so its map neither reallocates nor
+    /// reserves room for the skipped entries.
     #[test]
     fn convert_array_to_map_with_leading_nil_reserves_every_pair() {
         let pair = |i: usize| {
@@ -2572,13 +2575,19 @@ mod tests {
             ])
         };
         let array = vec![Value::Nil, pair(1), pair(2), pair(3)];
-        assert_eq!(map_capacity(&array), 4);
+        assert_eq!(map_capacity(&array), 3);
 
         let Value::Map(map) = convert_array_to_map_by_type(array, None, None).unwrap() else {
             panic!("expected a map");
         };
         assert_eq!(map.len(), 3);
-        assert_eq!(map.capacity(), 4);
+        assert_eq!(map.capacity(), 3);
+
+        // Leading nils are not reserved for, and an all-nil array reserves nothing.
+        let mut sparse = vec![Value::Nil; 1000];
+        sparse.push(pair(1));
+        assert_eq!(map_capacity(&sparse), 1);
+        assert_eq!(map_capacity(&[Value::Nil, Value::Nil]), 0);
     }
 
     #[test]
