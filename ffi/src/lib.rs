@@ -538,19 +538,70 @@ mod tests_foreign_callbacks {
         assert!(callbacks.stop(Duration::ZERO));
     }
 
+    /// Runs `check` in a forked child, so a stop of the global gate stays out of the other tests.
     #[cfg(unix)]
-    #[test]
-    fn a_forked_child_does_not_wait_for_the_parents_callbacks() {
-        let running = FOREIGN_CALLBACKS.start().unwrap();
+    fn assert_in_forked_child(check: impl FnOnce() -> bool) {
         let child = unsafe { libc::fork() };
         if child == 0 {
-            let stopped = FOREIGN_CALLBACKS.stop(Duration::ZERO);
-            unsafe { libc::_exit(if stopped { 0 } else { 1 }) };
+            unsafe { libc::_exit(if check() { 0 } else { 1 }) };
         }
-        drop(running);
         let mut status = 0;
         assert_eq!(unsafe { libc::waitpid(child, &mut status, 0) }, child);
         assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_forked_child_does_not_wait_for_the_parents_callbacks() {
+        let _running = FOREIGN_CALLBACKS.start().unwrap();
+        assert_in_forked_child(|| FOREIGN_CALLBACKS.stop(Duration::ZERO));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_gated_callback_runs_after_a_stop() {
+        static CALLS: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "C-unwind" fn pubsub(
+            _: usize,
+            _: PushKind,
+            _: *const u8,
+            _: i64,
+            _: *const u8,
+            _: i64,
+            _: *const u8,
+            _: i64,
+        ) {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+        }
+        unsafe extern "C-unwind" fn resolver(
+            _: usize,
+            _: *const u8,
+            _: usize,
+            _: u16,
+            _: *mut u8,
+            _: usize,
+            _: *mut usize,
+        ) -> u16 {
+            CALLS.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+        let message = redis::PushInfo {
+            kind: redis::PushKind::Message,
+            data: vec![
+                Value::BulkString(b"channel".to_vec().into()),
+                Value::BulkString(b"message".to_vec().into()),
+            ],
+        };
+        let resolver = FFIAddressResolver {
+            callback: resolver,
+            client_id: 0,
+        };
+        assert_in_forked_child(|| {
+            FOREIGN_CALLBACKS.stop(Duration::ZERO);
+            unsafe { process_push_notification(&message, pubsub, 0) };
+            let resolved = resolver.resolve("host", 1);
+            CALLS.load(Ordering::Relaxed) == 0 && resolved == ("host".to_string(), 1)
+        });
     }
 }
 
