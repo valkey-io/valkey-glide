@@ -2175,24 +2175,36 @@ mod standalone_client_tests {
     }
 
     #[rstest]
-    #[case(ReadFrom::Primary, 1, 0)]
-    #[case(ReadFrom::PreferReplica, 0, 1)]
+    #[case(ReadFrom::Primary, 0)]
+    #[case(ReadFrom::PreferReplica, 1)]
     #[serial_test::parallel]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_tracking_redirect_uses_single_node(
         #[case] read_from: ReadFrom,
-        #[case] primary_requests: u16,
-        #[case] replica_requests: u16,
+        #[case] tracked_node: usize,
     ) {
         let mocks = create_primary_mock_with_replicas(1);
         let addresses = get_mock_addresses(&mocks);
         let mut connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
         connection_request.read_from = read_from.into();
-        let mut cmd = redis::cmd("CLIENT");
-        cmd.arg("TRACKING").arg("ON").arg("REDIRECT").arg(42);
-        for mock in &mocks {
-            mock.add_response(&cmd, "+OK\r\n".to_string());
+        let mut tracking = redis::cmd("CLIENT");
+        tracking
+            .arg("TRACKING")
+            .arg("ON")
+            .arg("REDIRECT")
+            .arg(42)
+            .arg("OPTIN");
+        let mut caching = redis::cmd("CLIENT");
+        caching.arg("CACHING").arg("YES");
+        for (index, mock) in mocks.iter().enumerate() {
+            let reply = if index == tracked_node {
+                mock.add_response(&tracking, "+OK\r\n".to_string());
+                "+OK\r\n"
+            } else {
+                "-ERR CLIENT CACHING requires tracking with OPTIN or OPTOUT\r\n"
+            };
+            mock.add_response(&caching, reply.to_string());
         }
 
         block_on_all(async {
@@ -2200,11 +2212,14 @@ mod standalone_client_tests {
                 StandaloneClient::create_client(connection_request.into(), None, None, None)
                     .await
                     .unwrap();
-            assert_eq!(client.send_command(&cmd).await, Ok(Value::Okay));
+            assert_eq!(client.send_command(&tracking).await, Ok(Value::Okay));
+            assert_eq!(client.send_command(&caching).await, Ok(Value::Okay));
         });
 
-        assert_eq!(mocks[0].get_number_of_received_commands(), primary_requests);
-        assert_eq!(mocks[1].get_number_of_received_commands(), replica_requests);
+        for (index, mock) in mocks.iter().enumerate() {
+            let expected = if index == tracked_node { 2 } else { 0 };
+            assert_eq!(mock.get_number_of_received_commands(), expected);
+        }
     }
 
     #[rstest]
