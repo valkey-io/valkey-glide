@@ -167,6 +167,7 @@ glide-sync/glide-rdma
 glide-sync/glide_shared
 glide-sync/glide-shared-rs
 glide-async/python/glide_shared
+glide-async/ffi-src
 
 # Copied README files for packaging
 glide-sync/README.md

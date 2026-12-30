@@ -111,6 +111,19 @@ def setup_module(monkeypatch):
     return module
 
 
+def stub_native_builds(monkeypatch, setup_module) -> Mock:
+    """Stubs out cargo and the copies of its outputs; returns the copy2 mock."""
+    monkeypatch.setattr(setup_module.subprocess, "run", Mock())
+    copy = Mock()
+    monkeypatch.setattr(setup_module.shutil, "copy2", copy)
+    monkeypatch.setattr(
+        setup_module.sysconfig, "get_config_var", Mock(return_value=".ext")
+    )
+    monkeypatch.setattr(setup_module.build_ext_orig, "run", Mock())
+    monkeypatch.setattr(setup_module, "cleanup_vendored", Mock())
+    return copy
+
+
 @pytest.mark.parametrize("current_platform", ["linux", "darwin", "win32"])
 @pytest.mark.parametrize("target_override", [None, "relative", "absolute"])
 @pytest.mark.parametrize("build_target", [None, "x86_64-apple-darwin"])
@@ -154,14 +167,7 @@ def test_build_ext_uses_cargo_target_and_platform_filenames(
         "sys",
         SimpleNamespace(platform=current_platform, executable=sys.executable),
     )
-    monkeypatch.setattr(setup_module.subprocess, "run", Mock())
-    copy = Mock()
-    monkeypatch.setattr(setup_module.shutil, "copy2", copy)
-    monkeypatch.setattr(
-        setup_module.sysconfig, "get_config_var", Mock(return_value=".ext")
-    )
-    monkeypatch.setattr(setup_module.build_ext_orig, "run", Mock())
-    monkeypatch.setattr(setup_module, "cleanup_vendored", Mock())
+    copy = stub_native_builds(monkeypatch, setup_module)
     command = setup_module.build_ext(setup_module.BinaryDistribution())
     build_lib = tmp_path / "build"
     command.build_lib = str(build_lib)
@@ -194,3 +200,57 @@ def test_build_ext_uses_cargo_target_and_platform_filenames(
             build_lib / "glide_shared" / "_fast_response.ext",
         ),
     ]
+
+
+@pytest.mark.parametrize(
+    ("from_sdist", "rdma_platform", "build_flags"),
+    [
+        (False, True, []),
+        (True, True, ["--release", "--features", "rdma"]),
+        (True, False, ["--release"]),
+    ],
+)
+def test_build_ext_from_sdist_defaults_to_the_wheel_build(
+    monkeypatch, tmp_path, setup_module, from_sdist, rdma_platform, build_flags
+):
+    for name in ("RELEASE_MODE", "GLIDE_SYNC_RDMA", "GLIDE_SYNC_RDMA_TCP"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(setup_module, "FROM_SDIST", from_sdist)
+    monkeypatch.setattr(setup_module, "RDMA_PLATFORM", rdma_platform)
+    stub_native_builds(monkeypatch, setup_module)
+    command = setup_module.build_ext(setup_module.BinaryDistribution())
+    command.build_lib = str(tmp_path)
+
+    command.run()
+
+    assert setup_module.subprocess.run.call_args_list[0].args[0] == [
+        "cargo",
+        "rustc",
+        "--lib",
+        "--crate-type",
+        "cdylib",
+        "--locked",
+        *build_flags,
+    ]
+
+
+def test_sdist_refuses_without_the_generated_protobuf_modules(
+    monkeypatch, tmp_path, setup_module
+):
+    shared = tmp_path / "glide_shared"
+    (shared / "protobuf").mkdir(parents=True)
+    (shared / "protobuf" / "response_pb2.py").touch()
+    monkeypatch.setitem(
+        setup_module.VENDORED_DEPENDENCIES,
+        "glide_shared",
+        setup_module.VendorFolder(source=shared, dist=tmp_path / "vendored"),
+    )
+    vendor = Mock()
+    monkeypatch.setattr(setup_module, "vendor_dependencies", vendor)
+
+    with pytest.raises(
+        RuntimeError,
+        match="lacks command_request_pb2.py, connection_request_pb2.py; generate them",
+    ):
+        setup_module.sdist(setup_module.BinaryDistribution()).run()
+    vendor.assert_not_called()

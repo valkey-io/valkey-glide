@@ -17,9 +17,11 @@
 # - A `clean` command to remove all generated build artifacts.
 #
 # Environment Variables:
-# - `GLIDE_SYNC_RELEASE=1` — Enables release mode and triggers vendoring during sdist creation.
-# - `GLIDE_SYNC_RDMA=1` — Builds the FFI layer with RDMA support.
-# - `GLIDE_SYNC_RDMA_TCP=1` — With `GLIDE_SYNC_RDMA=1`, also the `tcp` provider, for
+# - `RELEASE_MODE=1`: builds the native libraries in release mode; the default when
+#   building from the sdist.
+# - `GLIDE_SYNC_RDMA=1`: builds the FFI layer with RDMA support; the default when
+#   building from the sdist on x86_64 and arm64 Linux and macOS, as in the published wheels.
+# - `GLIDE_SYNC_RDMA_TCP=1`: with `GLIDE_SYNC_RDMA=1`, also the `tcp` provider, for
 #   development and tests only; `RdmaProvider.Tcp()` is refused by a build without it.
 #
 # Typical usage:
@@ -30,6 +32,7 @@
 # ------------------------------------------------------------------------------
 
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -53,6 +56,12 @@ class VendorFolder:
 
 
 ROOT = Path(__file__).resolve().parent  # glide-sync/
+# An sdist carries PKG-INFO; a git checkout does not.
+FROM_SDIST = (ROOT / "PKG-INFO").exists()
+# The platforms the published wheels build RDMA in: Linux and macOS, x86_64 and arm64.
+RDMA_PLATFORM = sys.platform in ("linux", "darwin") and (
+    platform.machine().lower() in ("x86_64", "amd64", "aarch64", "arm64")
+)
 
 VENDORED_DEPENDENCIES = {
     "glide_shared": VendorFolder(
@@ -114,6 +123,22 @@ def remove_existing(path: Path):
     elif path.exists():
         print(f"[INFO] Removing file: {path}")
         path.unlink()
+
+
+def check_protobuf_modules():
+    """The sdist ships the generated protobuf modules; glide_shared imports them."""
+    protos = ROOT.parent.parent / "glide-core" / "src" / "protobuf"
+    generated = VENDORED_DEPENDENCIES["glide_shared"].source / "protobuf"
+    missing = [
+        f"{proto.stem}_pb2.py"
+        for proto in sorted(protos.glob("*.proto"))
+        if not (generated / f"{proto.stem}_pb2.py").exists()
+    ]
+    if missing:
+        raise RuntimeError(
+            f"[ERROR] {generated} lacks {', '.join(missing)}; generate them with "
+            "`python3 dev.py protobuf` before building the sdist."
+        )
 
 
 def vendor_dependencies():
@@ -208,8 +233,10 @@ class build_ext(build_ext_orig):
     """Builds the Rust FFI library and _fast_response native extension using Cargo"""
 
     def run(self):
-        # Detect release mode
-        release = os.environ.get("RELEASE_MODE", "0") == "1"
+        # pip builds a user's install from the sdist, so by default build what the
+        # published wheels hold there: optimized, and with RDMA where they have it.
+        release = os.environ.get("RELEASE_MODE", "1" if FROM_SDIST else "0") == "1"
+        rdma_default = "1" if FROM_SDIST and RDMA_PLATFORM else "0"
 
         # Set env for Cargo build
         env = os.environ.copy()
@@ -222,7 +249,7 @@ class build_ext(build_ext_orig):
 
         # Builds the RDMA support in. libfabric is dynamically loaded only
         # when a client provides an optional RDMA configuration.
-        rdma = os.environ.get("GLIDE_SYNC_RDMA", "0") == "1"
+        rdma = os.environ.get("GLIDE_SYNC_RDMA", rdma_default) == "1"
         rdma_tcp = os.environ.get("GLIDE_SYNC_RDMA_TCP", "0") == "1"
         cargo_cmd = [
             "cargo",
@@ -302,6 +329,7 @@ class sdist(sdist_orig):
 
     def run(self):
         print("[INFO] Preparing source distribution (sdist) with vendored Rust sources")
+        check_protobuf_modules()
         vendor_dependencies()
         super().run()
         cleanup_vendored()
@@ -320,9 +348,7 @@ class build_py(build_py_orig):
 
         # Check if we're building from a source distribution (sdist) —
         # the presence of PKG-INFO is a typical indicator.
-        from_sdist = Path("PKG-INFO").exists()
-
-        if from_sdist:
+        if FROM_SDIST:
             # When building from sdist, dependencies were already vendored during sdist creation.
             # Use the vendored folder within the package.
             source = ROOT / "glide_shared"
