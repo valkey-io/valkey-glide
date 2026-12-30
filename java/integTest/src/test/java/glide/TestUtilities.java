@@ -680,7 +680,12 @@ public class TestUtilities {
                 .replace("$libName", libName);
     }
 
-    /** Create a lua script which runs a busy loop for {@code timeout} seconds. */
+    /**
+     * Create a lua script which runs a busy loop for {@code timeout} seconds. Unless {@code
+     * readOnly}, it first writes {@code KEYS[1]} once, which makes it unkillable. It writes only
+     * once: every write a script makes reaches the replicas, and a write in the loop floods them with
+     * millions of commands that tests running after it wait behind.
+     */
     public static String createLongRunningLuaScript(int timeout, boolean readOnly) {
         String script =
                 readOnly
@@ -694,7 +699,6 @@ public class TestUtilities {
                         : "redis.call('SET', KEYS[1], 'value')\n"
                                 + "  local start = $now\n"
                                 + "  while $now - start < $timeout do\n"
-                                + "      redis.call('SET', KEYS[1], 'value')\n"
                                 + "   end\n";
         return script.replace("$timeout", Integer.toString(timeout)).replace("$now", LUA_NOW_SECONDS);
     }
