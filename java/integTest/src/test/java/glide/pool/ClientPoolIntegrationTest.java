@@ -1185,6 +1185,61 @@ public class ClientPoolIntegrationTest {
                 .build();
     }
 
+    // Read before BLPOP: a later CLIENT ID on the same connection queues behind it.
+    private static Object clientId(glide.api.models.pool.PooledGlideClient borrowed)
+            throws Exception {
+        return borrowed.unwrap().customCommand(new String[] {"CLIENT", "ID"}).get(5, TimeUnit.SECONDS);
+    }
+
+    /** Polls the observer's CLIENT LIST for connection {@code id} until it runs BLPOP. */
+    private static void waitForBlpop(GlideClient observer, Object id) throws Exception {
+        long deadline = System.currentTimeMillis() + 10_000;
+        while (System.currentTimeMillis() < deadline) {
+            Object line =
+                    observer
+                            .customCommand(new String[] {"CLIENT", "LIST", "ID", id.toString()})
+                            .get(5, TimeUnit.SECONDS);
+            if (String.valueOf(line).contains("cmd=blpop ")) {
+                return;
+            }
+            Thread.sleep(50);
+        }
+        fail("BLPOP never blocked");
+    }
+
+    /**
+     * Ending a borrow while its BLPOP waits closes the connection, so the abandoned BLPOP can't take
+     * data pushed for the next borrower.
+     */
+    @Test
+    public void testReleaseWithBlockingCommandDoesNotTakeLaterData() throws Exception {
+        try (ClientPool pool = ClientPool.create(singleClientPoolConfig());
+                GlideClient observer = (GlideClient) createOrdinaryClient(false)) {
+            waitForPoolReady(pool, 1);
+            String key = testKey(false, "release-blocking");
+            java.util.concurrent.CompletableFuture<String[]> abandoned;
+            try (glide.api.models.pool.PooledGlideClient first =
+                    pool.acquire().get(10, TimeUnit.SECONDS)) {
+                Object firstId = clientId(first);
+                abandoned = first.unwrap().blpop(new String[] {key}, 0);
+                waitForBlpop(observer, firstId);
+            }
+
+            try (glide.api.models.pool.PooledGlideClient second =
+                    pool.acquire().get(10, TimeUnit.SECONDS)) {
+                Object secondId = clientId(second);
+                java.util.concurrent.CompletableFuture<String[]> reply =
+                        second.unwrap().blpop(new String[] {key}, 5);
+                waitForBlpop(observer, secondId);
+                observer.lpush(key, new String[] {"job-1"}).get(5, TimeUnit.SECONDS);
+                assertArrayEquals(new String[] {key, "job-1"}, reply.get(10, TimeUnit.SECONDS));
+            } finally {
+                observer.del(new String[] {key}).get(5, TimeUnit.SECONDS);
+            }
+            assertClosing(abandoned);
+        }
+    }
+
     private static void assertClosing(java.util.concurrent.CompletableFuture<?> call) {
         java.util.concurrent.ExecutionException e =
                 assertThrows(

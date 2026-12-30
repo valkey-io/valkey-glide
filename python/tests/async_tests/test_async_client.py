@@ -150,6 +150,7 @@ from tests.utils.utils import (
     get_first_result,
     get_info,
     get_random_string,
+    get_standalone_address,
     get_unix_seconds,
     get_version,
     low_busy_reply_threshold,
@@ -9427,10 +9428,30 @@ class TestCommands:
             # use fcall(key) so that it makes a write operation
             await test_client.fcall(func_name, keys=[lib_name])
 
+        # An unrouted FUNCTION KILL goes to every node and reports the last node's
+        # error, so it reports UNKILLABLE only when the function's node replies
+        # last. Send it to that node alone.
+        kill_client = await create_client(
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            request_timeout=15000,
+            addresses=(
+                None
+                if cluster_mode
+                else [get_standalone_address(request.config.getoption("--tls"))]
+            ),
+        )
+
         async def wait_and_function_kill():
             async def kill_reports_unkillable() -> bool:
                 try:
-                    await glide_client.function_kill()
+                    if isinstance(kill_client, GlideClusterClient):
+                        await kill_client.function_kill(
+                            SlotKeyRoute(SlotType.PRIMARY, lib_name)
+                        )
+                    else:
+                        await kill_client.function_kill()
                 except RequestError as e:
                     return "UNKILLABLE" in str(e)
                 return False
@@ -9445,6 +9466,7 @@ class TestCommands:
                 tg.start_soon(wait_and_function_kill)
 
         await test_client.close()
+        await kill_client.close()
 
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
@@ -10016,17 +10038,19 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    async def test_migrate(self, glide_client: TGlideClient):
+    async def test_migrate(self, glide_client: TGlideClient, refused_port: int):
         key = get_random_string(10)
         value = get_random_string(5)
         await glide_client.set(key, value)
 
-        with pytest.raises(RequestError):
-            await glide_client.migrate("invalid-host", 6379, key, 0, 5000)
+        # Nothing listens on refused_port, so MIGRATE fails at once. A hostname would
+        # make the server block on DNS and stall every test sharing it (#6738).
+        with pytest.raises(RequestError, match="IOERR"):
+            await glide_client.migrate("127.0.0.1", refused_port, key, 0, 1000)
 
-        with pytest.raises(RequestError):
+        with pytest.raises(RequestError, match="IOERR"):
             await glide_client.migrate(
-                "invalid-host", 6379, key, 0, 5000, MigrateOptions(copy=True)
+                "127.0.0.1", refused_port, key, 0, 1000, MigrateOptions(copy=True)
             )
 
         with pytest.raises(ValueError):
@@ -10039,22 +10063,24 @@ class TestCommands:
             key3 = f"{hash_tag}b"
             await glide_client.set(key2, "value2")
             await glide_client.set(key3, "value3")
-            with pytest.raises(RequestError):
-                await glide_client.migrate("invalid-host", 6379, [key2, key3], 0, 5000)
+            with pytest.raises(RequestError, match="IOERR"):
+                await glide_client.migrate(
+                    "127.0.0.1", refused_port, [key2, key3], 0, 1000
+                )
 
             # Multi-key: empty keys list raises ValueError
             with pytest.raises(ValueError):
-                await glide_client.migrate("invalid-host", 6379, [], 0, 5000)
+                await glide_client.migrate("127.0.0.1", refused_port, [], 0, 1000)
 
             # Multi-key NOKEY: non-existent keys return NOKEY immediately (no connection made).
             non_existent1 = get_random_string(5)
             non_existent2 = get_random_string(5)
             result = await glide_client.migrate(
-                "invalid-host",
-                6379,
+                "127.0.0.1",
+                refused_port,
                 [non_existent1, non_existent2],
                 0,
-                5000,
+                1000,
             )
             assert result == b"NOKEY"
 
@@ -12014,10 +12040,22 @@ class TestScripts:
             request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
         )
 
-        # Create a second client to kill the script
+        # Create a second client to kill the script. An unrouted SCRIPT KILL goes
+        # to every node and reports the last node's error, so it reports
+        # UNKILLABLE only when the script's node replies last. Send it to that
+        # node alone.
         test_client2 = await create_client(
-            request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=15000
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            request_timeout=15000,
+            addresses=(
+                None
+                if cluster_mode
+                else [get_standalone_address(request.config.getoption("--tls"))]
+            ),
         )
+        key = get_random_string(5)
 
         # Add test for script_kill with writing script
         writing_script = Script("""
@@ -12029,12 +12067,17 @@ class TestScripts:
         """)
 
         async def run_writing_script():
-            await test_client.invoke_script(writing_script, keys=[get_random_string(5)])
+            await test_client.invoke_script(writing_script, keys=[key])
 
         async def attempt_kill_writing_script():
             async def kill_reports_unkillable() -> bool:
                 try:
-                    await test_client2.script_kill()
+                    if isinstance(test_client2, GlideClusterClient):
+                        await test_client2.script_kill(
+                            SlotKeyRoute(SlotType.PRIMARY, key)
+                        )
+                    else:
+                        await test_client2.script_kill()
                 except RequestError as e:
                     return "UNKILLABLE" in str(e)
                 return False

@@ -12,6 +12,7 @@ This directory contains composite actions shared across valkey-glide language re
   - [install-rust](#install-rust)
   - [install-protoc](#install-protoc)
   - [install-zig](#install-zig)
+  - [ensure-clean-tree](#ensure-clean-tree)
 - [Platform Support Matrix](#platform-support-matrix)
 - [Submodule Configuration](#submodule-configuration)
 - [Reusable Workflows](#reusable-workflows)
@@ -50,6 +51,7 @@ Installs platform-specific dependencies for valkey-glide builds. This is the pri
 | `target` | No | `x86_64-unknown-linux-gnu` | Build target (e.g., `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`) |
 | `engine-version` | No | `''` | Valkey engine version to install (optional) |
 | `language` | No | - | The language being built (optional, for language-specific setup) |
+| `protoc-version` | No | `install-protoc`'s default on non-musl targets | Request a specific protoc release. On musl, set this input to run the installer. |
 | `github-token` | Yes | - | GitHub token for API access (typically `${{ secrets.GITHUB_TOKEN }}`) |
 
 #### Behavior
@@ -64,7 +66,7 @@ Installs platform-specific dependencies for valkey-glide builds. This is the pri
 
 ### install-engine
 
-Installs and caches a specific Valkey server version for testing. Caching is based on the source version, the target platform, and the runner image.
+Installs and caches a specific Valkey server version for testing. The cache key uses the resolved Valkey commit, target platform, and runner image.
 
 **Location:** `.github/actions/install-engine/action.yml`
 
@@ -77,7 +79,7 @@ Installs and caches a specific Valkey server version for testing. Caching is bas
 
 #### Behavior
 
-- Computes a cache key from the source version, the target, the runner image, and (on macOS and Alpine) the TLS library
+- Resolves branches and tags to a commit SHA before looking up cached binaries
 - Restores from cache if available, otherwise builds from source
 - On macOS, builds against Homebrew `openssl@3` (installing it if missing)
 - Rebuilds from source when a restored binary cannot run on the current image
@@ -88,12 +90,14 @@ Installs and caches a specific Valkey server version for testing. Caching is bas
 #### Cache Key Format
 
 ```
-valkey-{version}-{target}-{image}[-{tls}]
+valkey-{commit}-{target}-{image}
 ```
 
-`{tls}` is `openssl3` on macOS and `openssl` on Alpine; other platforms have no suffix.
+`{commit}` is the full Valkey commit SHA. `{image}` includes the runner OS version and architecture, with an additional `-openssl3` suffix on macOS or `-openssl` on Alpine.
 
-Examples: `valkey-9.0.6-x86_64-unknown-linux-gnu-ubuntu24.04-x86_64`, `valkey-9.0.7-aarch64-apple-darwin-macos15-arm64-openssl3`
+For example, Valkey 7.2.5 on Ubuntu 24.04 x86_64 uses this key.
+
+`valkey-`[`26388270f197bce84817eea0a73d687d58442654`](https://github.com/valkey-io/valkey/commit/26388270f197bce84817eea0a73d687d58442654)`-x86_64-unknown-linux-gnu-ubuntu24.04-x86_64`
 
 #### Example Usage
 
@@ -308,6 +312,79 @@ jobs:
 
 ---
 
+### ensure-clean-tree
+
+Fails the job if the git worktree is not clean. Place it immediately after any step that could mutate the repository as a side effect (dependency resolution, code generation, lockfile refresh, formatters, test runs) to catch drift that would otherwise go unnoticed.
+
+**Location:** `.github/actions/ensure-clean-tree/action.yml`
+
+#### Inputs
+
+| Name | Required | Default | Description |
+|------|----------|---------|-------------|
+| `context` | No | `''` | Human-readable description of the preceding operation, printed in the failure message to make the log easier to triage |
+
+#### Behavior
+
+- Runs `git --no-optional-locks status --porcelain=v1 --untracked-files=all` from the workspace root
+- Passes silently if the output is empty
+- Otherwise prints the `context` (if provided), the first 200 lines of `git status --short`, and remediation hints, then exits `1`
+- Exits non-zero (git's own `128`) when git cannot read the repository, so a missing `.git` or an ownership refusal fails the step instead of passing it
+- **Untracked files count as dirty.** Any file created by the preceding steps must either be gitignored or live outside the repository (e.g. `$RUNNER_TEMP`), or the check will fail. Modified, deleted, and staged tracked files also fail the check.
+- Read-only: never modifies the worktree or index (`--no-optional-locks` stops `git status` from refreshing `.git/index`)
+- In a container job that runs as root, install git before `actions/checkout` so the checkout has a `.git` directory, and run `git config --global --add safe.directory "$GITHUB_WORKSPACE"` so git does not refuse the workspace as owned by another user
+
+#### When to Use
+
+Good fits:
+
+- After `cargo build --locked`, `npm ci`, `go mod tidy`, `pip install`, or similar, to prove the committed lockfiles are current
+- After `protoc`, `cbindgen`, or other generators, to prove generated sources are checked in
+- After lint/format steps run in `--check` mode
+- After a test suite, to catch tests that write into the source tree
+
+Poor fits:
+
+- Steps that intentionally modify tracked files as part of a release (version bumps, generated manifests). For those, use a scoped allowlist check instead of this action: collect every changed path with `.github/scripts/changed-paths.sh` (staged changes, unstaged changes and non-ignored untracked files, NUL-separated; it exits non-zero if git cannot read the repository) and fail on any path outside the expected set. Read it from a file rather than a process substitution so a git failure stops the step.
+- Jobs where `actions/download-artifact` or similar writes into the repository without a matching `.gitignore` entry. Either ignore the path or download outside the workspace.
+
+#### Example Usage
+
+```yaml
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Build
+        working-directory: glide-core
+        run: cargo build --release --locked
+
+      - name: Ensure build leaves the worktree clean
+        uses: ./.github/actions/ensure-clean-tree
+        with:
+          context: Cargo release build
+```
+
+Example failure output:
+
+```
+::error::Dirty worktree detected after a mutation-prone operation.
+Context: Cargo release build
+::group::Worktree status, including untracked files (first 200 entries)
+ M Cargo.lock
+?? generated/foo.rs
+::endgroup::
+Modified or deleted tracked files: reproduce the operation locally and commit the regenerated files or lockfiles intentionally.
+Untracked files (?? entries): add them to .gitignore if they are build byproducts, or write them outside the repository (e.g. $RUNNER_TEMP).
+If the changes are unintended, fix the operation so it leaves the worktree clean.
+```
+
+---
+
 ## Platform Support Matrix
 
 | Action | Ubuntu | macOS | Windows | Amazon Linux | Alpine/MUSL |
@@ -318,12 +395,13 @@ jobs:
 | install-rust | ✓ | ✓ | ✓ | ✓ | ✓ |
 | install-protoc | ✓ | ✓ | ✓ | ✓ | ✓ |
 | install-zig | ✓ | ✓ | ✓ | ✓ | ✓ |
+| ensure-clean-tree | ✓ | ✓ | ✓ (bash) | ✓ | ✓ |
 
 **Notes:**
 - **Windows:** Uses WSL (Windows Subsystem for Linux) for Valkey server operations
 - **Windows ARM64:** Valkey server installation is skipped due to platform limitations
 - **start-valkey-docker:** Requires Linux due to Docker host networking requirements
-- **Alpine/MUSL:** Uses `apk` package manager; install-rust/install-protoc are skipped (handled differently)
+- **Alpine/MUSL:** Shared setup installs Rust separately and runs `install-protoc` only when the caller specifies `protoc-version`.
 
 ---
 

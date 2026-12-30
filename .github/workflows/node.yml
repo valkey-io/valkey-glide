@@ -23,6 +23,7 @@ on:
             - utils/package.json
             - utils/package-lock.json
             - .github/workflows/node.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-protoc/action.yml
@@ -50,6 +51,7 @@ on:
             - utils/package.json
             - utils/package-lock.json
             - .github/workflows/node.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-rust/action.yml
             - .github/actions/install-protoc/action.yml
@@ -220,6 +222,11 @@ jobs:
                   language-version: ${{ matrix.node }}
                   base-language-version: ${{ env.BASE_NODE_VERSION }}
 
+            - name: Ensure tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Node build and test
+
             - name: Upload test reports
               if: always()
               continue-on-error: true
@@ -331,6 +338,11 @@ jobs:
                   pnpm run test
               working-directory: ./node/hybrid-node-tests/pnpm-pubsub-test
 
+            - name: Ensure extra tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Node package-manager compatibility tests
+
             - name: Upload test reports
               if: always()
               continue-on-error: true
@@ -352,6 +364,10 @@ jobs:
               with:
                   cargo-toml-folder: ./node/rust-client
                   github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            - name: test node rust
+              working-directory: ./node/rust-client
+              run: cargo test --locked --lib
 
     get-containers:
         runs-on: ubuntu-24.04
@@ -463,6 +479,11 @@ jobs:
                   npm run build
                   npm run test
 
+            - name: Ensure container tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Node container build and test
+
             - name: Sanitize IMAGE variable
               # Replace `:` in the variable otherwise it can't be used in `upload-artifact`
               run: echo "SANITIZED_IMAGE=${{ matrix.host.IMAGE }}" | sed -r 's/:/-/g' >> "$GITHUB_ENV"
@@ -489,7 +510,7 @@ jobs:
         timeout-minutes: 120
         steps:
             - name: Configure AWS credentials
-              uses: aws-actions/configure-aws-credentials@7474bc4690e29a8392af63c5b98e7449536d5c3a # v4
+              uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
               with:
                   role-to-assume: ${{ secrets.AWS_CODEBUILD_ROLE_ARN }}
                   aws-region: us-east-1

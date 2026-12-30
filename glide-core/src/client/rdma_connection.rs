@@ -265,6 +265,10 @@ mod with_rdma {
             true
         }
 
+        fn kill(&self) {
+            self.inner.kill()
+        }
+
         fn connect<'a, T>(
             info: T,
             response_timeout: Duration,
