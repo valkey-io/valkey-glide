@@ -2175,13 +2175,20 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[case(ReadFrom::Primary, 1, 0)]
+    #[case(ReadFrom::PreferReplica, 0, 1)]
     #[serial_test::parallel]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_tracking_redirect_is_not_broadcast_to_replicas() {
-        let mocks = create_primary_mock_with_replicas(2);
+    fn test_tracking_redirect_uses_single_node(
+        #[case] read_from: ReadFrom,
+        #[case] primary_requests: u16,
+        #[case] replica_requests: u16,
+    ) {
+        let mocks = create_primary_mock_with_replicas(1);
         let addresses = get_mock_addresses(&mocks);
-        let connection_request =
+        let mut connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
+        connection_request.read_from = read_from.into();
         let mut cmd = redis::cmd("CLIENT");
         cmd.arg("TRACKING").arg("ON").arg("REDIRECT").arg(42);
         for mock in &mocks {
@@ -2193,13 +2200,11 @@ mod standalone_client_tests {
                 StandaloneClient::create_client(connection_request.into(), None, None, None)
                     .await
                     .unwrap();
-            let err = client.send_command(&cmd).await.unwrap_err();
-            assert_eq!(err.kind(), redis::ErrorKind::ClientError);
+            assert_eq!(client.send_command(&cmd).await, Ok(Value::Okay));
         });
 
-        for mock in mocks {
-            assert_eq!(mock.get_number_of_received_commands(), 0);
-        }
+        assert_eq!(mocks[0].get_number_of_received_commands(), primary_requests);
+        assert_eq!(mocks[1].get_number_of_received_commands(), replica_requests);
     }
 
     #[rstest]

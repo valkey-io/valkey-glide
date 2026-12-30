@@ -1111,9 +1111,6 @@ impl StandaloneClient {
         cmd: &redis::Cmd,
         response_policy: Option<ResponsePolicy>,
     ) -> RedisResult<Value> {
-        if self.inner.nodes.len() > 1 {
-            cluster_routing::check_broadcast(cmd)?;
-        }
         let requests = self
             .inner
             .nodes
@@ -1250,7 +1247,9 @@ impl StandaloneClient {
             reject_write_command(cmd_bytes)?;
         }
 
-        if RoutingInfo::is_all_nodes(cmd_bytes) {
+        // Standalone callers cannot specify a route. Keep their single-node
+        // read strategy for REDIRECT because client IDs are server-local.
+        if RoutingInfo::is_all_nodes(cmd_bytes) && !cluster_routing::is_tracking_redirect(cmd) {
             let response_policy = ResponsePolicy::for_command(cmd_bytes);
             if matches!(cmd_bytes, b"SELECT" | b"RESET") {
                 return self

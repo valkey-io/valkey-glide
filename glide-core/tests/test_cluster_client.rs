@@ -118,6 +118,53 @@ mod cluster_client_tests {
         });
     }
 
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_script_debug_no_clears_all_primaries() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics_internal(TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                shared_server: true,
+                ..Default::default()
+            })
+            .await;
+            let client = &mut test_basics.client;
+            let primaries = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllMasters, None));
+            let hash = client
+                .send_command(redis::cmd("SCRIPT").arg("LOAD").arg("return 1"), None)
+                .await
+                .unwrap();
+            let hash = redis::from_owned_redis_value::<String>(hash).unwrap();
+
+            // Enable on all three connections so a random reset always misses at least two.
+            let enabled = client
+                .send_command(
+                    redis::cmd("SCRIPT").arg("DEBUG").arg("YES"),
+                    Some(primaries.clone()),
+                )
+                .await
+                .unwrap();
+            let enabled = node_entries(enabled);
+            assert_eq!(enabled.len(), 3);
+            assert!(enabled.values().all(|value| *value == Value::Okay));
+
+            let reset = client
+                .send_command(redis::cmd("SCRIPT").arg("DEBUG").arg("NO"), None)
+                .await
+                .unwrap();
+            assert_eq!(reset, Value::Okay);
+
+            // EVALSHA fails on any connection still in debug mode.
+            let replies = client
+                .send_command(redis::cmd("EVALSHA").arg(hash).arg(0), Some(primaries))
+                .await
+                .unwrap();
+            let replies = node_entries(replies);
+            assert_eq!(replies.len(), 3);
+            assert!(replies.values().all(|value| *value == Value::Int(1)));
+        });
+    }
+
     /// A pooled IAM client's re-AUTH goes to every node, but a transaction is
     /// open on one: that node's QUEUED must fail the borrow instead of hiding
     /// behind the other nodes' OK. The transaction is opened on each node in

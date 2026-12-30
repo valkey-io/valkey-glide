@@ -728,9 +728,8 @@ impl ResponsePolicy {
     }
 }
 
-/// Reject a redirect before sending it to several servers. Client IDs are
-/// local to each server, so the same ID can identify unrelated clients.
-pub fn check_broadcast(cmd: &impl Routable) -> RedisResult<()> {
+/// A CLIENT TRACKING redirect targets a client ID local to one server.
+pub fn is_tracking_redirect(cmd: &impl Routable) -> bool {
     if !cmd
         .arg_idx(0)
         .is_some_and(|s| s.eq_ignore_ascii_case(b"CLIENT"))
@@ -738,7 +737,7 @@ pub fn check_broadcast(cmd: &impl Routable) -> RedisResult<()> {
             .arg_idx(1)
             .is_some_and(|s| s.eq_ignore_ascii_case(b"TRACKING"))
     {
-        return Ok(());
+        return false;
     }
 
     // CLIENT TRACKING ON [REDIRECT id] [BCAST] [PREFIX prefix] ...
@@ -746,17 +745,24 @@ pub fn check_broadcast(cmd: &impl Routable) -> RedisResult<()> {
     let mut index = 3;
     while let Some(arg) = cmd.arg_idx(index) {
         if arg.eq_ignore_ascii_case(b"REDIRECT") {
-            return Err((
-                ErrorKind::ClientError,
-                "CLIENT TRACKING REDIRECT requires a single-node route",
-            )
-                .into());
+            return true;
         }
         index += if arg.eq_ignore_ascii_case(b"PREFIX") {
             2
         } else {
             1
         };
+    }
+    false
+}
+
+pub(crate) fn check_broadcast(cmd: &impl Routable) -> RedisResult<()> {
+    if is_tracking_redirect(cmd) {
+        return Err((
+            ErrorKind::ClientError,
+            "CLIENT TRACKING REDIRECT requires a single-node route",
+        )
+            .into());
     }
     Ok(())
 }
@@ -1133,6 +1139,18 @@ impl RoutingInfo {
 
             RouteBy::MultiShard(arg_pattern) => multi_shard(r, cmd, 1, arg_pattern),
 
+            // Debug mode belongs to the connection. A random reset can leave another
+            // connection rejecting EVALSHA. Keep YES and SYNC on a single node.
+            RouteBy::Random
+                if cmd == b"SCRIPT DEBUG"
+                    && r.arg_idx(2)
+                        .is_some_and(|mode| mode.eq_ignore_ascii_case(b"NO")) =>
+            {
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllNodes,
+                    Some(ResponsePolicy::AllSucceeded),
+                )))
+            }
             RouteBy::Random => Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)),
 
             RouteBy::RandomPrimary => Some(RoutingInfo::SingleNode(
@@ -2905,6 +2923,9 @@ mod tests_routing {
             (cmd("CLUSTER").arg("ADDSLOTSRANGE").arg(0).arg(42), &random),
             (cmd("CLUSTER").arg("NEWSUBCOMMAND"), &random),
             (cmd("FUNCTION").arg("DUMP"), &random),
+            (cmd("SCRIPT").arg("DEBUG").arg("YES"), &random),
+            (cmd("SCRIPT").arg("DEBUG").arg("SYNC"), &random),
+            (cmd("script").arg("debug").arg("No"), &all_nodes),
             (cmd("XGROUP").arg("HELP"), &random),
             (cmd("ACL").arg("LOAD"), &all_nodes),
             (cmd("CLIENT").arg("CACHING").arg("YES"), &all_nodes),
