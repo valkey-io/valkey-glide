@@ -1638,7 +1638,7 @@ func (suite *GlideTestSuite) TestFailover() {
 	}, 10*time.Second, 100*time.Millisecond, "Timed out waiting for initial master role")
 
 	// Execute failover — returns OK immediately
-	result, err := client.Failover(ctx)
+	result, err := client.FailoverWithOptions(ctx, options.NewFailoverOptionsWithTimeout(10000))
 	suite.Require().NoError(err)
 	suite.Equal("OK", result)
 
