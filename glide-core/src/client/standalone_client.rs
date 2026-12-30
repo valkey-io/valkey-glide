@@ -11,7 +11,8 @@ use glide_logger::log_warn;
 use glide_telemetry::Telemetry;
 use redis::aio::ConnectionLike;
 use redis::cluster_routing::{
-    self, ResponsePolicy, Routable, RoutingInfo, SingleNodeRoutingInfo, SlotAddr, is_readonly_cmd,
+    self, ResponsePolicy, Routable, RoutingInfo, SingleNodeRoutingInfo, SlotAddr, is_cursor_cmd,
+    is_readonly_cmd,
 };
 use redis::{AddressResolver, PushInfo, RedisError, RedisResult, RetryStrategy, Value};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
@@ -170,6 +171,8 @@ struct DropWrapper {
     /// The TLS certificate material this client connected with, so scoped
     /// connections can inherit it (see [`super::InheritedCertMaterial`]).
     cert_material: super::InheritedCertMaterial,
+    /// The nodes' errors from creation, if any failed to connect.
+    connect_errors: Option<String>,
 }
 
 impl Drop for DropWrapper {
@@ -502,7 +505,10 @@ impl StandaloneClient {
                     .map_err(|err| (address.endpoint(), err))
                 }
             })
-            .buffer_unordered(node_count);
+            // In order, so that `nodes` follows the configured addresses.
+            // Static mode treats the first one as the primary, and read-only
+            // mode uses the first one that connected.
+            .buffered(node_count);
 
         let mut nodes = Vec::with_capacity(node_count);
         let mut addresses_and_errors = Vec::with_capacity(node_count);
@@ -737,7 +743,12 @@ impl StandaloneClient {
                     addresses_and_errors,
                 ));
             }
-            0 // primary_index won't be used for writes in read-only mode
+            // There is no primary, so use the first node that connected. Cursor commands,
+            // which must stay on one node, go to it.
+            nodes
+                .iter()
+                .position(ReconnectingConnection::is_connected)
+                .unwrap_or(0)
         } else {
             // Normal mode requires a primary
             match primary_index {
@@ -745,6 +756,23 @@ impl StandaloneClient {
                 None => {
                     let mut errors = addresses_and_errors;
                     if errors.is_empty() {
+                        // Every node connected and replied, but none reported `role:master`.
+                        // Show what each provided node answered so the cause is visible; a
+                        // `None` entry means its reply was not text. `nodes` and
+                        // `replication_infos` line up for the provided addresses; nodes found by
+                        // discovery come after them and have no entry here.
+                        let replies = nodes
+                            .iter()
+                            .zip(&replication_infos)
+                            .map(|(node, info)| {
+                                format!(
+                                    "{}: {}",
+                                    node.node_address(),
+                                    describe_replication_info(info.as_deref())
+                                )
+                            })
+                            .collect::<Vec<_>>()
+                            .join("; ");
                         errors.insert(
                             0,
                             (
@@ -752,6 +780,7 @@ impl StandaloneClient {
                                 RedisError::from((
                                     redis::ErrorKind::ClientError,
                                     "No primary node found",
+                                    format!("INFO REPLICATION replies: {replies}"),
                                 )),
                             ),
                         )
@@ -769,6 +798,12 @@ impl StandaloneClient {
                 ),
             );
         }
+        let connect_errors = (!addresses_and_errors.is_empty()).then(|| {
+            format!(
+                "{:?}",
+                StandaloneClientConnectionError::FailedConnection(addresses_and_errors)
+            )
+        });
         let read_from = if read_only && read_from_option.is_none() {
             // Default to PreferReplica when read_only=true and no ReadFrom specified
             ReadFrom::PreferReplica {
@@ -800,8 +835,24 @@ impl StandaloneClient {
                 read_only,
                 _cert_material_manager: cert_material_manager,
                 cert_material,
+                connect_errors,
             }),
         })
+    }
+
+    /// Fails with the nodes' connect errors unless a node has a live connection.
+    pub(super) fn ensure_connected_node(&self) -> RedisResult<()> {
+        if self.inner.nodes.iter().any(|n| n.try_get_live().is_some()) {
+            return Ok(());
+        }
+        Err(RedisError::from((
+            redis::ErrorKind::IoError,
+            "No node connected",
+            self.inner
+                .connect_errors
+                .clone()
+                .unwrap_or_else(|| "every node failed to connect".to_string()),
+        )))
     }
 
     /// The TLS certificate material this client connected with. Read when a
@@ -1068,10 +1119,18 @@ impl StandaloneClient {
 
         // TODO - once Value::Error will be merged, these will need to be updated to handle this new value.
         match response_policy {
+            // Every node succeeded: return the primary's reply. A transaction is
+            // open on the primary only, so its QUEUED mustn't hide behind a
+            // replica's OK (the IAM borrow re-AUTH checks for it).
             Some(ResponsePolicy::AllSucceeded) => {
-                future::try_join_all(requests)
-                    .await
-                    .map(|mut results| results.pop().unwrap()) // unwrap is safe, since at least one function succeeded
+                let primary = self.inner.primary_index;
+                future::try_join_all(requests).await.map(|mut results| {
+                    if primary < results.len() {
+                        results.swap_remove(primary)
+                    } else {
+                        results.pop().unwrap() // unwrap is safe, since at least one function succeeded
+                    }
+                })
             }
             Some(ResponsePolicy::OneSucceeded) => future::select_ok(requests.map(Box::pin))
                 .await
@@ -1197,8 +1256,11 @@ impl StandaloneClient {
             }
             return self.send_request_to_all_nodes(cmd, response_policy).await;
         }
-        self.send_request_to_single_node(cmd, is_readonly_cmd(cmd_bytes))
-            .await
+        self.send_request_to_single_node(
+            cmd,
+            is_readonly_cmd(cmd_bytes) && !uses_cursor(cmd, cmd_bytes),
+        )
+        .await
     }
 
     /// Sends a batch to one node. A non-atomic batch of only read-only commands
@@ -1710,9 +1772,12 @@ fn requires_primary_pipeline_routing(command: &redis::Cmd, command_name: &[u8]) 
                 | b"SHUTDOWN"
                 | b"SPUBLISH"
         )
-        // Cursor commands: the next call must reach the same node, and a
-        // round-robin strategy may pick another replica.
-        || matches!(command_name, b"SCAN" | b"HSCAN" | b"SSCAN" | b"ZSCAN")
+        || uses_cursor(command, command_name)
+}
+/// Whether the next call of `command` must reach the node that issued its cursor, which a
+/// round-robin read strategy cannot guarantee.
+fn uses_cursor(command: &redis::Cmd, command_name: &[u8]) -> bool {
+    is_cursor_cmd(command_name)
         // `FT.AGGREGATE ... WITHCURSOR`, which cluster routing sends to a primary.
         || (matches!(command_name, b"FT.AGGREGATE" | b"FT.SEARCH")
             && matches!(
@@ -1776,6 +1841,33 @@ fn parse_primary_address(replication_info: &str) -> Option<NodeAddress> {
         }),
         _ => None,
     }
+}
+
+/// Describe a node's INFO REPLICATION reply for the "No primary node found" error, keeping
+/// only the fields that explain the missing primary.
+fn describe_replication_info(replication_info: Option<&str>) -> String {
+    // `master_sync_in_progress` tells a replica in a full sync, whose link is also down,
+    // apart from one whose primary is gone.
+    const FIELDS: [&str; 5] = [
+        "role:",
+        "master_host:",
+        "master_port:",
+        "master_link_status:",
+        "master_sync_in_progress:",
+    ];
+    let Some(info) = replication_info else {
+        return "<reply is not text>".to_string();
+    };
+    let fields = info
+        .lines()
+        .map(str::trim)
+        .filter(|line| FIELDS.iter().any(|field| line.starts_with(field)))
+        .collect::<Vec<_>>();
+    if fields.is_empty() {
+        // For example a Sentinel, which answers INFO REPLICATION with an empty string.
+        return "<reply has no replication fields>".to_string();
+    }
+    fields.join(", ")
 }
 
 /// Check if replication info indicates a primary node.

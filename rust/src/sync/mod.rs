@@ -30,9 +30,14 @@ pub use pipeline::PipelineExt;
 fn runtime() -> &'static Runtime {
     static RUNTIME: OnceLock<Runtime> = OnceLock::new();
     RUNTIME.get_or_init(|| {
-        Builder::new_multi_thread()
-            .enable_all()
-            .thread_name("glide-sync")
+        let mut builder = Builder::new_multi_thread();
+        builder.enable_all().thread_name("glide-sync");
+        // Without GLIDE_TOKIO_WORKER_THREADS, Tokio picks the count (TOKIO_WORKER_THREADS, then
+        // the CPU count).
+        if let Some(count) = glide_core::worker_pool::tokio_worker_threads_override() {
+            builder.worker_threads(count);
+        }
+        builder
             .build()
             .expect("failed to build the shared GLIDE sync runtime")
     })

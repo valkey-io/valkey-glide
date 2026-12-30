@@ -137,6 +137,7 @@ jobs:
         if: (github.repository_owner == 'valkey-io' && github.event_name == 'schedule') || (github.event_name == 'workflow_dispatch' && inputs.go == true)
         uses: ./.github/workflows/go.yml
         with:
+            ffi-lint-covered: ${{ github.event_name == 'schedule' || inputs.ffi }}
             full-matrix: ${{ inputs.full-matrix }}
             run-with-macos: ${{ inputs.run-with-macos }}
         name: Run CI for go client

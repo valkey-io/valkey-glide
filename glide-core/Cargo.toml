@@ -91,14 +91,16 @@ glide-core = { path = ".", features = ["socket-layer", "test-util"] }
 # External dependencies
 criterion = { version = "^0.8", features = ["html_reports", "async_tokio"] }
 ctor = "0.10"
-gungraun = "0.19"
+gungraun = "0.20"
 rsevents = "0.3.1"
-rstest = "^0.27"
+rstest = "^0.29"
 rustls = { version = "0.23", features = ["aws-lc-rs"]}
 serial_test = "4"
 socket2 = "0.6"
 tempfile = "3.3.0"
 tokio = { version = "1", features = ["rt-multi-thread", "test-util"] }
+tracing = "0.1"
+tracing-subscriber = "0.3.17"
 which = "8"
 
 [lints.rust]
