@@ -75,6 +75,7 @@ func monitorCallback(
 
 	args := []string{}
 	if argsJsonLen > 0 && argsJson != nil {
+		// The bytes are borrowed from Rust and freed after this callback returns; json.Unmarshal copies what it keeps.
 		jsonBytes := unsafe.Slice((*byte)(argsJson), int(argsJsonLen))
 		_ = json.Unmarshal(jsonBytes, &args)
 	}
