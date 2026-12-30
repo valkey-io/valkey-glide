@@ -276,6 +276,35 @@ fn read_from_az_affinity_all_nodes_carries_az() {
     );
 }
 
+#[tokio::test]
+async fn connect_rejects_az_affinity_with_blank_az() {
+    for az in ["", " \t\n "] {
+        for read_from in [
+            ReadFrom::AZAffinity(az.into()),
+            ReadFrom::AZAffinityReplicasAndPrimary(az.into()),
+            ReadFrom::AZAffinityAllNodes(az.into()),
+        ] {
+            // Nothing listens on port 1, so any error other than the configuration
+            // check is a connection error.
+            let standalone = crate::GlideClient::connect(
+                GlideClientConfiguration::with_address("127.0.0.1", 1).read_from(read_from.clone()),
+            )
+            .await;
+            let cluster = crate::GlideClusterClient::connect(
+                GlideClusterClientConfiguration::with_address("127.0.0.1", 1)
+                    .read_from(read_from.clone()),
+            )
+            .await;
+            for (mode, err) in [("standalone", standalone.err()), ("cluster", cluster.err())] {
+                assert!(
+                    matches!(err, Some(crate::GlideError::Configuration(_))),
+                    "{mode} {read_from:?}: {err:?}"
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn read_from_from_conversions() {
     assert_eq!(ReadFrom::Primary.to_core(), CoreReadFrom::Primary);

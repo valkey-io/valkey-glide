@@ -234,6 +234,7 @@ pub struct GlideClient {
 impl GlideClient {
     /// Connect using the given standalone configuration.
     pub async fn connect(config: GlideClientConfiguration) -> ValkeyResult<Self> {
+        config.read_from.validate()?;
         let request = config.to_request();
         let has_subs = config
             .pubsub_subscriptions
@@ -342,6 +343,7 @@ pub struct GlideClusterClient {
 impl GlideClusterClient {
     /// Connect using the given cluster configuration.
     pub async fn connect(config: GlideClusterClientConfiguration) -> ValkeyResult<Self> {
+        config.read_from.validate()?;
         let request = config.to_request();
         let has_subs = config
             .pubsub_subscriptions
