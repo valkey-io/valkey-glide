@@ -349,7 +349,10 @@ impl BatchRouting<'_> {
     /// order, or all bounce with MOVED and are retried in order, and a read from the primary never
     /// misses an earlier write (#7950), unless, under a replica read strategy, that node is a
     /// replica, because no primary is connected or the node was demoted before the batch reached
-    /// it.
+    /// it. A command that may not go to the recorded node, such as an RDMA transfer, a command
+    /// routed by a slot argument, a script called with no keys or, when that node is a READONLY
+    /// replica, a key scan, looks its owner up on its own, so it can run before the slot's earlier
+    /// commands that bounce off the recorded node.
     async fn fallback_node<C>(
         &mut self,
         pipeline_map: &NodePipelineMap<C>,

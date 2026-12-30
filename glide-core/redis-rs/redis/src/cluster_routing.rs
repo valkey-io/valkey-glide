@@ -1220,8 +1220,9 @@ pub(crate) enum OtherNodes {
     /// Any node: a node that does not own the slot redirects the command with MOVED. A key-based
     /// command called with a key, or a command with no name to route by.
     Redirect,
-    /// Any node not sent READONLY. Other nodes redirect the command, but a replica of its slot
-    /// that was sent READONLY answers it itself, with a cursor it did not issue: a key scan.
+    /// Any primary, and any node not sent READONLY, as these redirect the command. A replica of
+    /// its slot that was sent READONLY answers it itself, with a cursor it did not issue: a key
+    /// scan.
     NotReadonly,
     /// No node: other nodes answer the command from their own data or config, as for CLUSTER
     /// COUNTKEYSINSLOT, a script called with no keys or `SCAN`. An RDMA transfer is here too,
