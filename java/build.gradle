@@ -58,8 +58,13 @@ subprojects {
     java {
         toolchain {
             languageVersion.set(JavaLanguageVersion.of(11))
-            // Only specify vendor for non-container environments to allow flexibility in CI containers
-            if (!System.getenv("GLIDE_CONTAINER_BUILD")) {
+            if (System.getenv("GLIDE_CONTAINER_BUILD")) {
+                // Container jobs bring their own distro JDK 11; use whichever one they installed.
+            } else if (System.getenv("GITHUB_ACTIONS") == "true") {
+                // CI installs Corretto with setup-java. Without a vendor, Gradle prefers the
+                // runner image's preinstalled Temurin, or downloads Temurin through foojay.
+                vendor = JvmVendorSpec.AMAZON
+            } else {
                 vendor = JvmVendorSpec.ADOPTIUM // Temurin
             }
         }

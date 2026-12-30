@@ -113,10 +113,19 @@ jobs:
 
             - uses: gradle/actions/wrapper-validation@v4
 
-            - name: Set up JDK ${{ matrix.java }}
-              uses: actions/setup-java@v4
+            # Gradle compiles and runs the tests on its JDK 11 toolchain (java/build.gradle).
+            # Install Corretto 11 here so Gradle finds it instead of downloading one.
+            - name: Set up JDK 11 (Gradle toolchain)
+              if: matrix.java != '11'
+              uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
+                  java-version: 11
+
+            - name: Set up JDK ${{ matrix.java }}
+              uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+              with:
+                  distribution: "corretto"
                   java-version: ${{ matrix.java }}
 
             - name: Install shared software dependencies
@@ -199,10 +208,19 @@ jobs:
                   echo "Job running with the following matrix configuration:"
                   echo "${{ toJson(matrix) }}"
 
-            - name: Set up JDK ${{ matrix.java }}
-              uses: actions/setup-java@v4
+            # Gradle compiles and runs the tests on its JDK 11 toolchain (java/build.gradle).
+            # Install Corretto 11 here so Gradle finds it instead of downloading one.
+            - name: Set up JDK 11 (Gradle toolchain)
+              if: matrix.java != '11'
+              uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
+                  java-version: 11
+
+            - name: Set up JDK ${{ matrix.java }}
+              uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+              with:
+                  distribution: "corretto"
                   java-version: ${{ matrix.java }}
 
             - name: Install shared software dependencies
@@ -290,7 +308,9 @@ jobs:
                   echo "GLIDE_CONTAINER_BUILD=true" >> $GITHUB_ENV
                   if [[ "${{ matrix.host.OS }}" == "amazon-linux" ]]; then
                     yum update -y
-                    yum install -y git tar java-${{ matrix.java }}-amazon-corretto-devel.x86_64
+                    # Also install Corretto 11, Gradle's compile and test toolchain (java/build.gradle).
+                    # Without it, Gradle downloads a Temurin 11 through foojay.
+                    yum install -y git tar java-${{ matrix.java }}-amazon-corretto-devel.x86_64 java-11-amazon-corretto-devel.x86_64
                     # Set JAVA_HOME to use the installed JDK
                     export JAVA_HOME=/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto.x86_64
                     echo "JAVA_HOME=/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto.x86_64" >> $GITHUB_ENV
@@ -410,10 +430,13 @@ jobs:
             - uses: actions/checkout@v4
 
             - name: Set up JDK
-              uses: actions/setup-java@v4
+              uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: "temurin"
-                  java-version: 17
+                  distribution: "corretto"
+                  # 11 is Gradle's compile and test toolchain (java/build.gradle); 17 runs Gradle.
+                  java-version: |
+                      11
+                      17
 
             - name: Install protoc (protobuf)
               uses: arduino/setup-protoc@v3
