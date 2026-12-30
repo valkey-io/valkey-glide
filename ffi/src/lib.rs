@@ -439,23 +439,32 @@ pub type AddressResolverCallback = Option<
 /// whether [`stop_foreign_callbacks`] has stopped new ones.
 static FOREIGN_CALLBACKS: ForeignCallbacks = ForeignCallbacks::new();
 
-/// Counts the foreign callbacks running in the low bits; [`ForeignCallbacks::STOPPED`] marks a
-/// stop.
-struct ForeignCallbacks(std::sync::atomic::AtomicUsize);
+/// Counts the foreign callbacks running, spread over cache-line sized shards so that threads
+/// running callbacks at the same time do not contend on one counter.
+struct ForeignCallbacks {
+    stopped: AtomicBool,
+    running: [RunningCount; ForeignCallbacks::SHARDS],
+}
+
+#[repr(align(128))]
+struct RunningCount(std::sync::atomic::AtomicUsize);
 
 /// A started foreign callback. Dropping it, also when the callback unwinds, ends it.
-struct RunningForeignCallback<'a>(&'a ForeignCallbacks);
+struct RunningForeignCallback<'a>(&'a std::sync::atomic::AtomicUsize);
 
 impl ForeignCallbacks {
-    const STOPPED: usize = 1 << (usize::BITS - 1);
+    const SHARDS: usize = 64;
 
     const fn new() -> Self {
-        Self(std::sync::atomic::AtomicUsize::new(0))
+        Self {
+            stopped: AtomicBool::new(false),
+            running: [const { RunningCount(std::sync::atomic::AtomicUsize::new(0)) }; Self::SHARDS],
+        }
     }
 
     /// Starts a callback, or returns `None` once callbacks are stopped.
     fn start(&self) -> Option<RunningForeignCallback<'_>> {
-        // A forked child keeps the count of the parent's running callbacks, whose threads it does
+        // A forked child keeps the counts of the parent's running callbacks, whose threads it does
         // not have, so its stop would wait for callbacks that never end. A flag, not a `Once`, so
         // a fork during the registration cannot leave the child blocked on it; registering twice
         // is harmless.
@@ -464,25 +473,38 @@ impl ForeignCallbacks {
             static RESET_IN_FORKED_CHILD: AtomicBool = AtomicBool::new(false);
             if !RESET_IN_FORKED_CHILD.load(Ordering::Acquire) {
                 extern "C" fn reset() {
-                    FOREIGN_CALLBACKS.0.store(0, Ordering::Release);
+                    FOREIGN_CALLBACKS.reset();
                 }
                 unsafe { libc::pthread_atfork(None, None, Some(reset)) };
                 RESET_IN_FORKED_CHILD.store(true, Ordering::Release);
             }
         }
-        if self.0.fetch_add(1, Ordering::AcqRel) & Self::STOPPED != 0 {
-            self.0.fetch_sub(1, Ordering::AcqRel);
+        thread_local! {
+            static SHARD: usize = {
+                static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+                NEXT.fetch_add(1, Ordering::Relaxed) % ForeignCallbacks::SHARDS
+            };
+        }
+        let running = &self.running[SHARD.with(|shard| *shard)].0;
+        // Paired with `stop`: either this load sees the stop, or `stop` sees this count.
+        running.fetch_add(1, Ordering::SeqCst);
+        if self.stopped.load(Ordering::SeqCst) {
+            running.fetch_sub(1, Ordering::Release);
             return None;
         }
-        Some(RunningForeignCallback(self))
+        Some(RunningForeignCallback(running))
     }
 
     /// Stops new callbacks and waits up to `timeout` for the running ones to end. Returns whether
     /// none is still running.
     fn stop(&self, timeout: std::time::Duration) -> bool {
-        self.0.fetch_or(Self::STOPPED, Ordering::AcqRel);
+        self.stopped.store(true, Ordering::SeqCst);
         let deadline = std::time::Instant::now().checked_add(timeout);
-        while self.0.load(Ordering::Acquire) != Self::STOPPED {
+        while self
+            .running
+            .iter()
+            .any(|count| count.0.load(Ordering::SeqCst) != 0)
+        {
             if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
                 return false;
             }
@@ -490,11 +512,21 @@ impl ForeignCallbacks {
         }
         true
     }
+
+    /// Allows callbacks again with none running. Only atomic stores, so a fork child handler can
+    /// run it.
+    #[cfg(unix)]
+    fn reset(&self) {
+        for count in &self.running {
+            count.0.store(0, Ordering::Relaxed);
+        }
+        self.stopped.store(false, Ordering::Release);
+    }
 }
 
 impl Drop for RunningForeignCallback<'_> {
     fn drop(&mut self) {
-        self.0.0.fetch_sub(1, Ordering::AcqRel);
+        self.0.fetch_sub(1, Ordering::Release);
     }
 }
 
