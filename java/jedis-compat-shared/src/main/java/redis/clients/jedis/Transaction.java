@@ -59,8 +59,7 @@ public class Transaction implements Closeable {
      */
     public Transaction(AbstractGlideJedis jedis) {
         this.jedis = jedis;
-        this.batch = new Batch(true); // true = atomic (transaction)
-        this.inMulti = true;
+        startBatch();
     }
 
     /**
@@ -120,7 +119,13 @@ public class Transaction implements Closeable {
         if (inMulti) {
             throw new IllegalStateException("Already in MULTI");
         }
-        this.batch = new Batch(true);
+        startBatch();
+    }
+
+    private void startBatch() {
+        Batch next = new Batch(true);
+        jedis.beginTransaction();
+        this.batch = next;
         this.inMulti = true;
     }
 

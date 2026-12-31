@@ -1289,7 +1289,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @see #close()
      */
     public void connect() {
-        checkNotClosed();
+        checkConnectionOpen();
         this.ensureInitialized();
         // No implementation required - connection is established in constructor.
         // This method exists solely for Jedis API compatibility.
@@ -1454,8 +1454,16 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         inTransaction = false;
     }
 
-    /** Check if the connection is not closed and throw exception if it is. */
+    /** Reject direct commands while the transaction owns the connection. */
     protected void checkNotClosed() {
+        checkConnectionOpen();
+        if (inTransaction) {
+            throw new IllegalStateException(
+                    "Cannot use Jedis when in Multi. Please use Transaction or reset jedis state.");
+        }
+    }
+
+    private void checkConnectionOpen() {
         if (closed) {
             throw new JedisException("Connection is closed");
         }
@@ -1565,17 +1573,19 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @see <a href="https://valkey.io/commands/multi/">valkey.io</a>
      */
     public synchronized Transaction multi() {
-        checkNotClosed();
+        return new Transaction(this);
+    }
+
+    synchronized void beginTransaction() {
+        checkConnectionOpen();
         ensureInitialized();
 
         if (inTransaction) {
             throw new JedisException("Already in transaction mode");
         }
 
-        // Transaction owns its own Batch; we only track inTransaction to prevent nested multi()
+        // Transaction owns the batch until exec or discard resets the state.
         inTransaction = true;
-
-        return new Transaction(this);
     }
 
     /**
