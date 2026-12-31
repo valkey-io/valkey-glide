@@ -175,18 +175,26 @@ jobs:
 
             - uses: gradle/actions/wrapper-validation@9c971963bec38e04b3d30dcc455b5382be2fdbfb # v6.3.0
 
+            # Gradle compiles and runs the tests on its JDK 11 toolchain (java/build.gradle).
+            # Install Corretto 11 here so Gradle finds it instead of downloading one.
+            - name: Set up JDK 11 (Gradle toolchain)
+              if: matrix.java != '8' && matrix.java != '11'
+              uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+              with:
+                  distribution: "corretto"
+                  java-version: 11
+
             - name: Set up JDK ${{ matrix.java }}
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  # Temurin doesn't have Java 8; use corretto (or zulu for ARM64 macOS)
-                  distribution: ${{ matrix.java == '8' && (runner.arch == 'ARM64' && runner.os == 'macOS' && 'zulu' || 'corretto') || 'temurin' }}
+                  distribution: "corretto"
                   java-version: ${{ matrix.java }}
 
             - name: Set up JDK 11 (for Java 8 compilation)
               if: matrix.java == '8'
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: ${{ runner.arch == 'ARM64' && runner.os == 'macOS' && 'zulu' || 'temurin' }}
+                  distribution: "corretto"
                   java-version: 11
 
             - name: Install shared software dependencies
@@ -238,7 +246,7 @@ jobs:
                       fi
                   else
                       if [[ "${{ matrix.java }}" == "8" ]]; then
-                          ./gradlew --build-cache --continue build test -x javadoc -PtestJava8=true ${{ runner.arch == 'ARM64' && runner.os == 'macOS' && '-Pjava8Vendor=AZUL' || '' }}
+                          ./gradlew --build-cache --continue build test -x javadoc -PtestJava8=true
                       else
                           ./gradlew --build-cache --continue build test -x javadoc
                       fi
@@ -301,18 +309,26 @@ jobs:
                   echo "Job running with the following matrix configuration:"
                   echo "${{ toJson(matrix) }}"
 
+            # Gradle compiles and runs the tests on its JDK 11 toolchain (java/build.gradle).
+            # Install Corretto 11 here so Gradle finds it instead of downloading one.
+            - name: Set up JDK 11 (Gradle toolchain)
+              if: matrix.java != '8' && matrix.java != '11'
+              uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+              with:
+                  distribution: "corretto"
+                  java-version: 11
+
             - name: Set up JDK ${{ matrix.java }}
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  # Temurin doesn't have Java 8; use corretto (or zulu for ARM64 macOS)
-                  distribution: ${{ matrix.java == '8' && (runner.arch == 'ARM64' && runner.os == 'macOS' && 'zulu' || 'corretto') || 'temurin' }}
+                  distribution: "corretto"
                   java-version: ${{ matrix.java }}
 
             - name: Set up JDK 11 (for Java 8 compilation)
               if: matrix.java == '8'
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: ${{ runner.arch == 'ARM64' && runner.os == 'macOS' && 'zulu' || 'temurin' }}
+                  distribution: "corretto"
                   java-version: 11
 
             - name: Install shared software dependencies
@@ -351,7 +367,7 @@ jobs:
                       if [[ "${{ matrix.host.OS }}" == "windows" ]]; then
                           ./gradlew.bat --build-cache :integTest:pubsubTest -PtestJava8=true
                       else
-                          ./gradlew --build-cache :integTest:pubsubTest -PtestJava8=true ${{ runner.arch == 'ARM64' && runner.os == 'macOS' && '-Pjava8Vendor=AZUL' || '' }}
+                          ./gradlew --build-cache :integTest:pubsubTest -PtestJava8=true
                       fi
                   else
                       if [[ "${{ matrix.host.OS }}" == "windows" ]]; then
@@ -386,7 +402,7 @@ jobs:
             - name: Set up JDK 11
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
                   java-version: 11
 
             - name: Install shared software dependencies
@@ -444,10 +460,16 @@ jobs:
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
+            - name: Set up JDK 11 (Gradle toolchain for the client build)
+              uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
+              with:
+                  distribution: "corretto"
+                  java-version: 11
+
             - name: Set up JDK 21
               uses: actions/setup-java@de7274f081f381c8f8158605e0321c36c376e2e6 # v6.0.1
               with:
-                  distribution: "temurin"
+                  distribution: "corretto"
                   java-version: 21
 
             - name: Install shared software dependencies
@@ -522,7 +544,9 @@ jobs:
                       echo "JAVA_HOME=/usr/lib/jvm/java-11-amazon-corretto" >> "$GITHUB_ENV"
                       echo "/usr/lib/jvm/java-11-amazon-corretto/bin" >> "$GITHUB_PATH"
                     else
-                      yum install -y git tar java-${{ matrix.java }}-amazon-corretto-devel
+                      # Also install Corretto 11, Gradle's compile and test toolchain (java/build.gradle).
+                      # Without it, Gradle downloads a Temurin 11 through foojay.
+                      yum install -y git tar java-${{ matrix.java }}-amazon-corretto-devel java-11-amazon-corretto-devel
                       export JAVA_HOME=/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto
                       echo "JAVA_HOME=/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto" >> "$GITHUB_ENV"
                       echo "/usr/lib/jvm/java-${{ matrix.java }}-amazon-corretto/bin" >> "$GITHUB_PATH"

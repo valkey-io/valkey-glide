@@ -3337,13 +3337,14 @@ mod cluster_async {
                 let rest_ids: Vec<_> = rest.iter().map(|(id, _, _, _)| id.clone()).collect();
 
                 // Connect through node0 (use node0 as initial node)
-                let client = redis::cluster::ClusterClientBuilder::new(vec![cluster.nodes[0].clone()])
-                        .use_protocol(use_protocol())
-                        // Force slots refresh to be immediate after MOVED error
-                        .slots_refresh_rate_limit(Duration::from_secs(0), 0)
-                        .refresh_topology_from_initial_nodes(refresh_topology_from_initial_nodes)
-                        .build()
-                        .unwrap();
+                let initial_nodes = vec![cluster.nodes[0].clone()];
+                let client = redis::cluster::ClusterClientBuilder::new(initial_nodes)
+                    .use_protocol(use_protocol())
+                    // Force slots refresh to be immediate after MOVED error
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                    .refresh_topology_from_initial_nodes(refresh_topology_from_initial_nodes)
+                    .build()
+                    .unwrap();
 
                 let mut conn = client
                     .get_async_connection(None, None, None, None)
@@ -3856,6 +3857,80 @@ mod cluster_async {
         );
     }
 
+    /// Runs a cluster scan against one node whose CLUSTER SLOTS reply gives it `ranges`, which
+    /// cover every slot only once each range is cut to slots 0-16383. The scan must finish after
+    /// one SCAN.
+    fn cluster_scan_keeps_slots_within_range(name: &'static str, ranges: &'static [(i64, i64)]) {
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |cmd: &[u8], _port| {
+            if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                let node = Value::Array(vec![
+                    Value::BulkString(name.as_bytes().to_vec().into()),
+                    Value::Int(6379),
+                ]);
+                return Err(Ok(Value::Array(
+                    ranges
+                        .iter()
+                        .map(|&(start, end)| {
+                            Value::Array(vec![Value::Int(start), Value::Int(end), node.clone()])
+                        })
+                        .collect(),
+                )));
+            }
+            respond_startup(name, cmd)?;
+            if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"INFO") {
+                return Err(Ok(Value::BulkString(
+                    b"cluster_my_epoch:1\r\n".to_vec().into(),
+                )));
+            }
+            if contains_slice(cmd, b"SCAN") {
+                return Err(Ok(Value::Array(vec![
+                    Value::BulkString(b"0".to_vec().into()),
+                    Value::Array(vec![]),
+                ])));
+            }
+            panic!("unexpected command: {}", String::from_utf8_lossy(cmd));
+        });
+        let (scan_state, _) = runtime
+            .block_on(
+                connection
+                    .cluster_scan(redis::ScanStateRC::new(), redis::ClusterScanArgs::default()),
+            )
+            .unwrap();
+        assert!(scan_state.is_finished(), "one SCAN should finish the scan");
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_skips_slot_range_past_the_last_slot() {
+        cluster_scan_keeps_slots_within_range(
+            "test_async_cluster_scan_skips_slot_range_past_the_last_slot",
+            &[(0, 16383), (16384, 16400)],
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_keeps_slots_of_range_ending_past_the_last_slot() {
+        cluster_scan_keeps_slots_within_range(
+            "test_async_cluster_scan_keeps_slots_of_range_ending_past_the_last_slot",
+            &[(0, 15999), (16000, 65535)],
+        );
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_scan_keeps_slots_of_range_starting_below_slot_zero() {
+        cluster_scan_keeps_slots_within_range(
+            "test_async_cluster_scan_keeps_slots_of_range_starting_below_slot_zero",
+            &[(-1, 100), (101, 16383)],
+        );
+    }
+
     /// Runs one `cluster_scan` against a mock cluster whose SCAN finds no connection
     /// `failures` times. With `move_slots`, each failure also moves every slot to the other
     /// node, so each refresh sends the scan somewhere new. With `epoch_reread_fails`, the
@@ -4102,8 +4177,8 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder(vec![&*format!("redis://{name}")])
-                    .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
-                    .read_from_replicas(), // Allow reads from replicas
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
+                .read_from_replicas(), // Allow reads from replicas
             name,
             move |cmd: &[u8], port| {
                 if contains_slice(cmd, b"PING")
@@ -4322,8 +4397,8 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder(vec![&*format!("redis://{name}")])
-            .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
-            .read_from_replicas(), // Allow reads from replicas
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
+                .read_from_replicas(), // Allow reads from replicas
             name,
             move |cmd: &[u8], port| {
                 if contains_slice(cmd, b"PING")
@@ -4443,8 +4518,8 @@ mod cluster_async {
             ..
         } = MockEnv::with_client_builder(
             ClusterClient::builder(vec![&*format!("redis://{name}")])
-                    .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
-                    .read_from_replicas(), // Allow reads from replicas
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0) // Rate limiter to disable slot refresh
+                .read_from_replicas(), // Allow reads from replicas
             name,
             move |cmd: &[u8], port| {
                 if contains_slice(cmd, b"PING")
@@ -4612,6 +4687,68 @@ mod cluster_async {
 
         // Assert there was only a single MOVED error
         assert_eq!(cloned_moved_requests.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_update_slots_based_on_moved_error_ignores_slot_past_the_last() {
+        // A MOVED for slot 16384 to the primary that owns slot 16383 must not extend its range:
+        // the cluster scan that finishes on that primary would mark slot 16384 as scanned.
+        let name =
+            "test_async_cluster_update_slots_based_on_moved_error_ignores_slot_past_the_last";
+        let key = "test"; // slot 6918, owned by 6379
+        let moved_sent = atomic::AtomicBool::new(false);
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .slots_refresh_rate_limit(Duration::from_secs(1000000), 0), // Rate limiter to disable slot refresh
+            name,
+            move |cmd: &[u8], port| {
+                respond_startup_two_nodes(name, cmd)?;
+                if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"INFO") {
+                    return Err(Ok(Value::BulkString(
+                        b"cluster_my_epoch:1\r\n".to_vec().into(),
+                    )));
+                }
+                if contains_slice(cmd, b"GET") {
+                    if port == 6379 && !moved_sent.swap(true, Ordering::SeqCst) {
+                        return Err(parse_redis_value(
+                            format!("-MOVED 16384 {name}:6380\r\n").as_bytes(),
+                        ));
+                    }
+                    return Err(Ok(Value::Nil));
+                }
+                if contains_slice(cmd, b"SCAN") {
+                    return Err(Ok(Value::Array(vec![
+                        Value::BulkString(b"0".to_vec().into()),
+                        Value::Array(vec![]),
+                    ])));
+                }
+                panic!("unexpected command: {}", String::from_utf8_lossy(cmd));
+            },
+        );
+
+        let value = runtime.block_on(
+            cmd("GET")
+                .arg(key)
+                .query_async::<_, Option<Value>>(&mut connection),
+        );
+        assert_eq!(value, Ok(None));
+
+        let mut scan_state = redis::ScanStateRC::new();
+        for _ in 0..2 {
+            (scan_state, _) = runtime
+                .block_on(connection.cluster_scan(scan_state, redis::ClusterScanArgs::default()))
+                .unwrap();
+        }
+        assert!(
+            scan_state.is_finished(),
+            "one SCAN per primary should finish the scan"
+        );
     }
 
     #[test]
@@ -7883,9 +8020,10 @@ mod cluster_async {
             3,
             0,
             |builder| {
-                builder.periodic_topology_checks(Duration::from_millis(10))
-                            // Disable the rate limiter to refresh slots immediately
-                            .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                builder
+                    .periodic_topology_checks(Duration::from_millis(10))
+                    // Disable the rate limiter to refresh slots immediately
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
             },
             false,
         );
@@ -8122,9 +8260,10 @@ mod cluster_async {
             3,
             0,
             |builder| {
-                builder.retries(2)
-                // Disable the rate limiter to refresh slots immediately
-                .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                builder
+                    .retries(2)
+                    // Disable the rate limiter to refresh slots immediately
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
             },
             false,
         );
@@ -8340,9 +8479,10 @@ mod cluster_async {
             3,
             0,
             |builder| {
-                builder.periodic_topology_checks(Duration::from_millis(10))
-                // Disable the rate limiter to refresh slots immediately on the periodic checks
-                .slots_refresh_rate_limit(Duration::from_secs(0), 0)
+                builder
+                    .periodic_topology_checks(Duration::from_millis(10))
+                    // Disable the rate limiter to refresh slots immediately on the periodic checks
+                    .slots_refresh_rate_limit(Duration::from_secs(0), 0)
             },
             false,
         );
@@ -9478,8 +9618,8 @@ mod cluster_async {
                 .arg("+ssubscribe")
                 .arg("+sunsubscribe")
                 .arg("+unsubscribe")
-                .arg("+ping")      // Allow PING initially
-                .arg("+cluster")   // Allow CLUSTER commands for topology discovery
+                .arg("+ping") // Allow PING initially
+                .arg("+cluster") // Allow CLUSTER commands for topology discovery
                 .arg("allkeys")
                 .query_async(&mut admin_connection)
                 .await
@@ -9502,7 +9642,7 @@ mod cluster_async {
             let _: () = redis::cmd("ACL")
                 .arg("SETUSER")
                 .arg(test_user)
-                .arg("-ping")  // Revoke PING
+                .arg("-ping") // Revoke PING
                 .query_async(&mut admin_connection)
                 .await
                 .unwrap();
@@ -10829,7 +10969,8 @@ mod cluster_async {
                     let polled = futures::poll!(&mut get);
                     assert!(polled.is_pending());
                     // The request now waits for the event loop, which holds it until the refresh
-                    // ends: for the watchdog it is Queued again, as an event-loop request is.
+                    // ends: the caller's command is Queued again, as it is for a request the event
+                    // loop routes on a clone.
                     assert_eq!(
                         get_cmd.watchdog_phase.load(Ordering::Acquire),
                         redis::PHASE_QUEUED,
@@ -12819,6 +12960,193 @@ mod cluster_async {
             refreshes, 0,
             "the guard's error must not be retried: observed {refreshes} \
              post-startup CLUSTER SLOTS refresh(es)",
+        );
+    }
+
+    /// A failed attempt reads as queued only while the command waits for its
+    /// retry: a failure that is not retried stays sent, for the timeout watchdog.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_watchdog_phase_after_a_failed_attempt() {
+        let name = "test_async_cluster_watchdog_phase_after_a_failed_attempt";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .retries(3)
+                .min_retry_wait(60_000),
+            name,
+            move |received_cmd: &[u8], _port| {
+                respond_startup(name, received_cmd)?;
+                if contains_slice(received_cmd, b"not-retried") {
+                    Err(parse_redis_value(b"-ERR mock\r\n"))
+                } else {
+                    Err(parse_redis_value(b"-TRYAGAIN mock\r\n"))
+                }
+            },
+        );
+        let shared_cmd = |key: &str| {
+            let mut cmd = cmd("GET");
+            cmd.arg(key);
+            Arc::new(cmd)
+        };
+        let routing = || RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random);
+
+        let not_retried = shared_cmd("not-retried");
+        runtime
+            .block_on(connection.route_command_with_fan_out_deadline(
+                not_retried.clone(),
+                routing(),
+                None,
+            ))
+            .expect_err("the mock fails the command");
+        assert_eq!(not_retried.watchdog_retry_count.load(Ordering::Acquire), 1);
+        assert_eq!(
+            not_retried.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT
+        );
+
+        let retried = shared_cmd("retried");
+        let phase_while_waiting = runtime.block_on(async {
+            let request =
+                connection.route_command_with_fan_out_deadline(retried.clone(), routing(), None);
+            let probe = async {
+                while retried.watchdog_retry_count.load(Ordering::Acquire) == 0 {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                retried.watchdog_phase.load(Ordering::Acquire)
+            };
+            tokio::select! {
+                result = request => panic!("the retry must still be waiting, got {result:?}"),
+                phase = probe => phase,
+            }
+        });
+        assert_eq!(phase_while_waiting, redis::PHASE_QUEUED);
+    }
+
+    /// A lock that already holds a copy keeps it, and the event loop still routes
+    /// the command it was given.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command() {
+        let name = "test_async_cluster_event_loop_copy_with_a_filled_lock_routes_the_new_command";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::new(name, move |received_cmd: &[u8], _port| {
+            respond_startup(name, received_cmd)?;
+            if contains_slice(received_cmd, b"new-key") {
+                Err(Ok(Value::BulkString(b"new".to_vec().into())))
+            } else {
+                Err(Ok(Value::BulkString(b"old".to_vec().into())))
+            }
+        });
+        let lock = OnceLock::new();
+        let mut old = cmd("GET");
+        old.arg("old-key");
+        let _ = lock.set(Arc::new(old));
+        let mut new = cmd("GET");
+        new.arg("new-key");
+
+        let value = runtime
+            .block_on(connection.route_command_with_event_loop_copy(
+                &new,
+                RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random),
+                &lock,
+            ))
+            .unwrap();
+        assert_eq!(value, Value::BulkString(b"new".to_vec().into()));
+    }
+
+    /// The command the event loop holds reads as sent only when it carries a fast-path attempt.
+    /// A timed-out fast-path attempt is not retried, and the command then reads as sent, as it
+    /// does when the event loop sends the attempt: the copy that
+    /// `route_command_with_event_loop_copy` makes, and the caller's `Arc` that
+    /// `route_command_with_fan_out_deadline` hands over. The watchdog reads this phase when a
+    /// timeout races the connection's response timer. A command the event loop routes with no
+    /// fast-path attempt reads as queued until it is sent.
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_event_loop_command_reads_sent_only_after_a_fast_path_attempt() {
+        let name =
+            "test_async_cluster_event_loop_command_reads_sent_only_after_a_fast_path_attempt";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(0),
+            name,
+            move |received_cmd: &[u8], _port| {
+                respond_startup(name, received_cmd)?;
+                Err(Err(
+                    std::io::Error::from(std::io::ErrorKind::TimedOut).into()
+                ))
+            },
+        );
+        let get = || {
+            let mut get = cmd("GET");
+            get.arg("key");
+            get
+        };
+        let fast_path_route = || {
+            RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                get_slot(b"key"),
+                SlotAddr::Master,
+            )))
+        };
+
+        let lock = OnceLock::new();
+        runtime
+            .block_on(connection.route_command_with_event_loop_copy(
+                &get(),
+                fast_path_route(),
+                &lock,
+            ))
+            .expect_err("the mock times out the command");
+        let copy = lock.get().expect("the event loop routes a copy");
+        assert_eq!(
+            copy.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT,
+            "the event loop's copy"
+        );
+
+        let shared = Arc::new(get());
+        runtime
+            .block_on(connection.route_command_with_fan_out_deadline(
+                shared.clone(),
+                fast_path_route(),
+                None,
+            ))
+            .expect_err("the mock times out the command");
+        assert_eq!(
+            shared.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_SENT,
+            "the caller's shared command"
+        );
+
+        // Last, because the failed lookup starts a slot refresh. The fast path never takes a
+        // `ByAddress` route, and this node is not in the connection map, so the event loop finds
+        // no connection to send the command on.
+        let unknown_node = RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+            host: "unknown-node".to_string(),
+            port: 6379,
+        });
+        let lock = OnceLock::new();
+        runtime
+            .block_on(connection.route_command_with_event_loop_copy(&get(), unknown_node, &lock))
+            .expect_err("the client has no connection to the node");
+        let copy = lock.get().expect("the event loop routes a copy");
+        assert_eq!(
+            copy.watchdog_phase.load(Ordering::Acquire),
+            redis::PHASE_QUEUED,
+            "a copy with no fast-path attempt"
         );
     }
 
