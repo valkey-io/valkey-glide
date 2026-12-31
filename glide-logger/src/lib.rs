@@ -210,12 +210,6 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
             // Check if the environment variable GLIDE_LOG is set
             let logs_dir =
                 create_directory_from_env(ENV_GLIDE_LOG_DIR).unwrap_or(FILE_DIRECTORY.to_string());
-            if file.is_empty() || file.ends_with(std::path::is_separator) {
-                restore_console_after_first_init_failure(reloads, initialized_subscriber);
-                return Err(format!(
-                    "Invalid log file path '{file}': missing filename prefix"
-                ));
-            }
             let appender = match RollingFileAppender::builder()
                 .rotation(Rotation::HOURLY)
                 .filename_prefix(file)

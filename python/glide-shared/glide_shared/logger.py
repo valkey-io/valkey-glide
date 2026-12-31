@@ -85,8 +85,7 @@ class Logger:
                 Otherwise, logs will be printed to the console.
 
         Raises:
-            LoggerError: If the log file cannot be created at the given path, or the file name
-                ends with a path separator.
+            LoggerError: If the log file cannot be created at the given path.
         """
         if cls._instance is None:
             cls._instance = cls(level, file_name)
@@ -175,7 +174,6 @@ class Logger:
                 Otherwise, logs will be printed to the console.
 
         Raises:
-            LoggerError: If the log file cannot be created at the given path, or the file name
-                ends with a path separator.
+            LoggerError: If the log file cannot be created at the given path.
         """
         Logger._instance = cls(level, file_name)

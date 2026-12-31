@@ -118,14 +118,6 @@ mod tests {
         assert!(!contents.contains("boo"), "Contents: {contents}");
     }
 
-    #[test]
-    fn init_fails_on_empty_filename_prefix() {
-        for file_name in ["", "some_dir/"] {
-            let res = init(Some(glide_logger::Level::Error), Some(file_name));
-            assert!(res.is_err(), "Expected an error for {file_name:?}");
-        }
-    }
-
     fn clean() -> Result<(), std::io::Error> {
         match remove_dir_all(FILE_DIRECTORY) {
             Ok(()) => Ok(()),

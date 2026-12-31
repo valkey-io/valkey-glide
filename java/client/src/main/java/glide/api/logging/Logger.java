@@ -77,8 +77,7 @@ public final class Logger {
      *     [DEFAULT, ERROR, WARN, INFO, DEBUG, TRACE, OFF]</code>. To turn off logging completely, set
      *     the level to {@link Level#OFF}.
      * @param fileName The target of the logs will be the file mentioned.
-     * @throws IllegalArgumentException if the log file cannot be created at the given path, or the
-     *     file name is empty or ends with a path separator.
+     * @throws IllegalArgumentException if the log file cannot be created at the given path.
      */
     public static void init(@NonNull Level level, String fileName) {
         if (loggerLevel == null) {
@@ -93,8 +92,7 @@ public final class Logger {
      * console.
      *
      * @param fileName The target of the logs will be the file mentioned.
-     * @throws IllegalArgumentException if the log file cannot be created at the given path, or the
-     *     file name is empty or ends with a path separator.
+     * @throws IllegalArgumentException if the log file cannot be created at the given path.
      */
     public static void init(@NonNull String fileName) {
         init(Level.DEFAULT, fileName);
@@ -228,8 +226,7 @@ public final class Logger {
      *     configuration decided by Glide core.
      * @param fileName If provided, the target of the logs will be the file mentioned. Otherwise, logs
      *     will be printed to stdout.
-     * @throws IllegalArgumentException if the log file cannot be created at the given path, or the
-     *     file name is empty or ends with a path separator.
+     * @throws IllegalArgumentException if the log file cannot be created at the given path.
      */
     public static void setLoggerConfig(@NonNull Level level, String fileName) {
         initLogger(level, fileName);
@@ -255,8 +252,7 @@ public final class Logger {
      *
      * @param fileName If provided, the target of the logs will be the file mentioned. Otherwise, logs
      *     will be printed to stdout.
-     * @throws IllegalArgumentException if the log file cannot be created at the given path, or the
-     *     file name is empty or ends with a path separator.
+     * @throws IllegalArgumentException if the log file cannot be created at the given path.
      */
     public static void setLoggerConfig(String fileName) {
         setLoggerConfig(Level.DEFAULT, fileName);
