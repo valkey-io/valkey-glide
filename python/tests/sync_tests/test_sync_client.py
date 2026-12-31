@@ -140,6 +140,7 @@ from tests.utils.utils import (
     convert_string_to_bytes_object,
     create_long_running_lua_script,
     create_lua_lib_with_long_running_function,
+    create_sync_client_config,
     delete_acl_username_and_password,
     flatten_cluster_response_lists,
     generate_lua_lib_code,
@@ -149,6 +150,7 @@ from tests.utils.utils import (
     get_unix_seconds_sync,
     parse_int,
     round_values,
+    run_in_forked_child,
     run_sync_func_with_timeout_in_thread,
     set_new_acl_username_with_password,
     sync_check_if_server_version_lt,
@@ -611,7 +613,9 @@ class TestGlideClients:
         original = client_cls._create_core_client
 
         def spy(self):
-            connect_pids.append(os.getpid())
+            # Other tests' clients run their fork hooks here too; count only this one.
+            if self._config is config:
+                connect_pids.append(os.getpid())
             return original(self)
 
         monkeypatch.setattr(client_cls, "_create_core_client", spy)
@@ -637,6 +641,40 @@ class TestGlideClients:
         assert (
             os.WEXITSTATUS(status) == 0
         ), "Fork hook reconnected the failed client in the child"
+
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs os.fork")
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    def test_sync_fork_failed_reconnect_raises_closing_error(
+        self, request, cluster_mode: bool
+    ):
+        """A child whose after-fork reconnect fails gets ClosingError, not the parent's dead client."""
+        parent_pid = os.getpid()
+        # Bound but not listening: the child's reconnect is refused.
+        refused = socket.socket()
+        refused.bind(("127.0.0.1", 0))
+        refused_port = refused.getsockname()[1]
+
+        def resolver(host: str, port: int):
+            if os.getpid() == parent_pid:
+                return (host, port)
+            return ("127.0.0.1", refused_port)
+
+        config = create_sync_client_config(
+            request, cluster_mode, connection_timeout=None
+        )
+        config.address_resolver = resolver
+        client_cls = GlideClusterClient if cluster_mode else GlideClient
+        client = client_cls.create(config)
+
+        def child():
+            with pytest.raises(ClosingError):
+                client.get("key")
+
+        try:
+            with refused:
+                run_in_forked_child(child)
+        finally:
+            client.close()
 
     @pytest.mark.requires_tcp
     @pytest.mark.parametrize("cluster_mode", [True, False])

@@ -1001,9 +1001,21 @@ class BaseClient(CoreCommands):
         # never returns the client, so nothing can close it, and every later
         # fork would retry the failed connect in the child.
         if hasattr(os, "register_at_fork"):
-            os.register_at_fork(after_in_child=self._create_core_client)
+            os.register_at_fork(after_in_child=self._reconnect_after_fork)
 
         return self
+
+    def _reconnect_after_fork(self) -> None:
+        # The parent's native client has no runtime threads in the child, so it
+        # can neither run commands nor be freed here. Drop it before
+        # reconnecting, and if the reconnect fails, close the client so its
+        # calls raise ClosingError.
+        self._core_client = self._ffi.NULL
+        try:
+            self._create_core_client()
+        except BaseException:
+            self._is_closed = True
+            raise
 
     def _create_core_client(self):  # noqa: C901
         previous_owner = self._credential_provider_callback_owner
