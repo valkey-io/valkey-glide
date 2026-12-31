@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Mapping, Optional, Set, Union, cast
+from typing import Any, Dict, List, Mapping, Optional, Set, Union, cast
 
+from glide_shared.commands.acl import _parse_acl_getuser_cluster, _parse_acl_log_cluster
 from glide_shared.commands.batch import ClusterBatch
 from glide_shared.commands.batch_options import ClusterBatchOptions
 from glide_shared.commands.client_tracking import (
@@ -1963,3 +1964,377 @@ class ClusterCommands(CoreCommands):
         """
         response = self._execute_command(RequestType.MemoryStats, [], route)
         return _parse_memory_stats_cluster(cast(Mapping, response))
+
+    def acl_cat(
+        self, category: Optional[TEncodable] = None, route: Optional[Route] = None
+    ) -> TClusterResponse[List[bytes]]:
+        """
+        Lists the ACL categories, or the commands in one category.
+
+        See [valkey.io](https://valkey.io/commands/acl-cat/) for details.
+
+        Args:
+            category (Optional[TEncodable]): The category whose commands to list. If not
+                provided, lists the categories.
+            route (Optional[Route]): The command will be routed to a single node, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            TClusterResponse[List[bytes]]: The category names, or the names of the
+                commands in `category`. When `route` names more than one node, a dict of
+                node address to that node's list.
+
+        Examples:
+            >>> client.acl_cat()
+                [b'keyspace', b'read', b'write', ...]
+            >>> client.acl_cat("string")
+                [b'get', b'getdel', b'setrange', ...]
+        """
+        args: List[TEncodable] = [] if category is None else [category]
+        return cast(
+            TClusterResponse[List[bytes]],
+            self._execute_command(RequestType.AclCat, args, route),
+        )
+
+    def acl_deluser(
+        self, usernames: List[TEncodable], route: Optional[Route] = None
+    ) -> int:
+        """
+        Deletes ACL users and closes their connections.
+
+        See [valkey.io](https://valkey.io/commands/acl-deluser/) for details.
+
+        Args:
+            usernames (List[TEncodable]): The users to delete. The `default` user cannot
+                be deleted.
+            route (Optional[Route]): The command will be routed to all nodes, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            int: The number of users that were deleted. Users that do not exist are not
+                counted. When the command runs on more than one node, which is the
+                default, this is one node's count, so it assumes every node has the same
+                users.
+
+        Examples:
+            >>> client.acl_deluser(["user1", "no-such-user"])
+                1
+        """
+        return cast(
+            int, self._execute_command(RequestType.AclDelUser, usernames, route)
+        )
+
+    def acl_dryrun(
+        self,
+        username: TEncodable,
+        command: TEncodable,
+        args: Optional[List[TEncodable]] = None,
+        route: Optional[Route] = None,
+    ) -> TClusterResponse[Union[TOK, bytes]]:
+        """
+        Checks whether a user can run a command, without running it.
+
+        See [valkey.io](https://valkey.io/commands/acl-dryrun/) for details.
+
+        Args:
+            username (TEncodable): The user to check.
+            command (TEncodable): The command name.
+            args (Optional[List[TEncodable]]): The command's arguments.
+            route (Optional[Route]): The command will be routed to a random node, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            TClusterResponse[Union[TOK, bytes]]: `OK` if the user can run the command,
+                otherwise a message that says why not. When `route` names more than one
+                node, a dict of node address to that node's reply.
+
+        Examples:
+            >>> client.acl_dryrun("user1", "GET", ["key1"])
+                'OK'
+            >>> client.acl_dryrun("user1", "SET", ["key1", "value"])
+                b"User user1 has no permissions to run the 'set' command"
+
+        Since: Valkey 7.0.0.
+        """
+        return cast(
+            TClusterResponse[Union[TOK, bytes]],
+            self._execute_command(
+                RequestType.AclDryRun, [username, command, *(args or [])], route
+            ),
+        )
+
+    def acl_genpass(
+        self, bits: Optional[int] = None, route: Optional[Route] = None
+    ) -> TClusterResponse[bytes]:
+        """
+        Generates a random password from the server's random source.
+
+        See [valkey.io](https://valkey.io/commands/acl-genpass/) for details.
+
+        Args:
+            bits (Optional[int]): The number of random bits. If not provided, the server
+                uses 256 bits.
+            route (Optional[Route]): The command will be routed to a random node, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            TClusterResponse[bytes]: The password, one hex character per 4 bits. When
+                `route` names more than one node, a dict of node address to that node's
+                password.
+
+        Examples:
+            >>> client.acl_genpass()
+                b'dd721260bfe1b3d9601e7fbab36de6d04e2e67b0ef1c53de59d45950db0dd3cc'
+            >>> client.acl_genpass(32)
+                b'355ef3dd'
+        """
+        args: List[TEncodable] = [] if bits is None else [str(bits)]
+        return cast(
+            TClusterResponse[bytes],
+            self._execute_command(RequestType.AclGenPass, args, route),
+        )
+
+    def acl_getuser(
+        self, username: TEncodable, route: Optional[Route] = None
+    ) -> TClusterResponse[Optional[Dict[bytes, Any]]]:
+        """
+        Returns the ACL rules of a user.
+
+        See [valkey.io](https://valkey.io/commands/acl-getuser/) for details.
+
+        Args:
+            username (TEncodable): The user.
+            route (Optional[Route]): The command will be routed to a random node, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            TClusterResponse[Optional[Dict[bytes, Any]]]: The user's rules, or `None` if
+                the user does not exist. The keys include `b"flags"` (a set),
+                `b"passwords"` (a list of password hashes), `b"commands"`, `b"keys"` and
+                `b"channels"`, and, since Valkey 7.0, `b"selectors"` (a list of dicts with
+                the same three rule keys). Before Valkey 7.0, `b"keys"` and
+                `b"channels"` are lists of patterns. The shape is the same on RESP2 and
+                RESP3. When `route` names more than one node, a dict of node address to
+                that node's reply.
+
+        Examples:
+            >>> client.acl_getuser("user1")
+                {b'flags': {b'on'}, b'passwords': [b'5e88...'], b'commands': b'-@all +get', b'keys': b'~cache:*', b'channels': b'', b'selectors': []}
+        """
+        return _parse_acl_getuser_cluster(
+            self._execute_command(RequestType.AclGetUser, [username], route)
+        )
+
+    def acl_list(self, route: Optional[Route] = None) -> TClusterResponse[List[bytes]]:
+        """
+        Lists every ACL user's rules in the ACL file format.
+
+        See [valkey.io](https://valkey.io/commands/acl-list/) for details.
+
+        Args:
+            route (Optional[Route]): The command will be routed to a random node, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            TClusterResponse[List[bytes]]: One rule line per user. When `route` names
+                more than one node, a dict of node address to that node's list.
+
+        Examples:
+            >>> client.acl_list()
+                [b'user default on nopass ~* &* +@all', b'user user1 on #5e88... ~cache:* resetchannels -@all +get']
+        """
+        return cast(
+            TClusterResponse[List[bytes]],
+            self._execute_command(RequestType.AclList, [], route),
+        )
+
+    def acl_load(self, route: Optional[Route] = None) -> TClusterResponse[TOK]:
+        """
+        Reloads the ACL rules from the server's ACL file. If any line in the file is
+        invalid, the server keeps its current rules and returns an error.
+
+        See [valkey.io](https://valkey.io/commands/acl-load/) for details.
+
+        Args:
+            route (Optional[Route]): The nodes to run the command on. Pass `AllNodes()`
+                to reload the ACL file on every node.
+
+        Returns:
+            TClusterResponse[TOK]: A simple `OK` response. When `route` names more than
+                one node, a dict of node address to `OK`. Raises an error if a node has
+                no ACL file configured.
+
+        Examples:
+            >>> client.acl_load(AllNodes())
+                {b'127.0.0.1:7000': 'OK', b'127.0.0.1:7001': 'OK', ...}
+        """
+        return cast(
+            TClusterResponse[TOK],
+            self._execute_command(RequestType.AclLoad, [], route),
+        )
+
+    def acl_log(
+        self, count: Optional[int] = None, route: Optional[Route] = None
+    ) -> TClusterResponse[List[Dict[bytes, Any]]]:
+        """
+        Returns the most recent ACL security events, such as failed authentications and
+        denied commands, newest first. Each node keeps its own log.
+
+        See [valkey.io](https://valkey.io/commands/acl-log/) for details.
+
+        Args:
+            count (Optional[int]): The maximum number of entries to return. If not
+                provided, the server returns up to 10.
+            route (Optional[Route]): The command will be routed to a random node, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`. Pass `AllNodes()` to read every node's log.
+
+        Returns:
+            TClusterResponse[List[Dict[bytes, Any]]]: The log entries. Each one has
+                `b"count"`, `b"reason"`, `b"context"`, `b"object"`, `b"username"`,
+                `b"age-seconds"` (a float) and `b"client-info"`, and, since Valkey 7.2,
+                `b"entry-id"`, `b"timestamp-created"` and `b"timestamp-last-updated"`.
+                The shape is the same on RESP2 and RESP3. When `route` names more than
+                one node, a dict of node address to that node's entries.
+
+        Examples:
+            >>> client.acl_log(1)
+                [{b'count': 1, b'reason': b'auth', b'context': b'toplevel', b'object': b'AUTH', b'username': b'user1', b'age-seconds': 2.5, ...}]
+            >>> client.acl_log(route=AllNodes())
+                {b'127.0.0.1:7000': [...], b'127.0.0.1:7001': [...], ...}
+        """
+        args: List[TEncodable] = [] if count is None else [str(count)]
+        return _parse_acl_log_cluster(
+            self._execute_command(RequestType.AclLog, args, route)
+        )
+
+    def acl_log_reset(self, route: Optional[Route] = None) -> TClusterResponse[TOK]:
+        """
+        Clears the ACL security event log. Each node keeps its own log.
+
+        See [valkey.io](https://valkey.io/commands/acl-log/) for details.
+
+        Args:
+            route (Optional[Route]): The command will be routed to a random node, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`. Pass `AllNodes()` to clear every node's log.
+
+        Returns:
+            TClusterResponse[TOK]: A simple `OK` response. When `route` names more than
+                one node, a dict of node address to `OK`.
+
+        Examples:
+            >>> client.acl_log_reset(AllNodes())
+                {b'127.0.0.1:7000': 'OK', b'127.0.0.1:7001': 'OK', ...}
+        """
+        return cast(
+            TClusterResponse[TOK],
+            self._execute_command(RequestType.AclLog, ["RESET"], route),
+        )
+
+    def acl_save(self, route: Optional[Route] = None) -> TOK:
+        """
+        Saves the current ACL rules to the server's ACL file.
+
+        See [valkey.io](https://valkey.io/commands/acl-save/) for details.
+
+        Args:
+            route (Optional[Route]): The command will be routed to all nodes, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            TOK: A simple `OK` response. Raises an error if a node has no ACL file
+                configured.
+
+        Examples:
+            >>> client.acl_save()
+                'OK'
+        """
+        return cast(TOK, self._execute_command(RequestType.AclSave, [], route))
+
+    def acl_setuser(
+        self,
+        username: TEncodable,
+        rules: List[TEncodable],
+        route: Optional[Route] = None,
+    ) -> TOK:
+        """
+        Creates an ACL user, or changes an existing one, by applying rules in order.
+
+        See [valkey.io](https://valkey.io/commands/acl-setuser/) for details.
+
+        Args:
+            username (TEncodable): The user to create or change.
+            rules (List[TEncodable]): The ACL rules, for example `"on"`, `">password"`,
+                `"~cache:*"` or `"+get"`. A new user with no rules is disabled and has no
+                permissions.
+            route (Optional[Route]): The command will be routed to all nodes, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            TOK: A simple `OK` response.
+
+        Examples:
+            >>> client.acl_setuser("user1", ["on", ">password", "~cache:*", "+get"])
+                'OK'
+        """
+        return cast(
+            TOK,
+            self._execute_command(RequestType.AclSetUser, [username, *rules], route),
+        )
+
+    def acl_users(self, route: Optional[Route] = None) -> TClusterResponse[List[bytes]]:
+        """
+        Lists the names of all ACL users.
+
+        See [valkey.io](https://valkey.io/commands/acl-users/) for details.
+
+        Args:
+            route (Optional[Route]): The command will be routed to a random node, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            TClusterResponse[List[bytes]]: The user names. When `route` names more than
+                one node, a dict of node address to that node's list.
+
+        Examples:
+            >>> client.acl_users()
+                [b'default', b'user1']
+        """
+        return cast(
+            TClusterResponse[List[bytes]],
+            self._execute_command(RequestType.AclUsers, [], route),
+        )
+
+    def acl_whoami(self, route: Optional[Route] = None) -> TClusterResponse[bytes]:
+        """
+        Returns the name of the user that the connection is authenticated as.
+
+        See [valkey.io](https://valkey.io/commands/acl-whoami/) for details.
+
+        Args:
+            route (Optional[Route]): The command will be routed to a random node, unless
+                `route` is provided, in which case the client will route the command to
+                the nodes defined by `route`.
+
+        Returns:
+            TClusterResponse[bytes]: The user name. When `route` names more than one
+                node, a dict of node address to that node's reply.
+
+        Examples:
+            >>> client.acl_whoami()
+                b'default'
+        """
+        return cast(
+            TClusterResponse[bytes],
+            self._execute_command(RequestType.AclWhoami, [], route),
+        )
