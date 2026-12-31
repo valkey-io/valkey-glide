@@ -7635,43 +7635,130 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    /// While the server rejects a reconnect's password, a command fails at once with the
+    /// Changes the server's password to `new-password`, kills the client's connection, and
+    /// returns the first command error carrying the server's rejection of the reconnect.
+    #[cfg(feature = "proto")]
+    async fn wait_for_reconnect_rejection(
+        client: &Client,
+        admin_conn: &mut redis::aio::MultiplexedConnection,
+    ) -> redis::RedisError {
+        set_requirepass(admin_conn, "new-password").await;
+        admin_conn
+            .send_packed_command(redis::cmd("CLIENT").arg("KILL").arg("SKIPME").arg("YES"))
+            .await
+            .expect("CLIENT KILL should succeed");
+        retry_until_timeout(
+            || async {
+                let error = client
+                    .clone()
+                    .send_command(&mut redis::cmd("PING"), None)
+                    .await
+                    .expect_err("the server rejects the client's credentials");
+                (error.kind() == redis::ErrorKind::AuthenticationFailed).then_some(error)
+            },
+            std::time::Duration::from_secs(10),
+        )
+        .await
+    }
+
+    /// While the server rejects a reconnect's credentials, a command fails at once with the
     /// server's reason, as a connection error, instead of waiting for the request timeout
-    /// (#2696).
+    /// (#2696). Each case reaches the rejection through a different setup step.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[case::hello_wrong_password(ProtocolVersion::RESP3, true, 0, None, "WRONGPASS")]
+    #[case::ping_probe_no_password(ProtocolVersion::RESP2, false, 0, None, "NOAUTH")]
+    #[case::select_no_password(ProtocolVersion::RESP2, false, 1, None, "NOAUTH")]
+    #[case::client_setname_no_password(ProtocolVersion::RESP2, false, 0, Some("app"), "NOAUTH")]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_command_fails_at_once_while_the_server_rejects_the_reconnect(
+        #[case] protocol: ProtocolVersion,
+        #[case] client_has_password: bool,
+        #[case] database_id: u32,
+        #[case] client_name: Option<&str>,
+        #[case] server_reply: &str,
+    ) {
+        block_on_all(async {
+            let (_server, mut admin_conn, mut proto_request) =
+                setup_password_local_server("old-password").await;
+            proto_request.protocol = protocol.into();
+            proto_request.database_id = database_id;
+            proto_request.client_name = client_name.unwrap_or_default().into();
+            if !client_has_password {
+                proto_request.authentication_info = ::protobuf::MessageField::none();
+                set_requirepass(&mut admin_conn, "").await;
+            }
+            let client = Client::new(proto_request.into(), None)
+                .await
+                .expect("Client::new should succeed");
+
+            let error = wait_for_reconnect_rejection(&client, &mut admin_conn).await;
+            assert!(error.to_string().contains(server_reply), "{error}");
+            assert_eq!(
+                glide_core::errors::error_type(&error),
+                glide_core::errors::RequestErrorType::Disconnect
+            );
+        });
+    }
+
+    /// Once a reconnect attempt fails for a reason other than the credentials, commands wait
+    /// for the reconnect again instead of failing with the earlier rejection.
     #[cfg(feature = "proto")]
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_command_fails_at_once_while_the_server_rejects_the_reconnect() {
+    fn test_command_waits_again_after_a_reconnect_fails_for_another_reason() {
         block_on_all(async {
-            let (_server, mut admin_conn, proto_request) =
+            let (server, mut admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
             let client = Client::new(proto_request.into(), None)
                 .await
                 .expect("Client::new with initial password should succeed");
+            wait_for_reconnect_rejection(&client, &mut admin_conn).await;
 
-            set_requirepass(&mut admin_conn, "new-password").await;
-            admin_conn
-                .send_packed_command(redis::cmd("CLIENT").arg("KILL").arg("SKIPME").arg("YES"))
-                .await
-                .expect("CLIENT KILL should succeed");
-
-            let error = retry_until_timeout(
+            drop(server);
+            retry_until_timeout(
                 || async {
                     let error = client
                         .clone()
                         .send_command(&mut redis::cmd("PING"), None)
                         .await
-                        .expect_err("the server rejects the client's password");
-                    (error.kind() == redis::ErrorKind::AuthenticationFailed).then_some(error)
+                        .expect_err("the server is stopped");
+                    error.is_timeout().then_some(())
                 },
                 std::time::Duration::from_secs(10),
             )
             .await;
-            assert!(error.to_string().contains("WRONGPASS"), "{error}");
-            assert_eq!(
-                glide_core::errors::error_type(&error),
-                glide_core::errors::RequestErrorType::Disconnect
+        });
+    }
+
+    /// A password update ends the rejection of the old password: the next command waits for
+    /// the reconnect that uses the new one instead of failing with the old rejection.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_password_update_ends_the_reconnect_rejection() {
+        block_on_all(async {
+            let (_server, mut admin_conn, proto_request) =
+                setup_password_local_server("old-password").await;
+            let mut client = Client::new(proto_request.into(), None)
+                .await
+                .expect("Client::new with initial password should succeed");
+            wait_for_reconnect_rejection(&client, &mut admin_conn).await;
+
+            client
+                .update_connection_password(Some("new-password".to_string()), false)
+                .await
+                .expect("update_connection_password should succeed");
+            let result = client
+                .clone()
+                .send_command(&mut redis::cmd("PING"), None)
+                .await;
+            assert!(
+                !matches!(&result, Err(error) if error.kind() == redis::ErrorKind::AuthenticationFailed),
+                "{result:?}"
             );
         });
     }
