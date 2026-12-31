@@ -261,6 +261,7 @@ public class GlideCoreClient implements AutoCloseable {
             String matchPattern,
             long count,
             String objectType,
+            boolean allowNonCoveredSlots,
             boolean expectUtf8Response) {
         try {
             long handle = nativeClientHandle.get();
@@ -289,7 +290,14 @@ public class GlideCoreClient implements AutoCloseable {
 
             // Execute cluster scan with proper cursor management via dedicated bridge
             GlideNativeBridge.executeClusterScanAsync(
-                    handle, cursorId, matchPattern, count, objectType, expectUtf8Response, correlationId);
+                    handle,
+                    cursorId,
+                    matchPattern,
+                    count,
+                    objectType,
+                    allowNonCoveredSlots,
+                    expectUtf8Response,
+                    correlationId);
 
             return future;
 

@@ -19,6 +19,8 @@ import command_request.CommandRequestOuterClass.RequestType;
 import glide.api.OpenTelemetry;
 import glide.api.OpenTelemetry.GlideSpanContext;
 import glide.api.models.Batch;
+import glide.api.models.commands.scan.ClusterScanCursor;
+import glide.api.models.commands.scan.ScanOptions;
 import glide.ffi.resolvers.OpenTelemetryResolver;
 import glide.internal.GlideCoreClient;
 import java.util.Optional;
@@ -77,6 +79,22 @@ public class CommandManagerTest {
                             return CompletableFuture.completedFuture("OK");
                         });
         return core;
+    }
+
+    @Test
+    void submitClusterScan_passesAllowNonCoveredSlots() {
+        GlideCoreClient core = mock(GlideCoreClient.class);
+        when(core.isConnected()).thenReturn(true);
+        when(core.executeClusterScanAsync(any(), any(), anyLong(), any(), eq(true), anyBoolean()))
+                .thenReturn(CompletableFuture.completedFuture(null));
+        CommandManager manager = new CommandManager(core);
+
+        manager.submitClusterScan(
+                ClusterScanCursor.INITIAL_CURSOR_INSTANCE,
+                ScanOptions.builder().allowNonCoveredSlots(true).build(),
+                response -> response);
+
+        verify(core).executeClusterScanAsync(any(), any(), anyLong(), any(), eq(true), anyBoolean());
     }
 
     private static void submit(CommandManager manager, String spanName) {
