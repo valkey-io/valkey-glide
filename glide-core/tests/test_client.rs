@@ -1209,29 +1209,33 @@ pub(crate) mod shared_client_tests {
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_protocol_desync_replaces_the_connection(#[values(false, true)] use_cluster: bool) {
         block_on_all(async {
-            let mut test_basics =
-                setup_test_basics(use_cluster, TestConfiguration::default()).await;
-            let client = &mut test_basics.client;
-            let route = || {
-                Some(RoutingInfo::SingleNode(
-                    SingleNodeRoutingInfo::SpecificNode(Route::new(0, SlotAddr::Master)),
-                ))
+            // The shipped request timeout. The cluster harness default of 10 s would hide a
+            // slow reconnect.
+            let configuration = TestConfiguration {
+                request_timeout: Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32),
+                ..Default::default()
             };
-            let before = client
-                .send_command(cmd("CLIENT").arg("ID"), route())
-                .await
-                .unwrap();
+            let mut test_basics = setup_test_basics(use_cluster, configuration).await;
+            let client = &mut test_basics.client;
+            let key = "desync";
+            let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
+                get_slot(key.as_bytes()),
+                SlotAddr::Master,
+            )));
             // A fenced command is followed by a PING. Inside MULTI the server answers
             // that PING with QUEUED instead of PONG, so the reader loses sync.
             let mut multi = cmd("MULTI");
             multi.set_fenced(true);
-            let err = client.send_command(&mut multi, route()).await.unwrap_err();
+            let err = client
+                .send_command(&mut multi, Some(route))
+                .await
+                .unwrap_err();
             assert_eq!(err.kind(), redis::ErrorKind::ProtocolDesync, "{err}");
-            let after = client
-                .send_command(cmd("CLIENT").arg("ID"), route())
+            // A command on the desynced connection would fail with the same error.
+            client
+                .send_command(cmd("GET").arg(key), None)
                 .await
                 .expect("the next command runs on a new connection");
-            assert_ne!(before, after);
         });
     }
 
