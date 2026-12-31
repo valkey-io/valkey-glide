@@ -253,9 +253,12 @@ class TestSyncBatch:
         )
         transaction.custom_command(["WATCH", key])
 
-        with pytest.raises(ExecAbortError) as e:
+        # Before 7.0 the server rejects WATCH but still runs the transaction.
+        aborted = not sync_check_if_server_version_lt(glide_sync_client, "7.0.0")
+        with pytest.raises(RequestError) as e:
             exec_batch(glide_sync_client, transaction)
 
+        assert isinstance(e.value, ExecAbortError) == aborted
         assert "not allowed" in str(e)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
