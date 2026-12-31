@@ -342,10 +342,14 @@ func (suite *GlideTestSuite) TestModuleFtDropAndFtList() {
 // --- ft_aggregate (bicycles + movies) ---
 
 func (suite *GlideTestSuite) TestModuleFtAggregateBicycles() {
-	// TODO: remove once it has been implemented in Valkey Search
-	suite.T().Skip("AGGREGATE is currently not fully supported")
 	client := suite.defaultClusterClient()
 	ctx := context.Background()
+	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
+	if checkVersionLt(suite.getEmulateReleaseLevel(ctx, client), "1.3.0") {
+		suite.T().Skip("JSON GROUPBY keys use field aliases only at emulate-release >= 1.3.0")
+	}
 
 	prefixBicycles := "{bicycles-" + uuid.New().String() + "}:"
 	indexBicycles := prefixBicycles + "idx"
@@ -380,7 +384,8 @@ func (suite *GlideTestSuite) TestModuleFtAggregateBicycles() {
 	condCounts := map[string]float64{}
 	for _, row := range aggreg {
 		cond, _ := row["condition"].(string)
-		cnt, _ := row["bicycles"].(float64)
+		cnt, err := strconv.ParseFloat(fmt.Sprintf("%v", row["bicycles"]), 64)
+		assert.NoError(suite.T(), err)
 		condCounts[cond] = cnt
 	}
 	assert.Equal(suite.T(), float64(5), condCounts["new"])
@@ -391,10 +396,11 @@ func (suite *GlideTestSuite) TestModuleFtAggregateBicycles() {
 }
 
 func (suite *GlideTestSuite) TestModuleFtAggregateMovies() {
-	// TODO: remove once it has been implemented in Valkey Search
-	suite.T().Skip("AGGREGATE is currently not fully supported")
 	client := suite.defaultClusterClient()
 	ctx := context.Background()
+	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
 
 	prefixMovies := "{movies-" + uuid.New().String() + "}:"
 	indexMovies := prefixMovies + "idx"
@@ -434,8 +440,8 @@ func (suite *GlideTestSuite) TestModuleFtAggregateMovies() {
 					Properties: []string{"@genre"},
 					Reducers: []options.FtAggregateReducer{
 						{Function: "COUNT", Args: []string{}, Name: "nb_of_movies"},
-						{Function: "SUM", Args: []string{"votes"}, Name: "nb_of_votes"},
-						{Function: "AVG", Args: []string{"r_rating"}, Name: "avg_rating"},
+						{Function: "SUM", Args: []string{"@votes"}, Name: "nb_of_votes"},
+						{Function: "AVG", Args: []string{"@r_rating"}, Name: "avg_rating"},
 					},
 				},
 				&options.FtAggregateSortBy{
@@ -449,10 +455,15 @@ func (suite *GlideTestSuite) TestModuleFtAggregateMovies() {
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), 3, len(aggreg))
 
-	genreMap := map[string]map[string]any{}
+	genreMap := map[string]map[string]float64{}
 	for _, row := range aggreg {
 		g, _ := row["genre"].(string)
-		genreMap[g] = row
+		genreMap[g] = map[string]float64{}
+		for _, field := range []string{"nb_of_movies", "nb_of_votes", "avg_rating"} {
+			v, err := strconv.ParseFloat(fmt.Sprintf("%v", row[field]), 64)
+			assert.NoError(suite.T(), err)
+			genreMap[g][field] = v
+		}
 	}
 	assert.Equal(suite.T(), float64(1), genreMap["Drama"]["nb_of_movies"])
 	assert.Equal(suite.T(), float64(1563839), genreMap["Drama"]["nb_of_votes"])
@@ -1429,13 +1440,17 @@ func (suite *GlideTestSuite) TestModuleFtDropAndFtListStandalone() {
 // --- ft_aggregate bicycles (standalone) ---
 
 func (suite *GlideTestSuite) TestModuleFtAggregateBicyclesStandalone() {
-	// TODO: remove once it has been implemented in Valkey Search
-	suite.T().Skip("AGGREGATE is currently not fully supported")
 	if len(suite.standaloneHosts) == 0 {
 		suite.T().Skip("No standalone server configured")
 	}
 	client := suite.defaultClient()
 	ctx := context.Background()
+	if !suite.probeSearchInKeysSupportStandalone(ctx, client) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
+	if checkVersionLt(suite.getEmulateReleaseLevelStandalone(ctx, client), "1.3.0") {
+		suite.T().Skip("JSON GROUPBY keys use field aliases only at emulate-release >= 1.3.0")
+	}
 
 	prefixBicycles := "bicycles-" + uuid.New().String() + ":"
 	indexBicycles := prefixBicycles + "idx"
@@ -1470,7 +1485,8 @@ func (suite *GlideTestSuite) TestModuleFtAggregateBicyclesStandalone() {
 	condCounts := map[string]float64{}
 	for _, row := range aggreg {
 		cond, _ := row["condition"].(string)
-		cnt, _ := row["bicycles"].(float64)
+		cnt, err := strconv.ParseFloat(fmt.Sprintf("%v", row["bicycles"]), 64)
+		assert.NoError(suite.T(), err)
 		condCounts[cond] = cnt
 	}
 	assert.Equal(suite.T(), float64(5), condCounts["new"])
@@ -1483,13 +1499,14 @@ func (suite *GlideTestSuite) TestModuleFtAggregateBicyclesStandalone() {
 // --- ft_aggregate movies (standalone) ---
 
 func (suite *GlideTestSuite) TestModuleFtAggregateMoviesStandalone() {
-	// TODO: remove once it has been implemented in Valkey Search
-	suite.T().Skip("AGGREGATE is currently not fully supported")
 	if len(suite.standaloneHosts) == 0 {
 		suite.T().Skip("No standalone server configured")
 	}
 	client := suite.defaultClient()
 	ctx := context.Background()
+	if !suite.probeSearchInKeysSupportStandalone(ctx, client) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
 
 	prefixMovies := "movies-" + uuid.New().String() + ":"
 	indexMovies := prefixMovies + "idx"
@@ -1529,8 +1546,8 @@ func (suite *GlideTestSuite) TestModuleFtAggregateMoviesStandalone() {
 					Properties: []string{"@genre"},
 					Reducers: []options.FtAggregateReducer{
 						{Function: "COUNT", Args: []string{}, Name: "nb_of_movies"},
-						{Function: "SUM", Args: []string{"votes"}, Name: "nb_of_votes"},
-						{Function: "AVG", Args: []string{"r_rating"}, Name: "avg_rating"},
+						{Function: "SUM", Args: []string{"@votes"}, Name: "nb_of_votes"},
+						{Function: "AVG", Args: []string{"@r_rating"}, Name: "avg_rating"},
 					},
 				},
 				&options.FtAggregateSortBy{
@@ -1544,10 +1561,15 @@ func (suite *GlideTestSuite) TestModuleFtAggregateMoviesStandalone() {
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), 3, len(aggreg))
 
-	genreMap := map[string]map[string]any{}
+	genreMap := map[string]map[string]float64{}
 	for _, row := range aggreg {
 		g, _ := row["genre"].(string)
-		genreMap[g] = row
+		genreMap[g] = map[string]float64{}
+		for _, field := range []string{"nb_of_movies", "nb_of_votes", "avg_rating"} {
+			v, err := strconv.ParseFloat(fmt.Sprintf("%v", row[field]), 64)
+			assert.NoError(suite.T(), err)
+			genreMap[g][field] = v
+		}
 	}
 	assert.Equal(suite.T(), float64(1), genreMap["Drama"]["nb_of_movies"])
 	assert.Equal(suite.T(), float64(1563839), genreMap["Drama"]["nb_of_votes"])
@@ -2406,15 +2428,31 @@ func classifyBfloat16SimdCapabilityError(msg string) bool {
 func (suite *GlideTestSuite) probeSearchInKeysSupportCluster(
 	ctx context.Context, client *glide.ClusterClient,
 ) bool {
+	return suite.probeSearchInKeysSupport(ctx, func(ctx context.Context, args []string) error {
+		_, err := client.CustomCommand(ctx, args)
+		return err
+	})
+}
+
+func (suite *GlideTestSuite) probeSearchInKeysSupportStandalone(ctx context.Context, client *glide.Client) bool {
+	return suite.probeSearchInKeysSupport(ctx, func(ctx context.Context, args []string) error {
+		_, err := client.CustomCommand(ctx, args)
+		return err
+	})
+}
+
+func (suite *GlideTestSuite) probeSearchInKeysSupport(
+	ctx context.Context, run func(context.Context, []string) error,
+) bool {
 	probeIndex := "__glide_search_inkeys_probe_" + uuid.New().String()
-	_, err := client.CustomCommand(ctx, []string{"FT.CREATE", probeIndex, "SCHEMA", "title", "TEXT"})
+	err := run(ctx, []string{"FT.CREATE", probeIndex, "SCHEMA", "title", "TEXT"})
 	require.NoError(
 		suite.T(), err,
 		"search 1.3 capability probe could not create a test index (is the search module loaded at all?)",
 	)
 	defer func() {
-		if _, dropErr := client.CustomCommand(ctx, []string{"FT.DROPINDEX", probeIndex}); dropErr != nil {
-			_, retryErr := client.CustomCommand(ctx, []string{"FT.DROPINDEX", probeIndex})
+		if dropErr := run(ctx, []string{"FT.DROPINDEX", probeIndex}); dropErr != nil {
+			retryErr := run(ctx, []string{"FT.DROPINDEX", probeIndex})
 			require.NoError(
 				suite.T(), retryErr,
 				"search 1.3 capability probe could not clean up its own test index %q after one retry", probeIndex,
@@ -2422,7 +2460,7 @@ func (suite *GlideTestSuite) probeSearchInKeysSupportCluster(
 		}
 	}()
 
-	_, err = client.CustomCommand(ctx, []string{"FT.SEARCH", probeIndex, "*", "INKEYS", "0"})
+	err = run(ctx, []string{"FT.SEARCH", probeIndex, "*", "INKEYS", "0"})
 	if err == nil {
 		return true
 	}
@@ -2498,7 +2536,17 @@ func (suite *GlideTestSuite) getEmulateReleaseLevel(ctx context.Context, client 
 	} else {
 		unwrapped = reply.SingleValue()
 	}
-	level, ok := parseEmulateReleaseLevel(unwrapped)
+	return suite.requireEmulateReleaseLevel(unwrapped)
+}
+
+func (suite *GlideTestSuite) getEmulateReleaseLevelStandalone(ctx context.Context, client *glide.Client) string {
+	reply, err := client.CustomCommand(ctx, []string{"CONFIG", "GET", "search.emulate-release"})
+	require.NoError(suite.T(), err, "CONFIG GET search.emulate-release failed on a 1.3-capable module")
+	return suite.requireEmulateReleaseLevel(reply)
+}
+
+func (suite *GlideTestSuite) requireEmulateReleaseLevel(configGetReply any) string {
+	level, ok := parseEmulateReleaseLevel(configGetReply)
 	if !ok {
 		suite.FailNow("search.emulate-release could not be parsed from a 1.3-capable module's CONFIG GET reply")
 	}
