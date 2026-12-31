@@ -9,14 +9,19 @@ import static org.junit.jupiter.api.Assumptions.assumeTrue;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Stream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import redis.clients.jedis.UnifiedJedis;
 import redis.clients.jedis.args.BitCountOption;
 import redis.clients.jedis.args.BitOP;
 import redis.clients.jedis.args.ExpiryOption;
 import redis.clients.jedis.params.BitPosParams;
 import redis.clients.jedis.params.ScanParams;
+import redis.clients.jedis.params.SetParams;
 import redis.clients.jedis.params.SortingParams;
 import redis.clients.jedis.resps.ScanResult;
 import redis.clients.jedis.util.CompareCondition;
@@ -435,6 +440,28 @@ public class UnifiedJedisTest {
 
         getResult = unifiedJedis.get(testKey);
         assertNull(getResult, "Key should be deleted after GETDEL");
+    }
+
+    /** A binary SET that returns the old value. */
+    private interface BinarySetGet {
+        byte[] call(UnifiedJedis jedis, byte[] key, byte[] value);
+    }
+
+    private static Stream<Arguments> binarySetGetCommands() {
+        return Stream.of(
+                Arguments.of("setGet", (BinarySetGet) (j, k, v) -> j.setGet(k, v)),
+                Arguments.of(
+                        "setGet with params", (BinarySetGet) (j, k, v) -> j.setGet(k, v, new SetParams())),
+                Arguments.of("getSet", (BinarySetGet) (j, k, v) -> j.getSet(k, v)));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("binarySetGetCommands")
+    void binary_setget_returns_old_value(String name, BinarySetGet command) {
+        byte[] key = UUID.randomUUID().toString().getBytes();
+        unifiedJedis.set(key, "old".getBytes());
+
+        assertArrayEquals("old".getBytes(), command.call(unifiedJedis, key, "new".getBytes()));
     }
 
     @Test

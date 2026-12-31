@@ -282,11 +282,12 @@ public interface StringBaseCommands {
      * @param options The Set options.
      * @return If {@link SetOptionsBuilder#returnOldValue(boolean)} is not set, <code>"OK"</code> if
      *     the key was set, or <code>null</code> if the condition was not met. If it is set, the old
-     *     value stored at <code>key</code>, or <code>null</code> if <code>key</code> did not exist.
+     *     value stored at <code>key</code> decoded as UTF-8, or <code>null</code> if <code>key</code>
+     *     did not exist.
      * @example
      *     <pre>{@code
      * SetOptions options = SetOptions.builder().conditionalSet(ONLY_IF_EXISTS).expiry(Seconds(5L)).build();
-     * String value = client.set("key".getBytes(), "value".getBytes(), options).get();
+     * String value = client.set(gs("key"), gs("value"), options).get();
      * assert value.equals("OK");
      * }</pre>
      */

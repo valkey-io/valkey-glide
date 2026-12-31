@@ -542,6 +542,18 @@ public class SharedCommandTests {
         assertEquals(INITIAL_VALUE, data);
     }
 
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void set_binary_overwrite_value_and_returnOldValue_returns_string(BaseClient client) {
+        GlideString key = gs(UUID.randomUUID().toString());
+        assertEquals(OK, client.set(key, gs(INITIAL_VALUE)).get());
+
+        SetOptions options = SetOptions.builder().returnOldValue(true).build();
+        String data = client.set(key, gs(ANOTHER_VALUE), options).get();
+        assertEquals(INITIAL_VALUE, data);
+    }
+
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
     public void set_requires_a_value(BaseClient client) {
