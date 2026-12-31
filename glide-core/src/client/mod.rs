@@ -583,8 +583,9 @@ pub struct ClientShared {
     multi_active: Arc<AtomicBool>,
     // Whether this client is in cluster mode (immutable).
     is_cluster: bool,
-    /// Set by `kill()`. A lazy client checks it before connecting so a command queued
-    /// before `close()` cannot open a connection afterwards.
+    /// Set by `kill()` once the tracked requests have ended. A lazy client checks it before
+    /// connecting, so an untracked command queued before `close()` cannot open a connection
+    /// afterwards.
     killed: AtomicBool,
     /// Requests the bindings counted with `track_request` and that have not finished yet.
     unfinished_requests: AtomicUsize,
@@ -1714,9 +1715,6 @@ impl Client {
         if self.is_pool_managed.load(Ordering::Acquire) {
             return;
         }
-        // Set first: a lazy client that has not connected yet checks this flag under the
-        // write lock in get_or_initialize_client and refuses to connect.
-        self.killed.store(true, Ordering::Release);
         // Each tracked request ends within its request timeout.
         loop {
             // Registered before the count is read, so a request that ends between the two
@@ -1727,6 +1725,10 @@ impl Client {
             }
             none_left.await;
         }
+        // Set after the wait, so a tracked request can still make a lazy client's first
+        // connect. A lazy client that has not connected yet checks this flag under the write
+        // lock in get_or_initialize_client and refuses to connect.
+        self.killed.store(true, Ordering::Release);
         self.internal_client.read().await.kill();
     }
 
@@ -9341,9 +9343,11 @@ mod tests {
     }
 
     /// `kill()` lets a request counted with `track_request` end before it closes the
-    /// connections, so the request gets its reply instead of failing as closed.
+    /// connections, so the request gets its reply instead of failing as closed, also when it
+    /// still has to make a lazy client's first connect.
+    #[rstest::rstest]
     #[tokio::test]
-    async fn kill_waits_for_a_tracked_request() {
+    async fn kill_waits_for_a_tracked_request(#[values(false, true)] lazy_connect: bool) {
         use std::sync::Arc;
         use tokio::sync::Notify;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -9365,9 +9369,10 @@ mod tests {
                 port,
                 unix_socket_path: None,
             }],
+            lazy_connect,
             ..Default::default()
         };
-        let client = Client::new(request, None).await.expect("connects");
+        let client = Client::new(request, None).await.expect("a client");
         let mut sender = client.clone();
         let tracked = client.track_request();
         let set = tokio::spawn(async move {
@@ -9376,14 +9381,14 @@ mod tests {
                 .send_command(redis::cmd("SET").arg("key").arg("value"), None)
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(10), received.notified())
-            .await
-            .expect("the server receives the SET");
 
-        // Polled once: the kill waits for the SET.
+        // Polled once, before the SET goes out: the kill waits for it.
         let kill = client.kill();
         tokio::pin!(kill);
         assert!(futures::poll!(&mut kill).is_pending());
+        tokio::time::timeout(Duration::from_secs(10), received.notified())
+            .await
+            .expect("the server receives the SET");
         release.notify_one();
         let reply = tokio::time::timeout(Duration::from_secs(5), set)
             .await
