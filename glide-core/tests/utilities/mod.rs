@@ -13,11 +13,10 @@ use redis::{
     ConnectionAddr, GlideConnectionOptions, PushInfo, RedisConnectionInfo, RedisResult, Value,
     cluster_routing::{MultipleNodeRoutingInfo, RoutingInfo},
 };
-use socket2::{Domain, Socket, Type};
 use std::{
     collections::{HashMap, HashSet},
     env, fs, io,
-    net::{SocketAddr, TcpListener},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, TcpListener, TcpStream},
     ops::Deref,
     path::PathBuf,
     process,
@@ -107,7 +106,7 @@ pub enum Module {
 }
 
 /// Ports already handed out in this process. Servers are spawned without waiting for them to
-/// bind, so the bind probe alone can give the same free port to two servers.
+/// bind, so the availability check alone can give the same free port to two servers.
 static HANDED_OUT_PORTS: Lazy<Mutex<HashSet<u16>>> = Lazy::new(Default::default);
 
 pub fn get_available_port() -> u16 {
@@ -116,28 +115,18 @@ pub fn get_available_port() -> u16 {
     for _ in 0..attempts {
         // Below Linux's ephemeral range (32768-60999), so outgoing connections can't take it.
         let port = rand::thread_rng().gen_range(10000..32768);
-        if handed_out.contains(&port) {
-            continue;
-        }
-
-        let addr4 = format!("{}:{}", IP_ADDRESS_V4, port)
-            .parse::<SocketAddr>()
-            .unwrap()
-            .into();
-
-        let sock4 = Socket::new(Domain::IPV4, Type::STREAM, None).unwrap();
-        if sock4.bind(&addr4).is_err() {
-            continue;
-        }
-
-        let addr6 = format!("[{}]:{}", IP_ADDRESS_V6, port)
-            .parse::<SocketAddr>()
-            .unwrap()
-            .into();
-
-        let sock6 = Socket::new(Domain::IPV6, Type::STREAM, None).unwrap();
-        sock6.set_only_v6(true).unwrap();
-        if sock6.bind(&addr6).is_err() {
+        // A port is free when a connect to it is refused. A bound probe socket would not do:
+        // a child that another thread forks while the probe is open keeps the port bound
+        // until it execs, and the server spawned next fails to bind it. A listener with a
+        // full accept queue never answers, so a connect that times out counts as taken.
+        let in_use = |ip: IpAddr| {
+            TcpStream::connect_timeout(&(ip, port).into(), Duration::from_millis(100))
+                .map_or_else(|e| e.kind() == io::ErrorKind::TimedOut, |_| true)
+        };
+        if handed_out.contains(&port)
+            || in_use(Ipv4Addr::LOCALHOST.into())
+            || in_use(Ipv6Addr::LOCALHOST.into())
+        {
             continue;
         }
 
