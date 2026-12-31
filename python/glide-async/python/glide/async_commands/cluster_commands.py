@@ -2095,7 +2095,9 @@ class ClusterCommands(CoreCommands):
 
         Returns:
             int: The number of users that were deleted. Users that do not exist are not
-                counted.
+                counted. When the command runs on more than one node, which is the
+                default, this is one node's count, so it assumes every node has the same
+                users.
 
         Examples:
             >>> await client.acl_deluser(["user1", "no-such-user"])
@@ -2247,13 +2249,13 @@ class ClusterCommands(CoreCommands):
                 to reload the ACL file on every node.
 
         Returns:
-            TClusterResponse[TOK]: A simple `OK` response, or a dict of node address to
-                `OK` when the client returns one reply per node. Raises an error if a
-                node has no ACL file configured.
+            TClusterResponse[TOK]: A simple `OK` response. When `route` names more than
+                one node, a dict of node address to `OK`. Raises an error if a node has
+                no ACL file configured.
 
         Examples:
             >>> await client.acl_load(AllNodes())
-                'OK'
+                {b'127.0.0.1:7000': 'OK', b'127.0.0.1:7001': 'OK', ...}
         """
         return cast(
             TClusterResponse[TOK],
