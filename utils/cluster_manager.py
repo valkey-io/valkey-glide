@@ -1873,7 +1873,9 @@ def main():
                     args.tls,
                 )
         except BaseException:
-            # Cleanup on failure.
+            # Cleanup on failure. Ignore SIGINT so that one sent by a caller that
+            # gave up on the start does not cut it short and leave servers running.
+            signal.signal(signal.SIGINT, signal.SIG_IGN)
             stop_cluster(
                 args.host,
                 cluster_folder,

@@ -2,8 +2,11 @@
 
 """A ``cluster_manager.py start`` that runs out of time gets SIGINT, so it can
 stop its servers, and SIGKILL only if it is still running after that. A start
-that fails leaves a ``ValkeyCluster`` that can still be deleted."""
+that fails finishes stopping its servers even when SIGINT arrives meanwhile, and
+leaves a ``ValkeyCluster`` that can still be deleted."""
 
+import subprocess
+import sys
 import time
 
 import pytest
@@ -16,6 +19,26 @@ HANGING_START = """
 import signal, sys, time
 {setup}
 time.sleep(60)
+"""
+
+# Runs `cluster_manager.py start` with a failing start and gets SIGINT while it
+# stops its servers.
+SIGINT_DURING_CLEANUP = """
+import os, signal, sys
+sys.path.insert(0, {utils!r})
+import cluster_manager
+
+def fail(*_):
+    raise RuntimeError("start failed")
+
+def stop(*_, **__):
+    os.kill(os.getpid(), signal.SIGINT)
+    print("servers stopped")
+
+cluster_manager.create_servers = fail
+cluster_manager.stop_cluster = stop
+sys.argv = ["cluster_manager.py", "start", "--folder-path", {folder!r}]
+cluster_manager.main()
 """
 
 
@@ -56,3 +79,13 @@ def test_failed_start_can_still_be_deleted(hanging_start):
     with pytest.raises(Exception, match="Failed to create a cluster"):
         failed.__init__(tls=False, cluster_mode=True)
     failed.__del__()
+
+
+def test_failed_start_finishes_stopping_its_servers_after_sigint(tmp_path):
+    script = SIGINT_DURING_CLEANUP.format(
+        utils=str(cluster.SCRIPT_FILE.parent), folder=str(tmp_path)
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+    )
+    assert "servers stopped" in result.stdout
