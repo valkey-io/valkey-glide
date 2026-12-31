@@ -167,7 +167,7 @@ fn create_pool_client(
         connection_request_bytes,
         client_type,
         None, // no pubsub callback for pooled clients (managed at pool level)
-        None, // no address resolver (uses the one in ConnectionRequest if any)
+        None, // The pool FFI takes no resolver callback and ignores address_resolver_key.
         None, // custom credential providers are rejected by glide_pool_create
         client_id,
         client_id as u64,

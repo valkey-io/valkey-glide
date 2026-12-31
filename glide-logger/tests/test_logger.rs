@@ -8,7 +8,7 @@ use test_env_helpers::*;
 #[before_all]
 mod tests {
     use glide_logger::{init, log_debug, log_trace};
-    use rand::{Rng, distributions::Alphanumeric};
+    use rand::{RngExt, distr::Alphanumeric};
     use std::{
         fs::{read_dir, read_to_string, remove_dir_all},
         path::Path,
@@ -16,7 +16,7 @@ mod tests {
     const FILE_DIRECTORY: &str = "glide-logs";
 
     fn generate_random_string(length: usize) -> String {
-        rand::thread_rng()
+        rand::rng()
             .sample_iter(&Alphanumeric)
             .take(length)
             .map(char::from)
