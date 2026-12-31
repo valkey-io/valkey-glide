@@ -3,8 +3,9 @@
 //! Decodes FalkorDB's compact query replies into [`GraphReply`].
 
 use super::error::{GraphError, GraphResult};
-use super::value::{GraphReply, GraphStatistics, GraphValue, tag};
-use bytes::Bytes;
+use super::value::{
+    DUPLICATE_KEY, GraphMap, GraphReply, GraphStatistics, GraphString, GraphValue, tag,
+};
 use redis::{RedisResult, Value};
 
 /// The deepest nesting of lists and maps the decoder follows. The parser
@@ -200,7 +201,7 @@ fn decode_cell(cell: Value, depth: usize, at: Position) -> GraphResult<GraphValu
             Value::Nil => Ok(GraphValue::Null),
             other => Err(here(expected("a nil", &other))),
         },
-        tag::STRING => text_bytes(payload).map(GraphValue::String).map_err(here),
+        tag::STRING => graph_string(payload).map(GraphValue::String).map_err(here),
         tag::INTEGER => match payload {
             Value::Int(i) => Ok(GraphValue::Integer(i)),
             other => Err(here(expected("an integer", &other))),
@@ -275,24 +276,9 @@ fn decode_map(
         Value::Map(pairs) => pairs.into_iter().map(entry).collect::<Result<_, _>>()?,
         other => return Err(here(expected("a map", &other))),
     };
-    if has_duplicate_key(&entries) {
-        return Err(here("a map has a duplicate key".to_string()));
-    }
-    Ok(GraphValue::Map(entries))
-}
-
-/// Whether two entries share a key. Small maps are compared pairwise, with no
-/// allocation; larger ones through a set.
-fn has_duplicate_key(entries: &[(String, GraphValue)]) -> bool {
-    const PAIRWISE_UP_TO: usize = 16;
-    if entries.len() <= PAIRWISE_UP_TO {
-        return entries
-            .iter()
-            .enumerate()
-            .any(|(i, (key, _))| entries[i + 1..].iter().any(|(other, _)| other == key));
-    }
-    let mut seen = std::collections::HashSet::with_capacity(entries.len());
-    !entries.iter().all(|(key, _)| seen.insert(key.as_str()))
+    GraphMap::new(entries)
+        .map(GraphValue::Map)
+        .map_err(|_| here(DUPLICATE_KEY.to_string()))
 }
 
 /// The statistics lines. A line that isn't valid UTF-8 is kept with its
@@ -318,14 +304,11 @@ const NOT_UTF8: &str = "a string is not valid UTF-8";
 
 /// A string payload, keeping the reply's buffer. Cypher strings are text, so
 /// invalid UTF-8 is an error.
-fn text_bytes(value: Value) -> Result<Bytes, String> {
+fn graph_string(value: Value) -> Result<GraphString, String> {
     match value {
-        Value::BulkString(bytes) => match std::str::from_utf8(&bytes) {
-            Ok(_) => Ok(bytes),
-            Err(_) => Err(NOT_UTF8.to_string()),
-        },
-        Value::SimpleString(s) => Ok(Bytes::from(s.into_bytes())),
-        Value::VerbatimString { text, .. } => Ok(Bytes::from(text.into_bytes())),
+        Value::BulkString(bytes) => GraphString::from_utf8(bytes).map_err(|_| NOT_UTF8.to_string()),
+        Value::SimpleString(s) => Ok(GraphString::from(s)),
+        Value::VerbatimString { text, .. } => Ok(GraphString::from(text)),
         other => Err(expected("a string", &other)),
     }
 }
@@ -400,6 +383,10 @@ mod tests {
     fn bulk(s: &str) -> Value {
         Value::BulkString(s.as_bytes().to_vec().into())
     }
+    fn map(entries: Vec<(String, GraphValue)>) -> GraphValue {
+        GraphValue::Map(GraphMap::new(entries).unwrap())
+    }
+
     fn cell(tag: i64, payload: Value) -> Value {
         Value::Array(vec![Value::Int(tag), payload])
     }
@@ -472,18 +459,18 @@ mod tests {
             got.rows(),
             vec![vec![
                 GraphValue::Integer(1),
-                GraphValue::String(Bytes::from_static(b"x")),
+                GraphValue::String("x".into()),
                 GraphValue::Double(0.3),
                 GraphValue::Boolean(true),
                 GraphValue::Null,
                 GraphValue::List(vec![
                     GraphValue::Integer(1),
-                    GraphValue::String(Bytes::from_static(b"a")),
+                    GraphValue::String("a".into()),
                     GraphValue::List(vec![GraphValue::Integer(2)]),
                 ]),
-                GraphValue::Map(vec![
+                map(vec![
                     ("a".into(), GraphValue::Integer(1)),
-                    ("b".into(), GraphValue::String(Bytes::from_static(b"c"))),
+                    ("b".into(), GraphValue::String("c".into())),
                 ]),
             ]]
         );
@@ -506,7 +493,7 @@ mod tests {
             vec![
                 GraphValue::Boolean(false),
                 GraphValue::Double(1.5),
-                GraphValue::Map(vec![("k".into(), GraphValue::Null)]),
+                map(vec![("k".into(), GraphValue::Null)]),
             ]
         );
     }
@@ -826,10 +813,7 @@ mod tests {
             },
         ] {
             let got = decode_query_reply(reply(&["s"], vec![vec![cell(2, payload)]])).unwrap();
-            assert_eq!(
-                got.rows()[0][0],
-                GraphValue::String(Bytes::from_static(b"x"))
-            );
+            assert_eq!(got.rows()[0][0], GraphValue::String("x".into()));
         }
     }
 

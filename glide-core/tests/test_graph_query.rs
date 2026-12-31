@@ -7,7 +7,7 @@
 //! they need the servers that `utils/start-falkordb-docker.sh` starts:
 //!
 //! ```sh
-//! IMAGE=falkordb/falkordb:6.4.0 utils/start-falkordb-docker.sh
+//! IMAGE=falkordb/falkordb:6.4.1 utils/start-falkordb-docker.sh
 //! source utils/.falkordb-endpoints.env
 //! cd glide-core && cargo test --features proto --test test_graph_query -- --include-ignored
 //! ```
@@ -132,14 +132,14 @@ fn double_json(d: f64) -> Json {
 fn graph_to_json(v: &GraphValue) -> Json {
     match v {
         GraphValue::Null => Json::Null,
-        GraphValue::String(s) => json!(std::str::from_utf8(s).expect("UTF-8")),
+        GraphValue::String(s) => json!(s.as_str()),
         GraphValue::Integer(i) => json!(i),
         GraphValue::Boolean(b) => json!(b),
         GraphValue::Double(d) if !d.is_finite() => json!({ "double": double_json(*d) }),
         GraphValue::Double(d) => json!(d),
         GraphValue::List(items) => Json::Array(items.iter().map(graph_to_json).collect()),
-        GraphValue::Map(entries) => Json::Object(
-            entries
+        GraphValue::Map(map) => Json::Object(
+            map.entries()
                 .iter()
                 .map(|(k, v)| (k.clone(), graph_to_json(v)))
                 .collect(),
@@ -525,7 +525,7 @@ mod graph_query {
                     GraphValue::Integer(1),
                     GraphValue::List(vec![
                         GraphValue::Double(0.5),
-                        GraphValue::String(bytes::Bytes::from_static(b"x"))
+                        GraphValue::String("x".into())
                     ]),
                 ]]
             );

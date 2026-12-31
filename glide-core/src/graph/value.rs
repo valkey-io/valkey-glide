@@ -70,8 +70,11 @@
 //! and a binding ships with the core that sends the new tag. The fixtures'
 //! `tagged_errors` give the errors a binding raises.
 
+use std::fmt;
+
 use bytes::Bytes;
-use redis::Value;
+use bytes_utils::Str;
+use redis::{ErrorKind, RedisError, Value};
 
 /// The version of the tagged reply format that [`GraphReply::into_value`]
 /// produces; see the module docs for what changes it.
@@ -103,10 +106,8 @@ pub(crate) mod tag {
 pub enum GraphValue {
     /// Cypher `null`.
     Null,
-    /// A string, as UTF-8 bytes. The decoder checks the UTF-8 and keeps the
-    /// reply's buffer rather than copying it; a non-UTF-8 string is a decode
-    /// error.
-    String(Bytes),
+    /// A string. It keeps the reply's buffer rather than copying it.
+    String(GraphString),
     /// A 64-bit integer.
     Integer(i64),
     /// A boolean.
@@ -115,13 +116,127 @@ pub enum GraphValue {
     Double(f64),
     /// A list; each item keeps its own type.
     List(Vec<GraphValue>),
-    /// A map, in the order the server sent its keys, which are unique.
-    ///
-    /// Keys are `String`, not checked `Bytes` like [`GraphValue::String`]:
-    /// they are short field names, and the Rust client wants `String` keys,
-    /// so it moves them instead of copying. String values can be large, so
-    /// they keep the reply's buffer.
-    Map(Vec<(String, GraphValue)>),
+    /// A map; a decoded one keeps the order the server sent its keys in.
+    Map(GraphMap),
+}
+
+/// A graph string: UTF-8, checked once when it is built, over the [`Bytes`]
+/// buffer it is built from. Its field is private, so a `GraphString` is valid
+/// UTF-8 however it was built; this doesn't compile:
+///
+/// ```compile_fail
+/// let s = glide_core::graph::GraphString(Default::default());
+/// ```
+#[derive(Clone, Default, PartialEq, Eq, Hash)]
+pub struct GraphString(Str);
+
+impl GraphString {
+    /// Checks that `bytes` is UTF-8, keeping the buffer. The error says where
+    /// the UTF-8 breaks; the bytes are dropped with it.
+    pub fn from_utf8(bytes: Bytes) -> Result<Self, std::str::Utf8Error> {
+        Str::from_inner(bytes)
+            .map(GraphString)
+            .map_err(|err| err.utf8_error())
+    }
+
+    /// The string, with no further check.
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// The UTF-8 bytes, moved out.
+    pub fn into_bytes(self) -> Bytes {
+        self.0.into_inner()
+    }
+}
+
+impl From<String> for GraphString {
+    fn from(s: String) -> Self {
+        GraphString(Str::from(s))
+    }
+}
+
+impl From<&str> for GraphString {
+    fn from(s: &str) -> Self {
+        GraphString(Str::from(s))
+    }
+}
+
+impl AsRef<str> for GraphString {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl fmt::Debug for GraphString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
+    }
+}
+
+impl fmt::Display for GraphString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// The detail of a duplicate-key error, from [`GraphMap::new`] and from the
+/// decoder.
+pub(crate) const DUPLICATE_KEY: &str = "a map has a duplicate key";
+
+/// A graph map: entries with unique keys, checked when it is built, in the
+/// order given (for a decoded map, the server's key order). Its field is
+/// private; this doesn't compile:
+///
+/// ```compile_fail
+/// let m = glide_core::graph::GraphMap(Vec::new());
+/// ```
+///
+/// Keys are `String`, not [`GraphString`]: they are short field names, and
+/// the Rust client wants `String` keys, so it moves them instead of copying.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GraphMap(Vec<(String, GraphValue)>);
+
+impl GraphMap {
+    /// A map of `entries`, in their order. A key that appears twice is a
+    /// `ClientError`: Cypher maps have unique keys, and the bindings' map
+    /// types would keep only one value. The error doesn't name the key, as
+    /// graph errors never quote a reply's data: keys can be user data, and
+    /// errors get logged.
+    pub fn new(entries: Vec<(String, GraphValue)>) -> Result<Self, RedisError> {
+        if has_duplicate_key(&entries) {
+            return Err(RedisError::from((
+                ErrorKind::ClientError,
+                "Invalid graph map",
+                DUPLICATE_KEY.to_string(),
+            )));
+        }
+        Ok(GraphMap(entries))
+    }
+
+    /// The entries, in the order the map was built with.
+    pub fn entries(&self) -> &[(String, GraphValue)] {
+        &self.0
+    }
+
+    /// The entries, moved out.
+    pub fn into_entries(self) -> Vec<(String, GraphValue)> {
+        self.0
+    }
+}
+
+/// Whether two entries share a key. Small maps are compared pairwise, with no
+/// allocation; larger ones through a set.
+fn has_duplicate_key(entries: &[(String, GraphValue)]) -> bool {
+    const PAIRWISE_UP_TO: usize = 16;
+    if entries.len() <= PAIRWISE_UP_TO {
+        return entries
+            .iter()
+            .enumerate()
+            .any(|(i, (key, _))| entries[i + 1..].iter().any(|(other, _)| other == key));
+    }
+    let mut seen = std::collections::HashSet::with_capacity(entries.len());
+    !entries.iter().all(|(key, _)| seen.insert(key.as_str()))
 }
 
 /// A decoded query reply: the column names, the rows and the statistics.
@@ -265,14 +380,10 @@ fn owned_bulk(s: String) -> Value {
 
 impl GraphValue {
     /// The tagged form: `[tag, payload]`, with the server's tag.
-    ///
-    /// It doesn't check the value again: a string's UTF-8 and a map's unique
-    /// keys are the decoder's checks, so a value built elsewhere must keep
-    /// them.
     pub fn into_value(self) -> Value {
         let (tag, payload) = match self {
             GraphValue::Null => (tag::NULL, Value::Nil),
-            GraphValue::String(s) => (tag::STRING, Value::BulkString(s)),
+            GraphValue::String(s) => (tag::STRING, Value::BulkString(s.into_bytes())),
             GraphValue::Integer(i) => (tag::INTEGER, Value::Int(i)),
             GraphValue::Boolean(b) => (tag::BOOLEAN, Value::Boolean(b)),
             GraphValue::Double(d) => (tag::DOUBLE, Value::Double(d)),
@@ -280,10 +391,10 @@ impl GraphValue {
                 tag::LIST,
                 Value::Array(items.into_iter().map(GraphValue::into_value).collect()),
             ),
-            GraphValue::Map(entries) => (
+            GraphValue::Map(map) => (
                 tag::MAP,
                 Value::Map(
-                    entries
+                    map.into_entries()
                         .into_iter()
                         .map(|(k, v)| (owned_bulk(k), v.into_value()))
                         .collect(),
@@ -389,11 +500,11 @@ mod tests {
     fn tagged_form_keeps_the_server_tags() {
         let value = GraphValue::List(vec![
             GraphValue::Null,
-            GraphValue::String(Bytes::from_static(b"a")),
+            GraphValue::String("a".into()),
             GraphValue::Integer(-1),
             GraphValue::Boolean(true),
             GraphValue::Double(0.5),
-            GraphValue::Map(vec![("k".into(), GraphValue::Integer(1))]),
+            GraphValue::Map(GraphMap::new(vec![("k".into(), GraphValue::Integer(1))]).unwrap()),
         ]);
         let pair = |t: i64, p: Value| Value::Array(vec![Value::Int(t), p]);
         assert_eq!(
@@ -416,6 +527,58 @@ mod tests {
                 ])
             )
         );
+    }
+
+    #[test]
+    fn a_string_from_utf8_keeps_the_buffer() {
+        let bytes = Bytes::from(b"caf\xc3\xa9".to_vec());
+        let ptr = bytes.as_ptr();
+        let s = GraphString::from_utf8(bytes).unwrap();
+        assert_eq!(s.as_str(), "café");
+        assert_eq!(format!("{s:?}"), "\"café\"");
+        assert_eq!(s.into_bytes().as_ptr(), ptr, "not copied");
+    }
+
+    #[test]
+    fn a_string_from_rust_text_keeps_it() {
+        let s = GraphString::from("é".to_string());
+        assert_eq!(s.as_str(), "é");
+        assert_eq!(s.to_string(), "é");
+        assert_eq!(GraphString::from("é").as_ref(), "é");
+    }
+
+    #[test]
+    fn a_string_from_utf8_rejects_invalid_utf8() {
+        let err = GraphString::from_utf8(Bytes::from_static(b"\xff\xfe")).unwrap_err();
+        assert_eq!(err.valid_up_to(), 0);
+        // A string cut inside a character is invalid too.
+        assert!(GraphString::from_utf8(Bytes::from_static(b"caf\xc3")).is_err());
+    }
+
+    #[test]
+    fn a_map_keeps_its_key_order() {
+        let entries = vec![
+            ("b".to_string(), GraphValue::Integer(1)),
+            ("a".to_string(), GraphValue::Null),
+        ];
+        let map = GraphMap::new(entries.clone()).unwrap();
+        assert_eq!(map.entries(), entries.as_slice());
+        assert_eq!(map.into_entries(), entries);
+    }
+
+    #[test]
+    fn a_map_rejects_a_duplicate_key_without_naming_it() {
+        // Both sides of the pairwise / set threshold (16 entries).
+        for len in [2, 16, 17, 64] {
+            let mut entries: Vec<(String, GraphValue)> = (0..len - 1)
+                .map(|i| (format!("key{i}"), GraphValue::Integer(i)))
+                .collect();
+            assert!(GraphMap::new(entries.clone()).is_ok(), "{len}");
+            entries.push(("key0".to_string(), GraphValue::Null));
+            let err = GraphMap::new(entries).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ClientError, "{len}");
+            assert!(!err.to_string().contains("key0"), "{err}");
+        }
     }
 
     #[test]

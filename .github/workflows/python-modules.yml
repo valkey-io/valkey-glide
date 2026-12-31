@@ -137,7 +137,7 @@ jobs:
             # Pinned by version; bump it with glide-core.yml's graph job.
             - uses: ./.github/actions/start-falkordb-docker
               with:
-                  image: falkordb/falkordb:6.4.0
+                  image: falkordb/falkordb:6.4.1
 
             - name: Run graph tests
               working-directory: ./python

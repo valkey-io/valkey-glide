@@ -167,7 +167,7 @@ jobs:
             matrix:
                 # Pinned by version, as in glide-core.yml's graph job; bump both
                 # together in a reviewed PR.
-                falkordb: ["6.4.0"]
+                falkordb: ["6.4.1"]
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
               with:
