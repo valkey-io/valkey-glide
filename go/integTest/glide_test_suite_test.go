@@ -296,6 +296,12 @@ func (suite *GlideTestSuite) TearDownSuite() {
 	runClusterManager(suite, []string{"--tls", "stop", "--prefix", "cluster", "--keep-folder"}, true)
 }
 
+// HandleStats turns on testify's per-test stats, which in testify v1.10.0 and older panic if SetupTest or BeforeTest
+// fails, so keep those hooks out of this suite or upgrade testify first.
+func (suite *GlideTestSuite) HandleStats(_ string, stats *suite.SuiteInformation) {
+	writeFailedTestSummary(suite, stats)
+}
+
 func (suite *GlideTestSuite) TearDownTest() {
 	if *otelTest {
 		time.Sleep(100 * time.Millisecond)

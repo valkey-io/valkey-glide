@@ -21,9 +21,10 @@ const config: Config = {
     moduleFileExtensions: ["ts", "js", "json", "node"],
     modulePathIgnorePatterns: ["rust-client/", "build-js/"],
 
-    // Reporters: default + HTML report
+    // Reporters: default + failed tests in the GitHub Actions job summary + HTML report
     reporters: [
         "default",
+        "<rootDir>/tests/GitHubSummaryReporter.mjs",
         [
             "jest-html-reporter",
             {
