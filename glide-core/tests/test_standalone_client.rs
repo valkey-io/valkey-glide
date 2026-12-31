@@ -1284,6 +1284,68 @@ mod standalone_client_tests {
         assert_eq!(servers[1].get_number_of_received_commands(), 2);
     }
 
+    /// A `SELECT` sent to every node that fails on one of them may have run on
+    /// the others, so every node goes back to the recorded database 0. When a
+    /// replica rejects `SELECT 1`, every node gets `SELECT 0`. When the primary
+    /// never answers it, every node's connection is replaced, the replica's too.
+    #[rstest]
+    #[case::replica_rejects(false)]
+    #[case::primary_times_out(true)]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_select_that_fails_on_one_node_restores_every_node(#[case] times_out: bool) {
+        let servers = if times_out {
+            let select = |reply: &str| HashMap::from([("SELECT".to_string(), vec![reply.into()])]);
+            vec![
+                ServerMock::new_with_command_scripts_accepting_reconnects(
+                    create_primary_responses(),
+                    select(""),
+                ),
+                ServerMock::new_with_command_scripts_accepting_reconnects(
+                    create_replica_response(),
+                    select("+OK\r\n"),
+                ),
+            ]
+        } else {
+            let servers = vec![
+                create_scripted_mock(create_primary_responses(), &[]),
+                create_scripted_mock(create_replica_response(), &[]),
+            ];
+            // Exact matches, so both nodes must receive `SELECT 1`, then `SELECT 0`.
+            servers[0].add_response(&select_cmd(1), "+OK\r\n".to_string());
+            servers[0].add_response(&select_cmd(0), "+OK\r\n".to_string());
+            servers[1].add_response(
+                &select_cmd(1),
+                "-ERR DB index is out of range\r\n".to_string(),
+            );
+            servers[1].add_response(&select_cmd(0), "+OK\r\n".to_string());
+            servers
+        };
+        let connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::Primary, Some(250));
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            let replica_connections = servers[1].get_number_of_accepted_connections();
+            let result = client.send_command(&mut select_cmd(1), None).await;
+            if times_out {
+                assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
+                wait_until(
+                    || servers[1].get_number_of_accepted_connections() > replica_connections,
+                    "a new replica connection",
+                )
+                .await;
+            } else {
+                assert!(result.is_err(), "{result:?}");
+                for server in &servers {
+                    assert_eq!(server.get_number_of_received_commands(), 2);
+                }
+            }
+        });
+    }
+
     /// A batch `RESET` returns the primary to db 0, so replicas must select db 0
     /// again before they serve reads, also when the batch selected another db
     /// before the `RESET`.
