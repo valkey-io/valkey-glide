@@ -20,6 +20,8 @@ import glide.api.models.commands.GetExOptions;
 import glide.api.models.commands.SetOptions;
 import glide.api.models.configuration.CompressionBackend;
 import glide.api.models.configuration.CompressionConfiguration;
+import glide.api.models.configuration.GlideClientConfiguration;
+import glide.api.models.configuration.GlideClusterClientConfiguration;
 import glide.api.models.exceptions.ConfigurationError;
 import glide.api.models.exceptions.RequestException;
 import java.util.Base64;
@@ -79,10 +81,24 @@ public class CompressionTests {
 
     // --- Client creation helpers ---
 
+    // These tests check compression, not latency. Their clients get the 5 s request timeout that
+    // SharedCommandTests uses, so a CI runner stall longer than the 250 ms default does not fail
+    // them. A request that never completes still fails.
+    private static final int REQUEST_TIMEOUT_MS = 5000;
+
+    private static GlideClientConfiguration.GlideClientConfigurationBuilder<?, ?> clientConfig() {
+        return commonClientConfig().requestTimeout(REQUEST_TIMEOUT_MS);
+    }
+
+    private static GlideClusterClientConfiguration.GlideClusterClientConfigurationBuilder<?, ?>
+            clusterClientConfig() {
+        return commonClusterClientConfig().requestTimeout(REQUEST_TIMEOUT_MS);
+    }
+
     @SneakyThrows
     private static GlideClient compressionClient() {
         return GlideClient.createClient(
-                        commonClientConfig()
+                        clientConfig()
                                 .compressionConfiguration(CompressionConfiguration.builder().enabled(true).build())
                                 .build())
                 .get();
@@ -91,7 +107,7 @@ public class CompressionTests {
     @SneakyThrows
     private static GlideClusterClient compressionClusterClient() {
         return GlideClusterClient.createClient(
-                        commonClusterClientConfig()
+                        clusterClientConfig()
                                 .compressionConfiguration(CompressionConfiguration.builder().enabled(true).build())
                                 .build())
                 .get();
@@ -100,7 +116,7 @@ public class CompressionTests {
     @SneakyThrows
     private static GlideClient compressionClientWithBackend(CompressionBackend backend) {
         return GlideClient.createClient(
-                        commonClientConfig()
+                        clientConfig()
                                 .compressionConfiguration(
                                         CompressionConfiguration.builder().enabled(true).backend(backend).build())
                                 .build())
@@ -197,7 +213,7 @@ public class CompressionTests {
     @SneakyThrows
     @Test
     public void compression_disabled_by_default() {
-        try (GlideClient client = GlideClient.createClient(commonClientConfig().build()).get()) {
+        try (GlideClient client = GlideClient.createClient(clientConfig().build()).get()) {
             long initialCompressed = getStat(client, "total_values_compressed");
             long initialSkipped = getStat(client, "compression_skipped_count");
 
@@ -260,7 +276,7 @@ public class CompressionTests {
     @Test
     public void compression_cross_client_read() {
         try (GlideClient compressedClient = compressionClient();
-                GlideClient plainClient = GlideClient.createClient(commonClientConfig().build()).get()) {
+                GlideClient plainClient = GlideClient.createClient(clientConfig().build()).get()) {
 
             String key = randomKey("cross_client");
             String value = generateCompressibleText(1024);
@@ -595,7 +611,7 @@ public class CompressionTests {
     @SneakyThrows
     @Test
     public void compression_incompatible_commands_work_without_compression() {
-        try (GlideClient client = GlideClient.createClient(commonClientConfig().build()).get()) {
+        try (GlideClient client = GlideClient.createClient(clientConfig().build()).get()) {
             String key = randomKey("no_compression_test");
 
             // All these commands should work without compression.
@@ -1089,18 +1105,17 @@ public class CompressionTests {
             boolean clusterMode, CompressionConfiguration compression) {
         return clusterMode
                 ? GlideClusterClient.createClient(
-                                commonClusterClientConfig().compressionConfiguration(compression).build())
+                                clusterClientConfig().compressionConfiguration(compression).build())
                         .get()
-                : GlideClient.createClient(
-                                commonClientConfig().compressionConfiguration(compression).build())
+                : GlideClient.createClient(clientConfig().compressionConfiguration(compression).build())
                         .get();
     }
 
     @SneakyThrows
     private static BaseClient plainClient(boolean clusterMode) {
         return clusterMode
-                ? GlideClusterClient.createClient(commonClusterClientConfig().build()).get()
-                : GlideClient.createClient(commonClientConfig().build()).get();
+                ? GlideClusterClient.createClient(clusterClientConfig().build()).get()
+                : GlideClient.createClient(clientConfig().build()).get();
     }
 
     @SneakyThrows
@@ -1263,7 +1278,7 @@ public class CompressionTests {
         // Test that client can be created with custom max_decompressed_size
         try (GlideClient client =
                 GlideClient.createClient(
-                                commonClientConfig()
+                                clientConfig()
                                         .compressionConfiguration(
                                                 CompressionConfiguration.builder()
                                                         .enabled(true)
