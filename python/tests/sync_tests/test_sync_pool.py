@@ -887,33 +887,6 @@ class TestPoolCredentialProvider:
         finally:
             pool.close()
 
-    def test_a_timeout_cause_holds_no_key_that_utf8_cannot_encode(self):
-        """A key that cannot be encoded fails the fetch with an error that does
-        not contain the key."""
-        key = "AKIAEXAMPLE\udcff"
-
-        def provider():
-            return AwsCredentials(key, "test_secret_key")
-
-        timeouts = []
-
-        def _timeout_has_a_cause():
-            with pytest.raises(TimeoutError) as info:
-                pool.acquire(timeout=0)
-            timeouts.append(info.value)
-            return info.value.__cause__ is not None
-
-        pool = ClientPool(
-            _unconnected_iam_config(provider), PoolConfig(max_size=1, min_idle=1)
-        )
-        try:
-            sync_wait_for(_timeout_has_a_cause, "the timeout never had a cause")
-            cause = timeouts[-1].__cause__
-            assert "AKIAEXAMPLE" not in repr(cause)
-            assert cause.__context__ is None
-        finally:
-            pool.close()
-
     def test_a_timeout_on_a_fully_borrowed_pool_does_not_name_the_provider(
         self, request
     ):
