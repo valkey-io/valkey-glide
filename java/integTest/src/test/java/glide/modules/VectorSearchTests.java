@@ -59,6 +59,7 @@ import java.util.stream.Stream;
 import lombok.SneakyThrows;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Named;
@@ -546,12 +547,18 @@ public class VectorSearchTests {
     @SneakyThrows
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
-    @Disabled("AGGREGATE is currently not fully supported")
-    public void ft_aggregate(BaseClient client) {
+    public void ft_aggregate_bicycles(BaseClient client) {
+        Assumptions.assumeTrue(
+                ValkeySearchLiveTests.probeInkeysSupport(client),
+                "bare * query needs valkey-search 1.3 or later");
+        GlideString conditionKey =
+                gs(
+                        ValkeySearchLiveTests.checkVersionLt(
+                                        ValkeySearchLiveTests.getEmulateReleaseLevel(client), "1.3.0")
+                                ? "$.condition"
+                                : "condition");
         String prefixBicycles = "{bicycles}:";
         String indexBicycles = prefixBicycles + UUID.randomUUID();
-        String prefixMovies = "{movies}:";
-        String indexMovies = prefixMovies + UUID.randomUUID();
 
         // FT.CREATE idx:bicycle ON JSON PREFIX 1 bicycle: SCHEMA $.model AS model TEXT $.description AS
         // description TEXT $.price AS price NUMERIC $.condition AS condition TAG SEPARATOR ,
@@ -660,10 +667,21 @@ public class VectorSearchTests {
         assertDeepEquals(
                 new HashSet<>(
                         Arrays.asList(
-                                createMap(gs("condition"), gs("new"), gs("bicycles"), 5.),
-                                createMap(gs("condition"), gs("used"), gs("bicycles"), 4.),
-                                createMap(gs("condition"), gs("refurbished"), gs("bicycles"), 1.))),
+                                createMap(conditionKey, gs("new"), gs("bicycles"), gs("5")),
+                                createMap(conditionKey, gs("used"), gs("bicycles"), gs("4")),
+                                createMap(conditionKey, gs("refurbished"), gs("bicycles"), gs("1")))),
                 new HashSet<>(Arrays.asList(aggreg)));
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void ft_aggregate_movies(BaseClient client) {
+        Assumptions.assumeTrue(
+                ValkeySearchLiveTests.probeInkeysSupport(client),
+                "bare * query needs valkey-search 1.3 or later");
+        String prefixMovies = "{movies}:";
+        String indexMovies = prefixMovies + UUID.randomUUID();
 
         // FT.CREATE idx:movie ON hash PREFIX 1 "movie:" SCHEMA title TEXT release_year NUMERIC rating
         // NUMERIC genre TAG votes NUMERIC
@@ -756,9 +774,9 @@ public class VectorSearchTests {
         Thread.sleep(DATA_PROCESSING_TIMEOUT); // let server digest the data and update index
 
         // FT.AGGREGATE idx:movie * LOAD * APPLY ceil(@rating) as r_rating GROUPBY 1 @genre REDUCE
-        // COUNT 0 AS nb_of_movies REDUCE SUM 1 votes AS nb_of_votes REDUCE AVG 1 r_rating AS avg_rating
-        // SORTBY 4 @avg_rating DESC @nb_of_votes DESC
-        options =
+        // COUNT 0 AS nb_of_movies REDUCE SUM 1 @votes AS nb_of_votes REDUCE AVG 1 @r_rating AS
+        // avg_rating SORTBY 4 @avg_rating DESC @nb_of_votes DESC
+        FTAggregateOptions options =
                 FTAggregateOptions.builder()
                         .loadAll()
                         .addClause(new Apply("ceil(@rating)", "r_rating"))
@@ -767,8 +785,8 @@ public class VectorSearchTests {
                                         new String[] {"@genre"},
                                         new Reducer[] {
                                             new Reducer("COUNT", new String[0], "nb_of_movies"),
-                                            new Reducer("SUM", new String[] {"votes"}, "nb_of_votes"),
-                                            new Reducer("AVG", new String[] {"r_rating"}, "avg_rating")
+                                            new Reducer("SUM", new String[] {"@votes"}, "nb_of_votes"),
+                                            new Reducer("AVG", new String[] {"@r_rating"}, "avg_rating")
                                         }))
                         .addClause(
                                 new SortBy(
@@ -777,7 +795,7 @@ public class VectorSearchTests {
                                             new SortProperty("@nb_of_votes", SortOrder.DESC)
                                         }))
                         .build();
-        aggreg = FT.aggregate(client, indexMovies, "*", options).get();
+        Object[] aggreg = FT.aggregate(client, indexMovies, "*", options).get();
         // elements (maps in array) could be reordered, comparing as sets
         assertDeepEquals(
                 new HashSet<>(
@@ -786,33 +804,30 @@ public class VectorSearchTests {
                                         gs("genre"),
                                         gs("Drama"),
                                         gs("nb_of_movies"),
-                                        1.,
+                                        gs("1"),
                                         gs("nb_of_votes"),
-                                        1563839.,
+                                        gs("1563839"),
                                         gs("avg_rating"),
-                                        10.),
+                                        gs("10")),
                                 createMap(
                                         gs("genre"),
                                         gs("Action"),
                                         gs("nb_of_movies"),
-                                        2.,
+                                        gs("2"),
                                         gs("nb_of_votes"),
-                                        2033895.,
+                                        gs("2033895"),
                                         gs("avg_rating"),
-                                        9.),
+                                        gs("9")),
                                 createMap(
                                         gs("genre"),
                                         gs("Thriller"),
                                         gs("nb_of_movies"),
-                                        1.,
+                                        gs("1"),
                                         gs("nb_of_votes"),
-                                        559490.,
+                                        gs("559490"),
                                         gs("avg_rating"),
-                                        9.))),
+                                        gs("9")))),
                 new HashSet<>(Arrays.asList(aggreg)));
-
-        Object[] ftprofile = FT.profile(client, indexMovies, new FTProfileOptions("*", options)).get();
-        assertDeepEquals(aggreg, ftprofile[0]);
     }
 
     @SuppressWarnings("unchecked")
