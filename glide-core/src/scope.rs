@@ -2137,18 +2137,28 @@ mod tests {
 
     /// A parent or pool that is gone will never serve again, so the acquire
     /// reports the closed-client error, not a disconnect that promises a
-    /// reconnect. Settings that cannot produce a scoped connection report a
-    /// configuration error, and missing certificate material stays the generic
-    /// request error. The test above carries the type through the `RedisError`.
+    /// reconnect. The test above carries the type through the `RedisError`.
     #[test]
-    fn scope_acquire_terminal_causes_report_their_request_error_type() {
+    fn scope_acquire_on_a_closed_parent_or_pool_reports_closing() {
+        for cause in [
+            ScopeFailCause::ParentUnregistered,
+            ScopeFailCause::PoolClosed,
+        ] {
+            let err = super::ScopeAcquireError::Terminal(cause);
+            assert_eq!(
+                err.request_error_type(),
+                crate::errors::RequestErrorType::Closing,
+                "{err}"
+            );
+        }
+    }
+
+    /// Settings that cannot produce a scoped connection report a configuration
+    /// error, and missing certificate material stays the generic request error.
+    #[test]
+    fn scope_acquire_on_settings_it_cannot_use_reports_configuration() {
         use crate::errors::RequestErrorType;
         for (cause, expected) in [
-            (
-                ScopeFailCause::ParentUnregistered,
-                RequestErrorType::Closing,
-            ),
-            (ScopeFailCause::PoolClosed, RequestErrorType::Closing),
             (
                 ScopeFailCause::InvalidConfiguration,
                 RequestErrorType::Configuration,
