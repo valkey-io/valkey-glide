@@ -411,6 +411,22 @@ where
         routing: cluster_routing::RoutingInfo,
         event_loop_cmd: &OnceLock<Arc<Cmd>>,
     ) -> RedisResult<Value> {
+        self.route_command_holding_slot(cmd, routing, event_loop_cmd, None)
+            .await
+    }
+
+    /// Same as [`Self::route_command_with_event_loop_copy`], for a command whose in-flight `slot`
+    /// the caller reserved and did not attach to `cmd`. The fast path holds the slot until the
+    /// reply; a copy the event loop routes carries it, as a shared [`InflightRequestTracker`],
+    /// until the event loop drops the copy. The caller's `cmd` never holds it, and the fast path
+    /// allocates no shared guard.
+    pub async fn route_command_holding_slot(
+        &mut self,
+        cmd: &Cmd,
+        routing: cluster_routing::RoutingInfo,
+        event_loop_cmd: &OnceLock<Arc<Cmd>>,
+        slot: Option<InflightSlot>,
+    ) -> RedisResult<Value> {
         if let cluster_routing::RoutingInfo::SingleNode(route) = &routing {
             reject_out_of_range_slot(route)?;
         }
@@ -421,7 +437,11 @@ where
             Ok(value) => return Ok(value),
             Err(first_attempt_error) => first_attempt_error,
         };
-        let copy = Arc::new(cmd.clone());
+        let mut copy = cmd.clone();
+        if let Some(slot) = slot {
+            copy.set_inflight_tracker(InflightRequestTracker::from_slot(slot));
+        }
+        let copy = Arc::new(copy);
         if first_attempt_error.is_some() {
             // The copy starts Queued but carries the fast path's attempt, so mark it Sent, as
             // `try_cmd_request` marks an attempt it sends. The caller's command goes back to

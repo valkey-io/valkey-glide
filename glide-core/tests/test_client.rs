@@ -859,6 +859,98 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A cluster command's in-flight slot comes back after its reply while the
+    /// caller still holds its `Cmd` (a standalone send already gives it back;
+    /// see `standalone_send_releases_its_slot_and_resets_watchdog_fields`), both
+    /// when the caller-task fast path sends it (a keyed GET) and when the event
+    /// loop routes a copy of it (the same GET routed to a random node). The
+    /// event loop drops its copy just after it delivers the reply, so the check
+    /// polls.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cluster_send_frees_its_inflight_slot_while_the_caller_keeps_its_cmd(
+        #[values(false, true)] via_event_loop: bool,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = &mut test_basics.client;
+            let limit = client.available_inflight_count();
+            let routing =
+                via_event_loop.then_some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
+
+            let mut get = redis::cmd("GET");
+            get.arg(generate_random_string(6));
+            assert_eq!(client.send_command(&mut get, routing).await, Ok(Value::Nil));
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while client.available_inflight_count() != limit {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .expect("the GET's slot comes back while the caller keeps its Cmd");
+            drop(get);
+        });
+    }
+
+    /// A cluster command holds its in-flight slot until its reply arrives,
+    /// whether the caller-task fast path sends it (a keyed BLPOP) or the event
+    /// loop routes a copy of it (the same BLPOP routed to a random node, which
+    /// the event loop follows to the key's owner).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cluster_send_holds_its_inflight_slot_until_the_reply(
+        #[values(false, true)] via_event_loop: bool,
+    ) {
+        block_on_all(async {
+            let test_basics = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let client = test_basics.client;
+            let limit = client.available_inflight_count();
+            let mut sender = client.clone();
+            let routing =
+                via_event_loop.then_some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random));
+            let request = tokio::spawn(async move {
+                let mut blpop = redis::cmd("BLPOP");
+                blpop.arg(generate_random_string(6)).arg(1);
+                sender.send_command(&mut blpop, routing).await
+            });
+            let poll = std::time::Duration::from_millis(1);
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while client.available_inflight_count() != limit - 1 {
+                    tokio::time::sleep(poll).await;
+                }
+            })
+            .await
+            .expect("the BLPOP takes a slot");
+            // The server holds the reply for a second; check the first half of it.
+            let until = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            while std::time::Instant::now() < until {
+                assert_eq!(
+                    client.available_inflight_count(),
+                    limit - 1,
+                    "the slot is held while the reply is outstanding"
+                );
+                tokio::time::sleep(poll).await;
+            }
+            assert_eq!(request.await.unwrap(), Ok(Value::Nil));
+        });
+    }
+
     // TODO #7673: Add a test that a batch with a multi-node route returns an error.
     #[rstest]
     #[serial_test::serial]
