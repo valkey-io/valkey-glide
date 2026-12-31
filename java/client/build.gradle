@@ -302,11 +302,6 @@ java {
     modularity.inferModulePath = true
 }
 
-tasks.withType(GenerateModuleMetadata) {
-    dependsOn shadowJar
-    enabled = false
-}
-
 tasks.withType(Sign) {
     def releaseVersion = System.getenv("GLIDE_RELEASE_VERSION") ?: defaultReleaseVersion;
     def isReleaseVersion = !releaseVersion.endsWith("SNAPSHOT") && releaseVersion != defaultReleaseVersion;

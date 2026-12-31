@@ -532,8 +532,15 @@ jobs:
               shell: bash
               run: |
                   cd maven-files
-                  for i in *.jar *.pom *.module; do md5sum "$i" | cut -d ' ' -f 1 > "$i.md5"; done
-                  for i in *.jar *.pom *.module; do sha1sum "$i" | cut -d ' ' -f 1 > "$i.sha1"; done
+                  # Every job above would write its own .module under one name and the merge would
+                  # keep one at random, pointing Gradle at some platform's JAR. java/build.gradle
+                  # disables them; fail here if one comes back.
+                  if compgen -G '*.module' > /dev/null; then
+                    echo "::error::Gradle module metadata must not be published:" *.module
+                    exit 1
+                  fi
+                  for i in *.jar *.pom; do md5sum "$i" | cut -d ' ' -f 1 > "$i.md5"; done
+                  for i in *.jar *.pom; do sha1sum "$i" | cut -d ' ' -f 1 > "$i.sha1"; done
 
             - name: Move files to the correct directory tree
               shell: bash
