@@ -13,9 +13,14 @@ pub(crate) enum ExpectedReturnType<'a> {
     // Second parameter is a function which returns true if value needs to be converted
     SingleOrMultiNode(
         &'a Option<ExpectedReturnType<'a>>,
-        Option<&'a (dyn Fn(Value) -> bool + Sync)>,
+        Option<&'a (dyn Fn(&Value) -> bool + Sync)>,
     ),
+    /// `{string: double}` map for sorted-set replies with scores (ZPOPMIN, ZPOPMAX, WITHSCORES).
     MapOfStringToDouble,
+    /// An array whose elements are each converted to `element_type`.
+    Array {
+        element_type: &'a ExpectedReturnType<'a>,
+    },
     Double,
     Boolean,
     BulkString,
@@ -23,9 +28,6 @@ pub(crate) enum ExpectedReturnType<'a> {
     DoubleOrNull,
     ZRankReturnType,
     JsonToggleReturnType,
-    ArrayOfStrings,
-    ArrayOfBools,
-    ArrayOfDoubleOrNull,
     FTAggregateReturnType,
     FTSearchReturnType,
     FTSearchWithSortKeysReturnType,
@@ -39,8 +41,9 @@ pub(crate) enum ExpectedReturnType<'a> {
     ArrayOfArraysOfDoubleOrNull,
     ArrayOfMaps(&'a Option<ExpectedReturnType<'a>>),
     StringOrSet,
-    ArrayOfPairs,
-    ArrayOfMemberScorePairs,
+    /// Key-value pairs that may repeat a key, as `[[key, value], ...]`. Values of a
+    /// RESP2 flat reply are converted to the given type.
+    ArrayOfPairs(&'a Option<ExpectedReturnType<'a>>),
     ZMPopReturnType,
     KeyWithMemberAndScore,
     FunctionStatsReturnType,
@@ -200,34 +203,17 @@ pub(crate) fn convert_to_expected_type(
             )
                 .into()),
         },
-        ExpectedReturnType::ArrayOfBools => match value {
-            Value::Array(array) => convert_array_elements(array, ExpectedReturnType::Boolean),
+        ExpectedReturnType::Array { element_type } => match value {
+            Value::Array(array) => convert_array_elements(array, *element_type),
             _ => Err((
                 ErrorKind::TypeError,
-                "Response couldn't be converted to an array of boolean",
-                format!("(response was {:?})", get_value_type(&value)),
-            )
-                .into()),
-        },
-        ExpectedReturnType::ArrayOfStrings => match value {
-            Value::Array(array) => convert_array_elements(array, ExpectedReturnType::BulkString),
-            _ => Err((
-                ErrorKind::TypeError,
-                "Response couldn't be converted to an array of bulk strings",
-            )
-                .into()),
-        },
-        ExpectedReturnType::ArrayOfDoubleOrNull => match value {
-            Value::Array(array) => convert_array_elements(array, ExpectedReturnType::DoubleOrNull),
-            _ => Err((
-                ErrorKind::TypeError,
-                "Response couldn't be converted to an array of doubles",
+                "Response couldn't be converted to an array",
                 format!("(response was {:?})", get_value_type(&value)),
             )
                 .into()),
         },
         // command returns nil or an array of 2 elements, where the second element is a map represented by a 2D array
-        // we convert that second element to a map as we do in `MapOfStringToDouble`
+        // we convert that second element to a map of {string: double}
         /*
         > zmpop 1 z1 min count 10
         1) "z1"
@@ -238,17 +224,17 @@ pub(crate) fn convert_to_expected_type(
          */
         ExpectedReturnType::ZMPopReturnType => match value {
             Value::Nil => Ok(value),
-            Value::Array(array) if array.len() == 2 && matches!(array[1], Value::Array(_)) => {
-                let Value::Array(nested_array) = array[1].clone() else {
+            Value::Array(mut array) if array.len() == 2 && matches!(array[1], Value::Array(_)) => {
+                let Some(Value::Array(nested_array)) = array.pop() else {
                     unreachable!("Pattern match above ensures that it is Array")
                 };
                 // convert the nested array to a map
-                let map = convert_array_to_map_by_type(
+                array.push(convert_array_to_map_by_type(
                     nested_array,
                     Some(ExpectedReturnType::BulkString),
                     Some(ExpectedReturnType::Double),
-                )?;
-                Ok(Value::Array(vec![array[0].clone(), map]))
+                )?);
+                Ok(Value::Array(array))
             }
             _ => Err((
                 ErrorKind::TypeError,
@@ -261,11 +247,10 @@ pub(crate) fn convert_to_expected_type(
             // This is used for GEOPOS command.
             Value::Array(array) => {
                 let converted_array: RedisResult<Vec<_>> = array
-                    .clone()
                     .into_iter()
                     .map(|item| match item {
                         Value::Nil => Ok(Value::Nil),
-                        Value::Array(mut inner_array) => {
+                        Value::Array(inner_array) => {
                             if inner_array.len() != 2 {
                                 return Err((
                                     ErrorKind::TypeError,
@@ -273,16 +258,7 @@ pub(crate) fn convert_to_expected_type(
                                 )
                                     .into());
                             }
-                            inner_array[0] = convert_to_expected_type(
-                                inner_array[0].clone(),
-                                Some(ExpectedReturnType::Double),
-                            )?;
-                            inner_array[1] = convert_to_expected_type(
-                                inner_array[1].clone(),
-                                Some(ExpectedReturnType::Double),
-                            )?;
-
-                            Ok(Value::Array(inner_array))
+                            convert_array_elements(inner_array, ExpectedReturnType::Double)
                         }
                         _ => Err((
                             ErrorKind::TypeError,
@@ -317,25 +293,15 @@ pub(crate) fn convert_to_expected_type(
             };
             Ok(Value::BulkString(convert_lolwut_string(text).into()))
         }
-        // Used by HRANDFIELD when the WITHVALUES arg is passed.
+        // Used by HRANDFIELD WITHVALUES, ZRANDMEMBER WITHSCORES (values typed as double) and stream entries.
         // The server response can be an empty array, a flat array of key-value pairs, or a two-dimensional array of key-value pairs.
         // The conversions we do here are as follows:
         //
         // - if the server returned an empty array, return an empty array
-        // - if the server returned a flat array of key-value pairs, convert to a two-dimensional array of key-value pairs
-        // - if the server returned a two-dimensional array of key-value pairs, return as-is
-        ExpectedReturnType::ArrayOfPairs => convert_to_array_of_pairs(value, None),
-        // Used by ZRANDMEMBER when the WITHSCORES arg is passed.
-        // The server response can be an empty array, a flat array of member-score pairs, or a two-dimensional array of member-score pairs.
-        // The server response scores can be strings or doubles. The conversions we do here are as follows:
-        //
-        // - if the server returned an empty array, return an empty array
-        // - if the server returned a flat array of member-score pairs, convert to a two-dimensional array of member-score pairs. The scores are converted from type string to type double.
-        // - if the server returned a two-dimensional array of key-value pairs, return as-is. The scores will already be of type double since this is a RESP3 response.
-        ExpectedReturnType::ArrayOfMemberScorePairs => {
-            // RESP2 returns scores as strings, but we want scores as type double.
-            convert_to_array_of_pairs(value, Some(ExpectedReturnType::Double))
-        }
+        // - if the server returned a flat array of key-value pairs (RESP2), convert to a two-dimensional array of
+        //   key-value pairs, converting each value to `value_type`
+        // - if the server returned a two-dimensional array of key-value pairs (RESP3), return as-is
+        ExpectedReturnType::ArrayOfPairs(value_type) => convert_to_array_of_pairs(value, *value_type),
         // Used by LMPOP and BLMPOP
         // The server response can be an array or null
         //
@@ -349,7 +315,9 @@ pub(crate) fn convert_to_expected_type(
                 let map = convert_array_to_map_by_type(
                     array,
                     Some(ExpectedReturnType::BulkString),
-                    Some(ExpectedReturnType::ArrayOfStrings),
+                    Some(ExpectedReturnType::Array {
+                        element_type: &ExpectedReturnType::BulkString,
+                    }),
                 )?;
                 Ok(map)
             }
@@ -497,7 +465,7 @@ pub(crate) fn convert_to_expected_type(
             }
             Value::Array(array) => convert_array_of_flat_maps(array, *type_of_map_values),
             // cluster (multi-node) response - go recursive
-            Value::Map(map) => convert_map_entries(
+            Value::Map(map) => convert_inner_map_by_type(
                 map,
                 Some(ExpectedReturnType::BulkString),
                 Some(ExpectedReturnType::ArrayOfMaps(type_of_map_values)),
@@ -646,7 +614,7 @@ pub(crate) fn convert_to_expected_type(
                     array.remove(1),
                     Some(ExpectedReturnType::Map {
                         key_type: &Some(ExpectedReturnType::BulkString),
-                        value_type: &Some(ExpectedReturnType::ArrayOfPairs),
+                        value_type: &Some(ExpectedReturnType::ArrayOfPairs(&None)),
                     })
                 )?);
 
@@ -1456,7 +1424,7 @@ pub(crate) fn convert_to_expected_type(
                         // A partial result can hold a failed node's error, so
                         // check the shape of the first node that replied.
                         let reply = map.iter().map(|(_, v)| v).find(|v| !matches!(v, Value::ServerError(_)));
-                        if reply.is_some_and(|v| func(v.clone())) {
+                        if reply.is_some_and(func) {
                             convert_to_expected_type(value, Some(ExpectedReturnType::Map { key_type: &None, value_type }))
                         } else {
                             Ok(value)
@@ -1496,25 +1464,6 @@ pub(crate) fn convert_to_expected_type(
             }
         }
     }
-}
-
-/// Similar to [`convert_array_to_map_by_type`], but converts keys and values to the given types inside the map.
-/// The input data is [`Value::Map`] payload, the output is the new [`Value::Map`].
-fn convert_map_entries(
-    map: Vec<(Value, Value)>,
-    key_type: Option<ExpectedReturnType>,
-    value_type: Option<ExpectedReturnType>,
-) -> RedisResult<Value> {
-    let result = map
-        .into_iter()
-        .map(|(key, inner_value)| {
-            let converted_key = convert_to_expected_type(key, key_type)?;
-            let converted_value = convert_to_expected_type(inner_value, value_type)?;
-            Ok((converted_key, converted_value))
-        })
-        .collect::<RedisResult<_>>();
-
-    result.map(Value::Map)
 }
 
 /// Convert string returned by `LOLWUT` command.
@@ -1734,16 +1683,15 @@ fn convert_flat_array_to_array_of_pairs(
     }
 
     let mut result = Vec::with_capacity(array.len() / 2);
-    for i in (0..array.len()).step_by(2) {
-        let key = array[i].clone();
-        let value = convert_to_expected_type(array[i + 1].clone(), value_expected_return_type)?;
-        let pair = vec![key, value];
-        result.push(Value::Array(pair));
+    let mut iter = array.into_iter();
+    while let (Some(key), Some(value)) = (iter.next(), iter.next()) {
+        let value = convert_to_expected_type(value, value_expected_return_type)?;
+        result.push(Value::Array(vec![key, value]));
     }
     Ok(Value::Array(result))
 }
 
-fn is_array(val: Value) -> bool {
+fn is_array(val: &Value) -> bool {
     matches!(val, Value::Array(_))
 }
 
@@ -2243,11 +2191,13 @@ pub(crate) fn expected_type_for_cmd_name<'a>(
         )),
         b"XCLAIM" => {
             if xclaim_has_justid(cmd) {
-                Some(ExpectedReturnType::ArrayOfStrings)
+                Some(ExpectedReturnType::Array {
+                    element_type: &ExpectedReturnType::BulkString,
+                })
             } else {
                 Some(ExpectedReturnType::Map {
                     key_type: &Some(ExpectedReturnType::SimpleString),
-                    value_type: &Some(ExpectedReturnType::ArrayOfPairs),
+                    value_type: &Some(ExpectedReturnType::ArrayOfPairs(&None)),
                 })
             }
         }
@@ -2262,13 +2212,13 @@ pub(crate) fn expected_type_for_cmd_name<'a>(
         b"XINFO GROUPS" | b"XINFO CONSUMERS" => Some(ExpectedReturnType::ArrayOfMaps(&None)),
         b"XRANGE" | b"XREVRANGE" => Some(ExpectedReturnType::Map {
             key_type: &Some(ExpectedReturnType::BulkString),
-            value_type: &Some(ExpectedReturnType::ArrayOfPairs),
+            value_type: &Some(ExpectedReturnType::ArrayOfPairs(&None)),
         }),
         b"XREAD" | b"XREADGROUP" => Some(ExpectedReturnType::Map {
             key_type: &Some(ExpectedReturnType::BulkString),
             value_type: &Some(ExpectedReturnType::Map {
                 key_type: &Some(ExpectedReturnType::BulkString),
-                value_type: &Some(ExpectedReturnType::ArrayOfPairs),
+                value_type: &Some(ExpectedReturnType::ArrayOfPairs(&None)),
             }),
         }),
         b"LCS" => option_tail_contains_flag(
@@ -2299,10 +2249,14 @@ pub(crate) fn expected_type_for_cmd_name<'a>(
         | b"SMOVE"
         | b"XGROUP CREATECONSUMER"
         | b"XGROUP DESTROY" => Some(ExpectedReturnType::Boolean),
-        b"SMISMEMBER" | b"SCRIPT EXISTS" => Some(ExpectedReturnType::ArrayOfBools),
+        b"SMISMEMBER" | b"SCRIPT EXISTS" => Some(ExpectedReturnType::Array {
+            element_type: &ExpectedReturnType::Boolean,
+        }),
         b"SMEMBERS" | b"SINTER" | b"SDIFF" | b"SUNION" => Some(ExpectedReturnType::Set),
         b"ZSCORE" | b"GEODIST" => Some(ExpectedReturnType::DoubleOrNull),
-        b"ZMSCORE" => Some(ExpectedReturnType::ArrayOfDoubleOrNull),
+        b"ZMSCORE" => Some(ExpectedReturnType::Array {
+            element_type: &ExpectedReturnType::DoubleOrNull,
+        }),
         b"ZPOPMIN" | b"ZPOPMAX" => Some(ExpectedReturnType::MapOfStringToDouble),
         b"BZMPOP" | b"ZMPOP" => Some(ExpectedReturnType::ZMPopReturnType),
         b"JSON.TOGGLE" => Some(ExpectedReturnType::JsonToggleReturnType),
@@ -2312,11 +2266,11 @@ pub(crate) fn expected_type_for_cmd_name<'a>(
         b"HRANDFIELD" => cmd
             .arg_idx(3)
             .filter(|arg| core_option_eq_ignore_case(arg, b"WITHVALUES"))
-            .map(|_| ExpectedReturnType::ArrayOfPairs),
+            .map(|_| ExpectedReturnType::ArrayOfPairs(&None)),
         b"ZRANDMEMBER" => cmd
             .arg_idx(3)
             .filter(|arg| core_option_eq_ignore_case(arg, b"WITHSCORES"))
-            .map(|_| ExpectedReturnType::ArrayOfMemberScorePairs),
+            .map(|_| ExpectedReturnType::ArrayOfPairs(&Some(ExpectedReturnType::Double))),
         b"ZADD" => option_tail_contains_flag(
             cmd,
             2,
@@ -2512,20 +2466,22 @@ mod tests {
         });
         let stream_entries = Some(Map {
             key_type: &Some(SimpleString),
-            value_type: &Some(ArrayOfPairs),
+            value_type: &Some(ArrayOfPairs(&None)),
         });
         let stream_info = Some(Map {
             key_type: &Some(BulkString),
             value_type: &None,
         });
         let scores = Some(MapOfStringToDouble);
-        let pairs = Some(ArrayOfPairs);
-        let member_scores = Some(ArrayOfMemberScorePairs);
+        let pairs = Some(ArrayOfPairs(&None));
+        let member_scores = Some(ArrayOfPairs(&Some(Double)));
         let rank = Some(ZRankReturnType);
         let increment = Some(DoubleOrNull);
         let geo = Some(GeoSearchReturnType);
         let full_stream = Some(XInfoStreamFullReturnType);
-        let ids = Some(ArrayOfStrings);
+        let ids = Some(Array {
+            element_type: &BulkString,
+        });
         let autoclaim = Some(XAutoClaimReturnType);
         // Space-separated arguments keep the option grammar visible. NUL and
         // non-UTF8 bytes remain part of their argument, including numeric data.
@@ -2722,20 +2678,47 @@ mod tests {
                 cmd.arg(word);
             }
             let actual = expected_type_for_cmd(&cmd);
-            assert_eq!(
-                actual.as_ref().map(std::mem::discriminant),
-                expected.as_ref().map(std::mem::discriminant),
-                "{args:?}"
-            );
+            assert!(same_shape(&actual, expected), "{args:?}");
+        }
+    }
+
+    /// Compares two expected types variant by variant, including the nested key,
+    /// value and element types that a bare discriminant comparison would skip.
+    fn same_shape(a: &Option<ExpectedReturnType>, b: &Option<ExpectedReturnType>) -> bool {
+        use ExpectedReturnType::*;
+        match (a, b) {
+            (None, None) => true,
+            (
+                Some(Map {
+                    key_type: ka,
+                    value_type: va,
+                }),
+                Some(Map {
+                    key_type: kb,
+                    value_type: vb,
+                }),
+            ) => same_shape(ka, kb) && same_shape(va, vb),
+            (Some(Array { element_type: x }), Some(Array { element_type: y })) => {
+                same_shape(&Some(**x), &Some(**y))
+            }
+            (Some(ArrayOfPairs(x)), Some(ArrayOfPairs(y))) => same_shape(x, y),
+            (Some(x), Some(y)) => std::mem::discriminant(x) == std::mem::discriminant(y),
+            _ => false,
         }
     }
 
     #[test]
     fn regression_array_conversion_returns_error() {
         for expected in [
-            ExpectedReturnType::ArrayOfStrings,
-            ExpectedReturnType::ArrayOfBools,
-            ExpectedReturnType::ArrayOfDoubleOrNull,
+            ExpectedReturnType::Array {
+                element_type: &ExpectedReturnType::BulkString,
+            },
+            ExpectedReturnType::Array {
+                element_type: &ExpectedReturnType::Boolean,
+            },
+            ExpectedReturnType::Array {
+                element_type: &ExpectedReturnType::DoubleOrNull,
+            },
         ] {
             let invalid = Value::Array(vec![Value::Map(vec![])]);
             assert!(convert_to_expected_type(invalid, Some(expected)).is_err());
@@ -3228,7 +3211,7 @@ mod tests {
             ),
             Some(ExpectedReturnType::Map {
                 key_type: &Some(ExpectedReturnType::SimpleString),
-                value_type: &Some(ExpectedReturnType::ArrayOfPairs),
+                value_type: &Some(ExpectedReturnType::ArrayOfPairs(&None)),
             })
         ));
         assert!(matches!(
@@ -3241,7 +3224,9 @@ mod tests {
                     .arg("id")
                     .arg("JUSTID")
             ),
-            Some(ExpectedReturnType::ArrayOfStrings)
+            Some(ExpectedReturnType::Array {
+                element_type: &ExpectedReturnType::BulkString
+            })
         ));
     }
 
@@ -3251,14 +3236,14 @@ mod tests {
             expected_type_for_cmd(redis::cmd("XRANGE").arg("key").arg("start").arg("end")),
             Some(ExpectedReturnType::Map {
                 key_type: &Some(ExpectedReturnType::BulkString),
-                value_type: &Some(ExpectedReturnType::ArrayOfPairs),
+                value_type: &Some(ExpectedReturnType::ArrayOfPairs(&None)),
             })
         ));
         assert!(matches!(
             expected_type_for_cmd(redis::cmd("XREVRANGE").arg("key").arg("end").arg("start")),
             Some(ExpectedReturnType::Map {
                 key_type: &Some(ExpectedReturnType::BulkString),
-                value_type: &Some(ExpectedReturnType::ArrayOfPairs),
+                value_type: &Some(ExpectedReturnType::ArrayOfPairs(&None)),
             })
         ));
     }
@@ -3271,7 +3256,7 @@ mod tests {
                 key_type: &Some(ExpectedReturnType::BulkString),
                 value_type: &Some(ExpectedReturnType::Map {
                     key_type: &Some(ExpectedReturnType::BulkString),
-                    value_type: &Some(ExpectedReturnType::ArrayOfPairs),
+                    value_type: &Some(ExpectedReturnType::ArrayOfPairs(&None)),
                 }),
             })
         ));
@@ -3293,7 +3278,7 @@ mod tests {
                 key_type: &Some(ExpectedReturnType::BulkString),
                 value_type: &Some(ExpectedReturnType::Map {
                     key_type: &Some(ExpectedReturnType::BulkString),
-                    value_type: &Some(ExpectedReturnType::ArrayOfPairs),
+                    value_type: &Some(ExpectedReturnType::ArrayOfPairs(&None)),
                 }),
             })
         ));
@@ -3939,12 +3924,19 @@ mod tests {
     fn convert_smismember() {
         assert!(matches!(
             expected_type_for_cmd(redis::cmd("SMISMEMBER").arg("key").arg("elem")),
-            Some(ExpectedReturnType::ArrayOfBools)
+            Some(ExpectedReturnType::Array {
+                element_type: &ExpectedReturnType::Boolean
+            })
         ));
 
         let response = Value::Array(vec![Value::Int(0), Value::Int(1)]);
-        let converted_response =
-            convert_to_expected_type(response, Some(ExpectedReturnType::ArrayOfBools)).unwrap();
+        let converted_response = convert_to_expected_type(
+            response,
+            Some(ExpectedReturnType::Array {
+                element_type: &ExpectedReturnType::Boolean,
+            }),
+        )
+        .unwrap();
         let expected_response = Value::Array(vec![Value::Boolean(false), Value::Boolean(true)]);
         assert_eq!(expected_response, converted_response);
     }
@@ -3982,7 +3974,7 @@ mod tests {
                     .arg("1")
                     .arg("withvalues")
             ),
-            Some(ExpectedReturnType::ArrayOfPairs)
+            Some(ExpectedReturnType::ArrayOfPairs(&None))
         ));
 
         assert!(expected_type_for_cmd(redis::cmd("HRANDFIELD").arg("key").arg("1")).is_none());
@@ -4005,20 +3997,23 @@ mod tests {
             ]),
         ]);
         let converted_flat_array =
-            convert_to_expected_type(flat_array, Some(ExpectedReturnType::ArrayOfPairs)).unwrap();
+            convert_to_expected_type(flat_array, Some(ExpectedReturnType::ArrayOfPairs(&None)))
+                .unwrap();
         assert_eq!(two_dimensional_array, converted_flat_array);
 
         let converted_two_dimensional_array = convert_to_expected_type(
             two_dimensional_array.clone(),
-            Some(ExpectedReturnType::ArrayOfPairs),
+            Some(ExpectedReturnType::ArrayOfPairs(&None)),
         )
         .unwrap();
         assert_eq!(two_dimensional_array, converted_two_dimensional_array);
 
         let empty_array = Value::Array(vec![]);
-        let converted_empty_array =
-            convert_to_expected_type(empty_array.clone(), Some(ExpectedReturnType::ArrayOfPairs))
-                .unwrap();
+        let converted_empty_array = convert_to_expected_type(
+            empty_array.clone(),
+            Some(ExpectedReturnType::ArrayOfPairs(&None)),
+        )
+        .unwrap();
         assert_eq!(empty_array, converted_empty_array);
 
         let flat_array_unexpected_length =
@@ -4026,7 +4021,7 @@ mod tests {
         assert!(
             convert_to_expected_type(
                 flat_array_unexpected_length,
-                Some(ExpectedReturnType::ArrayOfPairs)
+                Some(ExpectedReturnType::ArrayOfPairs(&None))
             )
             .is_err()
         );
@@ -4077,14 +4072,16 @@ mod tests {
                     .arg("1")
                     .arg("withscores")
             ),
-            Some(ExpectedReturnType::ArrayOfMemberScorePairs)
+            Some(ExpectedReturnType::ArrayOfPairs(&Some(
+                ExpectedReturnType::Double
+            )))
         ));
 
         assert!(expected_type_for_cmd(redis::cmd("ZRANDMEMBER").arg("key").arg("1")).is_none());
         assert!(expected_type_for_cmd(redis::cmd("ZRANDMEMBER").arg("key")).is_none());
 
-        // convert_to_array_of_pairs_return_type already tests most functionality since the conversion for ArrayOfPairs
-        // and ArrayOfMemberScorePairs is mostly the same. Here we also test that the scores are converted to double
+        // convert_to_array_of_pairs_return_type already tests most functionality since ArrayOfPairs(None)
+        // and ArrayOfPairs(Double) share it. Here we also test that the scores are converted to double
         // when the server response was a RESP2 flat array.
         let flat_array = Value::Array(vec![
             Value::BulkString(b"one".to_vec().into()),
@@ -4104,7 +4101,9 @@ mod tests {
         ]);
         let converted_flat_array = convert_to_expected_type(
             flat_array,
-            Some(ExpectedReturnType::ArrayOfMemberScorePairs),
+            Some(ExpectedReturnType::ArrayOfPairs(&Some(
+                ExpectedReturnType::Double,
+            ))),
         )
         .unwrap();
         assert_eq!(expected_response, converted_flat_array);
@@ -4387,10 +4386,42 @@ mod tests {
     }
 
     #[test]
+    fn convert_geopos() {
+        let mut cmd = redis::cmd("GEOPOS");
+        cmd.arg("key").arg("member");
+        let expected = expected_type_for_cmd(&cmd);
+        assert!(matches!(
+            expected,
+            Some(ExpectedReturnType::ArrayOfArraysOfDoubleOrNull)
+        ));
+
+        // RESP2 sends coordinates as strings; a missing member is nil.
+        let response = Value::Array(vec![
+            Value::Array(vec![
+                Value::BulkString(b"13.5".to_vec().into()),
+                Value::BulkString(b"38.25".to_vec().into()),
+            ]),
+            Value::Nil,
+        ]);
+        assert_eq!(
+            convert_to_expected_type(response, expected).unwrap(),
+            Value::Array(vec![
+                Value::Array(vec![Value::Double(13.5), Value::Double(38.25)]),
+                Value::Nil,
+            ])
+        );
+
+        let wrong_length = Value::Array(vec![Value::Array(vec![Value::Double(1.0)])]);
+        assert!(convert_to_expected_type(wrong_length, expected).is_err());
+    }
+
+    #[test]
     fn convert_zmscore() {
         assert!(matches!(
             expected_type_for_cmd(redis::cmd("ZMSCORE").arg("key").arg("member")),
-            Some(ExpectedReturnType::ArrayOfDoubleOrNull)
+            Some(ExpectedReturnType::Array {
+                element_type: &ExpectedReturnType::DoubleOrNull
+            })
         ));
 
         let array_response = Value::Array(vec![
@@ -4400,7 +4431,9 @@ mod tests {
         ]);
         let converted_response = convert_to_expected_type(
             array_response,
-            Some(ExpectedReturnType::ArrayOfDoubleOrNull),
+            Some(ExpectedReturnType::Array {
+                element_type: &ExpectedReturnType::DoubleOrNull,
+            }),
         )
         .unwrap();
         let expected_response =
@@ -4411,7 +4444,9 @@ mod tests {
         assert!(
             convert_to_expected_type(
                 unexpected_response_type,
-                Some(ExpectedReturnType::ArrayOfDoubleOrNull)
+                Some(ExpectedReturnType::Array {
+                    element_type: &ExpectedReturnType::DoubleOrNull
+                })
             )
             .is_err()
         );
