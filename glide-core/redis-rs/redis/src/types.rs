@@ -13,7 +13,7 @@ use crate::cluster_routing::Redirect;
 use num_bigint::BigInt;
 pub(crate) use std::collections::{HashMap, HashSet};
 use std::ops::Deref;
-use strum_macros::Display;
+use strum_macros::{Display, EnumString};
 
 macro_rules! invalid_type_error {
     ($v:expr, $det:expr) => {{
@@ -148,7 +148,7 @@ pub enum NumericBehavior {
 }
 
 /// An enum of all error kinds.
-#[derive(PartialEq, Eq, Copy, Clone, Debug, Display)]
+#[derive(PartialEq, Eq, Copy, Clone, Debug, Display, EnumString)]
 #[non_exhaustive]
 pub enum ErrorKind {
     /// The server generated an invalid response.
@@ -477,23 +477,10 @@ fn client_error_kind(code: &str) -> Option<Result<io::ErrorKind, ErrorKind>> {
             _ => io::ErrorKind::Other,
         }));
     }
-    KEPT_CLIENT_ERROR_KINDS
-        .into_iter()
-        .find(|kind| is_named(*kind, name))
+    name.parse()
+        .ok()
+        .filter(|kind| KEPT_CLIENT_ERROR_KINDS.contains(kind))
         .map(Err)
-}
-
-/// Whether `kind` displays as `name`, compared without allocating a string.
-fn is_named(kind: ErrorKind, name: &str) -> bool {
-    struct Rest<'a>(&'a str);
-    impl fmt::Write for Rest<'_> {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            self.0 = self.0.strip_prefix(s).ok_or(fmt::Error)?;
-            Ok(())
-        }
-    }
-    let mut rest = Rest(name);
-    fmt::write(&mut rest, format_args!("{kind}")).is_ok() && rest.0.is_empty()
 }
 
 impl ServerError {
