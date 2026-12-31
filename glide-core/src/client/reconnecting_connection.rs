@@ -139,15 +139,27 @@ struct ConnectionBackend {
 }
 
 impl ConnectionBackend {
-    /// Records why a reconnect attempt failed. A credentials rejection wakes the requests
-    /// waiting for the reconnect, so they fail with it; any other failure makes them wait again.
-    fn note_failed_reconnect(&self, error: &RedisError) {
+    /// Records why a reconnect attempt with `attempted` failed. A credentials rejection wakes the
+    /// requests waiting for the reconnect, so they fail with it; any other failure makes them wait
+    /// again. A rejection of credentials replaced during the attempt is not recorded.
+    fn note_failed_reconnect(&self, error: &RedisError, attempted: &redis::Client) {
         let mut rejection = self.reconnect_rejection.lock().unwrap();
-        if is_credentials_rejection(error) {
+        if !is_credentials_rejection(error) {
+            self.forget_reconnect_rejection(&mut rejection);
+            return;
+        }
+        let attempted = &attempted.get_connection_info().redis;
+        let current = self.get_backend_client();
+        let current = &current.get_connection_info().redis;
+        if attempted.password == current.password && attempted.username == current.username {
             *rejection = Some(error.to_string());
             self.connection_available_signal.set();
-        } else if rejection.take().is_some() && !self.client_dropped_flagged.load(Ordering::Relaxed)
-        {
+        }
+    }
+
+    /// Drops a recorded rejection, so requests wait for the reconnect again.
+    fn forget_reconnect_rejection(&self, rejection: &mut Option<String>) {
+        if rejection.take().is_some() && !self.client_dropped_flagged.load(Ordering::Relaxed) {
             self.connection_available_signal.reset();
         }
     }
@@ -764,7 +776,7 @@ impl ReconnectingConnection {
                 let client = conn.backend.get_backend_client().clone();
 
                 match get_multiplexed_connection(&client, &connection_options).await {
-                    Err(error) => conn.backend.note_failed_reconnect(&error),
+                    Err(error) => conn.backend.note_failed_reconnect(&error, &client),
                     Ok(connection) => {
                         // `notify_waiters` stores no permit: register before the
                         // dropped check, so a kill during the dial or probe is seen.
@@ -786,7 +798,7 @@ impl ReconnectingConnection {
                             Some(Err(error)) => {
                                 // A server that requires credentials the client lacks accepts
                                 // the connection but answers NOAUTH.
-                                conn.backend.note_failed_reconnect(&error);
+                                conn.backend.note_failed_reconnect(&error, &client);
                                 connection.kill();
                             }
                             // `None` is killed mid-probe: the dropped check below closes it.
@@ -850,14 +862,15 @@ impl ReconnectingConnection {
     }
 
     /// Updates the password that's saved inside connection_info, that will be used in case of disconnection from the server.
+    /// A rejection of the old password no longer applies, so requests wait for the reconnect again.
     pub(crate) fn update_connection_password(&self, new_password: Option<String>) {
-        let mut client = self
-            .inner
-            .backend
+        let backend = &self.inner.backend;
+        backend
             .connection_info
             .write()
-            .expect(WRITE_LOCK_ERR);
-        client.update_password(new_password);
+            .expect(WRITE_LOCK_ERR)
+            .update_password(new_password);
+        backend.forget_reconnect_rejection(&mut backend.reconnect_rejection.lock().unwrap());
     }
 
     /// Updates the database ID that's saved inside connection_info, that will be used in case of disconnection from the server.
