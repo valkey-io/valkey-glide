@@ -2,6 +2,7 @@
 
 import collections
 import ctypes
+import functools
 import os
 import sys
 import threading
@@ -965,12 +966,20 @@ _PUSH_KIND_NAMES = {
 }
 
 
+def _create_core_client_in_child(client_ref: "weakref.ref[BaseClient]") -> None:
+    client = client_ref()
+    if client is not None:
+        client._create_core_client()
+
+
 class BaseClient(CoreCommands):
     # Set by ClientPool on a borrowed client: close() ends the borrow instead.
     _pool_release: Optional[Callable[[], None]] = None
-    # Closes the native client of a client collected without close(). ClientPool
-    # builds its borrowed clients without __init__ and owns their lifetime.
-    _core_client_finalizer: Optional[weakref.finalize] = None
+    # What __del__ needs to close the native client of a client collected
+    # without close(): the library, the native client, the callbacks it calls
+    # and the creating pid. ClientPool builds its borrowed clients without
+    # __init__ and owns their lifetime, so they keep None.
+    _close_on_collect: Optional[Tuple[Any, Any, Tuple[Any, ...], int]] = None
 
     def __init__(self, config: BaseClientConfiguration):
         """
@@ -1006,6 +1015,15 @@ class BaseClient(CoreCommands):
 
     @classmethod
     def create(cls, config: BaseClientConfiguration) -> Self:
+        """
+        Create a client connected to the server.
+
+        Returns:
+            The connected client. Keep a reference to it, or use it in a with
+            block, for as long as you use it, including while it receives
+            pubsub messages: a client that is garbage-collected without close()
+            is closed.
+        """
         if not isinstance(
             config, (GlideClientConfiguration, GlideClusterClientConfiguration)
         ):
@@ -1020,9 +1038,14 @@ class BaseClient(CoreCommands):
 
         # Register the hook only after a successful connect. A failed create()
         # never returns the client, so nothing can close it, and every later
-        # fork would retry the failed connect in the child.
+        # fork would retry the failed connect in the child. The hook holds the
+        # client weakly, so it never stops a dropped client from being closed.
         if hasattr(os, "register_at_fork"):
-            os.register_at_fork(after_in_child=self._create_core_client)
+            os.register_at_fork(
+                after_in_child=functools.partial(
+                    _create_core_client_in_child, weakref.ref(self)
+                )
+            )
 
         return self
 
@@ -1192,19 +1215,17 @@ class BaseClient(CoreCommands):
         Close the native client in `_core_client` if this client is collected
         without close(), keeping `callbacks` alive until that close returns.
         """
-        if self._core_client_finalizer is not None:
-            self._core_client_finalizer.detach()
-        self._core_client_finalizer = weakref.finalize(
-            self,
-            _close_dropped_client,
-            self._lib,
-            self._core_client,
-            callbacks,
-            os.getpid(),
-            type(self).__name__,
-        )
-        # typeshed gives finalize empty __slots__; atexit is settable at runtime.
-        self._core_client_finalizer.atexit = False  # type: ignore[misc]
+        self._close_on_collect = (self._lib, self._core_client, callbacks, os.getpid())
+
+    def __del__(self) -> None:
+        # __del__ rather than weakref.finalize: a finalizer costs about a
+        # microsecond to arm and detach on every create() and close().
+        state = self._close_on_collect
+        if state is not None and not sys.is_finalizing():
+            lib, core_client, callbacks, create_pid = state
+            _close_dropped_client(
+                lib, core_client, callbacks, create_pid, type(self).__name__
+            )
 
     def _create_push_handle_callback(self):
         """Create the FFI pubsub callback function"""
@@ -2557,8 +2578,7 @@ class BaseClient(CoreCommands):
         with self._client_lock:
             if not self._is_closed:
                 self._is_closed = True
-                if self._core_client_finalizer is not None:
-                    self._core_client_finalizer.detach()
+                self._close_on_collect = None
                 with self._pubsub_condition:
                     self._pubsub_condition.notify_all()
                 core_client = getattr(self, "_core_client", self._ffi.NULL)

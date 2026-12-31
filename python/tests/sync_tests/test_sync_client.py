@@ -14,7 +14,7 @@ import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta, timezone
-from typing import Any, Dict, List, Mapping, Optional, Union, cast
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union, cast
 
 import pytest
 from glide_shared.commands.batch import Batch, ClusterBatch
@@ -197,13 +197,9 @@ class TestGlideClients:
         cluster_mode,
         protocol,
         resource_warning_filter,
-        monkeypatch: pytest.MonkeyPatch,
     ):
         """A client dropped without close() is collected and its connection closed,
         whether its ResourceWarning is reported or raised."""
-        # The fork hook keeps every client alive where os.register_at_fork
-        # exists; without it, as on Windows, nothing else does.
-        monkeypatch.delattr(os, "register_at_fork", raising=False)
         observer = create_sync_client(
             request, cluster_mode=cluster_mode, protocol=protocol
         )
@@ -220,18 +216,23 @@ class TestGlideClients:
             return b"name=gc_dropped" not in client_list
 
         assert not dropped_client_gone()
-        # Under "error" the warning raises inside the finalizer and reaches
-        # sys.unraisablehook, so only the closed connection proves it still ran.
-        with warnings.catch_warnings(record=True) as caught:
-            warnings.simplefilter(resource_warning_filter, ResourceWarning)
-            del client
-            gc.collect()
-        if resource_warning_filter == "always":
-            assert any(issubclass(w.category, ResourceWarning) for w in caught)
-        sync_wait_for(
-            dropped_client_gone,
-            "the dropped client's connection was not closed",
-        )
+        # With the cyclic collector off, only reference counting can free the
+        # client, so nothing it owns may refer back to it.
+        gc.disable()
+        try:
+            # Under "error" the warning raises inside the finalizer and reaches
+            # sys.unraisablehook, so only the closed connection proves it ran.
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter(resource_warning_filter, ResourceWarning)
+                del client
+            if resource_warning_filter == "always":
+                assert any(issubclass(w.category, ResourceWarning) for w in caught)
+            sync_wait_for(
+                dropped_client_gone,
+                "the dropped client's connection was not closed",
+            )
+        finally:
+            gc.enable()
         observer.close()
 
     @pytest.mark.parametrize("cluster_mode", [False])
@@ -704,21 +705,25 @@ class TestGlideClients:
             )
         client_cls = GlideClusterClient if cluster_mode else GlideClient
 
-        connect_pids: List[int] = []
+        connects: List[Tuple[int, Any]] = []
         original = client_cls._create_core_client
 
         def spy(self):
-            connect_pids.append(os.getpid())
+            connects.append((os.getpid(), self))
             return original(self)
 
         monkeypatch.setattr(client_cls, "_create_core_client", spy)
         with reserved, pytest.raises(ClosingError):
             client_cls.create(config)
-        assert connect_pids == [os.getpid()]
+        assert [pid for pid, _ in connects] == [os.getpid()]
+        failed = connects[0][1]
 
         pid = os.fork()
         if pid == 0:
-            os._exit(1 if os.getpid() in connect_pids else 0)
+            # Other live clients in this process reconnect here too; only
+            # the failed one must not.
+            reconnected = any(c is failed for p, c in connects if p == os.getpid())
+            os._exit(1 if reconnected else 0)
 
         deadline = time.monotonic() + 30
         while True:
