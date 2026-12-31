@@ -133,10 +133,6 @@ EXCLUDED_TESTS = {
         # Async-only: the pipe/registry id collision it guards can't occur in sync.
         "test_ordinary_client_survives_pool_borrow_release",
         "reader_roundtrip",
-        # Async-only: the client registry and its finalizer are part of the
-        # event-loop pipe transport, which the sync client does not have.
-        "test_unreferenced_client_releases_connection",
-        "dropped_client_gone",
         # Async clients refuse a scope in a forked child; sync clients rebuild theirs
         "test_scope_on_inherited_client_raises_in_child",
     ],
@@ -145,6 +141,9 @@ EXCLUDED_TESTS = {
         # Only the sync client registers an os.register_at_fork hook.
         "test_sync_fork_after_failed_create_does_not_reconnect",
         "spy",
+        # Only the sync client hands the core a pubsub callback; async clients
+        # receive pushes through the pipe.
+        "test_sync_close_during_blocking_command_keeps_push_callback",
         # Only the sync client re-creates itself in a forked child; async fork
         # behaviour is covered by test_fork_safety.py.
         "test_address_resolver_runs_on_the_calling_thread_in_a_forked_child",

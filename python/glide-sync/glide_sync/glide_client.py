@@ -2,6 +2,7 @@
 
 import collections
 import ctypes
+import functools
 import os
 import sys
 import threading
@@ -36,7 +37,9 @@ from glide_shared.exceptions import (
     get_request_error_class,
 )
 from glide_shared.ffi_helpers import (
+    _close_dropped_client,
     _is_credential_provider_executing,
+    create_address_resolver_callback,
     create_credential_provider_callback,
     handle_command_result,
 )
@@ -947,9 +950,36 @@ class RdmaRegion:
         return f"RdmaRegion({state})"
 
 
+_PUSH_KIND_NAMES = {
+    0: "Disconnection",
+    1: "Other",
+    2: "Invalidate",
+    3: "Message",
+    4: "PMessage",
+    5: "SMessage",
+    6: "Unsubscribe",
+    7: "PUnsubscribe",
+    8: "SUnsubscribe",
+    9: "Subscribe",
+    10: "PSubscribe",
+    11: "SSubscribe",
+}
+
+
+def _create_core_client_in_child(client_ref: "weakref.ref[BaseClient]") -> None:
+    client = client_ref()
+    if client is not None:
+        client._create_core_client()
+
+
 class BaseClient(CoreCommands):
     # Set by ClientPool on a borrowed client: close() ends the borrow instead.
     _pool_release: Optional[Callable[[], None]] = None
+    # What __del__ needs to close the native client of a client collected
+    # without close(): the library, the native client, the callbacks it calls
+    # and the creating pid. ClientPool builds its borrowed clients without
+    # __init__ and owns their lifetime, so they keep None.
+    _close_on_collect: Optional[Tuple[Any, Any, Tuple[Any, ...], int]] = None
 
     def __init__(self, config: BaseClientConfiguration):
         """
@@ -985,6 +1015,15 @@ class BaseClient(CoreCommands):
 
     @classmethod
     def create(cls, config: BaseClientConfiguration) -> Self:
+        """
+        Create a client connected to the server.
+
+        Returns:
+            The connected client. Keep a reference to it, or use it in a with
+            block, for as long as you use it, including while it receives
+            pubsub messages: a client that is garbage-collected without close()
+            is closed.
+        """
         if not isinstance(
             config, (GlideClientConfiguration, GlideClusterClientConfiguration)
         ):
@@ -999,9 +1038,14 @@ class BaseClient(CoreCommands):
 
         # Register the hook only after a successful connect. A failed create()
         # never returns the client, so nothing can close it, and every later
-        # fork would retry the failed connect in the child.
+        # fork would retry the failed connect in the child. The hook holds the
+        # client weakly, so it never stops a dropped client from being closed.
         if hasattr(os, "register_at_fork"):
-            os.register_at_fork(after_in_child=self._create_core_client)
+            os.register_at_fork(
+                after_in_child=functools.partial(
+                    _create_core_client_in_child, weakref.ref(self)
+                )
+            )
 
         return self
 
@@ -1054,34 +1098,10 @@ class BaseClient(CoreCommands):
         self._pubsub_callback_ref = pubsub_callback
 
         # Create address resolver callback if configured
-        address_resolver_callback = self._ffi.NULL
+        address_resolver_callback = create_address_resolver_callback(
+            self._ffi, self._config.address_resolver
+        )
         if self._config.address_resolver is not None:
-            resolver_fn = self._config.address_resolver
-
-            def _address_resolver_callback(
-                client_id,
-                host_ptr,
-                host_len,
-                port,
-                resolved_host_buf,
-                resolved_host_buf_len,
-                resolved_host_len_ptr,
-            ):
-                try:
-                    host = self._ffi.buffer(host_ptr, host_len)[:].decode("utf-8")
-                    resolved_host, resolved_port = resolver_fn(host, port)
-                    encoded_host = resolved_host.encode("utf-8")
-                    write_len = min(len(encoded_host), resolved_host_buf_len)
-                    self._ffi.memmove(resolved_host_buf, encoded_host, write_len)
-                    resolved_host_len_ptr[0] = write_len
-                    return resolved_port
-                except Exception:
-                    # On error, return 0 to signal fallback to original address
-                    return 0
-
-            address_resolver_callback = self._ffi.callback(
-                "AddressResolverCallback", _address_resolver_callback
-            )
             # Store reference to prevent garbage collection
             self._address_resolver_callback_ref = address_resolver_callback
 
@@ -1105,6 +1125,9 @@ class BaseClient(CoreCommands):
                 )
                 if client_response.conn_ptr != self._ffi.NULL:
                     self._core_client = client_response.conn_ptr
+                    self._close_when_collected(
+                        pubsub_callback, address_resolver_callback
+                    )
                 else:
                     error_message = (
                         self._ffi.string(
@@ -1180,14 +1203,35 @@ class BaseClient(CoreCommands):
                 self._core_client = core_client
                 self._credential_provider_callback_ref = credential_callback
                 self._credential_provider_callback_owner = credential_owner
+                self._close_when_collected(pubsub_callback, address_resolver_callback)
                 adopt_client = True
         if not adopt_client:
             credential_owner.close()
             self._lib.close_client(core_client)
             raise ClosingError("Client was closed during native creation.")
 
+    def _close_when_collected(self, *callbacks: Any) -> None:
+        """
+        Close the native client in `_core_client` if this client is collected
+        without close(), keeping `callbacks` alive until that close returns.
+        """
+        self._close_on_collect = (self._lib, self._core_client, callbacks, os.getpid())
+
+    def __del__(self) -> None:
+        # __del__ rather than weakref.finalize: a finalizer costs about a
+        # microsecond to arm and detach on every create() and close().
+        state = self._close_on_collect
+        if state is not None and not sys.is_finalizing():
+            lib, core_client, callbacks, create_pid = state
+            _close_dropped_client(
+                lib, core_client, callbacks, create_pid, type(self).__name__
+            )
+
     def _create_push_handle_callback(self):
         """Create the FFI pubsub callback function"""
+        # The callback must not keep the client alive, or a client dropped
+        # without close() would never be collected and closed.
+        client_ref = weakref.ref(self)
 
         def _pubsub_callback(
             client_ptr,
@@ -1199,32 +1243,20 @@ class BaseClient(CoreCommands):
             pattern_ptr,
             pattern_len,
         ):
+            client = client_ref()
+            if client is None or client._is_closed:
+                return
             try:
                 # Convert C pointers to Python bytes using ffi.buffer
-                message = self._ffi.buffer(message_ptr, message_len)[:]
-                channel = self._ffi.buffer(channel_ptr, channel_len)[:]
+                message = client._ffi.buffer(message_ptr, message_len)[:]
+                channel = client._ffi.buffer(channel_ptr, channel_len)[:]
                 pattern = (
-                    self._ffi.buffer(pattern_ptr, pattern_len)[:]
-                    if pattern_ptr != self._ffi.NULL
+                    client._ffi.buffer(pattern_ptr, pattern_len)[:]
+                    if pattern_ptr != client._ffi.NULL
                     else None
                 )
 
-                push_kind_map = {
-                    0: "Disconnection",
-                    1: "Other",
-                    2: "Invalidate",
-                    3: "Message",
-                    4: "PMessage",
-                    5: "SMessage",
-                    6: "Unsubscribe",
-                    7: "PUnsubscribe",
-                    8: "SUnsubscribe",
-                    9: "Subscribe",
-                    10: "PSubscribe",
-                    11: "SSubscribe",
-                }
-
-                message_kind = push_kind_map.get(kind)
+                message_kind = _PUSH_KIND_NAMES.get(kind)
 
                 if message_kind == "Disconnection":
                     Logger.log(
@@ -1240,15 +1272,15 @@ class BaseClient(CoreCommands):
                     # This aquires the underlying `_pubsub_lock` and allows for calling `notify()` on the variable
                     # If a callback is registered, call it with the message and the provided context
                     # Otherwise, append the message to the queue and notify threads that are waiting for a message.
-                    with self._pubsub_condition:
+                    with client._pubsub_condition:
                         user_callback, context = (
-                            self._config._get_pubsub_callback_and_context()
+                            client._config._get_pubsub_callback_and_context()
                         )
                         if user_callback:
                             user_callback(pubsub_msg, context)
                         else:
-                            self._pubsub_queue.append(pubsub_msg)
-                            self._pubsub_condition.notify()
+                            client._pubsub_queue.append(pubsub_msg)
+                            client._pubsub_condition.notify()
                 elif message_kind in [
                     "PSubscribe",
                     "Subscribe",
@@ -2546,6 +2578,7 @@ class BaseClient(CoreCommands):
         with self._client_lock:
             if not self._is_closed:
                 self._is_closed = True
+                self._close_on_collect = None
                 with self._pubsub_condition:
                     self._pubsub_condition.notify_all()
                 core_client = getattr(self, "_core_client", self._ffi.NULL)
@@ -2566,7 +2599,9 @@ class BaseClient(CoreCommands):
                             self._credential_provider_callback_ref,
                         )
                         self._cancel_rdma(core_client)
-                self._pubsub_callback_ref = None
+                # The pubsub callback stays with this object: a command still
+                # running on another thread keeps the native client, and with
+                # it the callback's caller, alive until that command returns.
                 deferred = getattr(self, "_deferred_core_client", self._ffi.NULL)
                 if deferred == self._ffi.NULL:
                     owner = getattr(self, "_credential_provider_callback_owner", None)
