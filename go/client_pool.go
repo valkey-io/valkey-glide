@@ -351,7 +351,7 @@ func (p *ClientPool) Close() {
 		return
 	}
 	p.closed = true
-		// Detach before destroying: destroy drops the connections, and an in-flight
+	// Detach before destroying: destroy drops the connections, and an in-flight
 	// command could then report a disconnect error before we fail it with a
 	// ClosingError. The pool still holds its own adapter references here.
 	for _, pooled := range p.pooledCache {
