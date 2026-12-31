@@ -1,6 +1,7 @@
 /** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
 package glide.internal;
 
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -12,8 +13,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import glide.api.GlideClient;
 import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.RequestException;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.FutureTask;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -236,6 +243,128 @@ public class AsyncRegistryTest {
         // Clean up: cancel the abandoned future so its 60s timeout task is cancelled and doesn't
         // outlive this test and invoke GlideNativeBridge.markTimedOut in the test JVM.
         f.cancel(true);
+    }
+
+    @Test
+    void completedRequests_leaveNoTimeoutTaskQueued() {
+        int queuedBefore = AsyncRegistry.timeoutQueueSize();
+        for (int i = 0; i < 1000; i++) {
+            long id = AsyncRegistry.register(new CompletableFuture<>(), 0, 1L, 60_000);
+            assertTrue(AsyncRegistry.completeCallback(id, "OK"));
+        }
+
+        assertEquals(0, AsyncRegistry.getPendingTimeoutCount());
+        // A completed request's timeout task leaves the scheduler's queue at once instead of
+        // waiting there until its deadline.
+        assertEquals(queuedBefore, AsyncRegistry.timeoutQueueSize());
+    }
+
+    @Test
+    void completedRequestsFromManyThreads_leaveNoTimeoutTaskQueued() throws Exception {
+        int queuedBefore = AsyncRegistry.timeoutQueueSize();
+        ExecutorService pool = Executors.newFixedThreadPool(8);
+        try {
+            List<Future<?>> workers = new ArrayList<>();
+            for (int t = 0; t < 8; t++) {
+                workers.add(
+                        pool.submit(
+                                () -> {
+                                    for (int i = 0; i < 500; i++) {
+                                        long id = AsyncRegistry.register(new CompletableFuture<>(), 0, 1L, 60_000);
+                                        assertTrue(AsyncRegistry.completeCallback(id, "OK"));
+                                    }
+                                }));
+            }
+            for (Future<?> worker : workers) {
+                worker.get(); // rethrows a failed assertion in a worker
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+
+        assertEquals(0, AsyncRegistry.getPendingTimeoutCount());
+        assertEquals(queuedBefore, AsyncRegistry.timeoutQueueSize());
+    }
+
+    @Test
+    void pendingTimeoutsAboveTheSpreadThreshold_goToTheThreadsSchedulerAndLeaveOnCancel()
+            throws Exception {
+        // Firing a timeout calls into the native library, which unit tests do not load, so every
+        // request here stays pending until it is cancelled.
+        int schedulers = AsyncRegistry.timeoutSchedulerThreads();
+        int[] queuedBefore = AsyncRegistry.timeoutQueueSizes();
+        // A request counts itself as in flight when its task is scheduled, so these 255 requests
+        // see 1..255 in flight and all go to the first scheduler.
+        List<CompletableFuture<Object>> futures = new ArrayList<>();
+        for (int i = 0; i < 255; i++) {
+            CompletableFuture<Object> future = new CompletableFuture<>();
+            AsyncRegistry.register(future, 0, 1L, 60_000);
+            futures.add(future);
+        }
+        int[] queuedAtThreshold = AsyncRegistry.timeoutQueueSizes();
+        int[] expectedAtThreshold = queuedBefore.clone();
+        expectedAtThreshold[0] += 255;
+        assertArrayEquals(expectedAtThreshold, queuedAtThreshold);
+
+        // Every later request sees at least 256 in flight, so its task goes to the scheduler its
+        // thread picks. Register from new threads, one at a time, and check that each task is queued
+        // where timeoutSchedulerIndex says for that thread. Which schedulers the JVM's thread ids
+        // reach is not asserted here; the index test below covers every scheduler with literal ids.
+        int[] expected = queuedAtThreshold.clone();
+        for (int t = 0; t < 4 * schedulers; t++) {
+            CompletableFuture<Object> future = new CompletableFuture<>();
+            futures.add(future);
+            FutureTask<Long> registration =
+                    new FutureTask<>(
+                            () -> {
+                                AsyncRegistry.register(future, 0, 1L, 60_000);
+                                return Thread.currentThread().getId();
+                            });
+            new Thread(registration).start();
+            expected[AsyncRegistry.timeoutSchedulerIndex(registration.get(), 256, schedulers)]++;
+            assertArrayEquals(expected, AsyncRegistry.timeoutQueueSizes());
+        }
+
+        for (CompletableFuture<Object> future : futures) {
+            future.cancel(true);
+        }
+        assertEquals(0, AsyncRegistry.getActiveFutureCount());
+        assertArrayEquals(queuedBefore, AsyncRegistry.timeoutQueueSizes());
+    }
+
+    @Test
+    void timeoutSchedulerIndex_isTheFirstSchedulerBelowTheThresholdAndTheThreadsSlotFromIt() {
+        assertEquals(0, AsyncRegistry.timeoutSchedulerIndex(7, 255, 8));
+        assertEquals(7, AsyncRegistry.timeoutSchedulerIndex(7, 256, 8));
+        assertEquals(3, AsyncRegistry.timeoutSchedulerIndex(11, 10_000, 8));
+        assertEquals(0, AsyncRegistry.timeoutSchedulerIndex(7, 10_000, 1));
+        // A thread id above Integer.MAX_VALUE folds its high bits in and stays in range.
+        assertEquals(5, AsyncRegistry.timeoutSchedulerIndex((1L << 40) + 5, 256, 8));
+        for (long threadId :
+                new long[] {0, 1, Integer.MAX_VALUE, Integer.MAX_VALUE + 1L, 1L << 40, Long.MAX_VALUE}) {
+            int index = AsyncRegistry.timeoutSchedulerIndex(threadId, 256, 16);
+            assertTrue(index >= 0 && index < 16, "index " + index + " for thread id " + threadId);
+        }
+        // Consecutive thread ids reach every scheduler.
+        for (int s = 0; s < 16; s++) {
+            assertEquals(s, AsyncRegistry.timeoutSchedulerIndex(s, 256, 16));
+            assertEquals(s % 8, AsyncRegistry.timeoutSchedulerIndex(16 + s, 256, 8));
+        }
+    }
+
+    @Test
+    void timeoutSchedulerCount_parsesTheSetting() {
+        assertEquals(8, AsyncRegistry.parseTimeoutSchedulerCount(null, 8));
+        assertEquals(1, AsyncRegistry.parseTimeoutSchedulerCount(null, 1));
+        assertEquals(16, AsyncRegistry.parseTimeoutSchedulerCount("", 64));
+        assertEquals(1, AsyncRegistry.parseTimeoutSchedulerCount("1", 8));
+        assertEquals(4, AsyncRegistry.parseTimeoutSchedulerCount(" 4 ", 8));
+        assertEquals(8, AsyncRegistry.parseTimeoutSchedulerCount("0", 8));
+        assertEquals(8, AsyncRegistry.parseTimeoutSchedulerCount("abc", 8));
+        assertEquals(16, AsyncRegistry.parseTimeoutSchedulerCount("16", 8));
+        assertEquals(16, AsyncRegistry.parseTimeoutSchedulerCount("17", 8));
+        assertEquals(16, AsyncRegistry.parseTimeoutSchedulerCount("1000", 8));
+        assertTrue(AsyncRegistry.timeoutSchedulerThreads() >= 1);
     }
 
     // ==================== Inflight Counter Key Tests ====================
