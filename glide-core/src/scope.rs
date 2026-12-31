@@ -1290,9 +1290,9 @@ impl ScopeAcquireError {
             Self::Terminal(ScopeFailCause::ParentUnregistered | ScopeFailCause::PoolClosed) => {
                 RequestErrorType::Closing
             }
-            Self::Terminal(ScopeFailCause::InvalidConfiguration | ScopeFailCause::IamRequiresTls) => {
-                RequestErrorType::Configuration
-            }
+            Self::Terminal(
+                ScopeFailCause::InvalidConfiguration | ScopeFailCause::IamRequiresTls,
+            ) => RequestErrorType::Configuration,
             Self::Terminal(ScopeFailCause::ParentCertMaterialUnavailable) => {
                 RequestErrorType::Unspecified
             }

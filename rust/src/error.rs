@@ -100,8 +100,8 @@ mod tests {
     //! [`GlideError::from_connection_error`] mapping into [`GlideError`], plus
     //! `class_name()`/`message()` for every variant.
     use super::*;
-    use redis::ErrorKind;
     use glide_core::client::ConnectionError as CE;
+    use redis::ErrorKind;
 
     // ---- From<RedisError> ------------------------------------------------
 
