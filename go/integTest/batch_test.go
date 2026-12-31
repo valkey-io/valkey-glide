@@ -69,7 +69,19 @@ func (suite *GlideTestSuite) TestBatchTimeout() {
 	})
 }
 
-// TODO #7654: Add a queue-time error case that expects ExecAbortError for atomic batches.
+func (suite *GlideTestSuite) TestBatchAbortedAtQueueTime() {
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		// The server rejects SET without a value while queueing, so EXEC runs nothing.
+		batch := pipeline.NewClusterBatch(true).CustomCommand([]string{"SET", uuid.NewString()})
+
+		_, err := runBatchOnClient(client, batch, false, nil)
+
+		var execAbort *glide.ExecAbortError
+		suite.ErrorAs(err, &execAbort)
+		suite.ErrorContains(err, "wrong number of arguments")
+	})
+}
+
 func (suite *GlideTestSuite) TestBatchRaiseOnError() {
 	suite.runBatchTest(func(client interfaces.BaseClientCommands, isAtomic bool, t *testing.T) {
 		key1 := "{BatchRaiseOnError}" + uuid.NewString()

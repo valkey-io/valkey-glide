@@ -10,7 +10,7 @@ from typing import List, Optional, Union, cast
 
 import pytest
 from glide.glide_client import GlideClient, GlideClusterClient, TGlideClient
-from glide_shared import RequestError, TimeoutError
+from glide_shared import ExecAbortError, RequestError, TimeoutError
 from glide_shared.commands.batch import (
     BaseBatch,
     Batch,
@@ -270,10 +270,12 @@ class TestBatch:
         )
         transaction.custom_command(["WATCH", key])
 
-        # TODO #7654: Expect ExecAbortError instead of RequestError.
+        # Before 7.0 the server rejects WATCH but still runs the transaction.
+        aborted = not await check_if_server_version_lt(glide_client, "7.0.0")
         with pytest.raises(RequestError) as e:
             await exec_batch(glide_client, transaction)
 
+        assert isinstance(e.value, ExecAbortError) == aborted
         assert "not allowed" in str(e)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -301,11 +303,9 @@ class TestBatch:
         key = get_random_string(10)
         transaction = BaseBatch(is_atomic=True)
         transaction.custom_command(["INCR", key, key, key])
-        with pytest.raises(RequestError) as e:
+        with pytest.raises(ExecAbortError) as e:
             await exec_batch(glide_client, transaction)
-        assert "wrong number of arguments" in str(
-            e
-        )  # TODO #7654: Expect ExecAbortError instead of RequestError.
+        assert "wrong number of arguments" in str(e)
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("is_atomic", [True, False])

@@ -97,7 +97,30 @@ async fn raise_on_error_false_returns_inline() {
     assert!(matches!(results[2], glide::ValkeyValue::ServerError(_)));
 }
 
-// TODO #7654: Add a queue-time error case that expects `GlideError::ExecAbort`.
+#[tokio::test]
+async fn error_while_queueing_aborts_the_transaction() {
+    let server = common::TestServer::start();
+    let c = server.client().await;
+    let k = common::key("txabort");
+
+    for raise_on_error in [true, false] {
+        // The server rejects `SET` without a value while queueing, so `EXEC` runs nothing.
+        let mut p = pipe();
+        p.atomic().cmd("SET").arg(&k).cmd("SET").arg(&k).arg("v");
+
+        let err = c
+            .exec(&p, raise_on_error, &PipelineOptions::default())
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, glide::GlideError::ExecAbort(m) if m.contains("wrong number of arguments")),
+            "raise_on_error={raise_on_error}: {err:?}"
+        );
+        let value: Option<String> = c.get(&k).await.unwrap();
+        assert_eq!(value, None, "raise_on_error={raise_on_error}");
+    }
+}
+
 #[tokio::test]
 async fn error_inside_transaction_runtime() {
     let server = common::TestServer::start();
