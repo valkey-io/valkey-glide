@@ -334,7 +334,8 @@ impl ProviderCall {
             let Ok(joined) = tokio::time::timeout_at(kept.deadline, &mut kept.call).await else {
                 return Err(if started_here {
                     GlideIAMError::CredentialsError(format!(
-                        "Custom credentials callback did not return within {timeout:?}. \
+                        "Custom credentials callback did not return within {timeout:?}, \
+                         counting any wait for an earlier provider call. \
                          Check your GlideCredentialProvider implementation."
                     ))
                 } else {
