@@ -626,6 +626,49 @@ struct QueuedStateChanges {
     pending: Vec<(usize, Cmd)>,
 }
 
+impl ClientShared {
+    fn lock_queued_state_changes(&self) -> std::sync::MutexGuard<'_, QueuedStateChanges> {
+        self.queued_state_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Whether a command ends a raw transaction whatever its reply. `RESET` runs at
+/// once, even in a `MULTI`.
+fn ends_raw_transaction(name: &[u8]) -> bool {
+    matches!(name, b"EXEC" | b"DISCARD" | b"RESET")
+}
+
+/// Clears the raw transaction's log unless disarmed once the reply of the
+/// `EXEC`, `DISCARD` or `RESET` that ends it has been tracked. If the call is
+/// dropped, times out or loses its connection, the server still ends the
+/// transaction (or the connection already did), so nothing is left for the
+/// next transaction's `EXEC` to match.
+struct ClearQueuedUnlessAnswered(Option<Arc<ClientShared>>);
+
+impl ClearQueuedUnlessAnswered {
+    fn new(shared: &Arc<ClientShared>) -> Self {
+        Self(Some(Arc::clone(shared)))
+    }
+
+    /// Disarms the guard when the reply was tracked, and clears the log now
+    /// when it wasn't.
+    fn resolve(mut self, answered: bool) {
+        if answered {
+            self.0 = None;
+        }
+    }
+}
+
+impl Drop for ClearQueuedUnlessAnswered {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() {
+            *shared.lock_queued_state_changes() = Default::default();
+        }
+    }
+}
+
 /// Where the borrow's WATCHes may be, for the release UNWATCH.
 #[derive(Debug, PartialEq)]
 enum WatchedPrimaries {
@@ -2078,28 +2121,24 @@ impl Client {
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());
         let name = name_bytes(&cmd_name);
-        // EXEC, DISCARD and RESET end the raw transaction whatever their reply,
-        // so each takes its log when it's sent: a call dropped before its reply
-        // leaves nothing for the next transaction's EXEC to match.
-        let ended = matches!(name, b"EXEC" | b"DISCARD" | b"RESET")
-            .then(|| std::mem::take(&mut *self.lock_queued_state_changes()));
         // An EXEC that runs queued connection-state commands keeps the errors in
         // its reply, so each command is matched to its own reply. Set on every
         // dispatch and cleared after it, so a `Cmd` sent again doesn't keep it.
         let keeps_exec_replies =
-            name == b"EXEC" && ended.as_ref().is_some_and(|log| !log.pending.is_empty());
+            name == b"EXEC" && !self.lock_queued_state_changes().pending.is_empty();
         cmd.set_keep_nested_errors(keeps_exec_replies);
+        let clear_unless_answered =
+            ends_raw_transaction(name).then(|| ClearQueuedUnlessAnswered::new(&self.shared));
         let mut result = self.dispatch(permit, cmd, &cmd_name, routing).await;
         if let (Some(was_active), Err(err)) = (multi_was_active, &result)
             && err.is_server_reply()
         {
             self.multi_active.store(was_active, Ordering::Release);
         }
-        let pending = match ended {
-            Some(log) if name == b"EXEC" => Self::exec_state_changes(log, result.as_ref().ok()),
-            Some(_) => None,
-            None => self.track_queued_state_change(name, cmd, result.as_ref().ok()),
-        };
+        let pending = self.track_queued_state_change(name, cmd, result.as_ref().ok());
+        if let Some(guard) = clear_unless_answered {
+            guard.resolve(result.is_ok());
+        }
         if let Some(pending) = pending
             && let Ok(Value::Array(replies)) = &result
             && let Some(db) = self.record_exec_state_changes(pending, replies).await
@@ -2113,21 +2152,15 @@ impl Client {
         result
     }
 
-    fn lock_queued_state_changes(&self) -> std::sync::MutexGuard<'_, QueuedStateChanges> {
-        self.queued_state_changes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     /// Follow a raw transaction from one command's reply (#8354); `name` is the
     /// command's `Routable::command()` bytes and `reply` is `None` when the
     /// command failed. A connection-state command answered `QUEUED` is kept with
     /// its position. `EXEC` returns the kept commands when its reply is an array
     /// with one reply per queued command. `MULTI`, `DISCARD` and `RESET` (which
-    /// runs at once, even in a `MULTI`) drop them. `send_command_ungated` takes
-    /// the log for `EXEC`, `DISCARD` and `RESET` itself when it sends them; a
-    /// batch's replies all come here. Assumes one raw transaction at a time on
-    /// the connection, as `multi_active` does.
+    /// runs at once, even in a `MULTI`) drop them. When one of `EXEC`, `DISCARD`
+    /// or `RESET` gets no reply to track, `ClearQueuedUnlessAnswered` drops
+    /// them instead. Assumes one raw transaction at a time on the connection, as
+    /// `multi_active` does.
     ///
     /// Positions follow the order replies are tracked, which is the server's
     /// order only while the transaction's commands are awaited one at a time.
@@ -2140,7 +2173,27 @@ impl Client {
         // EXEC ends the transaction whatever its outcome.
         if name == b"EXEC" {
             let log = std::mem::take(&mut *self.lock_queued_state_changes());
-            return Self::exec_state_changes(log, reply);
+            let Some(Value::Array(replies)) = reply else {
+                return None;
+            };
+            if log.pending.is_empty() {
+                return None;
+            }
+            // A count that differs means the log missed a queued command (one
+            // that timed out, or sent concurrently), so the positions can't be
+            // trusted and nothing is recorded.
+            if log.queued != replies.len() {
+                log_warn(
+                    "track_queued_state_change",
+                    format!(
+                        "EXEC returned {} replies for {} commands seen queued, so the SELECT, CLIENT SETNAME, AUTH or HELLO it ran are not recorded",
+                        replies.len(),
+                        log.queued
+                    ),
+                );
+                return None;
+            }
+            return Some(log.pending);
         }
         let reply = reply?;
         // Only a plain reply: scanning every map reply would cost every command.
@@ -2162,35 +2215,6 @@ impl Client {
             *self.lock_queued_state_changes() = Default::default();
         }
         None
-    }
-
-    /// The kept commands of `log`, which an `EXEC` took, when its reply is an
-    /// array with one reply per queued command.
-    fn exec_state_changes(
-        log: QueuedStateChanges,
-        reply: Option<&Value>,
-    ) -> Option<Vec<(usize, Cmd)>> {
-        let Some(Value::Array(replies)) = reply else {
-            return None;
-        };
-        if log.pending.is_empty() {
-            return None;
-        }
-        // A count that differs means the log missed a queued command (one
-        // that timed out, or sent concurrently), so the positions can't be
-        // trusted and nothing is recorded.
-        if log.queued != replies.len() {
-            log_warn(
-                "track_queued_state_change",
-                format!(
-                    "EXEC returned {} replies for {} commands seen queued, so the SELECT, CLIENT SETNAME, AUTH or HELLO it ran are not recorded",
-                    replies.len(),
-                    log.queued
-                ),
-            );
-            return None;
-        }
-        Some(log.pending)
     }
 
     /// Record what a raw `EXEC` ran from `track_queued_state_change`'s commands,
@@ -3181,8 +3205,11 @@ impl Client {
             // earlier (as a command or in a batch) and not yet closed must queue this
             // batch, so it also pins this batch to the primary.
             let multi_open = self.multi_active.load(Ordering::Acquire);
+            let mut ends_transaction = false;
             for (index, cmd) in pipeline.cmd_iter().enumerate() {
-                self.track_transaction_state(name_bytes(&CmdName::of(cmd)));
+                let name = CmdName::of(cmd);
+                self.track_transaction_state(name_bytes(&name));
+                ends_transaction |= ends_raw_transaction(name_bytes(&name));
                 self.track_unresettable(cmd);
                 // A batch may split across nodes, so its WATCH target is unknown,
                 // unless the batch routing may send it to a replica. Unlike a single
@@ -3219,6 +3246,8 @@ impl Client {
                 )));
             }
 
+            let clear_unless_answered =
+                ends_transaction.then(|| ClearQueuedUnlessAnswered::new(&self.shared));
             let raw_values = run_with_timeout(
                 Some(to_duration(pipeline_timeout, self.request_timeout)),
                 async move {
@@ -3268,6 +3297,9 @@ impl Client {
             if let Ok(values) = &raw_values {
                 self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
                     .await;
+            }
+            if let Some(guard) = clear_unless_answered {
+                guard.resolve(raw_values.is_ok());
             }
             let result = raw_values.and_then(|values| {
                 Client::convert_pipeline_values_to_expected_types(

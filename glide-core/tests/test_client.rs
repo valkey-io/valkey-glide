@@ -9876,17 +9876,19 @@ pub(crate) mod shared_client_tests {
     }
 
     /// A raw transaction's queued `SELECT` isn't matched to a later
-    /// transaction's reply when the calls in between are cancelled: the `EXEC`,
-    /// `DISCARD` or `RESET` that ends it and the next `MULTI` dropped before
-    /// their replies, and one queued command too, so the next `EXEC`'s reply
-    /// count matches what core counted.
+    /// transaction's reply when the calls in between get no reply. The `EXEC`,
+    /// `DISCARD` or `RESET` that ends it (sent alone or in a batch, and dropped
+    /// or, for the batch, timed out), the next `MULTI` and one queued command
+    /// all get none, so the next `EXEC`'s reply count matches what core counted.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_cancelled_transaction_end_leaves_no_queued_select_for_the_next_transaction(
-        #[values("EXEC", "DISCARD", "RESET")] end: &str,
+        #[values("EXEC", "DISCARD", "RESET", "batch EXEC", "timed-out batch EXEC")] end: &str,
     ) {
         block_on_all(async {
+            use futures::FutureExt;
+            use futures::future::LocalBoxFuture;
             let test_basics = setup_test_basics(false, TestConfiguration::default()).await;
             let BackingServer::Standalone(server) = &test_basics.server else {
                 unreachable!("a standalone server")
@@ -9911,12 +9913,29 @@ pub(crate) mod shared_client_tests {
                 let mut client = client.clone();
                 async move { client.send_command(&mut cmd, None).await }
             };
-            // A paused call is dropped before its reply, and the server runs it
-            // once the pause ends, which is when the observer's PING returns.
+            let batch_exec = |timeout: Option<u32>| {
+                let mut batch = redis::Pipeline::new();
+                batch.add_command(redis::cmd("EXEC"));
+                let mut client = client.clone();
+                async move {
+                    let reply = client
+                        .send_pipeline(&batch, None, false, timeout, Default::default())
+                        .await;
+                    if timeout.is_some() {
+                        assert!(
+                            reply.as_ref().is_err_and(|e| e.is_timeout()),
+                            "expected the batch to time out, got {reply:?}"
+                        );
+                    }
+                    reply
+                }
+            };
+            // A paused call gets no reply before it is dropped or times out, and
+            // the server runs it once the pause ends, which is when the
+            // observer's PING returns.
             let dropped = std::time::Duration::from_millis(50);
-            let paused = |args: &'static [&'static [&'static str]]| {
+            let paused = |calls: Vec<LocalBoxFuture<'static, redis::RedisResult<Value>>>| {
                 let observer = observer.clone();
-                let send = &send;
                 async move {
                     let pause = redis::cmd("CLIENT")
                         .arg("PAUSE")
@@ -9927,9 +9946,12 @@ pub(crate) mod shared_client_tests {
                         .send_packed_command(&pause)
                         .await
                         .expect("CLIENT PAUSE");
-                    for args in args {
-                        let call = tokio::time::timeout(dropped, send(args));
-                        assert!(call.await.is_err(), "{args:?} is dropped");
+                    for call in calls {
+                        let reply = tokio::time::timeout(dropped, call).await;
+                        assert!(
+                            !matches!(reply, Ok(Ok(_))),
+                            "a paused call got a reply: {reply:?}"
+                        );
                     }
                     observer
                         .send_packed_command(&redis::cmd("PING"))
@@ -9939,19 +9961,55 @@ pub(crate) mod shared_client_tests {
             };
             assert_eq!(send(&["MULTI"]).await, Ok(Value::Okay));
             send(&["SELECT", "99"]).await.expect("SELECT 99 is queued");
-            paused(match end {
-                "EXEC" => &[&["EXEC"]],
-                "DISCARD" => &[&["DISCARD"]],
-                _ => &[&["RESET"]],
-            })
+            paused(vec![match end {
+                "EXEC" => send(&["EXEC"]).boxed_local(),
+                "DISCARD" => send(&["DISCARD"]).boxed_local(),
+                "RESET" => send(&["RESET"]).boxed_local(),
+                "batch EXEC" => batch_exec(None).boxed_local(),
+                _ => batch_exec(Some(10)).boxed_local(),
+            }])
             .await;
-            paused(&[&["MULTI"], &["SET", "{k}1", "v"]]).await;
+            paused(vec![
+                send(&["MULTI"]).boxed_local(),
+                send(&["SET", "{k}1", "v"]).boxed_local(),
+            ])
+            .await;
             send(&["SET", "{k}2", "v"])
                 .await
                 .expect("the SET is queued");
             let exec = send(&["EXEC"]).await;
             assert_eq!(exec, Ok(Value::Array(vec![Value::Okay, Value::Okay])));
             assert_eq!(test_basics.client.current_database(), 0);
+        });
+    }
+
+    /// A queued `SELECT` whose reply core reads only after its `EXEC` is sent,
+    /// as when a caller sends both without awaiting the first, is recorded from
+    /// the `EXEC` reply.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_queued_select_read_after_its_exec_is_sent_is_recorded() {
+        block_on_all(async {
+            use futures::FutureExt;
+            let test_basics = setup_test_basics(false, TestConfiguration::default()).await;
+            let send = |args: &'static [&'static str]| {
+                let mut cmd = redis::Cmd::new();
+                for arg in args {
+                    cmd.arg(*arg);
+                }
+                let mut client = test_basics.client.clone();
+                async move { client.send_command(&mut cmd, None).await }
+            };
+            assert_eq!(send(&["MULTI"]).await, Ok(Value::Okay));
+            let mut select = std::pin::pin!(send(&["SELECT", "5"]));
+            let mut exec = std::pin::pin!(send(&["EXEC"]));
+            // One poll each writes the command and leaves its reply unread.
+            assert!(select.as_mut().now_or_never().is_none());
+            assert!(exec.as_mut().now_or_never().is_none());
+            assert_eq!(select.await, Ok(Value::SimpleString("QUEUED".to_string())));
+            assert_eq!(exec.await, Ok(Value::Array(vec![Value::Okay])));
+            assert_eq!(test_basics.client.current_database(), 5);
         });
     }
 }
