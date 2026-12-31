@@ -125,6 +125,7 @@ fn response_type_enum_values() {
     assert_eq!(ResponseType::Sets as u32, 7);
     assert_eq!(ResponseType::Ok as u32, 8);
     assert_eq!(ResponseType::Error as u32, 9);
+    assert_eq!(ResponseType::BigNumber as u32, 10);
 }
 
 #[test]

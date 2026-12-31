@@ -8,6 +8,7 @@ import "C"
 import (
 	"errors"
 	"fmt"
+	"math/big"
 	"reflect"
 	"sort"
 	"strconv"
@@ -42,6 +43,8 @@ func responseTypeName(responseType uint32) string {
 		return "Ok"
 	case uint32(C.Error):
 		return "Error"
+	case uint32(C.BigNumber):
+		return "BigNumber"
 	}
 	return fmt.Sprintf("Unknown(%d)", responseType)
 }
@@ -163,6 +166,13 @@ func parseInterface(response *C.struct_CommandResponse) (any, error) {
 		return parseSet(response)
 	case C.Ok:
 		return "OK", nil
+	case C.BigNumber:
+		// A RESP3 big number: its decimal digits.
+		digits := C.GoStringN(response.string_value, C.int(response.string_value_len))
+		if n, ok := new(big.Int).SetString(digits, 10); ok {
+			return n, nil
+		}
+		return nil, fmt.Errorf("invalid big number %q", digits)
 	case C.Error:
 		errStr, err := parseString(response)
 		if err != nil {
