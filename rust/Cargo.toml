@@ -14,7 +14,7 @@ homepage = "https://valkey.io/valkey-glide/"
 repository = "https://github.com/valkey-io/valkey-glide"
 
 # Build
-rust-version = "1.94.1"
+rust-version = "1.95"
 edition = "2024"
 exclude = ["/tests"]
 

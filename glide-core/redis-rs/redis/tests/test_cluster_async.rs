@@ -7086,10 +7086,7 @@ mod cluster_async {
                     match requests.fetch_add(1, atomic::Ordering::SeqCst) {
                         // An I/O error that does not say whether the command was
                         // sent, such as a failed write of a later command.
-                        0 => Err(Err(RedisError::from(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            "io-error",
-                        )))),
+                        0 => Err(Err(RedisError::from(std::io::Error::other("io-error")))),
                         _ => Err(Ok(Value::Array(vec![Value::Int(16), Value::Int(0)]))),
                     }
                 }
@@ -7167,10 +7164,7 @@ mod cluster_async {
 
     /// An I/O error that does not say whether the command was sent.
     fn ambiguous_io_error() -> RedisResult<Value> {
-        Err(RedisError::from(std::io::Error::new(
-            std::io::ErrorKind::Other,
-            "io-error",
-        )))
+        Err(RedisError::from(std::io::Error::other("io-error")))
     }
 
     #[test]
@@ -7430,10 +7424,7 @@ mod cluster_async {
                 move |cmd: &[u8], _port| {
                     respond_startup_two_nodes(name, cmd)?;
                     match requests.fetch_add(1, atomic::Ordering::SeqCst) {
-                        0 => Err(Err(RedisError::from(std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            "io-error",
-                        )))),
+                        0 => Err(Err(RedisError::from(std::io::Error::other("io-error")))),
                         _ => Err(Ok(Value::Int(1))),
                     }
                 }
@@ -8189,7 +8180,7 @@ mod cluster_async {
                 match port {
                     6379 => {
                         let attempts = load_errors_clone.fetch_add(1, Ordering::Relaxed) + 1;
-                        if attempts % RETRIES == 0 {
+                        if attempts.is_multiple_of(RETRIES) {
                             Err(Ok(Value::BulkString(b"123".to_vec().into())))
                         } else {
                             Err(parse_redis_value(b"-LOADING\r\n"))

@@ -62,7 +62,7 @@ RUSTDOCFLAGS="-Dwarnings" cargo doc --no-deps --document-private-items
 cargo fmt --all
 ```
 
-CI (`.github/workflows/rust.yml`) pins the toolchain from `rust-version` in `Cargo.toml` (currently `1.94.1` — this crate's MSRV; `glide-core`/`ffi`/`glide-telemetry`/`glide-logger` don't pin one yet, but the redis-rs fork pins `1.71` — see `../glide-core/AGENTS.md`) and runs the three aliases with `--locked` (`cargo unit-tests --locked`, etc.) on x64 and arm64 Linux against a Valkey and a Redis engine. Run the same three aliases locally. Because CI uses `--locked`, a dependency edit **must** ship an updated `rust/Cargo.lock` or CI fails to resolve.
+CI (`.github/workflows/rust.yml`) pins the toolchain from `rust-version` in `Cargo.toml` (currently `1.95` — this crate's MSRV; `glide-core`/`ffi`/`glide-telemetry`/`glide-logger` don't pin one yet, and the redis-rs fork pins the same `1.95` — see `../glide-core/AGENTS.md`) and runs the three aliases with `--locked` (`cargo unit-tests --locked`, etc.) on x64 and arm64 Linux against a Valkey and a Redis engine. Run the same three aliases locally. Because CI uses `--locked`, a dependency edit **must** ship an updated `rust/Cargo.lock` or CI fails to resolve.
 
 ### IAM Config Tests
 
@@ -100,7 +100,7 @@ rust/
 │   ├── mock_tests/, parity_tests/  # #[cfg(test)] directories — not integration tests
 │   └── ...
 ├── tests/it_*.rs            # Integration tests (self-boot an ephemeral server)
-├── Cargo.toml               # rust-version = "1.94.1" (MSRV), features, lint overrides
+├── Cargo.toml               # rust-version = "1.95" (MSRV), features, lint overrides
 ├── .cargo/config.toml       # unit-tests / doc-tests / integration-tests aliases
 ├── README.md                # Crate docs, included verbatim into lib.rs via include_str!
 ├── DEVELOPER.md             # Human setup, crate dependency table, publishing/dual-versioning
@@ -121,7 +121,7 @@ rust/
 ## Quick Facts for Reasoners
 
 **Package:** `valkey-glide` on crates.io (lib name `glide`) | **Status:** preview
-**MSRV:** 1.94.1 (`rust-version` in `Cargo.toml`)
+**MSRV:** 1.95 (`rust-version` in `Cargo.toml`)
 **API Style:** async-first (`GlideClient`/`GlideClusterClient`), optional blocking `sync` layer (default feature)
 **Links to core:** directly as a Rust dependency — no FFI, no socket bridge
 **Safety:** `#![forbid(unsafe_code)]`, `#![deny(missing_docs)]`

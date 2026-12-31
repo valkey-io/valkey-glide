@@ -334,7 +334,7 @@ mod tests {
     #[test]
     fn test_is_tls_cert_error_ignores_other_rustls_errors() {
         let rustls_err = rustls::Error::General("some other error".into());
-        let io_err = io::Error::new(io::ErrorKind::Other, rustls_err);
+        let io_err = io::Error::other(rustls_err);
         assert!(!is_tls_cert_error(&io_err));
     }
 

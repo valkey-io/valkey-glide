@@ -273,12 +273,9 @@ impl CacheCore {
 
     /// Subtracts bytes from memory tracking (saturating)
     pub fn uncharge(&self, bytes: u64) {
-        //TODO: (#7175) `fetch_update` is deprecated for `try_update` since Rust 1.99, but `try_update`
-        // needs 1.95 and the MSRV is 1.94.1.
-        #[allow(deprecated)]
         let _ = self
             .current_memory
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 Some(current.saturating_sub(bytes))
             });
     }
@@ -1026,7 +1023,7 @@ pub fn calculate_value_size(value: &Value) -> usize {
 
         Value::BigNumber(big_int) => {
             // BigInt allocates memory based on the number size
-            ((big_int.bits() + 7) / 8) as usize // Convert bits to bytes
+            big_int.bits().div_ceil(8) as usize // Convert bits to bytes
         }
 
         Value::Array(arr) => {

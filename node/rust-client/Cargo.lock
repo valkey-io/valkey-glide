@@ -1033,7 +1033,7 @@ dependencies = [
  "lazy_static",
  "lru",
  "num-bigint",
- "parking_lot 0.12.5",
+ "parking_lot 0.13.0",
  "percent-encoding",
  "pin-project-lite",
  "rand 0.9.4",
