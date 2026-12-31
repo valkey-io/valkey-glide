@@ -855,63 +855,50 @@ public class ClientSideCacheTests {
     }
 
     /**
-     * Fills {@code cache} through one client, then GETs the key from a second client on the same
-     * cache whose only in-flight slot is taken: the hit is served if {@code expectServed}, refused
-     * otherwise.
+     * Fills {@code cache} through a client with one in-flight slot, takes that slot, then GETs the
+     * key: the hit is served if {@code expectServed}, refused otherwise.
      */
     @SneakyThrows
     private static void assertCachedGetAtInflightLimit(
             boolean clusterMode, ClientSideCache cache, boolean expectServed) {
         // Server-assisted caching needs RESP3, the default.
-        // A reply completes before its in-flight slot is released, so the limited client sends
-        // only the BLPOP. A second client on the same cache fills it.
-        BaseClient filler =
+        BaseClient client =
                 clusterMode
                         ? GlideClusterClient.createClient(
-                                        commonClusterClientConfig().clientSideCache(cache).build())
+                                        commonClusterClientConfig()
+                                                .clientSideCache(cache)
+                                                .inflightRequestsLimit(1)
+                                                .build())
                                 .get()
-                        : GlideClient.createClient(commonClientConfig().clientSideCache(cache).build()).get();
+                        : GlideClient.createClient(
+                                        commonClientConfig().clientSideCache(cache).inflightRequestsLimit(1).build())
+                                .get();
         try {
-            BaseClient client =
-                    clusterMode
-                            ? GlideClusterClient.createClient(
-                                            commonClusterClientConfig()
-                                                    .clientSideCache(cache)
-                                                    .inflightRequestsLimit(1)
-                                                    .build())
-                                    .get()
-                            : GlideClient.createClient(
-                                            commonClientConfig().clientSideCache(cache).inflightRequestsLimit(1).build())
-                                    .get();
-            try {
-                String key = "inflight_key_" + getRandomString(10);
-                assertEquals(OK, filler.set(key, "value").get());
-                assertEquals("value", filler.get(key).get()); // miss, fills the shared cache
-                if (cache.isServerAssisted()) {
-                    // Tracking may not be active on every connection at once; polling needs metrics.
-                    assertTrue(cache.isEnableMetrics(), "a server-assisted cache here needs metrics");
-                    waitFor(
-                            () -> {
-                                assertEquals("value", filler.get(key).get());
-                                return filler.getCacheHitRate().get() > 0;
-                            },
-                            "Expected the key to be cached");
-                }
-
-                // Hold the only in-flight slot.
-                CompletableFuture<String[]> blocked = client.blpop(new String[] {key + ":list"}, 1);
-                assertRefusedAtInflightLimit(() -> client.get(key + ":uncached").get());
-                if (expectServed) {
-                    assertEquals("value", client.get(key).get());
-                } else {
-                    assertRefusedAtInflightLimit(() -> client.get(key).get());
-                }
-                assertNull(blocked.get());
-            } finally {
-                client.close();
+            String key = "inflight_key_" + getRandomString(10);
+            assertEquals(OK, client.set(key, "value").get());
+            assertEquals("value", client.get(key).get()); // miss, fills the cache
+            if (cache.isServerAssisted()) {
+                // Tracking may not be active on every connection at once; polling needs metrics.
+                assertTrue(cache.isEnableMetrics(), "a server-assisted cache here needs metrics");
+                waitFor(
+                        () -> {
+                            assertEquals("value", client.get(key).get());
+                            return client.getCacheHitRate().get() > 0;
+                        },
+                        "Expected the key to be cached");
             }
+
+            // Hold the only in-flight slot.
+            CompletableFuture<String[]> blocked = client.blpop(new String[] {key + ":list"}, 1);
+            assertRefusedAtInflightLimit(() -> client.get(key + ":uncached").get());
+            if (expectServed) {
+                assertEquals("value", client.get(key).get());
+            } else {
+                assertRefusedAtInflightLimit(() -> client.get(key).get());
+            }
+            assertNull(blocked.get());
         } finally {
-            filler.close();
+            client.close();
         }
     }
 
