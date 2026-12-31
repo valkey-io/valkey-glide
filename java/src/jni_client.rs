@@ -4,7 +4,7 @@
 use anyhow::Result;
 use dashmap::DashMap;
 use glide_core::client::Client as GlideClient;
-use glide_core::client::ConnectionRequest;
+use glide_core::client::{ConnectionError, ConnectionRequest};
 use glide_core::errors::{error_message, error_type};
 use jni::JNIEnv;
 use jni::JavaVM;
@@ -140,16 +140,29 @@ pub fn generate_safe_handle() -> u64 {
 pub async fn create_glide_client(
     connection_request: ConnectionRequest,
     push_tx: Option<tokio::sync::mpsc::UnboundedSender<redis::PushInfo>>,
-) -> Result<GlideClient> {
-    let client = GlideClient::new(connection_request, push_tx)
+) -> std::result::Result<GlideClient, ConnectionError> {
+    GlideClient::new(connection_request, push_tx)
         .await
-        .map_err(|e| {
+        .inspect_err(|_| {
             // The caller gets the error. Logging it here could leak credentials a
             // server echoed back; `createClient` in lib.rs logs without it too.
             log::error!("Failed to create glide-core client.");
-            anyhow::anyhow!("Failed to create glide-core client: {e}")
-        })?;
-    Ok(client)
+        })
+}
+
+/// The message of a failed [`create_glide_client`], as the caller sees it.
+pub fn creation_error_message(error: &ConnectionError) -> String {
+    format!("Failed to create glide-core client: {error}")
+}
+
+/// The Java exception class for a failed [`create_glide_client`]: `ConfigurationError` when the
+/// core rejected the settings, else `ClosingException`, since no client exists to retry on.
+pub fn creation_exception_class(error: &ConnectionError) -> &'static str {
+    if error.is_configuration() {
+        "glide/api/models/exceptions/ConfigurationError"
+    } else {
+        "glide/api/models/exceptions/ClosingException"
+    }
 }
 
 pub async fn ensure_client_for_handle(handle_id: u64) -> Result<GlideClient> {
@@ -172,7 +185,9 @@ pub async fn ensure_client_for_handle(handle_id: u64) -> Result<GlideClient> {
         // even when no initial subscriptions are configured
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<redis::PushInfo>();
 
-        let client = create_glide_client(cfg, Some(tx)).await?;
+        let client = create_glide_client(cfg, Some(tx))
+            .await
+            .map_err(|e| anyhow::anyhow!(creation_error_message(&e)))?;
         table.insert(handle_id, client.clone());
 
         // Register in the glide-core scope registry for scope command execution
@@ -1017,7 +1032,8 @@ pub fn complete_error_sync(
 #[cfg(test)]
 mod tests {
     use super::{
-        client_error_unless_timeout, generate_safe_handle, serialize_array_to_bytes,
+        ConnectionError, client_error_unless_timeout, creation_error_message,
+        creation_exception_class, generate_safe_handle, serialize_array_to_bytes,
         should_use_byte_buffer,
     };
     use glide_core::errors::{RequestErrorType, error_type};
@@ -1128,5 +1144,27 @@ mod tests {
         ]);
         assert!(!should_use_byte_buffer(&mixed_map));
         assert!(!should_use_byte_buffer(&Value::Int(1)));
+    }
+
+    #[test]
+    fn creation_throws_configuration_error_only_for_rejected_settings() {
+        let rejected = ConnectionError::Configuration("bad setting".to_string());
+        assert_eq!(
+            creation_exception_class(&rejected),
+            "glide/api/models/exceptions/ConfigurationError"
+        );
+        assert_eq!(
+            creation_error_message(&rejected),
+            "Failed to create glide-core client: configuration error: bad setting"
+        );
+        for other in [
+            ConnectionError::Timeout,
+            ConnectionError::CompressionConfiguration("bad compression".to_string()),
+        ] {
+            assert_eq!(
+                creation_exception_class(&other),
+                "glide/api/models/exceptions/ClosingException"
+            );
+        }
     }
 }

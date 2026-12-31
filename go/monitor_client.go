@@ -168,7 +168,10 @@ func NewMonitorClient(cfg *config.ClientConfiguration, callback func(MonitorLine
 	defer C.free_connection_response(cResponse)
 
 	if cErr := cResponse.connection_error_message; cErr != nil {
-		return nil, NewConnectionError(C.GoString(cErr))
+		return nil, creationError(
+			C.GoString(cErr),
+			cResponse.connection_error_type == C.ConnectionErrorType_Configuration,
+		)
 	}
 
 	client := &MonitorClient{

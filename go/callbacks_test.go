@@ -16,6 +16,7 @@ import (
 	"unsafe"
 
 	"github.com/valkey-io/valkey-glide/go/v2/config"
+	"github.com/valkey-io/valkey-glide/go/v2/internal/protobuf"
 )
 
 // TestCreateClientRegistersWithMessageHandler verifies that a client is visible to the
@@ -43,6 +44,37 @@ func TestCreateClientRegistersWithMessageHandler(t *testing.T) {
 				t.Fatalf("registered client handler = %p, want %p", got, handler)
 			}
 		})
+	}
+}
+
+// rawLibName sends libName to the core unchecked, so the core's own validation rejects it.
+type rawLibName struct {
+	clientConfiguration
+	libName string
+}
+
+func (c rawLibName) ToProtobuf() (*protobuf.ConnectionRequest, error) {
+	request, err := c.clientConfiguration.ToProtobuf()
+	if err == nil {
+		request.LibName = c.libName
+	}
+	return request, err
+}
+
+// TestCreateClientReturnsConfigurationErrorWhenTheCoreRejectsTheSettings verifies that a creation
+// failure the core marks as a configuration error is a *ConfigurationError.
+func TestCreateClientReturnsConfigurationErrorWhenTheCoreRejectsTheSettings(t *testing.T) {
+	address := &config.NodeAddress{Host: "127.0.0.1", Port: 1}
+	cfg := rawLibName{config.NewClientConfiguration().WithAddress(address), "bad name"}
+
+	_, err := createClient(cfg, nil)
+
+	var configErr *ConfigurationError
+	if !errors.As(err, &configErr) {
+		t.Fatalf("createClient error = %T %v, want *ConfigurationError", err, err)
+	}
+	if !strings.Contains(err.Error(), "library name") {
+		t.Fatalf("createClient error = %q, want the core's message", err)
 	}
 }
 
