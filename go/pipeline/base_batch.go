@@ -37,6 +37,7 @@ import (
 // Command Response:
 //
 //	The returned value for the custom command.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [Valkey GLIDE Documentation]: https://glide.valkey.io/concepts/client-features/custom-commands/
 func (b *BaseBatch[T]) CustomCommand(args []string) *T {
@@ -6690,6 +6691,7 @@ func (b *BaseBatch[T]) FunctionFlushAsync() *T {
 // Command Response:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (b *BaseBatch[T]) FCall(function string) *T {
@@ -6715,6 +6717,7 @@ func (b *BaseBatch[T]) FCall(function string) *T {
 // Command Response:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall/
 func (b *BaseBatch[T]) FCallWithKeysAndArgs(function string, keys []string, args []string) *T {
@@ -6741,6 +6744,7 @@ func (b *BaseBatch[T]) FCallWithKeysAndArgs(function string, keys []string, args
 // Command Response:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (b *BaseBatch[T]) FCallReadOnly(function string) *T {
@@ -6766,6 +6770,7 @@ func (b *BaseBatch[T]) FCallReadOnly(function string) *T {
 // Command Response:
 //
 //	The invoked function's return value.
+//	A map or set reply with a non-string key comes back as map[any]any or map[any]struct{}.
 //
 // [valkey.io]: https://valkey.io/commands/fcall_ro/
 func (b *BaseBatch[T]) FCallReadOnlyWithKeysAndArgs(function string, keys []string, args []string) *T {

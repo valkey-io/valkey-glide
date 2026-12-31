@@ -26,3 +26,11 @@ func TestResponseTypeName(t *testing.T) {
 		}
 	}
 }
+
+// A typed reply (K = string) must report a null key as an error, not read it as "".
+func TestParseKeyRejectsNullStringKey(t *testing.T) {
+	want := "unexpected type of map key or set element: Null, expected: string"
+	if _, err := parseNullKey[string](); err == nil || err.Error() != want {
+		t.Errorf("parseKey[string] on a null node: got error %v, want %q", err, want)
+	}
+}

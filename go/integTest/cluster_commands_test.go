@@ -2797,6 +2797,28 @@ func (suite *GlideTestSuite) TestInvokeScript() {
 	script3.Close()
 }
 
+func (suite *GlideTestSuite) TestInvokeScriptWithSingleNodeRoute() {
+	client := suite.defaultClusterClient()
+	script := options.NewScript("return {map={[1]='a'}}")
+	defer script.Close()
+	clusterScriptOptions := options.NewClusterScriptOptions()
+	clusterScriptOptions.Route = config.RandomRoute
+
+	invokes := map[string]func() (models.ClusterValue[any], error){
+		"InvokeScriptWithRoute": func() (models.ClusterValue[any], error) {
+			return client.InvokeScriptWithRoute(context.Background(), *script, options.RouteOption{Route: config.RandomRoute})
+		},
+		"InvokeScriptWithClusterOptions": func() (models.ClusterValue[any], error) {
+			return client.InvokeScriptWithClusterOptions(context.Background(), *script, *clusterScriptOptions)
+		},
+	}
+	for name, invoke := range invokes {
+		result, err := invoke()
+		assert.NoError(suite.T(), err, name)
+		assert.Equal(suite.T(), map[any]any{int64(1): "a"}, result.SingleValue(), name)
+	}
+}
+
 func (suite *GlideTestSuite) TestScriptExistsWithoutRoute() {
 	client := suite.defaultClusterClient()
 
