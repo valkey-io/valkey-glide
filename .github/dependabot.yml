@@ -186,6 +186,10 @@ updates:
           - "/glide-core"
           - "/rust"
           - "/ffi"
+          # glide-shared's lockfile pins the crates `Value` embeds to ffi's versions, and the
+          # sync client only takes replies as values when the two match. Grouped bumps move both
+          # in one PR, but security updates are not grouped and arrive one PR per directory.
+          - "/python/glide-shared"
           - "/benchmarks/rust"
       schedule:
           interval: "weekly"
@@ -226,28 +230,6 @@ updates:
           - "dependencies"
           - "Rust ⚙️"
           - "java ☕"
-
-    - package-ecosystem: "cargo"
-      directories:
-          - "/python/glide-shared"
-      schedule:
-          interval: "weekly"
-          day: "monday"
-          time: "09:00"
-      cooldown:
-          default-days: 7
-      open-pull-requests-limit: 10
-      groups:
-          patch-updates:
-              update-types:
-                  - "patch"
-          minor-updates:
-              update-types:
-                  - "minor"
-      labels:
-          - "dependencies"
-          - "Rust ⚙️"
-          - "python 🐍"
 
     - package-ecosystem: "cargo"
       directories:
