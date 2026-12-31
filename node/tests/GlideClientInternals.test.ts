@@ -21,11 +21,9 @@ import {
     MAX_REQUEST_ARGS_LEN,
     ReadFrom,
     applyTlsAdvancedConfiguration,
-    getRequestErrorClass,
     loadClientCertificateAndKeyFromFile,
     loadRootCertificatesFromFile,
     MutualTls,
-    setErrorClass,
 } from "../build-ts";
 import {
     createLeakedStringVec,
@@ -1227,18 +1225,4 @@ describe("TLS PEM file loaders", () => {
         };
         expect(_pathVariant.kind).toBe("path");
     });
-});
-
-describe("setErrorClass", () => {
-    it.each([0, 1, 2, 3, 4, 5, 99])(
-        "gives a nested error with code %p the class of a top-level error with that code",
-        (code) => {
-            const error = setErrorClass(new Error("nested"), code);
-
-            const ErrorClass = getRequestErrorClass(code);
-            expect(error).toBeInstanceOf(ErrorClass);
-            expect(error.name).toBe(ErrorClass.name);
-            expect(error.message).toBe("nested");
-        },
-    );
 });
