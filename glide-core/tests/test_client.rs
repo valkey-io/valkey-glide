@@ -386,9 +386,9 @@ pub(crate) mod shared_client_tests {
         .await;
     }
 
-    /// Pauses every client on every node for 500 ms, so a command sent next
+    /// Pauses every client on every node for `millis`, so a command sent next
     /// outlasts the default request timeout and runs once the pause ends.
-    async fn pause_all_clients(server: &BackingServer) {
+    async fn pause_all_clients(server: &BackingServer, millis: u32) {
         let mut admin = create_client(
             server,
             TestConfiguration {
@@ -398,7 +398,7 @@ pub(crate) mod shared_client_tests {
         )
         .await;
         let mut pause = cmd("CLIENT");
-        pause.arg(&["PAUSE", "500", "ALL"]);
+        pause.arg("PAUSE").arg(millis).arg("ALL");
         let all_nodes = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
         admin
             .send_command(&mut pause, Some(all_nodes))
@@ -495,7 +495,7 @@ pub(crate) mod shared_client_tests {
                     None
                 }
                 WholeBatchFailure::Timeout => {
-                    pause_all_clients(&test_basics.server).await;
+                    pause_all_clients(&test_basics.server, 500).await;
                     pipeline.add_command(cmd("PING"));
                     // The default request timeout, which the pause outlasts. The
                     // cluster test client has a longer one.
@@ -641,7 +641,7 @@ pub(crate) mod shared_client_tests {
                 }
                 NotRun::QueuedInRawMulti => {
                     client.send_command(&mut cmd("MULTI"), None).await.unwrap();
-                    pause_all_clients(&test_basics.server).await;
+                    pause_all_clients(&test_basics.server, 500).await;
                     pipeline.add_command(cmd("CLIENT").arg("SETNAME").arg("changed").clone());
                     pipeline.add_command(cmd("PING"));
                     let result = client
@@ -731,7 +731,7 @@ pub(crate) mod shared_client_tests {
                 if matches!(failure, FailedChange::TimeoutInRawMulti) {
                     client.send_command(&mut cmd("MULTI"), None).await.unwrap();
                 }
-                pause_all_clients(&test_basics.server).await;
+                pause_all_clients(&test_basics.server, 500).await;
                 let result = client.send_command(&mut change, None).await;
                 assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
             }
@@ -801,6 +801,32 @@ pub(crate) mod shared_client_tests {
                     assert_eq!(client_info_fields(info, ["resp"]), ["3"], "{info}");
                 }
             }
+        });
+    }
+
+    /// When every node stalls, a cluster command that times out returns after
+    /// about twice the request timeout rather than after the connection
+    /// timeout (2 s): the client waits for each node's new connection for at
+    /// most the request timeout.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cluster_state_command_that_times_out_returns_before_the_connection_timeout() {
+        block_on_all(async move {
+            let Some(test_basics) = setup_db3_client(true, None).await else {
+                return;
+            };
+            let mut client = test_basics.client.clone();
+            pause_all_clients(&test_basics.server, 3000).await;
+            let started = std::time::Instant::now();
+            let result = client.send_command(cmd("SELECT").arg(5), None).await;
+            let elapsed = started.elapsed();
+            assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(1500),
+                "{elapsed:?}"
+            );
+            wait_until_ready(&client).await;
         });
     }
 
@@ -960,7 +986,7 @@ pub(crate) mod shared_client_tests {
                 }
                 ChangeNotRun::QueuedInRawMulti => {
                     client.send_command(&mut cmd("MULTI"), None).await.unwrap();
-                    pause_all_clients(&test_basics.server).await;
+                    pause_all_clients(&test_basics.server, 500).await;
                     let result = client.send_command(cmd("SELECT").arg(5), None).await;
                     assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
                     wait_until_ready(&client).await;
