@@ -2,7 +2,7 @@
 import time
 
 import pytest
-from glide_shared import RequestError
+from glide_shared import ConfigurationError, RequestError
 from glide_shared.cache import ClientSideCache, EvictionPolicy
 from glide_shared.config import ProtocolVersion
 
@@ -452,6 +452,21 @@ class TestSyncClientSideCache:
         assert client.get_cache_total_lookups() == 2, "Expected 2 total lookups"
         hit_rate = client.get_cache_hit_rate()
         assert hit_rate == 0.5, "Expected 50% hit rate"
+
+        client.close()
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_cache_metrics_without_cache_raise_configuration_error(
+        self, request, protocol, cluster_mode
+    ):
+        """A cache metric on a client without a cache is a configuration error."""
+        client = create_sync_client(
+            request, cluster_mode=cluster_mode, protocol=protocol
+        )
+
+        with pytest.raises(ConfigurationError, match="(?i)not enabled"):
+            client.get_cache_hit_rate()
 
         client.close()
 

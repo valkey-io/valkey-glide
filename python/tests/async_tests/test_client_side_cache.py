@@ -470,7 +470,7 @@ class TestClientSideCache:
         )
 
         with pytest.raises(ConfigurationError, match="(?i)not enabled"):
-            await client.get_cache_hit_rate()
+            client.get_cache_hit_rate()
 
         await client.close()
 
