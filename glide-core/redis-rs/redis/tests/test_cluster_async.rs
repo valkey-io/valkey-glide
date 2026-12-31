@@ -9665,7 +9665,8 @@ mod cluster_async {
                 Ok(val) => panic!("Expected Err(ProtocolDesync) but got Ok: {:?}", val),
             }
 
-            // Verify: Subsequent command also fails with ProtocolDesync
+            // The desync replaces the connection, but the same fenced SET from the same
+            // user, whose PING is still denied, desyncs the new connection as well.
             let subsequent_result = cmd.query_async::<_, String>(&mut connection).await;
             assert!(subsequent_result.is_err(), "Subsequent PING should fail");
             assert_eq!(
