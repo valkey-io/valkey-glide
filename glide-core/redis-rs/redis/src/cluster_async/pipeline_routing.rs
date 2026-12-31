@@ -224,7 +224,7 @@ where
                         &mut pipelines_per_node,
                         cmd.clone(),
                         route.into(),
-                        core.clone(),
+                        &core,
                         index,
                         &mut batch_routing,
                     )
@@ -477,7 +477,7 @@ async fn handle_pipeline_single_node_routing<C>(
     pipeline_map: &mut NodePipelineMap<C>,
     cmd: Arc<Cmd>,
     routing: InternalSingleNodeRouting<C>,
-    core: Core<C>,
+    core: &Core<C>,
     index: usize,
     batch_routing: &mut BatchRouting<'_>,
 ) -> Result<(), (OperationTarget, RedisError)>
@@ -487,7 +487,7 @@ where
     if let InternalSingleNodeRouting::SpecificNode(route) = routing {
         // The healthy path adds the command before the fallback's await: sharing one add after
         // both made mapping a healthy batch about 9% slower.
-        if let Some((addr, conn)) = batch_routing.connected_owner(&core, &route) {
+        if let Some((addr, conn)) = batch_routing.connected_owner(core, &route) {
             add_command_to_node_pipeline_map(
                 pipeline_map,
                 addr,
@@ -501,7 +501,7 @@ where
             return Ok(());
         }
         let (addr, conn) = batch_routing
-            .fallback_node(pipeline_map, route, core, &cmd)
+            .fallback_node(pipeline_map, route, core.clone(), &cmd)
             .await?;
         add_command_to_node_pipeline_map(pipeline_map, addr, conn, cmd, index, None, false, false);
         return Ok(());
@@ -516,6 +516,7 @@ where
         }
     }
 
+    let core = core.clone();
     let (address, conn) = ClusterConnInner::get_connection(routing, core, Some(cmd.clone()))
         .await
         .map_err(|err| (OperationTarget::NotFound, err))?;
