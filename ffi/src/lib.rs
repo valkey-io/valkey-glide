@@ -9484,9 +9484,9 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         cache: None,
     };
 
-    // Only the request validation is a configuration error. `MonitorClient::new` can also fail
-    // with `InvalidClientConfig` while setting up the connection (for example TLS), and those
-    // failures keep the unspecified type they had before 2.6.
+    // Only the request validation is a configuration error. Building the TLS parameters and
+    // setting up the connection can also fail with `InvalidClientConfig`, and those failures keep
+    // the unspecified type, as they do for the regular client.
     if let Err(e) = MonitorClient::validate(&address, &redis_conn_info, tls_mode) {
         let err_msg =
             CString::new(format!("Failed to create monitor client: {e}")).unwrap_or_default();
@@ -9545,7 +9545,9 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
     });
 
     let monitor_client = match block_on_worker(&runtime, None, async move {
-        MonitorClient::new(&address, redis_conn_info, tls_mode, on_line).await
+        let tls_params = MonitorClient::tls_params(&connection_request).await?;
+        MonitorClient::new_with_tls_params(&address, redis_conn_info, tls_mode, tls_params, on_line)
+            .await
     })
     .and_then(|client| client.map_err(|err| err.to_string()))
     {
@@ -9566,8 +9568,8 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
         runtime,
     });
     let conn_ptr = Box::into_raw(adapter) as *const c_void;
-    // Store ptr after MonitorClient::new returns. There is a brief window between
-    // new() returning and this store where the background task could invoke the
+    // Store ptr after MonitorClient::new_with_tls_params returns. There is a brief window between
+    // it returning and this store where the background task could invoke the
     // callback with ptr == 0, causing those lines to be silently dropped. In
     // practice this is benign: new() returns only after MONITOR +OK, and the
     // server sends lines only for commands issued after that point. However,

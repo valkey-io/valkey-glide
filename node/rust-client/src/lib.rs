@@ -3385,7 +3385,18 @@ pub fn create_monitor_client<'a>(
     });
     let glide_rt = get_or_init_runtime().map_err(|e| napi::Error::new(Status::Unknown, e))?;
     glide_rt.runtime.spawn(async move {
-        match MonitorClient::new(&address, redis_conn_info, tls_mode, on_line).await {
+        let client = async {
+            let tls_params = MonitorClient::tls_params(&conn_req).await?;
+            MonitorClient::new_with_tls_params(
+                &address,
+                redis_conn_info,
+                tls_mode,
+                tls_params,
+                on_line,
+            )
+            .await
+        };
+        match client.await {
             Ok(client) => {
                 let handle_id = NEXT_MONITOR_HANDLE.fetch_add(1, Ordering::Relaxed);
                 monitor_store().lock().unwrap().insert(handle_id, client);

@@ -1,19 +1,13 @@
 /** Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0 */
 package glide.api;
 
-import com.google.protobuf.ByteString;
-import connection_request.ConnectionRequestOuterClass.AuthenticationInfo;
-import connection_request.ConnectionRequestOuterClass.ConnectionRequest;
-import connection_request.ConnectionRequestOuterClass.NodeAddress;
-import connection_request.ConnectionRequestOuterClass.ProtocolVersion;
-import connection_request.ConnectionRequestOuterClass.TlsMode;
 import glide.api.models.commands.MonitorMsg;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ConnectionException;
 import glide.internal.GlideNativeBridge;
 import glide.internal.MonitorCallback;
-import glide.managers.TlsConfigHelper;
+import glide.managers.ConnectionManager;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -166,53 +160,9 @@ public class MonitorClient implements AutoCloseable {
     }
 
     private static byte[] serializeConfig(GlideClientConfiguration config) {
-        ConnectionRequest.Builder builder = ConnectionRequest.newBuilder();
-        builder.setLibName(
-                glide.internal.ClientLibraryNameResolver.resolve(
-                        config.getLibName(), config.getClientInfoTag()));
-
-        for (glide.api.models.configuration.NodeAddress addr : config.getAddresses()) {
-            builder.addAddresses(
-                    NodeAddress.newBuilder().setHost(addr.getHost()).setPort(addr.getPort()).build());
-        }
-
-        boolean insecureTls = TlsConfigHelper.resolveInsecureTls(config);
-        if (config.isUseTLS()) {
-            builder.setTlsMode(insecureTls ? TlsMode.InsecureTls : TlsMode.SecureTls);
-        } else {
-            builder.setTlsMode(TlsMode.NoTls);
-        }
-
-        byte[] rootCerts = TlsConfigHelper.extractRootCertificates(config);
-        if (rootCerts != null) {
-            builder.addRootCerts(ByteString.copyFrom(rootCerts));
-        }
-
-        ServerCredentials creds = config.getCredentials();
-        if (creds != null) {
-            AuthenticationInfo.Builder authBuilder = AuthenticationInfo.newBuilder();
-            if (creds.getUsername() != null) {
-                authBuilder.setUsername(creds.getUsername());
-            }
-            if (creds.getPassword() != null) {
-                authBuilder.setPassword(creds.getPassword());
-            }
-            builder.setAuthenticationInfo(authBuilder.build());
-        }
-
-        if (config.getDatabaseId() != null) {
-            builder.setDatabaseId(config.getDatabaseId());
-        }
-
-        if (config.getProtocol() != null) {
-            if ("RESP2".equals(config.getProtocol().name())) {
-                builder.setProtocol(ProtocolVersion.RESP2);
-            } else if ("RESP3".equals(config.getProtocol().name())) {
-                builder.setProtocol(ProtocolVersion.RESP3);
-            }
-        }
-
-        return builder.build().toByteArray();
+        // The regular client's request, so the monitor gets every setting it does, including the
+        // root certificates and the mTLS client certificate.
+        return ConnectionManager.buildConnectionRequest(config).toByteArray();
     }
 
     /**

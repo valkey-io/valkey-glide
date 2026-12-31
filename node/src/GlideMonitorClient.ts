@@ -2,7 +2,11 @@
 
 import { closeMonitorClient, createMonitorClient } from "../build-ts/native";
 import { connection_request } from "../build-ts/ProtobufMessage";
-import { BaseClientConfiguration } from "./BaseClient.js";
+import {
+    AdvancedBaseClientConfiguration,
+    applyTlsAdvancedConfiguration,
+    BaseClientConfiguration,
+} from "./BaseClient.js";
 import { resolveClientLibraryName } from "./ClientLibraryNameResolver.js";
 
 export interface MonitorLine {
@@ -27,12 +31,15 @@ export class GlideMonitorClient {
 
     /**
      * Creates a GlideMonitorClient that streams server-side commands.
-     * @param options - Connection configuration.
+     * @param options - Connection configuration. `advancedConfiguration.tlsAdvancedConfiguration`
+     *   (root certificates, mutual TLS and `insecure`) applies as it does to a `GlideClient`.
      * @param callback - Optional callback invoked for each monitor line.
      *   If omitted, use {@link getNextMessage} or {@link tryGetNextMessage} to poll.
      */
     static async create(
-        options: BaseClientConfiguration,
+        options: BaseClientConfiguration & {
+            advancedConfiguration?: AdvancedBaseClientConfiguration;
+        },
         callback?: (line: MonitorLine) => void,
     ): Promise<GlideMonitorClient> {
         if (options.credentials != null && "iamConfig" in options.credentials) {
@@ -117,9 +124,9 @@ export class GlideMonitorClient {
     }
 
     private static buildConnectionRequest(
-        options: BaseClientConfiguration,
+        options: Parameters<typeof GlideMonitorClient.create>[0],
     ): connection_request.IConnectionRequest {
-        return connection_request.ConnectionRequest.create({
+        const request = connection_request.ConnectionRequest.create({
             addresses: options.addresses?.map((a) => ({
                 host: a.host,
                 port: a.port,
@@ -141,5 +148,12 @@ export class GlideMonitorClient {
                 options.clientInfoTag,
             ),
         });
+        const tls = options.advancedConfiguration?.tlsAdvancedConfiguration;
+
+        if (tls) {
+            applyTlsAdvancedConfiguration(tls, request);
+        }
+
+        return request;
     }
 }

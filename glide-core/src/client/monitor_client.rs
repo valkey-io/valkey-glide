@@ -138,10 +138,82 @@ impl MonitorClient {
         Ok(())
     }
 
+    /// Builds the TLS parameters for a monitor connection from the certificate material in
+    /// `request`: the custom root certificates, and the mTLS client certificate and key given as
+    /// bytes or as paths. Applies the same checks as the regular client, and reads path-based
+    /// material once: a monitor has a single connection that is never re-established, so
+    /// certificate reload does not apply. Returns `None` when the request sets no material.
+    #[cfg(feature = "proto")]
+    pub async fn tls_params(
+        request: &crate::connection_request::ConnectionRequest,
+    ) -> RedisResult<Option<redis::TlsConnParams>> {
+        fn non_empty(path: &Option<protobuf::Chars>) -> Option<&std::path::Path> {
+            path.as_deref()
+                .filter(|path| !path.is_empty())
+                .map(std::path::Path::new)
+        }
+        let cert_path = non_empty(&request.client_cert_path);
+        let key_path = non_empty(&request.client_key_path);
+        let has_client_cert = !request.client_cert.is_empty();
+        let has_client_key = !request.client_key.is_empty();
+        super::validate_client_cert_config(
+            has_client_cert,
+            has_client_key,
+            cert_path.is_some(),
+            key_path.is_some(),
+        )?;
+        let root_certs: Vec<Vec<u8>> = request.root_certs.iter().map(|c| c.to_vec()).collect();
+        let root_cert = super::combine_root_certs(&root_certs)?;
+        if root_cert.is_none() && !has_client_cert && cert_path.is_none() {
+            return Ok(None);
+        }
+        if request.tls_mode.enum_value_or_default() == crate::connection_request::TlsMode::NoTls {
+            return Err(RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "TLS certificates provided but TLS is disabled",
+            )));
+        }
+        if let (Some(cert_path), Some(key_path)) = (cert_path, key_path) {
+            let (params, _) =
+                crate::tls_reload::load_and_validate(cert_path, key_path, root_cert.as_deref())
+                    .await
+                    .map_err(|err| {
+                        RedisError::from((
+                            ErrorKind::InvalidClientConfig,
+                            "TLS certificate reload configuration error",
+                            err.to_string(),
+                        ))
+                    })?;
+            return Ok(Some(params));
+        }
+        let client_tls = has_client_cert.then(|| redis::ClientTlsConfig {
+            client_cert: request.client_cert.to_vec(),
+            client_key: request.client_key.to_vec(),
+        });
+        redis::retrieve_tls_certificates(redis::TlsCertificates {
+            client_tls,
+            root_cert,
+        })
+        .map(Some)
+    }
+
     pub async fn new(
         address: &NodeAddress,
         redis_connection_info: RedisConnectionInfo,
         tls_mode: TlsMode,
+        on_line: MonitorLineCallback,
+    ) -> RedisResult<Self> {
+        Self::new_with_tls_params(address, redis_connection_info, tls_mode, None, on_line).await
+    }
+
+    /// Like [`MonitorClient::new`], connecting over TLS with `tls_params` (the bindings build them
+    /// with `MonitorClient::tls_params`) instead of the platform's root certificates and no
+    /// client certificate.
+    pub async fn new_with_tls_params(
+        address: &NodeAddress,
+        redis_connection_info: RedisConnectionInfo,
+        tls_mode: TlsMode,
+        tls_params: Option<redis::TlsConnParams>,
         on_line: MonitorLineCallback,
     ) -> RedisResult<Self> {
         Self::validate(address, &redis_connection_info, tls_mode)?;
@@ -155,7 +227,7 @@ impl MonitorClient {
                 host,
                 port: address.port,
                 insecure: matches!(tls_mode, TlsMode::InsecureTls),
-                tls_params: None,
+                tls_params,
             },
         };
         let conn_info = ConnectionInfo {
@@ -308,6 +380,27 @@ mod tests {
 
         assert_eq!(error.kind(), ErrorKind::InvalidClientConfig);
         assert!(error.to_string().contains("library version"));
+    }
+
+    #[cfg(feature = "proto")]
+    #[tokio::test]
+    async fn test_tls_params_rejects_certificates_when_tls_is_disabled() {
+        let mut request = crate::connection_request::ConnectionRequest::new();
+        request.tls_mode = crate::connection_request::TlsMode::NoTls.into();
+        request
+            .root_certs
+            .push(b"not parsed before the TLS check".to_vec().into());
+
+        let error = MonitorClient::tls_params(&request)
+            .await
+            .expect_err("certificates with TLS off should be rejected");
+        assert_eq!(error.kind(), ErrorKind::InvalidClientConfig);
+        assert!(
+            error
+                .to_string()
+                .contains("TLS certificates provided but TLS is disabled"),
+            "{error}"
+        );
     }
 
     #[test]
