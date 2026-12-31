@@ -97,6 +97,21 @@ func (suite *GlideTestSuite) TestBatchRaiseOnError() {
 	})
 }
 
+func (suite *GlideTestSuite) TestBatchErrorEntryHasTheTypeOfItsCode() {
+	// A pipeline that sends MULTI, a command the server rejects and EXEC gets
+	// the server's EXECABORT as its last entry.
+	key := uuid.NewString()
+	batch := pipeline.NewStandaloneBatch(false).
+		CustomCommand([]string{"MULTI"}).
+		CustomCommand([]string{"SET", key}).
+		CustomCommand([]string{"EXEC"})
+
+	res, err := suite.defaultClient().Exec(context.Background(), *batch, false)
+
+	suite.NoError(err)
+	suite.IsType(&glide.ExecAbortError{}, res[2])
+}
+
 func (suite *GlideTestSuite) TestBatchExpire_TTLOfOneMillionSecondsOrMore() {
 	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
 	suite.runBatchTest(func(client interfaces.BaseClientCommands, isAtomic bool, t *testing.T) {
