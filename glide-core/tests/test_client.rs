@@ -770,14 +770,20 @@ pub(crate) mod shared_client_tests {
                 }
             }
             wait_until_ready(&client).await;
+            // `CLIENT INFO` has no `resp` field before Redis 7.0. There a
+            // `RESET` still shows in the database and the name.
+            let has_resp = version_greater_or_equal(&mut client, "7.0.0").await;
             let infos = client_infos(&mut client).await;
             assert_eq!(infos.len(), nodes, "{infos:?}");
             for info in &infos {
                 assert_eq!(
-                    client_info_fields(info, ["db", "name", "resp"]),
-                    ["3", "r8419", "3"],
+                    client_info_fields(info, ["db", "name"]),
+                    ["3", "r8419"],
                     "{info}"
                 );
+                if has_resp {
+                    assert_eq!(client_info_fields(info, ["resp"]), ["3"], "{info}");
+                }
             }
         });
     }
