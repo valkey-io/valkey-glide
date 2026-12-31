@@ -10,7 +10,7 @@ from typing import Any, Dict, Mapping, Set, Union, cast
 
 @dataclass
 class ClientTrackingInfo:
-    """Represents a `CLIENT TRACKINGINFO <https://valkey.io/commands/client-trackinginfo/>`_ response."""
+    """Represents a [CLIENT TRACKINGINFO](https://valkey.io/commands/client-trackinginfo/) response."""
 
     flags: Set[str]
     """Set of tracking flags."""

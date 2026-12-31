@@ -68,10 +68,6 @@ instance/
 # Scrapy stuff:
 .scrapy
 
-# Sphinx documentation
-docs/**
-!docs/index.rst
-
 # PyBuilder
 .pybuilder/
 target/

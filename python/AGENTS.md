@@ -178,7 +178,7 @@ cargo clippy --all-features --all-targets -- -D warnings
 - `glide-async/README.md`, `glide-sync/README.md` - Copied from `python/README.md` at build time
 - `build/`, `dist/`, `*.egg-info/` - Packaging artifacts
 - `__pycache__/`, `.pytest_cache/`, `.mypy_cache/` - Caches
-- `docs/` except `docs/index.rst` - Sphinx output and apidoc stubs
+- `site/` - MkDocs API reference output (`mkdocs build`)
 
 ### Python-Specific Rules
 
@@ -238,7 +238,8 @@ python/
 ├── tests/                      # Shared test suite
 ├── dev.py                      # CLI utility for development
 ├── dev_requirements.txt        # Development dependencies
-└── docs/                       # Sphinx documentation (legacy)
+├── mkdocs.yml                  # API reference config, built strict by CI docs-test
+└── docs/                       # API reference index page and its requirements
 ```
 
 ## Quality Gates (Agent Checklist)
@@ -252,7 +253,7 @@ python/
 - [ ] No generated outputs committed (check `.gitignore`)
 - [ ] DCO signoff present: `git log --format="%B" -n 1 | grep "Signed-off-by"`
 - [ ] Conventional commit format used
-- [ ] Documentation follows Google Style format
+- [ ] Docstrings follow Google style and `mkdocs build --strict` (from `python/`) passes
 - [ ] Shared logic properly isolated in `glide-shared/`
 
 ## Quick Facts for Reasoners
@@ -270,7 +271,7 @@ python/
 - **Getting Started:** [README.md](./README.md)
 - **Development Setup:** [DEVELOPER.md](./DEVELOPER.md)
 - **Examples:** [../examples/python/](../examples/python/)
-- **API Documentation:** [Valkey GLIDE Python docs](https://valkey.io/valkey-glide/)
+- **API Documentation:** [Valkey GLIDE Python API](https://glide.valkey.io/languages/python/api/)
 - **Documentation:** [GLIDE Documentation](https://glide.valkey.io/)
 - **Test Suites:** [tests/](./tests/) directory
 - **Async Client:** [glide-async/](./glide-async/) directory

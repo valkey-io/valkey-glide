@@ -1687,7 +1687,7 @@ class BaseClient(CoreCommands):
 class GlideClusterClient(BaseClient, ClusterCommands):
     """
     Client used for connection to cluster servers.
-    Use :func:`~BaseClient.create` to request a client.
+    Use `BaseClient.create` to request a client.
     For full documentation, see
     [Valkey GLIDE Documentation](https://glide.valkey.io/how-to/client-initialization/#cluster)
     """
@@ -1768,7 +1768,7 @@ class GlideClusterClient(BaseClient, ClusterCommands):
 class GlideClient(BaseClient, StandaloneCommands):
     """
     Client used for connection to standalone servers.
-    Use :func:`~BaseClient.create` to request a client.
+    Use `BaseClient.create` to request a client.
     For full documentation, see
     [Valkey GLIDE Documentation](https://glide.valkey.io/how-to/client-initialization/#standalone)
     """

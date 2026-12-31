@@ -97,8 +97,8 @@ class AsyncClientPool:
             A ready-to-use AsyncClientPool instance.
 
         Raises:
-            The same exception that GlideClient.create() / GlideClusterClient.create()
-            would raise on connection failure.
+            Exception: The same exception that GlideClient.create() / GlideClusterClient.create()
+                would raise on connection failure.
         """
         pool = cls(client_config, pool_config)
         try:

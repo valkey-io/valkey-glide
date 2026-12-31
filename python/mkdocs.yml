@@ -1,0 +1,29 @@
+# Python API reference, rendered with the same mkdocstrings setup that
+# publishes https://glide.valkey.io/languages/python/api/.
+# CI runs `mkdocs build --strict` here so docstring problems fail the PR.
+site_name: Valkey GLIDE Python API
+docs_dir: docs
+plugins:
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [glide-shared, glide-async/python, glide-sync]
+          options:
+            docstring_style: google
+            members_order: source
+            filters: ["!^_"]
+            show_root_heading: true
+            show_symbol_type_heading: true
+            show_symbol_type_toc: true
+  - api-autonav:
+      nav_item_prefix: ""
+      modules:
+        - glide-async/python/glide
+        - glide-sync/glide_sync
+        - glide-shared/glide_shared
+      exclude:
+        - "re:.*\\.protobuf.*"
+        - "re:.*\\.protobuf_codec$"
+        - "re:.*\\.utils$"
+        - "re:.*\\.ffi_helpers$"
+      exclude_private: true

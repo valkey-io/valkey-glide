@@ -499,29 +499,18 @@ This section explains how the `valkey-glide` (async client) and `valkey-glide-sy
 
 ---
 
-> **NOTE:**  We are currently in process of switching our documentation tool from `sphinx` to `mkdocs`. Currently the files located in `python/docs` are required for `sphinx`'s CI validation step (`docs-test`) as they are the configuration files for how `sphinx` works in documenting Valkey GLIDE. Once we switch to `mkdocs`, `sphinx` related files and validation should be removed, and `mkdocs`'s files and validation should be used instead.
+The Python API reference at [glide.valkey.io](https://glide.valkey.io/languages/python/api/) is generated from the docstrings with [MkDocs](https://www.mkdocs.org/) and [mkdocstrings](https://mkdocstrings.github.io/python/). Docstrings follow the [Google Python Style Guide](https://google.github.io/styleguide/pyguide.html#38-comments-and-docstrings) and are rendered as Markdown.
 
-> By default, `mkdocs` should still be using Google's Python Docstring Style so the "Documentation Style" section below will still be valid.
-
-We follow the [Google Style Python Docstrings format](https://sphinxcontrib-napoleon.readthedocs.io/en/latest/example_google.html) in our documentation. For our documentation tool, we use `sphinx`.
-
-**Note:** `docs/index.rst` has manual modifications to it and should NOT be deleted. Modify this file with caution.
-
-To run this tool, execute the following:
+The `docs-test` CI job builds the reference with `mkdocs build --strict`, so a docstring that does not parse (for example an argument that is not in the signature, or a continuation line that is not indented) fails the build. To run the same check locally (the docs tools need Python 3.10 or newer, so use a 3.10+ virtual environment):
 
 ```bash
 cd $HOME/src/valkey-glide/python
 source .env/bin/activate
-pip install -r dev_requirements.txt
-cd docs
-sphinx-apidoc -o . ../python/glide
-make clean
-make html # or run make help to see a list of available options
+pip install -r docs/requirements.txt
+mkdocs build --strict   # or `mkdocs serve` to preview the pages at http://127.0.0.1:8000
 ```
 
-In `docs/_build` you will find the `index.html` page. Open this file in your browser and you should see all the documented functions.
-
-However, some stylings may not be implemented by this Google format. In such cases, we revert back to the default style that `sphinx` uses: [reStructuredText](https://sphinx-rtd-tutorial.readthedocs.io/en/latest/docstrings.html). An example of this is shown for hyperlinks below.
+The build does not import the client, so it needs no native build. The configuration is in `mkdocs.yml`; the output goes to `site/`.
 
 ## Documentation Style
 
@@ -620,7 +609,7 @@ To provide documentation for arguments or attributes, we can have each argument 
 ```python
 Args:
     some_num (int): If this line ever gets too long, what we could do is break this line
-        to the next line here, and indent it so that sphinx can see the line as part of
+        to the next line here, and indent it so that the docs generator treats the line as part of
         the same argument.
     options (Optional[StreamReadOptions]): For other arguments, we start by having the indent
         match up with the indent of the first line of the previous argument, and then follow
@@ -630,7 +619,7 @@ Args:
 
 Attributes:
     some_num (int): If this line ever gets too long, what we could do is break this line
-        to the next line here, and indent it so that sphinx can see the line as part of
+        to the next line here, and indent it so that the docs generator treats the line as part of
         the same argument.
     options (Optional[StreamReadOptions]): For other arguments, we start by having the indent
         match up with the indent of the first line of the previous argument, and then follow
@@ -640,7 +629,7 @@ Attributes:
 
 #### Return value(s)
 
-Return values are a little special for sphinx. If we wanted to provide more context or multiple possible return values, the convention we will go for is that we should add a space between every different return value.
+Return values need some care. If we wanted to provide more context or multiple possible return values, the convention we will go for is that we should add a space between every different return value.
 
 We start by adding the return type on the first line, followed by a description of the return value.
 
@@ -700,7 +689,7 @@ Examples:
     ... # More examples here
 ```
 
-If we wanted to add a code block in a place other than the `Examples` block, we have to use a double colon syntax and indent the code block.
+If we wanted to add a code block in a place other than the `Examples` block, leave a blank line and indent the code block one level.
 
 ```python
 Attributes:
@@ -709,7 +698,7 @@ Attributes:
         the cluster and find all nodes.
         If the server is in standalone mode, only nodes whose addresses were provided will be used by the
         client.
-        For example::
+        For example:
 
             [
                 {address:sample-address-0001.use1.cache.amazonaws.com, port:6379},
@@ -735,11 +724,11 @@ We provide a general description at the top, and follow each enum value with a d
 
 ### Links and Hyperlinks
 
-If we wanted to show a regular link, we can add it as is. If we wanted to show hyperlinks, follow the reStructuredText (rst) link format:
+Use Markdown links:
 
-Format: `` `text <link>`_ ``
+Format: `[text](link)`
 
-Example: `` `SORT <https://valkey.io/commands/sort/>`_ ``
+Example: `See [valkey.io](https://valkey.io/commands/sort/) for more details.`
 
 ## Recommended extensions for VS Code
 

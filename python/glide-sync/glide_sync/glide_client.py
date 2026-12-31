@@ -514,7 +514,7 @@ class _RetainedRdmaMemory:
     def keep_from_finalizer(
         self, lib, hold, memory, view, span: Tuple[int, int]
     ) -> None:
-        """:meth:`keep`, without taking the lock; see `_pending`."""
+        """`keep`, without taking the lock; see `_pending`."""
         self._pending.append((lib, hold, memory, view, span))
 
     def _take_pending_locked(self) -> None:
@@ -599,7 +599,7 @@ def _finalize_rdma_region(lib, ffi, region, memory, view, span) -> None:
     """
     Free a region that was garbage-collected without being closed.
 
-    Unlike :func:`_free_rdma_region`, this takes no lock: a finalizer can run
+    Unlike `_free_rdma_region`, this takes no lock: a finalizer can run
     while this thread already holds one, and would then wait on itself.
     """
     hold = lib.free_rdma_region(region)
@@ -624,7 +624,7 @@ class RdmaRegion:
     large region at start-up and address windows of it per transfer rather than
     registering per operation.
 
-    The pages stay pinned until :meth:`close` is called, and the buffer must not
+    The pages stay pinned until `close` is called, and the buffer must not
     be resized or freed before then. The server writes into it at times the
     caller does not control, so a transfer must not overlap any other use of the
     same window.
@@ -633,10 +633,10 @@ class RdmaRegion:
     a different window. Threads that transfer concurrently each need their own
     region, for example one per non-overlapping slice of the same buffer. A
     transfer that finds the region already in use by another raises
-    ``RdmaError``, and so does :meth:`close` while a transfer is using it.
+    ``RdmaError``, and so does `close` while a transfer is using it.
 
-    Create one with :meth:`BaseClient.register_rdma_region`. Close it with
-    :meth:`close`, or use it as a context manager. A region garbage-collected
+    Create one with `BaseClient.register_rdma_region`. Close it with
+    `close`, or use it as a context manager. A region garbage-collected
     without being closed is freed then, with a ``ResourceWarning``; until
     then its pages stay pinned::
 
@@ -658,7 +658,7 @@ class RdmaRegion:
     The error's class does not say which happened. For example, a handshake
     that leaves the connection unusable raises ``ConnectionError`` but keeps
     the region open, since the transfer was never sent, and the client
-    reconnects for the next one. So check :attr:`closed` after any error, and
+    reconnects for the next one. So check `closed` after any error, and
     register the memory again if the client is still open::
 
         try:
@@ -673,7 +673,7 @@ class RdmaRegion:
     registered again at once. GLIDE refuses it, raising ``RdmaError``, only
     while it still holds the memory: on the tcp provider, which is for
     development only, or after a failed deregistration. See
-    :attr:`memory_released`.
+    `memory_released`.
     """
 
     def __init__(
@@ -754,9 +754,9 @@ class RdmaRegion:
     @property
     def closed(self) -> bool:
         """
-        Whether the region has been deregistered, by :meth:`close` or by a
+        Whether the region has been deregistered, by `close` or by a
         transfer that ended before the server was known to be done with the
-        memory; see :class:`RdmaRegion`.
+        memory; see `RdmaRegion`.
         """
         return self._region is None
 
@@ -851,7 +851,7 @@ class RdmaRegion:
         so GLIDE keeps the buffer referenced until the fabric is done with it,
         and the caller should not reuse it either. On tcp that is once the
         client and all its regions are closed; after a failed deregistration,
-        which is logged as an error, it is never. :attr:`memory_released` says
+        which is logged as an error, it is never. `memory_released` says
         which. Closing twice is a no-op, so this is safe in a ``finally``.
 
         This is not a way to cancel a transfer. To cancel one in flight, close
@@ -872,7 +872,7 @@ class RdmaRegion:
             self._close_locked()
 
     def _close_locked(self) -> None:
-        """:meth:`close`, with `_lock` held and no transfer using the region."""
+        """`close`, with `_lock` held and no transfer using the region."""
         self._region = None
         # `detach` hands back the finalizer's arguments only the first time,
         # so the region is freed exactly once, by this or by the finalizer.
@@ -894,7 +894,7 @@ class RdmaRegion:
     def _begin_transfer(self):
         """
         Mark the region in use by a transfer and return its pointer. Every call
-        must be paired with :meth:`_end_transfer`.
+        must be paired with `_end_transfer`.
         """
         with self._lock:
             if self._busy:
@@ -1973,7 +1973,7 @@ class BaseClient(CoreCommands):
         A build from source without the RDMA feature returns false.
 
         This says nothing about whether libfabric is on the machine.
-        For whether RDMA can actually happen here, use :meth:`rdma_usable`.
+        For whether RDMA can actually happen here, use `rdma_usable`.
 
         Returns:
             bool: True if RDMA support is present in this build.
@@ -2017,7 +2017,7 @@ class BaseClient(CoreCommands):
         whose ``__dlpack_device__`` names a CUDA device and that offers
         ``__cuda_array_interface__``. The server then reads and writes the GPU
         memory directly, with no copy through host memory. The region has no
-        :meth:`RdmaRegion.memoryview`, and since GLIDE cannot read the bytes:
+        `RdmaRegion.memoryview`, and since GLIDE cannot read the bytes:
 
         - ``rdma_set`` takes ``RdmaSetChecksum.Skip()`` or
           ``RdmaSetChecksum.Known(value)``, not ``Compute()``.
@@ -2056,7 +2056,7 @@ class BaseClient(CoreCommands):
         than registering per operation.
 
         Memory that GLIDE still holds from a closed region, which
-        :attr:`RdmaRegion.memory_released` reports, is refused, because a write
+        `RdmaRegion.memory_released` reports, is refused, because a write
         from that region's last transfer could still land in it. That includes
         any other view or slice of the same bytes. On efa-direct this happens
         only after a failed deregistration.
@@ -2141,7 +2141,7 @@ class BaseClient(CoreCommands):
     def _register_rdma_device_region(
         self, memory: Any, cuda_memory: _CudaMemory
     ) -> RdmaRegion:
-        """:meth:`register_rdma_region` for GPU memory, as `_cuda_memory` found it."""
+        """`register_rdma_region` for GPU memory, as `_cuda_memory` found it."""
         address = cuda_memory.start
         length = cuda_memory.end - address
         span = (address, cuda_memory.end)
@@ -2197,23 +2197,23 @@ class BaseClient(CoreCommands):
         early would leave the server writing into the window while the caller
         believed it was free.
 
-        To cancel a transfer, call :meth:`close` on the client from another
+        To cancel a transfer, call `close` on the client from another
         thread. That first cuts the server off from every region the client
         registered, then this call returns raising ``ClosingError``, unless
         the server's reply was already arriving, in which case it returns as
         usual. Bytes that landed before the close stay, so the window then
-        holds an unknown mix of old and new bytes. See :meth:`close` for the
+        holds an unknown mix of old and new bytes. See `close` for the
         rare case where the close cannot cancel the transfer.
 
         A transfer that ends before the server is known to be done with the
         memory closes the region, for example one cancelled that way or one
-        whose connection was lost. See :class:`RdmaRegion` for every case and
+        whose connection was lost. See `RdmaRegion` for every case and
         how to recover.
 
         Args:
             key (TEncodable): The key to read.
             window (RdmaWindow): Where the value should land, from
-                :meth:`RdmaRegion.window`. The server is told the window's
+                `RdmaRegion.window`. The server is told the window's
                 length and refuses a larger value before writing anything, so
                 the bytes around the window are never touched.
 
@@ -2266,14 +2266,14 @@ class BaseClient(CoreCommands):
         As with ``rdma_get``, there is no timeout, closing the client from
         another thread cancels the call, raising ``ClosingError``, and a
         transfer that ends before the server is known to be done with the
-        memory closes the region. See :class:`RdmaRegion` for how to recover.
+        memory closes the region. See `RdmaRegion` for how to recover.
 
         Args:
             key (TEncodable): The key to write.
             window (RdmaWindow): The bytes to send, from
-                :meth:`RdmaRegion.window`.
+                `RdmaRegion.window`.
             checksum: Whether the server checks the bytes it read against a
-                CRC-32c before storing them; see :class:`RdmaSetChecksum`.
+                CRC-32c before storing them; see `RdmaSetChecksum`.
                 Defaults to ``RdmaSetChecksum.Skip()``, which sends none.
                 ``Compute()`` is refused for GPU memory, which GLIDE cannot
                 read.
@@ -2502,10 +2502,10 @@ class BaseClient(CoreCommands):
     @property
     def closed(self) -> bool:
         """
-        Whether :meth:`close` has been called. A closed client refuses every
+        Whether `close` has been called. A closed client refuses every
         later command, registration, and transfer, so a new client is needed.
         After a failed RDMA transfer this says whether the region can be
-        registered again on this client; see :class:`RdmaRegion`.
+        registered again on this client; see `RdmaRegion`.
 
         Example:
             >>> client.close()
@@ -2526,7 +2526,7 @@ class BaseClient(CoreCommands):
 
         This returns without waiting for those calls. Close a region only after
         every transfer call using it has returned; while one is still running,
-        :meth:`RdmaRegion.close` raises ``RdmaError``. A cancelled transfer
+        `RdmaRegion.close` raises ``RdmaError``. A cancelled transfer
         closes its own region on the way out, so there is usually nothing left
         to close.
 
@@ -2534,7 +2534,7 @@ class BaseClient(CoreCommands):
         and is logged as an error, a transfer using it is not cancelled. It
         keeps waiting until the server replies or the connection fails, since
         the server could still reach the memory, and that memory is never
-        released; see :attr:`RdmaRegion.memory_released`.
+        released; see `RdmaRegion.memory_released`.
         """
         if _is_credential_provider_executing(self):
             raise RuntimeError(

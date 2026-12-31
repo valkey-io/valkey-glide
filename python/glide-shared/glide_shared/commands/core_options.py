@@ -100,7 +100,7 @@ class OnlyIfEqual(ValueComparison):
     Equivalent to the `IFEQ comparison-value` in the Valkey API.
 
     Not supported when compression is enabled. See
-    `Valkey GLIDE - Data Compression <https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands>`_.
+    [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
     """
 
     def _to_args(self) -> List[TEncodable]:
@@ -113,7 +113,7 @@ class OnlyIfNotEqual(ValueComparison):
     Equivalent to the `IFNE comparison-value` in the Valkey API.
 
     Not supported when compression is enabled. See
-    `Valkey GLIDE - Data Compression <https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands>`_.
+    [Valkey GLIDE - Data Compression](https://glide.valkey.io/concepts/client-features/compression/#incompatible-commands).
     """
 
     def _to_args(self) -> List[TEncodable]:

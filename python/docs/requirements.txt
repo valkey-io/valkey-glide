@@ -1,0 +1,11 @@
+mkdocs==1.6.1
+mkdocstrings-python==1.19.0
+mkdocs-api-autonav==0.4.0
+# Pinned too because they parse and render the docstrings, so a new release could fail the strict build
+griffe==2.5.0
+mkdocstrings==1.0.8
+mkdocs-autorefs==1.4.5
+markdown==3.11.5
+pymdown-extensions==14.1
+# pymdown-extensions fails the build when an older Pygments is installed
+pygments>=2.20

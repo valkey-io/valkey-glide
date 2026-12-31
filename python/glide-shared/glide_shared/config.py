@@ -247,9 +247,9 @@ class CompressionConfiguration:
     """
     Represents the compression configuration for automatic compression of values.
 
-    For supported commands, see `compression_behavior() <https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs>`_.
+    For supported commands, see [compression_behavior()](https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs).
 
-    For incompatible commands, see `compression_incompatibility_reason() <https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs>`_.
+    For incompatible commands, see [compression_incompatibility_reason()](https://github.com/valkey-io/valkey-glide/blob/main/glide-core/src/request_type.rs).
 
     Attributes:
         enabled (bool): Whether compression is enabled. Defaults to False.
@@ -397,7 +397,7 @@ class RdmaConfiguration:
     RDMA moves values straight between server memory and host memory the caller
     registered, or GPU memory with ``device_memory``, instead of through the RESP
     reply. Only the synchronous client supports it and only on a machine with
-    libfabric installed — check :meth:`BaseClient.rdma_usable` first. Leaving
+    libfabric installed — check `BaseClient.rdma_usable` first. Leaving
     this unset means that no fabric is opened and libfabric is never loaded.
 
     Creating a client fails if RDMA is combined with enabled compression,
