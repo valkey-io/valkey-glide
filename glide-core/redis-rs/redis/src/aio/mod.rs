@@ -143,6 +143,29 @@ where
     }
 }
 
+/// Wraps a rejected RESP2 `AUTH`, keeping the server's reply, such as WRONGPASS.
+///
+/// A server without `AUTH` (or with it renamed) replies "unknown command" and echoes the
+/// arguments, which include the password, so that reply is dropped, as
+/// [`crate::connection::get_resp3_hello_command_error`] does for `HELLO`.
+fn auth_error(e: RedisError) -> RedisError {
+    if e.detail()
+        .is_some_and(|detail| detail.starts_with("unknown command"))
+    {
+        return (
+            ErrorKind::AuthenticationFailed,
+            "Password authentication failed",
+        )
+            .into();
+    }
+    (
+        ErrorKind::AuthenticationFailed,
+        "Password authentication failed",
+        e.to_string(),
+    )
+        .into()
+}
+
 // Initial setup for every connection.
 async fn setup_connection<C>(
     connection_info: &RedisConnectionInfo,
@@ -174,12 +197,7 @@ where
                 ))?;
 
                 if !err_msg.contains("wrong number of arguments for 'auth' command") {
-                    // Keep the server's reply, such as WRONGPASS.
-                    fail!((
-                        ErrorKind::AuthenticationFailed,
-                        "Password authentication failed",
-                        e.to_string(),
-                    ));
+                    return Err(auth_error(e));
                 }
 
                 let mut command = cmd("AUTH");
@@ -334,6 +352,20 @@ mod tests {
         match crate::parse_redis_value(reply) {
             Ok(Value::ServerError(e)) => e.into(),
             other => panic!("expected a server error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn auth_error_hides_an_echoed_password() {
+        for reply in [
+            // Redis 7.0+ and Valkey
+            &b"-ERR unknown command 'AUTH', with args beginning with: 'app' 's3cretPW' \r\n"[..],
+            // Redis before 7.0
+            &b"-ERR unknown command `AUTH`, with args beginning with: `app`, `s3cretPW`, \r\n"[..],
+        ] {
+            let err = auth_error(parsed_error(reply));
+            assert_eq!(err.kind(), ErrorKind::AuthenticationFailed);
+            assert!(!format!("{err} {err:?}").contains("s3cretPW"), "{err:?}");
         }
     }
 
