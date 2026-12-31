@@ -71,6 +71,7 @@ dependencies = [
  "test-env-helpers",
  "tracing",
  "tracing-appender",
+ "tracing-log",
  "tracing-subscriber",
 ]
 

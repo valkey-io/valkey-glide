@@ -1033,6 +1033,7 @@ dependencies = [
  "once_cell",
  "tracing",
  "tracing-appender",
+ "tracing-log",
  "tracing-subscriber",
 ]
 

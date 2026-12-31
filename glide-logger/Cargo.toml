@@ -21,6 +21,7 @@ edition = "2024"
 once_cell = "1.16.0"
 tracing = "0.1"
 tracing-appender = { version = "0.2.3", default-features = false }
+tracing-log = "0.2"
 tracing-subscriber = { version = "0.3.17", features = ["json"] }
 
 [dev-dependencies]

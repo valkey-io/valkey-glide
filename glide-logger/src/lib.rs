@@ -13,6 +13,7 @@ use std::{
 pub use tracing;
 use tracing::{Event, Subscriber, event};
 use tracing_appender::rolling::{RollingFileAppender, RollingWriter, Rotation};
+use tracing_log::AsLog;
 use tracing_subscriber::{
     Registry,
     filter::Filtered,
@@ -258,15 +259,23 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
             .with_target("glide_logger", log_level)
             .with_target(std::env!("CARGO_PKG_NAME"), log_level);
 
-        // Use try_init() instead of init() to gracefully handle the case where
-        // a tracing subscriber has already been set by the application.
-        // This allows applications to control their own logging configuration.
-        let owns_subscriber = tracing_subscriber::registry()
-            .with(stdout_layer)
-            .with(file_layer)
-            .with(targets_filter)
-            .try_init()
-            .is_ok();
+        // If the application already set its own global subscriber, GLIDE's isn't installed and
+        // the application's own configuration decides what gets logged.
+        let owns_subscriber = tracing::subscriber::set_global_default(
+            tracing_subscriber::registry()
+                .with(stdout_layer)
+                .with(file_layer)
+                .with(targets_filter),
+        )
+        .is_ok();
+        if owns_subscriber {
+            // Forwards `log` records to GLIDE's subscriber, as `try_init` does. This fails when the
+            // application already set a `log` logger, and GLIDE still owns the subscriber then.
+            tracing_log::LogTracer::builder()
+                .with_max_level(LevelFilter::current().as_log())
+                .init()
+                .ok();
+        }
 
         let reloads: Reloads = Reloads {
             console_reload: RwLock::new(stdout_reload),
