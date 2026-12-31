@@ -7,6 +7,7 @@ import platform
 import subprocess
 import sys
 import sysconfig
+import time
 from enum import Enum
 from pathlib import Path
 from shutil import copy2, copytree, rmtree, which
@@ -150,7 +151,7 @@ def prepare_python_env(no_cache: bool = False):
         install_cmd.insert(2, "--no-cache-dir")
 
     print(f"[INFO] Installing dev requirements using: {' '.join(install_cmd)}")
-    run_command(install_cmd, label="pip install requirements")
+    run_command(install_cmd, label="pip install requirements", attempts=3)
 
     install_benchmark_cmd = [
         str(pip_path),
@@ -164,7 +165,11 @@ def prepare_python_env(no_cache: bool = False):
     print(
         f"[INFO] Installing benchmark requirements using: {' '.join(install_benchmark_cmd)}"
     )
-    run_command(install_benchmark_cmd, label="pip install benchmark requirements")
+    run_command(
+        install_benchmark_cmd,
+        label="pip install benchmark requirements",
+        attempts=3,
+    )
 
     print("[OK] Python environment ready")
 
@@ -376,6 +381,7 @@ def build_async_client(
         cwd=GLIDE_ASYNC_DIR,
         env=env,
         label="maturin develop",
+        attempts=3,
     )
     print("[OK] Async client build completed")
 
@@ -471,6 +477,7 @@ def build_sync_client(
         cwd=GLIDE_SYNC_DIR,
         env=env,
         label="install glide-sync",
+        attempts=3,
     )
     print("[OK] Sync client build completed")
 
@@ -526,28 +533,43 @@ def run_command(
     cwd: Optional[Path] = None,
     env: Optional[dict] = None,
     label: Optional[str] = None,
+    attempts: int = 1,
 ) -> None:
     label = label or cmd[0]
     print(f"[INFO] Running {label}...")
 
-    try:
-        subprocess.run(
-            cmd,
-            cwd=cwd,
-            check=True,
-            env=env,
-            stderr=subprocess.PIPE,  # Only capture stderr
-            text=True,
-        )
-        print(f"[OK] {label} completed successfully.")
-    except subprocess.CalledProcessError as e:
-        print(f"❌ Error while running {label}: ")
-        print(f"Command: {' '.join(e.cmd)}")
-        print(f"Exit code: {e.returncode}")
-        if e.stderr:
-            print("--- STDERR ---")
-            print(e.stderr.strip())
-        sys.exit(e.returncode)
+    for attempt in range(1, attempts + 1):
+        try:
+            subprocess.run(
+                cmd,
+                cwd=cwd,
+                check=True,
+                env=env,
+                stderr=subprocess.PIPE,  # Only capture stderr
+                text=True,
+            )
+            print(f"[OK] {label} completed successfully.")
+            return
+        except subprocess.CalledProcessError as e:
+            if attempt < attempts:
+                print(
+                    f"[WARN] {label} failed (attempt {attempt}/{attempts}), retrying..."
+                )
+                if e.stderr:
+                    print(e.stderr.strip())
+                time.sleep(attempt * 5)
+                continue
+            _report_command_failure(label, e)
+
+
+def _report_command_failure(label: str, e: subprocess.CalledProcessError) -> None:
+    print(f"❌ Error while running {label}: ")
+    print(f"Command: {' '.join(e.cmd)}")
+    print(f"Exit code: {e.returncode}")
+    if e.stderr:
+        print("--- STDERR ---")
+        print(e.stderr.strip())
+    sys.exit(e.returncode)
 
 
 def activate_venv(no_cache: bool = False) -> Dict[Any, Any]:
