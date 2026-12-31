@@ -8296,7 +8296,11 @@ pub(super) mod refresh_task_resolution_tests {
         for (port, dial_timeout, returns_within) in [
             (FAILING_COMMANDS_PORT, Duration::MAX, Duration::from_secs(2)),
             (HANGING_CONNECT_PORT, Duration::MAX, Duration::from_secs(2)),
-            (HANGING_CONNECT_PORT, Duration::from_millis(300), Duration::from_millis(500)),
+            (
+                HANGING_CONNECT_PORT,
+                Duration::from_millis(300),
+                Duration::from_millis(500),
+            ),
         ] {
             let addr = format!("127.0.0.1:{port}");
             let core = core_with_single_node(port, user_only_node(1234));
