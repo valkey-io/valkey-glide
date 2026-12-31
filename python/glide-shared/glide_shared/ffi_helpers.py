@@ -116,8 +116,8 @@ class _CredentialProviderCallbackOwner:
         self._closed = False
         # What the provider raised on its last call, or None once a call
         # succeeds. A pool names it when an acquire times out. Every exception
-        # in its chain is kept without its traceback, whose frames can hold
-        # the credentials.
+        # in its chain or exception group is kept without its traceback,
+        # whose frames can hold the credentials.
         self.last_error: Optional[BaseException] = None
         _credential_provider_owners.register(callback_id, self)
 
@@ -854,16 +854,20 @@ def _get_credential_provider_trampoline(ffi: Any) -> Any:
 
 
 def _without_tracebacks(error: BaseException) -> BaseException:
-    """Clear the traceback of ``error`` and of every exception chained to it."""
+    """Clear the traceback of ``error`` and of every exception chained to it
+    or grouped in it."""
     seen = set()
     pending: list = [error]
     while pending:
         chained = pending.pop()
-        if chained is None or id(chained) in seen:
+        if not isinstance(chained, BaseException) or id(chained) in seen:
             continue
         seen.add(id(chained))
         chained.__traceback__ = None
         pending += (chained.__cause__, chained.__context__)
+        members = getattr(chained, "exceptions", None)
+        if isinstance(members, tuple):
+            pending += members
     return error
 
 
