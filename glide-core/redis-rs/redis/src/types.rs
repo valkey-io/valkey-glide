@@ -1177,6 +1177,30 @@ pub(crate) fn is_tls_cert_error(err: &io::Error) -> bool {
         .is_some_and(|e| matches!(e, rustls::Error::InvalidCertificate(_)))
 }
 
+/// Check if an I/O error is a TLS alert with which the server rejects the client's
+/// certificate. Over TLS 1.2 a server sends `handshake_failure` when the client sends none.
+fn is_tls_client_cert_rejection(err: &io::Error) -> bool {
+    use rustls::AlertDescription as Alert;
+    err.get_ref()
+        .and_then(|e| e.downcast_ref::<rustls::Error>())
+        .is_some_and(|e| {
+            matches!(
+                e,
+                rustls::Error::AlertReceived(
+                    Alert::HandshakeFailure
+                        | Alert::BadCertificate
+                        | Alert::UnsupportedCertificate
+                        | Alert::CertificateRevoked
+                        | Alert::CertificateExpired
+                        | Alert::CertificateUnknown
+                        | Alert::UnknownCA
+                        | Alert::AccessDenied
+                        | Alert::CertificateRequired
+                )
+            )
+        })
+}
+
 /// Indicates a general failure in the library.
 impl RedisError {
     /// Returns the kind of the error.
@@ -1345,9 +1369,11 @@ impl RedisError {
 
     /// Returns true if the server's TLS certificate failed verification, for example
     /// because it was issued by an untrusted CA, has expired, or is not valid for the
-    /// host name.
+    /// host name, or if the server rejected the client's certificate with a TLS alert,
+    /// for example because none was sent or it was issued by a CA the server doesn't trust.
     pub fn is_tls_certificate_error(&self) -> bool {
-        self.as_io_error().is_some_and(is_tls_cert_error)
+        self.as_io_error()
+            .is_some_and(|err| is_tls_cert_error(err) || is_tls_client_cert_rejection(err))
     }
 
     /// Returns true if error was caused by a dropped connection.
@@ -2776,5 +2802,24 @@ mod tests {
 
         let response = RedisError::from((ErrorKind::ResponseError, "invalid peer certificate"));
         assert!(!response.is_tls_certificate_error());
+    }
+
+    #[test]
+    fn is_tls_certificate_error_counts_only_client_certificate_rejection_alerts() {
+        let alert = |description| {
+            RedisError::from(io::Error::new(
+                io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(description),
+            ))
+        };
+        for rejection in [
+            rustls::AlertDescription::CertificateRequired,
+            rustls::AlertDescription::UnknownCA,
+            rustls::AlertDescription::CertificateExpired,
+            rustls::AlertDescription::HandshakeFailure,
+        ] {
+            assert!(alert(rejection).is_tls_certificate_error(), "{rejection:?}");
+        }
+        assert!(!alert(rustls::AlertDescription::InternalError).is_tls_certificate_error());
     }
 }
