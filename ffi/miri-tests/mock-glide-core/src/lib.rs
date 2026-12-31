@@ -110,6 +110,15 @@ pub mod iam {
     pub struct IamAuthenticationConfig {
         pub credentials_provider: Option<CredentialsProvider>,
     }
+
+    /// Runs the real check, so Miri covers the core's rule.
+    pub fn validate_custom_credentials(
+        access_key_id: &str,
+        secret_access_key: &str,
+    ) -> Result<(), GlideIAMError> {
+        glide_core::iam::validate_custom_credentials(access_key_id, secret_access_key)
+            .map_err(|error| GlideIAMError::CredentialsError(error.to_string()))
+    }
 }
 
 /// Mock AuthenticationInfo with an optional IAM config.

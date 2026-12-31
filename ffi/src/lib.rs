@@ -1042,6 +1042,7 @@ const ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE: usize = MIRI_MAX_CREDENTIALS_BUFFER_SI
 #[cfg(not(miri))]
 const ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE: usize = MAX_CREDENTIALS_BUFFER_SIZE;
 const UNSET_CREDENTIAL_LENGTH: usize = usize::MAX;
+const CREDENTIAL_FIELD_NAMES: [&str; 3] = ["access_key_id", "secret_access_key", "session_token"];
 
 type FFICredentials = (
     String,
@@ -1177,6 +1178,44 @@ impl FFICredentialsProvider {
         Ok(())
     }
 
+    /// Checks the credential values of a provider result: each field and all three together are
+    /// within the size limit, every field is UTF-8, and the access key ID and secret access key
+    /// are not empty or only whitespace. An empty session token means none.
+    fn validate_fields(
+        fields: [&[u8]; 3],
+    ) -> Result<(&str, &str, Option<&str>), glide_core::iam::GlideIAMError> {
+        for (bytes, field) in fields.iter().zip(CREDENTIAL_FIELD_NAMES) {
+            let length = bytes.len();
+            if length > ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE {
+                return Err(Self::credentials_error(format!(
+                    "Custom credentials provider reported {field} length {length} exceeding the {ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE}-byte limit"
+                )));
+            }
+        }
+        // Each field is at most the limit, so three of them cannot overflow usize.
+        let aggregate: usize = fields.iter().map(|bytes| bytes.len()).sum();
+        if aggregate > ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE {
+            return Err(Self::credentials_error(format!(
+                "Custom credentials provider reported {aggregate} aggregate bytes, exceeding the {ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE}-byte limit"
+            )));
+        }
+
+        let decode = |bytes, field: &str| {
+            std::str::from_utf8(bytes).map_err(|error| {
+                Self::credentials_error(format!("Invalid UTF-8 in {field}: {error}"))
+            })
+        };
+        let access_key_id = decode(fields[0], "access_key_id")?;
+        let secret_access_key = decode(fields[1], "secret_access_key")?;
+        glide_core::iam::validate_custom_credentials(access_key_id, secret_access_key)?;
+        let session_token = if fields[2].is_empty() {
+            None
+        } else {
+            Some(decode(fields[2], "session_token")?)
+        };
+        Ok((access_key_id, secret_access_key, session_token))
+    }
+
     fn parse_success(
         result: CredentialCallbackResult,
         access_key_id_buf: &[u8],
@@ -1188,71 +1227,28 @@ impl FFICredentialsProvider {
                 "Custom credentials provider returned success without setting all three lengths",
             ));
         }
-        if result.lengths[0] == 0 || result.lengths[1] == 0 {
-            return Err(Self::credentials_error(
-                "Custom credentials provider returned success with an empty required credential field",
-            ));
-        }
-
         let capacities = [
             access_key_id_buf.len(),
             secret_access_key_buf.len(),
             session_token_buf.len(),
         ];
-        let field_names = ["access_key_id", "secret_access_key", "session_token"];
-        for ((length, capacity), field) in result.lengths.iter().zip(capacities).zip(field_names) {
-            if *length > ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE {
-                return Err(Self::credentials_error(format!(
-                    "Custom credentials provider reported {field} length {length} exceeding the {ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE}-byte limit"
-                )));
-            }
+        for ((length, capacity), field) in result
+            .lengths
+            .iter()
+            .zip(capacities)
+            .zip(CREDENTIAL_FIELD_NAMES)
+        {
             if *length > capacity {
                 return Err(Self::credentials_error(format!(
                     "Custom credentials provider reported {field} length {length} exceeding buffer size {capacity}"
                 )));
             }
         }
-        let aggregate = result.lengths.iter().try_fold(0usize, |total, length| {
-            total.checked_add(*length).ok_or_else(|| {
-                Self::credentials_error("Custom credential lengths overflowed usize")
-            })
-        })?;
-        if aggregate > ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE {
-            return Err(Self::credentials_error(format!(
-                "Custom credentials provider reported {aggregate} aggregate bytes, exceeding the {ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE}-byte limit"
-            )));
-        }
-
-        let decode = |bytes: &[u8], field: &str| {
-            std::str::from_utf8(bytes)
-                .map(str::to_owned)
-                .map_err(|error| {
-                    Self::credentials_error(format!("Invalid UTF-8 in {field}: {error}"))
-                })
-        };
-        let access_key_id = decode(&access_key_id_buf[..result.lengths[0]], "access_key_id")?;
-        let secret_access_key = decode(
+        let (access_key_id, secret_access_key, session_token) = Self::validate_fields([
+            &access_key_id_buf[..result.lengths[0]],
             &secret_access_key_buf[..result.lengths[1]],
-            "secret_access_key",
-        )?;
-        if access_key_id.trim().is_empty() {
-            return Err(Self::credentials_error(
-                "Custom credentials provider returned an empty access_key_id",
-            ));
-        }
-        if secret_access_key.trim().is_empty() {
-            return Err(Self::credentials_error(
-                "Custom credentials provider returned an empty secret_access_key",
-            ));
-        }
-        let session_token = if result.lengths[2] == 0 {
-            None
-        } else {
-            Some(decode(
-                &session_token_buf[..result.lengths[2]],
-                "session_token",
-            )?)
-        };
+            &session_token_buf[..result.lengths[2]],
+        ])?;
         let expires_at = if result.expires_at_millis > 0 {
             std::time::SystemTime::UNIX_EPOCH
                 .checked_add(std::time::Duration::from_millis(
@@ -1269,7 +1265,12 @@ impl FFICredentialsProvider {
             None
         };
 
-        Ok((access_key_id, secret_access_key, session_token, expires_at))
+        Ok((
+            access_key_id.to_owned(),
+            secret_access_key.to_owned(),
+            session_token.map(str::to_owned),
+            expires_at,
+        ))
     }
 
     /// Invoke the callback and return the AWS credentials.
@@ -1362,6 +1363,52 @@ impl FFICredentialsProvider {
             &secret_access_key_buf,
             &session_token_buf,
         )
+    }
+}
+
+/// Checks custom credentials against the value rules the core applies to every
+/// [`CredentialProviderCallback`] result, so a binding can reject a bad result from its own
+/// provider before handing it to the core. The access key ID and secret access key must be
+/// valid UTF-8 and not empty or only whitespace. The session token is optional (pass length 0
+/// for none) and must be valid UTF-8. Each field, and all three together, must be at most
+/// 1,048,576 bytes.
+///
+/// Returns null if the credentials are valid, or an error message to free with
+/// [`free_c_string`]. The message never contains a credential value.
+///
+/// # Safety
+/// Each pointer must be valid for reads of its length in bytes, or may be null when its length
+/// is 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn validate_custom_credentials(
+    access_key_id: *const u8,
+    access_key_id_len: usize,
+    secret_access_key: *const u8,
+    secret_access_key_len: usize,
+    session_token: *const u8,
+    session_token_len: usize,
+) -> *mut c_char {
+    let field = |bytes: *const u8, len: usize| match (bytes.is_null(), len) {
+        (_, 0) => Some(&[][..]),
+        (true, _) => None,
+        // SAFETY: the caller guarantees `bytes` is valid for reads of `len` bytes.
+        (false, _) => Some(unsafe { std::slice::from_raw_parts(bytes, len) }),
+    };
+    let (Some(access_key_id), Some(secret_access_key), Some(session_token)) = (
+        field(access_key_id, access_key_id_len),
+        field(secret_access_key, secret_access_key_len),
+        field(session_token, session_token_len),
+    ) else {
+        return c"Custom credentials: a null pointer was passed with a nonzero length"
+            .to_owned()
+            .into_raw();
+    };
+    match FFICredentialsProvider::validate_fields([access_key_id, secret_access_key, session_token])
+    {
+        Ok(_) => std::ptr::null_mut(),
+        Err(error) => CString::new(error.to_string())
+            .unwrap_or_default()
+            .into_raw(),
     }
 }
 
@@ -1942,7 +1989,7 @@ mod tests_ffi_credentials_provider {
 
             let error = call_scripted().expect_err("whitespace-only required field must fail");
 
-            assert!(error.to_string().contains("empty"));
+            assert!(error.to_string().contains("blank"));
         }
     }
 
@@ -1959,6 +2006,85 @@ mod tests_ffi_credentials_provider {
         assert_eq!(credentials.0, " access ");
         assert_eq!(credentials.1, "\tsecret\n");
         assert_eq!(credentials.2.as_deref(), Some(" token "));
+    }
+
+    fn rejection(fields: [&[u8]; 3]) -> Option<String> {
+        let [access_key, secret_key, session_token] = fields.map(|field| {
+            // A null pointer for an empty field, as a C caller may pass.
+            let pointer = if field.is_empty() {
+                std::ptr::null()
+            } else {
+                field.as_ptr()
+            };
+            (pointer, field.len())
+        });
+        let error = unsafe {
+            validate_custom_credentials(
+                access_key.0,
+                access_key.1,
+                secret_key.0,
+                secret_key.1,
+                session_token.0,
+                session_token.1,
+            )
+        };
+        let message = (!error.is_null()).then(|| {
+            unsafe { CStr::from_ptr(error) }
+                .to_string_lossy()
+                .into_owned()
+        });
+        unsafe { free_c_string(error) };
+        message
+    }
+
+    #[test]
+    fn validate_custom_credentials_applies_the_callback_rules() {
+        let limit = ACTIVE_MAX_CREDENTIALS_BUFFER_SIZE;
+        let big = vec![b'a'; limit + 1];
+        let half = &big[..limit / 2];
+        let rejects = |fields, expected: &str| {
+            let message = rejection(fields);
+            assert!(
+                message.as_deref().is_some_and(|m| m.contains(expected)),
+                "expected {expected:?}, got {message:?}"
+            );
+        };
+
+        assert_eq!(rejection([b" access ", b"\tsecret\n", b""]), None);
+        assert_eq!(rejection([b"access", b"secret", b"token"]), None);
+        let at_limit = &big[..limit - 7];
+        assert_eq!(rejection([at_limit, b"secret", b"t"]), None);
+        rejects([b"", b"secret", b""], "blank access_key_id");
+        rejects([b"access", b"", b""], "blank secret_access_key");
+        rejects([&[0xff], b"secret", b""], "Invalid UTF-8 in access_key_id");
+        rejects(
+            [b"access", &[0xff], b""],
+            "Invalid UTF-8 in secret_access_key",
+        );
+        rejects(
+            [b"access", b"secret", &[0xff]],
+            "Invalid UTF-8 in session_token",
+        );
+        rejects([&big, b"secret", b""], "access_key_id length");
+        rejects([half, half, b"t"], "aggregate bytes");
+    }
+
+    #[test]
+    fn validate_custom_credentials_rejects_a_null_pointer_with_a_length() {
+        let null_with_length = unsafe {
+            validate_custom_credentials(
+                std::ptr::null(),
+                6,
+                b"secret".as_ptr(),
+                6,
+                std::ptr::null(),
+                0,
+            )
+        };
+        assert!(!null_with_length.is_null());
+        let message = unsafe { CStr::from_ptr(null_with_length) }.to_string_lossy();
+        assert!(message.contains("null pointer"), "got {message:?}");
+        unsafe { free_c_string(null_with_length) };
     }
 
     #[test]
