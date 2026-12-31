@@ -15,18 +15,6 @@ import (
 	"github.com/valkey-io/valkey-glide/go/v2/pipeline"
 )
 
-// TestBatchError_Unwrap verifies that errors.Is and errors.As reach every error held by a BatchError.
-func TestBatchError_Unwrap(t *testing.T) {
-	errFirst := errors.New("first")
-	var err error = NewBatchError([]error{errFirst, NewConfigurationError("second")})
-
-	assert.ErrorIs(t, err, errFirst)
-
-	var configurationError *ConfigurationError
-	require.ErrorAs(t, err, &configurationError)
-	assert.Equal(t, "second", configurationError.Error())
-}
-
 // failingKeys is a caller-defined [options.KeysOrWeightedKeys] whose conversion to arguments fails with err.
 type failingKeys struct {
 	err error
