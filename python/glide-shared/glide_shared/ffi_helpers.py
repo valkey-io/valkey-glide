@@ -868,19 +868,16 @@ def _without_tracebacks(error: BaseException) -> BaseException:
 
 
 def pool_exhausted_error(
-    timeout: float, credential_owner: Any, could_create: bool
+    timeout: float, pool: Any, cause: BaseException
 ) -> TimeoutError:
-    """The error a pool raises when no client came free within ``timeout``.
+    """The error a pool raises when no client came free within ``timeout``
+    and its credential provider raised ``cause`` on its last call.
 
-    When the pool could have created a client (not every client is borrowed)
-    and its credential provider raised on its last call, the message says so
-    and that exception is the cause.
+    Unless every client is borrowed, the message says so and ``cause`` is
+    the cause.
     """
-    cause = None
-    if could_create and credential_owner is not None:
-        cause = credential_owner.last_error
     message = f"Pool exhausted: could not acquire client within {timeout}s"
-    if cause is None:
+    if pool.active_count >= pool._pool_config.max_size:
         return TimeoutError(message)
     error = TimeoutError(f"{message}; the credential provider failed on its last call")
     error.__cause__ = cause

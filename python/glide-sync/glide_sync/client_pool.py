@@ -285,10 +285,12 @@ class ClientPool:
         if client_id == -2:
             raise RuntimeError("Invalid pool_id — pool was destroyed")
 
-        raise pool_exhausted_error(
-            timeout,
-            self._credential_owner,
-            self.active_count < self._pool_config.max_size,
+        owner = self._credential_owner
+        cause = owner.last_error if owner is not None else None
+        if cause is not None:
+            raise pool_exhausted_error(timeout, self, cause)
+        raise TimeoutError(
+            f"Pool exhausted: could not acquire client within {timeout}s"
         )
 
     def _release_borrow(self, client_id: int) -> None:
