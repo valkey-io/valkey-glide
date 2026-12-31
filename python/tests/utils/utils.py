@@ -118,6 +118,9 @@ TAnyGlideClient = Union[TGlideClient, TSyncGlideClient]
 T = TypeVar("T")
 DEFAULT_TEST_LOG_LEVEL = logLevel.OFF
 DEFAULT_SYNC_TEST_LOG_LEVEL = SyncLogLevel.OFF
+# Connection timeout for test clients. Client creation gives up after this plus 500 ms,
+# so with the 2000 ms core default a 2.5 s stall on a busy CI runner fails it.
+DEFAULT_TEST_CONNECTION_TIMEOUT_MS = 10000
 USERNAME = "username"
 INITIAL_PASSWORD = "initial_password"
 NEW_PASSWORD = "new_secure_password"
@@ -988,7 +991,7 @@ def create_client_config(
     client_name: Optional[str] = None,
     protocol: ProtocolVersion = ProtocolVersion.RESP3,
     request_timeout: Optional[int] = 1000,
-    connection_timeout: Optional[int] = 10000,
+    connection_timeout: Optional[int] = DEFAULT_TEST_CONNECTION_TIMEOUT_MS,
     cluster_mode_pubsub: Optional[
         GlideClusterClientConfiguration.PubSubSubscriptions
     ] = None,
@@ -1112,7 +1115,7 @@ def create_sync_client_config(
     client_name: Optional[str] = None,
     protocol: ProtocolVersion = ProtocolVersion.RESP3,
     request_timeout: Optional[int] = 1000,
-    connection_timeout: Optional[int] = 10000,
+    connection_timeout: Optional[int] = DEFAULT_TEST_CONNECTION_TIMEOUT_MS,
     cluster_mode_pubsub: Optional[
         GlideClusterClientConfiguration.PubSubSubscriptions
     ] = None,
