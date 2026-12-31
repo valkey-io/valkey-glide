@@ -217,6 +217,23 @@ class TestCredentialProviderCallback:
         assert owner.last_error.exceptions[0].__traceback__ is None
         owner.close()
 
+    def test_a_failure_whose_chain_loops_keeps_no_traceback(self):
+        def provider():
+            try:
+                raise OSError("vault is unreachable")
+            except OSError as error:
+                try:
+                    raise RuntimeError("retry failed") from error
+                except RuntimeError:
+                    raise error
+
+        callback, owner = create_credential_provider_callback(GlideFFI.ffi, provider)
+        assert owner is not None
+        assert _invoke_callback(callback, owner.callback_id)[0] == 0
+        assert owner.last_error.__context__.__cause__ is owner.last_error
+        assert owner.last_error.__context__.__traceback__ is None
+        owner.close()
+
     def test_sync_callback_disposes_awaitable_result(self):
         async def result():
             return AwsCredentials("access", "secret")
