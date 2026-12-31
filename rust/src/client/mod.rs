@@ -270,7 +270,8 @@ impl GlideClient {
     /// `MULTI`/`EXEC` transaction. For plain typed execution prefer
     /// [`PipelineExt::query_async`]. When `raise_on_error` is `true`, the
     /// first errored command aborts with an error; otherwise error replies are
-    /// returned inline.
+    /// returned inline. An atomic pipeline that the server aborts while
+    /// queueing a command fails with [`crate::GlideError::ExecAbort`] either way.
     pub async fn exec(
         &self,
         pipeline: &crate::pipeline::Pipeline,
