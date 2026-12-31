@@ -538,7 +538,7 @@ func ConverterAndTypeChecker(
 		return converter(data)
 	}
 	if _, ok := data.(error); ok {
-		// not converting a server error
+		// A command's error, of any type, is its result.
 		return data, nil
 	}
 	// data lost even though it was incorrect
