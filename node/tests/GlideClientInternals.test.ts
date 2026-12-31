@@ -13,6 +13,7 @@ import {
     AZ_AFFINITY_READ_FROM_STRATEGIES,
     ConditionalChange,
     ConfigurationError,
+    ExecAbortError,
     GlideClusterClient,
     GlideClusterClientConfiguration,
     HashFieldConditionalChange,
@@ -1246,4 +1247,16 @@ describe("restoreErrorPrototype", () => {
             expect("errorType" in error).toBe(false);
         },
     );
+
+    it("gives an error nested in arrays and map entries its class", () => {
+        // The shape of an EXEC entry in a non-atomic batch, whose own reply
+        // holds a failed command, and of a map value.
+        const error = Object.assign(new Error("nested"), { errorType: 1 });
+        const entry = { key: "field", value: error };
+
+        restoreErrorPrototype([["OK", [entry]]]);
+
+        expect(error).toBeInstanceOf(ExecAbortError);
+        expect("errorType" in error).toBe(false);
+    });
 });

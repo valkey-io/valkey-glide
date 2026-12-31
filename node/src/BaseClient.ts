@@ -1616,14 +1616,27 @@ type WritePromiseOptions =
 /**
  * @internal
  * Errors inside a reply come from the native layer as plain `Error` objects
- * carrying the core's `RequestErrorType` as `errorType`. Gives such an error the
- * prototype of the class {@link getRequestErrorClass} picks for that code, so
- * `instanceof` checks work. Other values are left as they are.
+ * carrying the core's `RequestErrorType` as `errorType`. Gives each such error in
+ * `value`, also inside arrays and map entries, the prototype of the class
+ * {@link getRequestErrorClass} picks for that code, so `instanceof` checks work.
+ * Other values are left as they are.
  */
 export function restoreErrorPrototype(value: unknown): void {
+    if (Array.isArray(value)) {
+        value.forEach(restoreErrorPrototype);
+        return;
+    }
+
+    if (typeof value !== "object" || value === null) return;
+
     // Compare by name: the native `Error` can come from another realm (e.g. jest's VM).
-    const error = value as (Error & { errorType?: unknown }) | undefined;
-    if (error?.constructor?.name !== "Error" || !("errorType" in error)) return;
+    const error = value as Error & { errorType?: unknown };
+
+    if (error.constructor?.name !== "Error" || !("errorType" in error)) {
+        // A map entry (`{ key, value }`) or an attribute reply (`{ value, attributes }`).
+        if ("value" in value) restoreErrorPrototype(value.value);
+        return;
+    }
 
     const ErrorClass = getRequestErrorClass(Number(error.errorType));
     delete error.errorType;
