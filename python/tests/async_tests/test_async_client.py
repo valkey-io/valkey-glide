@@ -10971,6 +10971,7 @@ class TestCommands:
             # ACL SETUSER runs on every node, and each node replies in the same shape.
             per_node = await glide_client.acl_getuser(acl_user, route=AllNodes())
             assert isinstance(per_node, dict)
+            assert len(per_node) > 1
             assert all(node_user == user for node_user in per_node.values())
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -11039,6 +11040,7 @@ class TestCommands:
             # The failed AUTH ran on every node, and each node's log has the entry.
             logs = await glide_client.acl_log(100, AllNodes())
             assert isinstance(logs, dict)
+            assert len(logs) > 1
             for node_log in logs.values():
                 node_entry = next(
                     e for e in node_log if e[b"username"] == acl_user.encode()
@@ -11061,9 +11063,11 @@ class TestCommands:
             # Each node keeps its own log.
             replies = await glide_client.acl_log_reset(AllNodes())
             assert isinstance(replies, dict)
+            assert len(replies) > 1
             assert set(replies.values()) == {OK}
             logs = await glide_client.acl_log(100, AllNodes())
             assert isinstance(logs, dict)
+            assert logs.keys() == replies.keys()
             entries = [e for node_log in logs.values() for e in node_log]
         else:
             assert await glide_client.acl_log_reset() == OK
