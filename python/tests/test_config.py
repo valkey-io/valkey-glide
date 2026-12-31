@@ -25,7 +25,16 @@ from glide_shared.connection_request import (
     _create_async_connection_request,
     _create_sync_connection_request,
 )
-from glide_shared.exceptions import ClosingError, get_connection_error_class
+from glide_shared.exceptions import (
+    CircuitBreakerError,
+    ClosingError,
+    ConnectionError,
+    ExecAbortError,
+    RequestError,
+    TimeoutError,
+    get_connection_error_class,
+    get_request_error_class,
+)
 from glide_shared.protobuf.connection_request_pb2 import ConnectionRequest
 from glide_shared.protobuf.connection_request_pb2 import ReadFrom as ProtobufReadFrom
 from glide_shared.protobuf.connection_request_pb2 import TlsMode
@@ -1517,6 +1526,24 @@ def test_connection_error_class_maps_only_configuration_type():
     assert get_connection_error_class(0) is ClosingError
     assert get_connection_error_class(0, default=RuntimeError) is RuntimeError
     assert get_connection_error_class(1, default=RuntimeError) is ConfigurationError
+
+
+@pytest.mark.parametrize(
+    ("error_type", "expected"),
+    [
+        (0, RequestError),
+        (1, ExecAbortError),
+        (2, TimeoutError),
+        (3, ConnectionError),
+        (4, CircuitBreakerError),
+        (5, ClosingError),
+        (7, RequestError),
+    ],
+)
+def test_request_error_class_maps_each_code(error_type, expected):
+    # The codes are RequestErrorType in response.proto; 7 is a code this client
+    # does not know yet.
+    assert get_request_error_class(error_type) is expected
 
 
 @pytest.mark.parametrize(
