@@ -2242,12 +2242,13 @@ pub(crate) mod test_cache {
         });
     }
 
-    /// A read sent while its client's `SELECT` waits for the server runs in the new
-    /// database before the client records the change, so it must not fill the cache.
+    /// A read sent while its client's `SELECT` or `RESET` waits for the server runs in the
+    /// new database before the client records the change, so it must not fill the cache.
     #[rstest]
     #[case::select("SELECT")]
     #[case::select_in_transaction("MULTI SELECT")]
     #[case::select_in_batch("batch SELECT")]
+    #[case::reset("RESET")]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_read_sent_during_select_is_not_cached(#[case] change: &str) {
@@ -2270,41 +2271,44 @@ pub(crate) mod test_cache {
             };
             let mut racer = create_client(&test_basics.server, configuration()).await;
             let mut reader = create_client(&test_basics.server, configuration()).await;
+            // RESET always moves to db 0, so its racer starts on db 5.
+            let (from_db, to_db) = if change == "RESET" { (5, 0) } else { (0, 5) };
+            let value = |db: u32| Value::BulkString(format!("db{db}").into_bytes().into());
 
             let key = format!("select-race:{}", generate_random_string(10));
-            reader
-                .send_command(redis::cmd("SET").arg(&key).arg("db0"), None)
-                .await
-                .unwrap();
+            for (client, db) in [(&mut reader, from_db), (&mut racer, to_db)] {
+                client
+                    .send_command(redis::cmd("SELECT").arg(db), None)
+                    .await
+                    .unwrap();
+                client
+                    .send_command(redis::cmd("SET").arg(&key).arg(format!("db{db}")), None)
+                    .await
+                    .unwrap();
+            }
             racer
-                .send_command(redis::cmd("SELECT").arg(5), None)
-                .await
-                .unwrap();
-            racer
-                .send_command(redis::cmd("SET").arg(&key).arg("db5"), None)
-                .await
-                .unwrap();
-            racer
-                .send_command(redis::cmd("SELECT").arg(0), None)
+                .send_command(redis::cmd("SELECT").arg(from_db), None)
                 .await
                 .unwrap();
 
-            // Hold the server so the SELECT is still in flight when the GET is sent.
+            // Hold the server so the change is still in flight when the GET is sent.
             test_basics
                 .client
                 .send_command(redis::cmd("CLIENT").arg("PAUSE").arg(300), None)
                 .await
                 .unwrap();
             let mut selecting = racer.clone();
-            let mut select_cmd = redis::cmd("SELECT");
-            select_cmd.arg(5);
+            let mut change_cmd = match change {
+                "RESET" => redis::cmd("RESET"),
+                _ => redis::cmd("SELECT").arg(to_db).clone(),
+            };
             let mut batch = redis::pipe();
             if change == "MULTI SELECT" {
                 batch.atomic();
             }
-            batch.cmd("SELECT").arg(5);
+            batch.cmd("SELECT").arg(to_db);
             let mut select: redis::RedisFuture<'_, Value> = match change {
-                "SELECT" => Box::pin(selecting.send_command(&mut select_cmd, None)),
+                "SELECT" | "RESET" => Box::pin(selecting.send_command(&mut change_cmd, None)),
                 "MULTI SELECT" => selecting.send_transaction(&batch, None, None, true),
                 "batch SELECT" => selecting.send_pipeline(
                     &batch,
@@ -2315,7 +2319,7 @@ pub(crate) mod test_cache {
                 ),
                 other => unreachable!("unknown database change {other}"),
             };
-            // One poll sends the SELECT: nothing before the reply waits.
+            // One poll sends the change: nothing before the reply waits.
             assert!(futures::poll!(select.as_mut()).is_pending());
             let racing_get = racer
                 .send_command(redis::cmd("GET").arg(&key), None)
@@ -2324,8 +2328,8 @@ pub(crate) mod test_cache {
             select.await.unwrap();
             assert_eq!(
                 racing_get,
-                Value::BulkString(b"db5".to_vec().into()),
-                "the GET must run after the SELECT"
+                value(to_db),
+                "the GET must run after the change"
             );
 
             assert_eq!(
@@ -2333,7 +2337,7 @@ pub(crate) mod test_cache {
                     .send_command(redis::cmd("GET").arg(&key), None)
                     .await
                     .unwrap(),
-                Value::BulkString(b"db0".to_vec().into())
+                value(from_db)
             );
         });
     }
