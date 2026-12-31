@@ -95,6 +95,8 @@ EXCLUDED_TESTS = {
         "test_inflight_commands_get_closing_error_on_close",
         "test_pubsub_callback_with_closed_client_no_crash",
         "test_client_death_mid_command",
+        # Async-only: the sync client has no pending-future map to leak into
+        "test_bad_argument_leaves_no_pending_future",
         # Async-only: _CompatFuture is the trio/anyio future shim, which has no
         # sync counterpart (the sync client blocks on FFI calls instead).
         "test_set_result_from_worker_thread_wakes_waiter",
