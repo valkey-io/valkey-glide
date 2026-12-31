@@ -41,6 +41,8 @@ import glide.api.models.exceptions.RequestException;
 import glide.cluster.ValkeyCluster;
 import java.io.ByteArrayInputStream;
 import java.io.FileOutputStream;
+import java.net.BindException;
+import java.net.InetSocketAddress;
 import java.net.ServerSocket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -1128,12 +1130,25 @@ public class TestUtilities {
         return Long.parseLong(((GlideClient) client).time().get()[0]);
     }
 
-    /** Returns a local port with no listener, by binding an ephemeral port and releasing it. */
+    /**
+     * Returns a local port with nothing listening on it, so connections to it are refused at once.
+     * The port is below 6379, the lowest port {@code utils/cluster_manager.py} hands out, and below
+     * the OS ephemeral range, so no server started by another test can take it before the caller
+     * connects. The check binds with {@code SO_REUSEADDR} off, because with it on, macOS lets the
+     * bind through even when a server listens on that port at {@code 127.0.0.1}.
+     */
     @SneakyThrows
     public static int getFreePort() {
-        try (ServerSocket s = new ServerSocket(0)) {
-            return s.getLocalPort();
+        for (int port = 1024; port < 6379; port++) {
+            try (ServerSocket socket = new ServerSocket()) {
+                socket.setReuseAddress(false);
+                socket.bind(new InetSocketAddress(port));
+                return port;
+            } catch (BindException e) {
+                // In use, try the next port.
+            }
         }
+        throw new IllegalStateException("No free local port below 6379");
     }
 
     /**
