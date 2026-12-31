@@ -1129,11 +1129,13 @@ def stop_server(server: Server, cluster_folder: str, use_tls: bool, auth: str):
             capture_output=True, text=True, timeout=2,
         )
         if ping.returncode != 0:
-            # A socket node is down only if its socket is gone or refuses connections. On any
-            # other failure it may still run, and the kept socket is the only way to reach it.
+            # A node is down only if it refuses connections or its socket is gone. On any other
+            # failure it may still run, so stop_cluster treats it as a node it could not stop.
             down_errors = ("Connection refused", "No such file or directory")
-            if node_unix_socket(cluster_folder, server.port) and not any(e in ping.stderr for e in down_errors):
-                raise Exception(f"Could not tell if {server} is down: {ping.stderr.strip()}")
+            if not any(e in ping.stderr for e in down_errors):
+                err_msg = f"Could not tell if {server} is down: {ping.stderr.strip()}"
+                logging.error(err_msg)
+                raise Exception(err_msg)
             logging.info(f"Server {server} is already down, skipping shutdown")
             return
     except subprocess.TimeoutExpired:
@@ -1168,6 +1170,11 @@ def stop_server(server: Server, cluster_folder: str, use_tls: bool, auth: str):
                 raise Exception(
                     f"Failed to execute command: {str(p.args)}\n Return code: {p.returncode}\n Error: {err}"
                 )
+            if output.strip():
+                # SHUTDOWN prints nothing when it works; a reply such as NOAUTH is a refusal.
+                err_msg = f"Server {server} refused to shut down: {output.strip()}"
+                logging.error(err_msg)
+                raise Exception(err_msg)
             if not wait_for_server_shutdown(server, cluster_folder, use_tls, auth):
                 err_msg = "Timeout elapsed while waiting for the node to shutdown"
                 logging.error(err_msg)
@@ -1276,6 +1283,59 @@ def stop_clusters(
                 pass
 
 
+def process_command_line(pid: int) -> str:
+    try:
+        return (
+            Path(f"/proc/{pid}/cmdline")
+            .read_bytes()
+            .replace(b"\0", b" ")
+            .decode(errors="replace")
+        )
+    except OSError:
+        pass
+    try:
+        return subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+
+
+def kill_logged_server(node_folder: str):
+    """SIGKILL a node `stop` could not shut down (for example, a test left
+    `requirepass` set), using the pid it logged at startup. The pid is only
+    killed while its process title is still this node's server title, so a
+    reused pid is left alone."""
+    try:
+        with open(f"{node_folder}/server.log") as f:
+            pids = re.findall(r"pid=(\d+), just started", f.read())
+    except OSError:
+        pids = []
+    if not pids:
+        logging.warning(
+            f"No logged pid in {node_folder}; the server may still be running"
+        )
+        return
+    pid = int(pids[-1])
+    port = os.path.basename(node_folder)
+    # The server titles itself "<valkey|redis>-server <host>:<port>", then " [cluster]" in
+    # cluster mode.
+    title = process_command_line(pid).strip()
+    if not re.match(rf"(valkey|redis)-server \S*:{port}( |$)", title):
+        logging.warning(
+            f"Pid {pid} from {node_folder} is not the server on port {port}; not killing it"
+        )
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+        logging.info(f"Killed server with pid {pid} from {node_folder}")
+    except ProcessLookupError:
+        pass
+
+
 def stop_cluster(
     host: str,
     cluster_folder: str,
@@ -1298,6 +1358,12 @@ def stop_cluster(
             except Exception:
                 # The socket is the only way to reach a socket node that is still running.
                 all_stopped = False
+                if socket_path:
+                    logging.warning(
+                        f"Could not stop the socket node on port {port}; leaving {socket_path} for a later stop"
+                    )
+                else:
+                    kill_logged_server(it.path)
                 preserve_socket_record |= socket_path is not None
                 continue
             # The server removes its socket on shutdown, but not when it was killed.

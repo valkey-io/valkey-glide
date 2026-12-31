@@ -35,7 +35,7 @@ This is the Jedis Compatibility Layer for Valkey GLIDE, providing a drop-in repl
 
 ### Preferred (Gradle Tasks)
 
-Run from `java/`. Prerequisites and the `pkill valkey-server` build-finish hook are described in [../AGENTS.md › Environment](../AGENTS.md#environment); `compileJava` depends on `:client:jar`, so the client (and its Rust library) is built on demand.
+Run from `java/`. Prerequisites are described in [../AGENTS.md › Environment](../AGENTS.md#environment); `compileJava` depends on `:client:jar`, so the client (and its Rust library) is built on demand.
 
 ```bash
 # Build commands
