@@ -262,6 +262,13 @@ class AsyncClientPool:
         glide_pool_acquire_blocking to avoid blocking thread pool threads.
         Blocking threads prevents the event loop from draining the async pipe,
         which deadlocks the pool's release state reset.
+
+        Raises:
+            TimeoutError: If no client available within timeout. When not
+                every client is borrowed and the credential provider raised
+                on its last call, that exception is the cause.
+            RuntimeError: If pool is closed or invalid.
+            ClosingError: If the pool was created before a fork().
         """
         self._check_same_process()
         if self._closed:
