@@ -36,13 +36,23 @@ static CRYPTO_PROVIDER: OnceLock<()> = OnceLock::new();
 
 static DEFAULT_PORT: u16 = 6379;
 
+/// TCP keepalive timing for every client TCP connection: the first probe goes
+/// out after 60 s without traffic, then one every 10 s. The OS default on Linux
+/// waits 2 hours, and cloud NAT gateways and load balancers drop an idle flow
+/// long before that. The probes keep the flow open. If the peer is gone, the
+/// kernel closes the idle socket and the connection check replaces it before
+/// the next command. Both fields are set because socket2 sends an unset field
+/// as 0 ms on Windows, which aborts connections to slow servers.
+#[cfg(feature = "keep-alive")]
+pub(crate) const KEEP_ALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new()
+    .with_time(Duration::from_secs(60))
+    .with_interval(Duration::from_secs(10));
+
 #[inline(always)]
 fn connect_tcp(addr: (&str, u16)) -> io::Result<TcpStream> {
     let socket = TcpStream::connect(addr)?;
     #[cfg(feature = "keep-alive")]
     {
-        //For now rely on system defaults
-        const KEEP_ALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new();
         //these are useless error that not going to happen
         let socket2: socket2::Socket = socket.into();
         socket2.set_tcp_keepalive(&KEEP_ALIVE)?;
@@ -59,8 +69,6 @@ fn connect_tcp_timeout(addr: &SocketAddr, timeout: Duration) -> io::Result<TcpSt
     let socket = TcpStream::connect_timeout(addr, timeout)?;
     #[cfg(feature = "keep-alive")]
     {
-        //For now rely on system defaults
-        const KEEP_ALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new();
         //these are useless error that not going to happen
         let socket2: socket2::Socket = socket.into();
         socket2.set_tcp_keepalive(&KEEP_ALIVE)?;

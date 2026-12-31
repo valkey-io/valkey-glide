@@ -151,12 +151,10 @@ async fn connect_tcp(addr: &SocketAddr, tcp_nodelay: bool) -> io::Result<TcpStre
     socket.set_nodelay(tcp_nodelay)?;
     #[cfg(feature = "keep-alive")]
     {
-        //For now rely on system defaults
-        const KEEP_ALIVE: socket2::TcpKeepalive = socket2::TcpKeepalive::new();
         //these are useless error that not going to happen
         let std_socket = socket.into_std()?;
         let socket2: socket2::Socket = std_socket.into();
-        socket2.set_tcp_keepalive(&KEEP_ALIVE)?;
+        socket2.set_tcp_keepalive(&crate::connection::KEEP_ALIVE)?;
         // TCP_USER_TIMEOUT configuration isn't supported across all operation systems
         #[cfg(any(target_os = "android", target_os = "fuchsia", target_os = "linux"))]
         {
@@ -593,5 +591,59 @@ mod tests {
             "retry should run exactly once after the first cert error"
         );
         reset_tls_caches();
+    }
+
+    /// Seconds before the first keepalive probe and between probes
+    /// (`TCP_KEEPIDLE`, `TCP_KEEPINTVL`).
+    #[cfg(feature = "keep-alive")]
+    fn keepalive_timing_secs(socket: &socket2::Socket) -> (u64, u64) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawSocket;
+            use windows_sys::Win32::Networking::WinSock::{
+                getsockopt, IPPROTO_TCP, TCP_KEEPIDLE, TCP_KEEPINTVL,
+            };
+            let get = |option| {
+                let (mut secs, mut len) = (0u32, std::mem::size_of::<u32>() as i32);
+                // SAFETY: `secs` is a writable u32 and `len` holds its size.
+                let rc = unsafe {
+                    getsockopt(
+                        socket.as_raw_socket() as _,
+                        IPPROTO_TCP,
+                        option,
+                        (&mut secs as *mut u32).cast(),
+                        &mut len,
+                    )
+                };
+                assert_eq!(rc, 0, "getsockopt({option}) failed");
+                u64::from(secs)
+            };
+            (get(TCP_KEEPIDLE), get(TCP_KEEPINTVL))
+        }
+        #[cfg(not(windows))]
+        {
+            (
+                socket.tcp_keepalive_time().unwrap().as_secs(),
+                socket.tcp_keepalive_interval().unwrap().as_secs(),
+            )
+        }
+    }
+
+    /// Keepalive is on, with the first probe after 60 s idle and then one
+    /// every 10 s, on every platform. An empty `TcpKeepalive` would leave Linux
+    /// at its 2-hour default and send 0 ms for both values on Windows.
+    #[cfg(feature = "keep-alive")]
+    #[tokio::test]
+    async fn test_connect_tcp_sets_keepalive_timing() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stream = connect_tcp(&listener.local_addr().unwrap(), true)
+            .await
+            .unwrap()
+            .into_std()
+            .unwrap();
+        let socket = socket2::Socket::from(stream);
+
+        assert!(socket.keepalive().unwrap());
+        assert_eq!(keepalive_timing_secs(&socket), (60, 10));
     }
 }

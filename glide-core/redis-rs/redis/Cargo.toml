@@ -158,6 +158,9 @@ which = "8"
 tracing-subscriber = { version = "0.3", features = ["fmt", "env-filter"] }
 serde_json = { version = "1" }
 
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Networking_WinSock"] }
+
 [[test]]
 name = "test_async"
 required-features = ["tokio-comp"]
