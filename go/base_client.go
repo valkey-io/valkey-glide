@@ -248,6 +248,13 @@ func (client *baseClient) Close() {
 		return
 	}
 
+	// Stop the core's Pub/Sub callbacks before unregistering. This waits for a
+	// callback that is already running. Without it, a push forwarded while
+	// close_client shuts the client down would find no client and stay buffered
+	// for a registration that never happens.
+	if errMsg := C.unregister_pubsub_callback(client.coreClient); errMsg != nil {
+		C.free_c_string(errMsg)
+	}
 	unregisterClient(uintptr(client.coreClient))
 
 	C.close_client(client.coreClient)

@@ -339,6 +339,52 @@ func TestHandlePubSubCallbackCopiesBeforeReturnAndCapturesHandler(t *testing.T) 
 	}
 }
 
+// TestPubSubMessageBeforeRegistrationIsDeliveredOnRegistration covers a push the core
+// forwards while create_client is still returning, before createClient registers the client.
+func TestPubSubMessageBeforeRegistrationIsDeliveredOnRegistration(t *testing.T) {
+	const callbackID = uintptr(0xEA21)
+	t.Cleanup(func() { unregisterClient(callbackID) })
+
+	for _, text := range []string{"first", "second"} {
+		message := []byte(text)
+		channel := []byte("channel")
+		if !handlePubSubCallback(
+			callbackID,
+			unsafe.Pointer(&message[0]),
+			int64(len(message)),
+			unsafe.Pointer(&channel[0]),
+			int64(len(channel)),
+			nil,
+			0,
+		) {
+			t.Fatal("push for a client not registered yet was rejected")
+		}
+	}
+
+	client := &baseClient{
+		pending:        make(map[uintptr]struct{}),
+		mu:             &sync.Mutex{},
+		messageHandler: NewMessageHandler(nil, nil),
+	}
+	registerClient(client, callbackID)
+
+	received := map[string]bool{}
+	for len(received) < 2 {
+		select {
+		case message := <-client.messageHandler.GetQueue().WaitForMessage():
+			if message.Channel != "channel" {
+				t.Fatalf("unexpected PubSub message: %#v", message)
+			}
+			received[message.Message] = true
+		case <-time.After(time.Second):
+			t.Fatalf("messages pushed before registration were not delivered, got %v", received)
+		}
+	}
+	if !received["first"] || !received["second"] {
+		t.Fatalf("unexpected messages: %v", received)
+	}
+}
+
 func TestHandlePubSubCallbackRejectsInvalidPointersAndLengths(t *testing.T) {
 	payload := []byte("payload")
 	payloadPointer := unsafe.Pointer(&payload[0])
