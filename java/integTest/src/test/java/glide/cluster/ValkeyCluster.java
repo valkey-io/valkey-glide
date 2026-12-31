@@ -99,6 +99,25 @@ public class ValkeyCluster implements AutoCloseable {
             List<List<String>> addresses,
             boolean tlsAuthClients)
             throws IOException, InterruptedException {
+        this(tls, clusterMode, shardCount, replicaCount, loadModule, addresses, tlsAuthClients, null);
+    }
+
+    /**
+     * Creates a new ValkeyCluster instance on the given ports.
+     *
+     * @param ports The ports for the nodes, one per node, or {@code null} to pick free ports.
+     * @see #ValkeyCluster(boolean, boolean, int, int, List, List, boolean)
+     */
+    public ValkeyCluster(
+            boolean tls,
+            boolean clusterMode,
+            int shardCount,
+            int replicaCount,
+            List<String> loadModule,
+            List<List<String>> addresses,
+            boolean tlsAuthClients,
+            List<Integer> ports)
+            throws IOException, InterruptedException {
 
         if (addresses != null && !addresses.isEmpty()) {
             initFromExistingCluster(addresses);
@@ -130,6 +149,11 @@ public class ValkeyCluster implements AutoCloseable {
                     command.add("--load-module");
                     command.add(module);
                 }
+            }
+
+            if (ports != null) {
+                command.add("-p");
+                ports.forEach(port -> command.add(String.valueOf(port)));
             }
 
             command.add("-n");

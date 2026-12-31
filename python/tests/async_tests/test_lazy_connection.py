@@ -4,11 +4,18 @@ from typing import Any, AsyncGenerator, Union, cast
 
 import pytest
 from glide.glide_client import GlideClient, GlideClusterClient
-from glide_shared.config import NodeAddress, ProtocolVersion
+from glide_shared.config import (
+    BackoffStrategy,
+    GlideClientConfiguration,
+    NodeAddress,
+    ProtocolVersion,
+)
+from glide_shared.exceptions import ConnectionError
 from glide_shared.routes import AllNodes
 
 from tests.async_tests.conftest import create_client
 from tests.utils.cluster import ValkeyCluster
+from tests.utils.utils import wait_for
 
 
 async def get_client_list_output_count(output: Union[bytes, str, None]) -> int:
@@ -308,3 +315,40 @@ class TestLazyConnection:
         finally:
             if monitoring_client:
                 await monitoring_client.close()
+
+
+@pytest.mark.anyio
+@pytest.mark.requires_tcp
+async def test_connect_in_background_fails_fast_until_connected(refused_port: int):
+    """A background-connecting client is created with no server, fails commands with
+    `ConnectionError` meanwhile, and runs them once a server starts on its port."""
+    client = await GlideClient.create(
+        GlideClientConfiguration(
+            [NodeAddress("127.0.0.1", refused_port)],
+            reconnect_strategy=BackoffStrategy(
+                num_of_retries=1, factor=10, exponent_base=2
+            ),
+            connect_in_background=True,
+        )
+    )
+
+    async def connected() -> bool:
+        try:
+            return await client.ping() == b"PONG"
+        except ConnectionError:
+            return False
+
+    try:
+        with pytest.raises(ConnectionError, match="Not connected yet"):
+            await client.get("key")
+        server = ValkeyCluster(
+            tls=False, cluster_mode=False, replica_count=0, ports=[refused_port]
+        )
+        try:
+            await wait_for(
+                connected, "the client did not connect to the started server"
+            )
+        finally:
+            del server
+    finally:
+        await client.close()

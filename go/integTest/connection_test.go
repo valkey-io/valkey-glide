@@ -5,6 +5,8 @@ package integTest
 import (
 	"context"
 	"fmt"
+	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -281,6 +283,34 @@ func (suite *GlideTestSuite) TestConnectionTimeout() {
 			client.Close()
 		}
 	})
+}
+
+func (suite *GlideTestSuite) TestConnectInBackgroundFailsFastUntilConnected() {
+	// Needs a dedicated plaintext server.
+	skipIfTlsEnabled(suite)
+	ctx := context.Background()
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	suite.Require().NoError(err)
+	port := listener.Addr().(*net.TCPAddr).Port
+	suite.Require().NoError(listener.Close())
+
+	client, err := glide.NewClient(plaintextClientConfigFor(config.NodeAddress{Host: "127.0.0.1", Port: port}).
+		WithReconnectStrategy(config.NewBackoffStrategy(1, 10, 2)).
+		WithConnectInBackground(true))
+	suite.Require().NoError(err)
+	defer client.Close()
+
+	_, err = client.Get(ctx, "key")
+	var disconnectErr *glide.DisconnectError
+	suite.Require().ErrorAs(err, &disconnectErr)
+	suite.Contains(err.Error(), "Not connected yet")
+
+	output := runClusterManager(suite, []string{"start", "-r", "0", "-p", strconv.Itoa(port)}, false)
+	defer stopDedicatedValkeyServer(suite, extractClusterFolder(suite, output))
+	suite.waitFor(func() bool {
+		result, err := client.Ping(ctx)
+		return err == nil && result == "PONG"
+	}, "the client did not connect to the started server")
 }
 
 func (suite *GlideTestSuite) TestLazyConnectionEstablishesOnFirstCommand() {

@@ -607,6 +607,20 @@ func TestConfig_LazyConnect(t *testing.T) {
 	assert.False(t, defaultClusterResult.LazyConnect)
 }
 
+func TestConfig_ConnectInBackground(t *testing.T) {
+	clientResult, err := NewClientConfiguration().WithConnectInBackground(true).ToProtobuf()
+	assert.NoError(t, err)
+	assert.True(t, clientResult.ConnectInBackground)
+
+	clusterResult, err := NewClusterClientConfiguration().WithConnectInBackground(true).ToProtobuf()
+	assert.NoError(t, err)
+	assert.True(t, clusterResult.ConnectInBackground)
+
+	defaultResult, err := NewClientConfiguration().ToProtobuf()
+	assert.NoError(t, err)
+	assert.False(t, defaultResult.ConnectInBackground)
+}
+
 func TestConfig_SearchCoordinator(t *testing.T) {
 	clusterResult, err := NewClusterClientConfiguration().WithSearchCoordinator(true).ToProtobuf()
 	assert.NoError(t, err)
