@@ -277,7 +277,10 @@ export class IsolatedScope {
                 explicitBytes,
             );
         } catch (e) {
-            throw toScopeError(e);
+            // An acquire fails rarely, so it builds a new error to keep the
+            // caller's stack, which the native error does not have.
+            const error = toScopeError(e);
+            throw new (error.constructor as typeof RequestError)(error.message);
         }
 
         return new IsolatedScope(scopeId, clientId);

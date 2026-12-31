@@ -770,6 +770,36 @@ describe("IsolatedScope", () => {
         );
 
         it(
+            "a failed acquire's stack reaches its caller",
+            async () => {
+                const held = await holdWholePool(client);
+
+                async function acquireFromCaller(): Promise<IsolatedScope> {
+                    const scope = await IsolatedScope.acquire(
+                        client,
+                        connReqBytes,
+                        undefined,
+                        0,
+                    );
+                    return scope;
+                }
+
+                try {
+                    const error = await acquireFromCaller().catch(
+                        (e: unknown) => e,
+                    );
+                    expect(error).toBeInstanceOf(TimeoutError);
+                    expect((error as Error).stack).toContain(
+                        "acquireFromCaller",
+                    );
+                } finally {
+                    held.forEach((s) => s.release());
+                }
+            },
+            TIMEOUT,
+        );
+
+        it(
             "closing the client ends a waiting acquire",
             async () => {
                 const c = await GlideClient.createClient(config);
