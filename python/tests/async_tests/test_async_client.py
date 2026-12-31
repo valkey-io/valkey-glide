@@ -7087,6 +7087,21 @@ class TestCommands:
         assert range_result[0][0] == stream_id1_0.encode()
         assert range_result[0][1] == consumer1.encode()
 
+        # XCLAIM reset the idle time of 1-4 to 0, so wait until the server reports at
+        # least 1 ms of idle time for each of consumer1's entries before filtering on it.
+        async def consumer1_entries_idle() -> bool:
+            pending = await glide_client.xpending_range(
+                key,
+                group_name,
+                MinId(),
+                MaxId(),
+                10,
+                StreamPendingOptions(consumer_name=consumer1),
+            )
+            return all(cast(int, entry[2]) >= 1 for entry in pending)
+
+        await wait_for(consumer1_entries_idle, "pending entries never became idle")
+
         range_result = await glide_client.xpending_range(
             key,
             group_name,
@@ -7095,7 +7110,7 @@ class TestCommands:
             10,
             StreamPendingOptions(min_idle_time_ms=1, consumer_name=consumer1),
         )
-        # note: streams ID 0-0 and 0-4 are still pending, all others were acknowledged
+        # note: streams ID 1-0 and 1-4 are still pending, all others were acknowledged
         assert len(range_result) == 2
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
