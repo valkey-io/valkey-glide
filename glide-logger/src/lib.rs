@@ -133,12 +133,13 @@ pub fn create_directory_from_env(envname: &str) -> Option<String> {
     Some(dirpath)
 }
 
-// Initialize the global logger to error level on the first call only
-// In any of the calls to the function, including the first - resetting the existence loggers to the new setting
-// provided by using the global reloadable handle
-// The logger will save only logs of the given level or above.
-// Returns an error when the log file cannot be created. A failed reconfiguration keeps the active logger,
-// and a failed first call falls back to the console at WARN.
+/// Configures the global logger. The first call installs it, and every call, the first included,
+/// applies the given level and output through the reloadable handles. Only logs at
+/// `minimal_level` or above are kept; the default is WARN. With no `file_name` the logs go to the
+/// console, otherwise to an hourly rolling file in `GLIDE_LOG_DIR` or `glide-logs`.
+///
+/// Returns an error when the log file cannot be created. A failed reconfiguration keeps the
+/// active logger, and a failed first call falls back to the console at WARN.
 pub fn try_init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Level, String> {
     let _init_guard = INIT_LOCK
         .lock()
