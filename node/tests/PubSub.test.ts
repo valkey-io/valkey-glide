@@ -342,6 +342,7 @@ describe("PubSub", () => {
         >,
         callback?: (msg: PubSubMsg, context: PubSubMsg[]) => void,
         context: PubSubMsg[] | null = null,
+        decoder?: Decoder,
     ) {
         if (clusterMode) {
             const mySubscriptions: GlideClusterClientConfiguration.PubSubSubscriptions =
@@ -349,6 +350,7 @@ describe("PubSub", () => {
                     channelsAndPatterns: clusterChannelsAndPatterns,
                     callback: callback,
                     context: context,
+                    decoder: decoder,
                 };
             return mySubscriptions;
         }
@@ -357,6 +359,7 @@ describe("PubSub", () => {
             channelsAndPatterns: standaloneChannelsAndPatterns,
             callback: callback,
             context: context,
+            decoder: decoder,
         };
         return mySubscriptions;
     }
@@ -3609,6 +3612,244 @@ describe("PubSub", () => {
         },
         TIMEOUT,
     );
+    /**
+     * Regression test for https://github.com/valkey-io/valkey-glide/issues/8090.
+     *
+     * A message that is not valid UTF-8 must reach a `Decoder.String` client through every
+     * read method. The invalid field is delivered as a `Buffer`, the text message after it
+     * as a string, and a leading BOM is kept.
+     */
+    it.each(testCases)(
+        "pubsub non-utf8 message is delivered as Buffer on String-decoder client_%p_%p",
+        async (clusterMode, method) => {
+            let listeningClient: TGlideClient | undefined;
+            let publishingClient: TGlideClient | undefined;
+
+            try {
+                const channel = getRandomKey();
+                const binaryPayload = Buffer.from([0xff, 0xfe, 0x00]);
+                const textPayload = "\ufeffhello";
+                const context: PubSubMsg[] = [];
+                const pubSub = createPubSubSubscription(
+                    clusterMode,
+                    {
+                        [GlideClusterClientConfiguration.PubSubChannelModes
+                            .Exact]: new Set([channel]),
+                    },
+                    {
+                        [GlideClientConfiguration.PubSubChannelModes.Exact]:
+                            new Set([channel]),
+                    },
+                    method === MethodTesting.Callback ? newMessage : undefined,
+                    method === MethodTesting.Callback ? context : null,
+                );
+                [listeningClient, publishingClient] = await createClients(
+                    clusterMode,
+                    getOptions(clusterMode),
+                    getOptions(clusterMode),
+                    pubSub,
+                    undefined,
+                    Decoder.String,
+                );
+                await waitForSubscriptionStateIfNeeded(
+                    listeningClient,
+                    Mode.Config,
+                    new Set([channel]),
+                );
+
+                await publishingClient.publish(binaryPayload, channel);
+                await publishingClient.publish(textPayload, channel);
+
+                const binaryMsg = await getMessageByMethod(
+                    method,
+                    listeningClient,
+                    context,
+                    0,
+                );
+                const textMsg = await getMessageByMethod(
+                    method,
+                    listeningClient,
+                    context,
+                    1,
+                );
+
+                expect(binaryMsg.message).toEqual(binaryPayload);
+                expect(Buffer.isBuffer(binaryMsg.message)).toBe(true);
+                expect(binaryMsg.channel).toBe(channel);
+                expect(textMsg.message).toBe(textPayload);
+                expect(textMsg.channel).toBe(channel);
+            } finally {
+                await Promise.all([
+                    clientCleanup(publishingClient!),
+                    clientCleanup(
+                        listeningClient!,
+                        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+                        clusterMode ? ({} as any) : undefined,
+                    ),
+                ]);
+            }
+        },
+        TIMEOUT,
+    );
+
+    /**
+     * Unsubscribes a client so no channel leaks into later tests, then closes it.
+     * `clientCleanup` reads the subscription state with the client's `defaultDecoder`. On a
+     * `Decoder.Bytes` client the keys come back as Buffers, so it sees no subscriptions, skips
+     * the unsubscribe and leaves the channels behind.
+     */
+    async function unsubscribeAll(client: TGlideClient): Promise<void> {
+        if (client) {
+            try {
+                await client.customCommand(["UNSUBSCRIBE"]).catch(() => void 0);
+            } finally {
+                client.close();
+            }
+        }
+    }
+
+    // [defaultDecoder, subscription decoder, expect a Buffer]
+    const subscriptionDecoderCases: [Decoder, Decoder, boolean][] = [
+        [Decoder.String, Decoder.Bytes, true],
+        [Decoder.Bytes, Decoder.String, false],
+    ];
+
+    /**
+     * The `decoder` of `pubsubSubscriptions` decides how messages are decoded, in both
+     * directions, whatever the client's `defaultDecoder` is.
+     */
+    it.each(
+        testCases.flatMap(([clusterMode, method]) =>
+            subscriptionDecoderCases.map(
+                ([defaultDecoder, subscriptionDecoder, expectBuffer]) =>
+                    [
+                        clusterMode,
+                        method,
+                        defaultDecoder,
+                        subscriptionDecoder,
+                        expectBuffer,
+                    ] as const,
+            ),
+        ),
+    )(
+        "pubsub subscription decoder overrides defaultDecoder_%p_%p_default=%p_subscription=%p",
+        async (
+            clusterMode,
+            method,
+            defaultDecoder,
+            subscriptionDecoder,
+            expectBuffer,
+        ) => {
+            let listeningClient: TGlideClient | undefined;
+            let publishingClient: TGlideClient | undefined;
+
+            try {
+                const channel = getRandomKey();
+                const payload = "hello";
+                const context: PubSubMsg[] = [];
+                const pubSub = createPubSubSubscription(
+                    clusterMode,
+                    {
+                        [GlideClusterClientConfiguration.PubSubChannelModes
+                            .Exact]: new Set([channel]),
+                    },
+                    {
+                        [GlideClientConfiguration.PubSubChannelModes.Exact]:
+                            new Set([channel]),
+                    },
+                    method === MethodTesting.Callback ? newMessage : undefined,
+                    method === MethodTesting.Callback ? context : null,
+                    subscriptionDecoder,
+                );
+                [listeningClient, publishingClient] = await createClients(
+                    clusterMode,
+                    getOptions(clusterMode),
+                    getOptions(clusterMode),
+                    pubSub,
+                    undefined,
+                    defaultDecoder,
+                );
+                await publishingClient.publish(payload, channel);
+
+                const msg = await getMessageByMethod(
+                    method,
+                    listeningClient,
+                    context,
+                    0,
+                );
+
+                if (expectBuffer) {
+                    expect(msg.message).toEqual(Buffer.from(payload));
+                    expect(msg.channel).toEqual(Buffer.from(channel));
+                } else {
+                    expect(msg.message).toBe(payload);
+                    expect(msg.channel).toBe(channel);
+                }
+            } finally {
+                await Promise.all([
+                    clientCleanup(publishingClient!),
+                    unsubscribeAll(listeningClient!),
+                ]);
+            }
+        },
+        TIMEOUT,
+    );
+
+    /**
+     * The decoder passed to `tryGetPubSubMessage` overrides both the subscription
+     * `decoder` and `defaultDecoder`.
+     */
+    it.each([true, false])(
+        "pubsub tryGetPubSubMessage decoder overrides the subscription decoder_%p",
+        async (clusterMode) => {
+            let listeningClient: TGlideClient | undefined;
+            let publishingClient: TGlideClient | undefined;
+
+            try {
+                const channel = getRandomKey();
+                const payload = "hello";
+                const pubSub = createPubSubSubscription(
+                    clusterMode,
+                    {
+                        [GlideClusterClientConfiguration.PubSubChannelModes
+                            .Exact]: new Set([channel]),
+                    },
+                    {
+                        [GlideClientConfiguration.PubSubChannelModes.Exact]:
+                            new Set([channel]),
+                    },
+                    undefined,
+                    null,
+                    Decoder.Bytes,
+                );
+                [listeningClient, publishingClient] = await createClients(
+                    clusterMode,
+                    getOptions(clusterMode),
+                    getOptions(clusterMode),
+                    pubSub,
+                    undefined,
+                    Decoder.Bytes,
+                );
+                await publishingClient.publish(payload, channel);
+
+                const client = listeningClient;
+                const msg = await pollUntil(
+                    () => client.tryGetPubSubMessage(Decoder.String),
+                    "pubsub message",
+                );
+
+                expect(msg.message).toBe(payload);
+                expect(msg.channel).toBe(channel);
+            } finally {
+                await Promise.all([
+                    clientCleanup(publishingClient!),
+                    unsubscribeAll(listeningClient!),
+                ]);
+            }
+        },
+        TIMEOUT,
+    );
+
     // TODO: 512MB message tests are disabled — exceed available CI memory
     describe.skip("pubsub max size message test", () => {
         const generateLargeMessage = (char: string, size: number): string => {

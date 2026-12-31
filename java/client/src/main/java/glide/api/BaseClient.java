@@ -333,6 +333,7 @@ import glide.managers.CommandManager;
 import glide.managers.ConnectionManager;
 import glide.utils.ArgsBuilder;
 import glide.utils.BufferUtils;
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
@@ -465,6 +466,9 @@ public abstract class BaseClient
     protected final MessageHandler messageHandler;
     protected final Optional<BaseSubscriptionConfiguration> subscriptionConfiguration;
 
+    /** Whether {@code GET} may answer client-side cache hits on the calling thread. */
+    private final boolean cacheFastPath;
+
     // Native library loading
     static {
         try {
@@ -504,6 +508,14 @@ public abstract class BaseClient
         this.commandManager = builder.commandManager;
         this.messageHandler = builder.messageHandler;
         this.subscriptionConfiguration = builder.subscriptionConfiguration;
+        this.cacheFastPath = connectionManager != null && connectionManager.isCacheFastPathEnabled();
+    }
+
+    /**
+     * Checked before the key is converted. OpenTelemetry keeps every {@code GET} on the regular path.
+     */
+    private boolean useCacheFastPath() {
+        return cacheFastPath && !OpenTelemetry.isInitialized();
     }
 
     /** Auxiliary builder which wraps all fields */
@@ -1341,12 +1353,24 @@ public abstract class BaseClient
 
     @Override
     public CompletableFuture<String> get(@NonNull String key) {
+        if (useCacheFastPath()) {
+            byte[] cached = commandManager.tryGetCached(key.getBytes(StandardCharsets.UTF_8), true);
+            if (cached != null) {
+                return CompletableFuture.completedFuture(new String(cached, StandardCharsets.UTF_8));
+            }
+        }
         return commandManager.submitNewCommand(
                 Get, new String[] {key}, this::handleStringOrNullResponse);
     }
 
     @Override
     public CompletableFuture<GlideString> get(@NonNull GlideString key) {
+        if (useCacheFastPath()) {
+            byte[] cached = commandManager.tryGetCached(key.getBytes(), false);
+            if (cached != null) {
+                return CompletableFuture.completedFuture(GlideString.of(cached));
+            }
+        }
         return commandManager.submitNewCommand(
                 Get, new GlideString[] {key}, this::handleGlideStringOrNullResponse);
     }

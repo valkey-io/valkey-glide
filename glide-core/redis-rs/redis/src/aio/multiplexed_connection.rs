@@ -19,7 +19,7 @@ use futures_util::{
     future::{AbortHandle, Abortable, Future, FutureExt},
     ready,
     sink::Sink,
-    stream::{self, Stream, StreamExt, TryStreamExt as _},
+    stream::{self, Stream, StreamExt},
 };
 use glide_logger::log_error;
 use pin_project_lite::pin_project;
@@ -186,9 +186,9 @@ pin_project! {
 
 impl<R, W> Stream for SplitSinkStream<R, W>
 where
-    R: Stream<Item = RedisResult<Value>>,
+    R: Stream,
 {
-    type Item = RedisResult<Value>;
+    type Item = R::Item;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Option<Self::Item>> {
         self.project().read.poll_next(cx)
@@ -215,6 +215,29 @@ where
 
     fn poll_close(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Result<(), Self::Error>> {
         self.project().write.poll_close(cx)
+    }
+}
+
+/// An item of a connection's read stream, with the codec's two error layers
+/// kept apart: an outer `Err` is a read or codec error and ends the stream,
+/// while an inner `Err` is a reply the codec returns as an error (a reply
+/// nested too deeply), which fails only its request.
+type ReadItem = RedisResult<RedisResult<Value>>;
+
+/// The codec a multiplexed connection reads and writes `stream` through:
+/// replies decoded by [`ValueCodec`], commands written by [`VectoredSink`].
+/// Tests build their connections with it too, so they decode exactly as
+/// production does.
+fn codec_over<C>(
+    stream: C,
+) -> impl Sink<crate::cmd::SendBuf, Error = RedisError> + Stream<Item = ReadItem> + Send + 'static
+where
+    C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
+{
+    let (read_half, write_half) = ::tokio::io::split(stream);
+    SplitSinkStream {
+        read: tokio_util::codec::FramedRead::new(read_half, ValueCodec::default()),
+        write: VectoredSink::new(write_half),
     }
 }
 
@@ -342,6 +365,10 @@ pin_project! {
         fn drop(this: Pin<&mut Self>) {
             let this = this.project();
 
+            // Before the fields drop: dropping `in_flight` fails every pending
+            // request, and a caller woken by that must not read `false`.
+            this.is_stream_closed.store(true, Ordering::Relaxed);
+
             // The read loop flushes on EOF. This covers a connection that closes without one:
             // killed, or its last handle dropped.
             flush_if_tracking(this.tracking_on, this.cache.as_deref());
@@ -361,7 +388,7 @@ pin_project! {
 
 impl<T> PipelineSink<T>
 where
-    T: Stream<Item = RedisResult<Value>> + 'static,
+    T: Stream<Item = ReadItem> + 'static,
 {
     fn new<SinkItem>(
         sink_stream: T,
@@ -373,7 +400,7 @@ where
         progress: Arc<AtomicU64>,
     ) -> Self
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
     {
         PipelineSink {
             sink_stream,
@@ -400,13 +427,30 @@ where
                     // Flush before glide hears about the disconnect and reconnects.
                     let this = self.as_mut().project();
                     flush_if_tracking(this.tracking_on, this.cache.as_deref());
+                    // Before the notification and before `Err` is returned, which
+                    // drops the in-flight senders: neither the notified checker nor a
+                    // woken caller may read `false`.
+                    self.is_stream_closed.store(true, Ordering::Relaxed);
                     // this is the right place to notify about the passive TCP disconnect
                     // In other places we cannot distinguish between the active destruction of MultiplexedConnection and passive disconnect
                     if let Some(disconnect_notifier) = self.as_mut().project().disconnect_notifier {
                         disconnect_notifier.notify_disconnect();
                     }
-                    self.is_stream_closed.store(true, Ordering::Relaxed);
                     return Poll::Ready(Err(()));
+                }
+            };
+            // A read error (the outer `Err`) is fatal to the stream (server
+            // errors arrive as `Value::ServerError`, not `Err`), and `FramedRead`
+            // yields `None` on the next poll. Store before the error reaches a
+            // caller, as at EOF. A reply the codec returns as an error (the inner
+            // `Err`, for a reply nested past the parser's limit) leaves the
+            // stream in sync: the connection stays open and only that reply's
+            // request fails.
+            let item = match item {
+                Ok(reply) => reply,
+                Err(read_error) => {
+                    self.is_stream_closed.store(true, Ordering::Relaxed);
+                    Err(read_error)
                 }
             };
             // A response (or push) arrived from the server: record liveness so
@@ -629,7 +673,7 @@ where
 
 impl<SinkItem, T> Sink<PipelineMessage<SinkItem>> for PipelineSink<T>
 where
-    T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+    T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
 {
     type Error = ();
 
@@ -696,11 +740,17 @@ where
 
         let self_ = self.as_mut().project();
 
+        // A sink error, parked by `poll_ready` or returned by `start_send` below,
+        // ends the driver. The flag is stored before the request is failed, so the
+        // caller it wakes cannot read `false`.
         if let Some(err) = self_.error.take() {
+            self_.is_stream_closed.store(true, Ordering::Relaxed);
             let _ = output.send(Err(err));
             return Err(());
         }
 
+        // The flag is left to the destructor, which runs when this `Err` ends the
+        // driver, so the caller woken here may read `false` until then.
         if *self_.response_sync_lost {
             let err = RedisError::from((
                 crate::ErrorKind::ProtocolDesync,
@@ -729,6 +779,7 @@ where
                 Ok(())
             }
             Err(err) => {
+                self_.is_stream_closed.store(true, Ordering::Relaxed);
                 let _ = output.send(Err(err));
                 Err(())
             }
@@ -745,6 +796,7 @@ where
             .sink_stream
             .poll_flush(cx)
             .map_err(|err| {
+                self.is_stream_closed.store(true, Ordering::Relaxed);
                 self.as_mut().send_result(Err(err));
             })?;
         if flush_result.is_ready() {
@@ -808,7 +860,7 @@ where
         cache: Option<Arc<dyn GlideCache>>,
     ) -> (Self, impl Future<Output = ()>)
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         T: Send + 'static,
         T::Item: Send,
         T::Error: Send,
@@ -838,7 +890,7 @@ where
         buffer_size: usize,
     ) -> (Self, impl Future<Output = ()>)
     where
-        T: Sink<SinkItem, Error = RedisError> + Stream<Item = RedisResult<Value>> + 'static,
+        T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
         T: Send + 'static,
         T::Item: Send,
         T::Error: Send,
@@ -1042,7 +1094,12 @@ where
         self.push_manager.store(Arc::new(push_manager));
     }
 
-    /// Checks if the pipeline is closed.
+    /// Whether the pipeline can no longer carry a request.
+    ///
+    /// Set by the sink before it fails a request on a write error, a read error
+    /// or EOF, and before it notifies the EOF disconnect; by the sink's destructor
+    /// before its in-flight requests are dropped (a driver that exits, is aborted
+    /// or is dropped unfinished); and by [`Self::kill`].
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
     }
@@ -1119,15 +1176,8 @@ impl MultiplexedConnection {
     where
         C: Unpin + AsyncRead + AsyncWrite + Send + 'static,
     {
-        let (read_half, write_half) = ::tokio::io::split(stream);
-        let read_stream = tokio_util::codec::FramedRead::new(read_half, ValueCodec::default())
-            .and_then(|msg| async move { msg });
-        let codec = SplitSinkStream {
-            read: read_stream,
-            write: VectoredSink::new(write_half),
-        };
         let (mut pipeline, driver) = Pipeline::new(
-            codec,
+            codec_over(stream),
             glide_connection_options.disconnect_notifier,
             connection_info.redis.cache.clone(),
         );
@@ -1576,6 +1626,13 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::Duration;
 
+    /// Turns an item a test stream's channel carries into a read-stream item:
+    /// a reply is `Ok(Ok(..))`, and an `Err` is a read error, which ends the
+    /// stream, as from the codec.
+    fn as_read(item: Option<RedisResult<Value>>) -> Option<ReadItem> {
+        item.map(|reply| reply.map(Ok))
+    }
+
     /// A Sink+Stream where poll_ready/poll_flush return Pending when stall flag is set,
     /// simulating a dead TCP connection where the send buffer is full.
     struct StallingSink {
@@ -1585,9 +1642,9 @@ mod tests {
     }
 
     impl Stream for StallingSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.inner_rx).poll_next(cx)
+            Pin::new(&mut self.inner_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -1641,10 +1698,10 @@ mod tests {
     }
 
     impl Stream for ResponseSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.response_rx).poll_next(cx)
+            Pin::new(&mut self.response_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -1765,6 +1822,443 @@ mod tests {
             .await
             .unwrap();
         (connection, command_rx, response_tx, driver)
+    }
+
+    /// A connection that decodes the bytes written to the returned stream end
+    /// through production's codec ([`codec_over`]), without the connection
+    /// setup.
+    async fn connection_over_bytes() -> (
+        MultiplexedConnection,
+        tokio::io::DuplexStream,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let (client_end, server_end) = tokio::io::duplex(64 * 1024);
+        let (pipeline, driver) = Pipeline::new(codec_over(client_end), None, None);
+        let driver = tokio::spawn(driver);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .with_response_timeout(Duration::from_secs(5))
+            .build()
+            .await
+            .unwrap();
+        (connection, server_end, driver)
+    }
+
+    /// Sends `GET key` on a clone of `connection`, fenced or not, and returns
+    /// once `server` has read it (and the fence's `PING`), so requests reach
+    /// the server in the order sent.
+    async fn send_get(
+        connection: &MultiplexedConnection,
+        server: &mut tokio::io::DuplexStream,
+        key: &str,
+        fenced: bool,
+    ) -> tokio::task::JoinHandle<RedisResult<Value>> {
+        use tokio::io::AsyncReadExt;
+        let mut command = crate::cmd("GET");
+        command.arg(key).set_fenced(fenced);
+        // The packed command includes a fenced command's `PING`.
+        let mut sent = vec![0; command.get_packed_command().len()];
+        let connection = connection.clone();
+        let request = tokio::spawn(async move { connection.send_packed_command(&command).await });
+        server.read_exact(&mut sent).await.unwrap();
+        request
+    }
+
+    /// A reply nested past the parser's depth limit fails only its own
+    /// request: the request after it gets its own reply, and the connection
+    /// stays open. A reply exactly at the limit decodes.
+    #[tokio::test]
+    async fn test_too_deep_reply_fails_only_its_own_request() {
+        use tokio::io::AsyncWriteExt;
+        let limit = crate::parser::MAX_RECURSE_DEPTH;
+        for agg in *b"*%~" {
+            let (connection, mut server, driver) = connection_over_bytes().await;
+            let deep = send_get(&connection, &mut server, "deep", false).await;
+            let next = send_get(&connection, &mut server, "next", false).await;
+            let at_limit = send_get(&connection, &mut server, "at_limit", false).await;
+
+            let mut replies = crate::parser::complete_nested(agg, limit + 1);
+            replies.extend_from_slice(b"+OK\r\n");
+            replies.extend_from_slice(&crate::parser::complete_nested(agg, limit));
+            server.write_all(&replies).await.unwrap();
+
+            let err = deep.await.unwrap().unwrap_err();
+            assert_eq!(
+                err.kind(),
+                crate::ErrorKind::ResponseError,
+                "{:?}: {err:?}",
+                agg as char
+            );
+            assert_eq!(next.await.unwrap(), Ok(Value::Okay), "{:?}", agg as char);
+            assert!(at_limit.await.unwrap().is_ok(), "{:?}", agg as char);
+
+            let after = send_get(&connection, &mut server, "after", false).await;
+            server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+            assert_eq!(
+                after.await.unwrap(),
+                Ok(Value::BulkString(b"after".to_vec().into()))
+            );
+            assert!(!driver.is_finished(), "the connection must stay open");
+            assert!(
+                !connection.is_closed(),
+                "the connection must not read closed"
+            );
+        }
+    }
+
+    /// A fenced command whose reply is too deep gets the error once the
+    /// fence's `PONG` (which follows that reply) arrives, and the connection
+    /// stays in sync.
+    #[tokio::test]
+    async fn test_too_deep_reply_to_a_fenced_command_keeps_the_connection_in_sync() {
+        use tokio::io::AsyncWriteExt;
+        let (connection, mut server, driver) = connection_over_bytes().await;
+        let fenced = send_get(&connection, &mut server, "deep", true).await;
+        let mut replies =
+            crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        replies.extend_from_slice(b"+PONG\r\n");
+        server.write_all(&replies).await.unwrap();
+        let err = fenced.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), crate::ErrorKind::ResponseError, "{err:?}");
+
+        let after = send_get(&connection, &mut server, "after", false).await;
+        server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+        assert_eq!(
+            after.await.unwrap(),
+            Ok(Value::BulkString(b"after".to_vec().into()))
+        );
+        assert!(!driver.is_finished(), "the connection must stay open");
+        assert!(
+            !connection.is_closed(),
+            "the connection must not read closed"
+        );
+    }
+
+    /// A too-deep reply anywhere in a batch fails the whole batch, once all of
+    /// its replies have arrived, and the next request gets its own reply: the
+    /// batch takes exactly its own frames. A transaction whose `EXEC` reply is
+    /// too deep fails the same way.
+    #[tokio::test]
+    async fn test_too_deep_reply_in_a_batch_fails_the_batch_and_keeps_the_connection_in_sync() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let deep = crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        let ok = b"+OK\r\n".to_vec();
+        let queued = b"+QUEUED\r\n".to_vec();
+        let mut pipeline = crate::pipe();
+        pipeline.get("a").get("b").get("c");
+        let mut transaction = crate::pipe();
+        transaction.atomic().get("a").get("b");
+        for (case, batch, offset, count, replies) in [
+            ("middle", &pipeline, 0, 3, [&ok, &deep, &ok].as_slice()),
+            ("last", &pipeline, 0, 3, &[&ok, &ok, &deep]),
+            (
+                "transaction",
+                &transaction,
+                3,
+                1,
+                &[&ok, &queued, &queued, &deep],
+            ),
+        ] {
+            let (connection, mut server, driver) = connection_over_bytes().await;
+            let mut sent = vec![0; batch.get_packed_pipeline().len()];
+            let mut sender = connection.clone();
+            let batch = batch.clone();
+            let request =
+                tokio::spawn(
+                    async move { sender.send_packed_commands(&batch, offset, count).await },
+                );
+            server.read_exact(&mut sent).await.unwrap();
+            for reply in replies {
+                server.write_all(reply).await.unwrap();
+            }
+            let err = request.await.unwrap().expect_err(case);
+            assert_eq!(
+                err.kind(),
+                crate::ErrorKind::ResponseError,
+                "{case}: {err:?}"
+            );
+
+            let after = send_get(&connection, &mut server, "after", false).await;
+            server.write_all(b"$5\r\nafter\r\n").await.unwrap();
+            assert_eq!(
+                after.await.unwrap(),
+                Ok(Value::BulkString(b"after".to_vec().into())),
+                "{case}"
+            );
+            assert!(
+                !driver.is_finished(),
+                "{case}: the connection must stay open"
+            );
+            assert!(
+                !connection.is_closed(),
+                "{case}: the connection must not read closed"
+            );
+        }
+    }
+
+    /// A connection whose driver exited on a protocol desync reads closed. The
+    /// driver is spawned and awaited as a caller would, so this also covers the
+    /// drop of the finished driver future.
+    #[tokio::test]
+    async fn desync_failure_marks_the_connection_closed_once_the_driver_exits() {
+        let (connection, mut command_rx, mut response_tx, driver) =
+            connection_over_response_sink(Duration::from_secs(5)).await;
+
+        let fenced = tokio::spawn({
+            let connection = connection.clone();
+            async move {
+                let mut command = crate::cmd("GET");
+                command.arg("key").set_fenced(true);
+                connection.send_packed_command(&command).await
+            }
+        });
+        command_rx
+            .recv()
+            .await
+            .expect("fenced command must be sent");
+        response_tx
+            .try_send(Ok(Value::BulkString(b"value".to_vec().into())))
+            .unwrap();
+        response_tx.try_send(Ok(Value::Okay)).unwrap();
+        let desynced = fenced
+            .await
+            .unwrap()
+            .expect_err("a fence answered with something other than PONG must fail");
+        assert_eq!(desynced.kind(), crate::ErrorKind::ProtocolDesync);
+
+        let next = connection
+            .send_packed_command(&crate::cmd("PING"))
+            .await
+            .expect_err("a command after a desync must fail");
+        assert_eq!(next.kind(), crate::ErrorKind::ProtocolDesync);
+        tokio::time::timeout(Duration::from_secs(5), driver)
+            .await
+            .expect("driver must exit after failing a command on a desynced connection")
+            .expect("driver task must not panic");
+
+        assert!(connection.is_closed());
+    }
+
+    /// A waker that records `flag` the first time it is woken. `oneshot::Sender::send`
+    /// wakes the registered receiver synchronously, so the recorded value is what a
+    /// caller woken by the request's failure would read.
+    struct FlagAtWake {
+        flag: Arc<AtomicBool>,
+        seen: std::sync::Mutex<Option<bool>>,
+    }
+
+    impl std::task::Wake for FlagAtWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.seen
+                .lock()
+                .unwrap()
+                .get_or_insert_with(|| self.flag.load(Ordering::Relaxed));
+        }
+    }
+
+    fn noop_context() -> Context<'static> {
+        Context::from_waker(futures_util::task::noop_waker_ref())
+    }
+
+    /// One request sent to a `PipelineSink` driven by hand, with `FlagAtWake`
+    /// registered on its reply.
+    struct SentRequest {
+        sent: Result<(), ()>,
+        reply: oneshot::Receiver<RedisResult<Value>>,
+        at_wake: Arc<FlagAtWake>,
+    }
+
+    impl SentRequest {
+        fn new<T, SinkItem>(sink_stream: T, input: SinkItem) -> (Pin<Box<PipelineSink<T>>>, Self)
+        where
+            T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
+        {
+            let is_stream_closed = Arc::new(AtomicBool::new(false));
+            let mut sink = Box::pin(PipelineSink::new::<SinkItem>(
+                sink_stream,
+                Arc::new(ArcSwap::new(Arc::new(PushManager::default()))),
+                None,
+                is_stream_closed.clone(),
+                None,
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicU64::new(0)),
+            ));
+            assert!(matches!(
+                sink.as_mut().poll_ready(&mut noop_context()),
+                Poll::Ready(Ok(()))
+            ));
+
+            let (output, mut reply) = oneshot::channel();
+            let at_wake = Arc::new(FlagAtWake {
+                flag: is_stream_closed,
+                seen: std::sync::Mutex::new(None),
+            });
+            let reply_waker = std::task::Waker::from(at_wake.clone());
+            assert!(
+                Pin::new(&mut reply)
+                    .poll(&mut Context::from_waker(&reply_waker))
+                    .is_pending(),
+                "the reply waker must be registered before the request is failed"
+            );
+
+            let sent = sink.as_mut().start_send(PipelineMessage {
+                input,
+                output,
+                pipeline_response_count: None,
+                is_transaction: false,
+                is_fenced: false,
+                asking: false,
+            });
+            (
+                sink,
+                Self {
+                    sent,
+                    reply,
+                    at_wake,
+                },
+            )
+        }
+
+        fn assert_closed_at_wake(&self) {
+            assert_eq!(
+                *self.at_wake.seen.lock().unwrap(),
+                Some(true),
+                "the caller woken by the failure must read is_closed() == true"
+            );
+        }
+
+        fn assert_failed_after_closed(mut self) {
+            assert!(
+                matches!(self.reply.try_recv(), Ok(Err(_))),
+                "the request must be answered with an error"
+            );
+            self.assert_closed_at_wake();
+        }
+
+        fn assert_dropped_after_closed(mut self) {
+            assert!(
+                matches!(
+                    self.reply.try_recv(),
+                    Err(oneshot::error::TryRecvError::Closed)
+                ),
+                "the request's reply sender must be dropped unanswered"
+            );
+            self.assert_closed_at_wake();
+        }
+    }
+
+    fn ping() -> crate::cmd::SendBuf {
+        crate::cmd::SendBuf::from(crate::cmd("PING").get_packed_command())
+    }
+
+    /// A driver dropped unfinished fails its in-flight requests by dropping their
+    /// reply senders, with no error path run first.
+    #[test]
+    fn dropped_sink_marks_closed_before_in_flight_requests_are_failed() {
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        let (sink, request) = SentRequest::new(
+            ResponseSink {
+                command_tx,
+                response_rx,
+            },
+            ping(),
+        );
+        assert!(request.sent.is_ok(), "the request must be in flight");
+
+        drop(sink);
+
+        request.assert_dropped_after_closed();
+    }
+
+    /// `ResponseSink::poll_ready` is always ready, so the failure comes from
+    /// `start_send`.
+    #[test]
+    fn start_send_failure_marks_closed_before_the_request_is_failed() {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        drop(command_rx);
+        let (_sink, request) = SentRequest::new(
+            ResponseSink {
+                command_tx,
+                response_rx,
+            },
+            ping(),
+        );
+
+        assert!(request.sent.is_err(), "the sink error must end the driver");
+        request.assert_failed_after_closed();
+    }
+
+    /// `StallingSink::poll_ready` fails once its receiver is gone, so the error is
+    /// parked in `PipelineSink::error` and taken by `start_send`.
+    #[test]
+    fn poll_ready_failure_marks_closed_before_the_request_is_failed() {
+        let (inner_tx, inner_rx) = futures_mpsc::channel(1);
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        drop(inner_rx);
+        let (_sink, request) = SentRequest::new(
+            StallingSink {
+                stall: Arc::new(AtomicBool::new(false)),
+                inner_tx,
+                inner_rx: response_rx,
+            },
+            crate::cmd("PING").get_packed_command(),
+        );
+
+        assert!(request.sent.is_err(), "the sink error must end the driver");
+        request.assert_failed_after_closed();
+    }
+
+    /// The write fails in `poll_flush`, when `VectoredSink` drains its queue into
+    /// a stream whose peer is gone, so the request is in flight by then.
+    #[test]
+    fn flush_failure_marks_closed_before_the_request_is_failed() {
+        let (ours, peer) = tokio::io::duplex(64);
+        drop(peer);
+        let (mut sink, request) = SentRequest::new(
+            SplitSinkStream {
+                read: stream::pending(),
+                write: VectoredSink::new(ours),
+            },
+            ping(),
+        );
+        assert!(request.sent.is_ok(), "the request must be in flight");
+
+        let flushed = sink.as_mut().poll_flush(&mut noop_context());
+
+        assert!(
+            matches!(flushed, Poll::Ready(Err(()))),
+            "the flush error must end the driver"
+        );
+        request.assert_failed_after_closed();
+    }
+
+    /// `ResponseSink`'s stream does not end after an `Err` item, so the only store
+    /// that can run here is the one in `poll_read`'s error arm.
+    #[test]
+    fn read_error_marks_closed_before_the_request_is_failed() {
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (mut response_tx, response_rx) = futures_mpsc::channel(1);
+        let (mut sink, request) = SentRequest::new(
+            ResponseSink {
+                command_tx,
+                response_rx,
+            },
+            ping(),
+        );
+        assert!(request.sent.is_ok(), "the request must be in flight");
+        response_tx
+            .try_send(Err(RedisError::from(std::io::Error::from(
+                std::io::ErrorKind::ConnectionReset,
+            ))))
+            .unwrap();
+
+        assert!(sink.as_mut().poll_read(&mut noop_context()).is_pending());
+
+        request.assert_failed_after_closed();
     }
 
     fn asking_get(key: &str, fenced: bool) -> Cmd {
@@ -2307,6 +2801,54 @@ mod tests {
         }
     }
 
+    /// Records the closed flag at the moment the disconnect is notified.
+    #[derive(Clone)]
+    struct ClosedAtNotify {
+        flag: Arc<std::sync::OnceLock<Arc<AtomicBool>>>,
+        seen: Arc<std::sync::Mutex<Option<bool>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl DisconnectNotifier for ClosedAtNotify {
+        fn notify_disconnect(&mut self) {
+            let closed = self.flag.get().unwrap().load(Ordering::Relaxed);
+            *self.seen.lock().unwrap() = Some(closed);
+        }
+
+        async fn wait_for_disconnect_with_timeout(&self, _max_wait: &Duration) {}
+
+        fn clone_box(&self) -> Box<dyn DisconnectNotifier> {
+            Box::new(self.clone())
+        }
+    }
+
+    /// The notification wakes glide's connection checker, which reconnects only if
+    /// it reads the connection as closed.
+    #[tokio::test]
+    async fn closed_flag_is_set_before_the_disconnect_is_notified() {
+        let flag = Arc::new(std::sync::OnceLock::new());
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let notifier: Box<dyn DisconnectNotifier> = Box::new(ClosedAtNotify {
+            flag: flag.clone(),
+            seen: seen.clone(),
+        });
+        let (command_tx, _command_rx) = mpsc::unbounded_channel();
+        let (response_tx, response_rx) = futures_mpsc::channel(1);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, Some(notifier), None);
+        flag.set(pipeline.is_stream_closed.clone()).unwrap();
+        let driver = tokio::spawn(driver);
+
+        // The server closes the connection.
+        drop(response_tx);
+        driver.await.unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+    }
+
     #[tokio::test]
     async fn test_cache_flushed_before_disconnect_is_notified() {
         let cache = new_lru_cache(CacheConfig {
@@ -2459,9 +3001,9 @@ mod tests {
     }
 
     impl Stream for MockServerSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            self.get_mut().resp_rx.poll_recv(cx)
+            self.get_mut().resp_rx.poll_recv(cx).map(as_read)
         }
     }
 
@@ -2601,9 +3143,9 @@ mod tests {
     }
 
     impl Stream for DeadlockProneStream {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.inner_rx).poll_next(cx)
+            Pin::new(&mut self.inner_rx).poll_next(cx).map(as_read)
         }
     }
 
@@ -3193,9 +3735,9 @@ mod tests {
     }
 
     impl Stream for ReadProgressSink {
-        type Item = RedisResult<Value>;
+        type Item = ReadItem;
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            Pin::new(&mut self.resp_rx).poll_next(cx)
+            Pin::new(&mut self.resp_rx).poll_next(cx).map(as_read)
         }
     }
 

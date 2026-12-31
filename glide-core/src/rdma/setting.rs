@@ -109,7 +109,7 @@ pub enum RdmaUnavailable {
 pub enum IncompatibleSetting {
     /// Compression is enabled.
     Compression,
-    /// `lazy_connect` is set.
+    /// `lazy_connect` or `connect_in_background` is set.
     LazyConnect,
     /// The client is in read-only mode.
     ReadOnly,
@@ -128,7 +128,7 @@ impl std::fmt::Display for IncompatibleSetting {
                 "compression: an RDMA read transfers stored bytes directly and does \
                  not decompress them. Use separate clients, one per feature."
             }
-            Self::LazyConnect => "lazy_connect yet.",
+            Self::LazyConnect => "lazy_connect or connect_in_background yet.",
             Self::ReadOnly => {
                 "read-only mode: the transfer commands are not recognised as readonly \
                  commands, so a read-only client rejects them. RDMA transfers run \
