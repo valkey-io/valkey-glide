@@ -102,7 +102,7 @@ function slotForKey(key: Buffer): number {
     return crc % 16384;
 }
 
-// ─── Acquire Errors ──────────────────────────────────────────────────────────
+// ─── Scope Errors ────────────────────────────────────────────────────────────
 
 /**
  * The native `scopeAcquire` and `scopeExecute` rejections carry the core's

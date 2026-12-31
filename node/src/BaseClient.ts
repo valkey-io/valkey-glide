@@ -10532,7 +10532,7 @@ export class BaseClient {
      *     Default: 5000.
      * @returns A new {@link IsolatedScope}.
      * @throws {TimeoutError} if no scope became available within `timeoutMs`.
-     * @throws {ClosingError} if the client was closed while waiting.
+     * @throws {ClosingError} if the client is closed, or was closed while waiting.
      * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
      */
     public async scopedConnection(
