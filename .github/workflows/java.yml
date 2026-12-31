@@ -221,9 +221,12 @@ jobs:
                   path: |
                       ~/.gradle/caches
                       ~/.gradle/wrapper
-                  key: ${{ runner.os }}-gradle-${{ hashFiles('java/**/*.gradle*', 'java/**/gradle-wrapper.properties') }}
+                  # actions/cache stores paths relative to the workspace, and self-hosted runners keep
+                  # the workspace at a different depth below HOME than GitHub-hosted ones. A shared key
+                  # restores the other kind's entry outside ~/.gradle, so Gradle starts cold.
+                  key: ${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-gradle-${{ hashFiles('java/**/*.gradle*', 'java/**/gradle-wrapper.properties') }}
                   restore-keys: |
-                      ${{ runner.os }}-gradle-
+                      ${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-gradle-
 
             - uses: ./.github/actions/setup-dns-tests
               with:
@@ -355,9 +358,12 @@ jobs:
                   path: |
                       ~/.gradle/caches
                       ~/.gradle/wrapper
-                  key: ${{ runner.os }}-gradle-${{ hashFiles('java/**/*.gradle*', 'java/**/gradle-wrapper.properties') }}
+                  # actions/cache stores paths relative to the workspace, and self-hosted runners keep
+                  # the workspace at a different depth below HOME than GitHub-hosted ones. A shared key
+                  # restores the other kind's entry outside ~/.gradle, so Gradle starts cold.
+                  key: ${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-gradle-${{ hashFiles('java/**/*.gradle*', 'java/**/gradle-wrapper.properties') }}
                   restore-keys: |
-                      ${{ runner.os }}-gradle-
+                      ${{ runner.os }}-${{ runner.arch }}-${{ runner.environment }}-gradle-
 
             - name: Test pubsub
               working-directory: java
@@ -533,6 +539,9 @@ jobs:
               run: |
                   # Set environment variable to indicate container environment for Gradle
                   echo "GLIDE_CONTAINER_BUILD=true" >> "$GITHUB_ENV"
+                  # Java reads user.home from /etc/passwd (/root), not from HOME (/github/home), so
+                  # Gradle would use /root/.gradle while actions/cache saves and restores ~/.gradle.
+                  echo "GRADLE_USER_HOME=$HOME/.gradle" >> "$GITHUB_ENV"
                   if [[ "${{ matrix.host.OS }}" == "amazon-linux" ]]; then
                     yum update -y
                     # AL2023 uses different package naming for Java 8 vs 11+
@@ -556,7 +565,8 @@ jobs:
                     echo "org.gradle.java.installations.auto-download=false" >> ~/.gradle/gradle.properties
                     echo IMAGE=amazonlinux:latest | sed -r 's/:/-/g' >> "$GITHUB_ENV"
                   elif [[ "$TARGET" == *"musl"* ]]; then
-                    apk add openjdk${{matrix.java}} git bash
+                    # GNU tar: actions/cache passes -P, which BusyBox tar rejects, so no cache restores or saves without it.
+                    apk add openjdk${{matrix.java}} git bash tar
                     # Temporarily installing openjdk11 because of issue: https://github.com/valkey-io/valkey-glide/issues/4664
                     apk add openjdk11
                     export JAVA_HOME=/usr/lib/jvm/java-${{matrix.java}}-openjdk
@@ -608,7 +618,6 @@ jobs:
                   key: ${{ runner.os }}-gradle-container-${{ hashFiles('java/**/*.gradle*', 'java/**/gradle-wrapper.properties') }}
                   restore-keys: |
                       ${{ runner.os }}-gradle-container-
-                      ${{ runner.os }}-gradle-
 
             - name: Build java wrapper
               working-directory: java
