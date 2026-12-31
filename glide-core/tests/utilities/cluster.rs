@@ -147,7 +147,7 @@ impl RedisCluster {
         shards: Option<u16>,
         replicas: Option<u16>,
     ) -> RedisCluster {
-        Self::new_with_tls_paths(use_tls, conn_info, shards, replicas, None)
+        Self::new_with_tls_paths(use_tls, conn_info, shards, replicas, None, false)
     }
 
     pub fn new_with_tls(
@@ -155,7 +155,24 @@ impl RedisCluster {
         replicas: u16,
         tls_paths: Option<super::TlsFilePaths>,
     ) -> RedisCluster {
-        Self::new_with_tls_paths(true, &None, Some(shards), Some(replicas), tls_paths)
+        Self::new_with_tls_paths(true, &None, Some(shards), Some(replicas), tls_paths, false)
+    }
+
+    /// Like [`Self::new_with_tls`], but every node requires a client certificate
+    /// signed by the CA in `tls_paths` (`--tls-auth-clients yes`).
+    pub fn new_with_mtls(
+        shards: u16,
+        replicas: u16,
+        tls_paths: super::TlsFilePaths,
+    ) -> RedisCluster {
+        Self::new_with_tls_paths(
+            true,
+            &None,
+            Some(shards),
+            Some(replicas),
+            Some(tls_paths),
+            true,
+        )
     }
 
     fn new_with_tls_paths(
@@ -164,8 +181,12 @@ impl RedisCluster {
         shards: Option<u16>,
         replicas: Option<u16>,
         tls_paths: Option<super::TlsFilePaths>,
+        tls_auth_clients: bool,
     ) -> RedisCluster {
         let mut script_args = vec!["start", "--cluster-mode"];
+        if tls_auth_clients {
+            script_args.push("--tls-auth-clients");
+        }
         let shards_num: String;
         let replicas_num: String;
         if let Some(shards) = shards {
