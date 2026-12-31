@@ -174,11 +174,11 @@ where
                 ))?;
 
                 if !err_msg.contains("wrong number of arguments for 'auth' command") {
-                    // Keep the server's reason, such as WRONGPASS.
+                    // Keep the server's reply, such as WRONGPASS.
                     fail!((
                         ErrorKind::AuthenticationFailed,
                         "Password authentication failed",
-                        err_msg.to_string(),
+                        e.to_string(),
                     ));
                 }
 
@@ -205,6 +205,12 @@ where
     if connection_info.db != 0 {
         match cmd("SELECT").arg(connection_info.db).query_async(con).await {
             Ok(Value::Okay) => (),
+            // Keep the server's reply, such as NOAUTH.
+            Err(e) => fail!((
+                ErrorKind::ResponseError,
+                "Redis server refused to switch database",
+                e.to_string(),
+            )),
             _ => fail!((
                 ErrorKind::ResponseError,
                 "Redis server refused to switch database"
@@ -220,6 +226,11 @@ where
             .await
         {
             Ok(Value::Okay) => {}
+            Err(e) => fail!((
+                ErrorKind::ResponseError,
+                "Redis server refused to set client name",
+                e.to_string(),
+            )),
             _ => fail!((
                 ErrorKind::ResponseError,
                 "Redis server refused to set client name"

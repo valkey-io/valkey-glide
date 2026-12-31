@@ -223,7 +223,7 @@ mod auth {
         let err = connection_should_fail.err().unwrap();
         assert!(err
             .to_string()
-            .contains("Password authentication failed- AuthenticationFailed"));
+            .contains("Password authentication failed - AuthenticationFailed: WRONGPASS"));
 
         // Kill the connection to force reconnection
         let mut management_conn = Connection::Cluster(management_connection);
