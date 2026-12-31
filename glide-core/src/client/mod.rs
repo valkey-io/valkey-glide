@@ -2121,11 +2121,11 @@ impl Client {
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());
         let name = name_bytes(&cmd_name);
-        // An EXEC that runs queued connection-state commands keeps the errors in
-        // its reply, so each command is matched to its own reply. Set on every
-        // dispatch and cleared after it, so a `Cmd` sent again doesn't keep it.
-        let keeps_exec_replies =
-            name == b"EXEC" && !self.lock_queued_state_changes().pending.is_empty();
+        // A raw EXEC keeps the errors in its reply, so each queued
+        // connection-state command is matched to its own reply, even one whose
+        // QUEUED reply is read after the EXEC is sent. Set on every dispatch and
+        // cleared after it, so a `Cmd` sent again doesn't keep it.
+        let keeps_exec_replies = name == b"EXEC";
         cmd.set_keep_nested_errors(keeps_exec_replies);
         let clear_unless_answered =
             ends_raw_transaction(name).then(|| ClearQueuedUnlessAnswered::new(&self.shared));

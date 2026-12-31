@@ -9985,7 +9985,7 @@ pub(crate) mod shared_client_tests {
 
     /// A queued `SELECT` whose reply core reads only after its `EXEC` is sent,
     /// as when a caller sends both without awaiting the first, is recorded from
-    /// the `EXEC` reply.
+    /// the `EXEC` reply, even when another queued command fails at `EXEC`.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -10001,14 +10001,23 @@ pub(crate) mod shared_client_tests {
                 let mut client = test_basics.client.clone();
                 async move { client.send_command(&mut cmd, None).await }
             };
+            send(&["SET", "k", "v"]).await.expect("SET");
             assert_eq!(send(&["MULTI"]).await, Ok(Value::Okay));
+            // Fails at EXEC, so the EXEC reply holds an error.
+            send(&["LPUSH", "k", "x"]).await.expect("LPUSH is queued");
             let mut select = std::pin::pin!(send(&["SELECT", "5"]));
             let mut exec = std::pin::pin!(send(&["EXEC"]));
             // One poll each writes the command and leaves its reply unread.
             assert!(select.as_mut().now_or_never().is_none());
             assert!(exec.as_mut().now_or_never().is_none());
             assert_eq!(select.await, Ok(Value::SimpleString("QUEUED".to_string())));
-            assert_eq!(exec.await, Ok(Value::Array(vec![Value::Okay])));
+            let reply = exec.await;
+            assert!(
+                reply
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("WRONGTYPE")),
+                "expected EXEC to fail with WRONGTYPE, got {reply:?}"
+            );
             assert_eq!(test_basics.client.current_database(), 5);
         });
     }
