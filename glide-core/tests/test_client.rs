@@ -386,6 +386,26 @@ pub(crate) mod shared_client_tests {
         .await;
     }
 
+    /// Pauses every client on every node for 500 ms, so a command sent next
+    /// outlasts the default request timeout and runs once the pause ends.
+    async fn pause_all_clients(server: &BackingServer) {
+        let mut admin = create_client(
+            server,
+            TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut pause = cmd("CLIENT");
+        pause.arg(&["PAUSE", "500", "ALL"]);
+        let all_nodes = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
+        admin
+            .send_command(&mut pause, Some(all_nodes))
+            .await
+            .unwrap();
+    }
+
     /// How a batch fails as a whole, though the server ran its commands.
     #[derive(Clone, Copy, Debug)]
     enum WholeBatchFailure {
@@ -475,22 +495,7 @@ pub(crate) mod shared_client_tests {
                     None
                 }
                 WholeBatchFailure::Timeout => {
-                    let mut admin = create_client(
-                        &test_basics.server,
-                        TestConfiguration {
-                            shared_server: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                    let mut pause = cmd("CLIENT");
-                    pause.arg(&["PAUSE", "500", "ALL"]);
-                    let all_nodes =
-                        RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
-                    admin
-                        .send_command(&mut pause, Some(all_nodes))
-                        .await
-                        .unwrap();
+                    pause_all_clients(&test_basics.server).await;
                     pipeline.add_command(cmd("PING"));
                     // The default request timeout, which the pause outlasts. The
                     // cluster test client has a longer one.
@@ -636,17 +641,7 @@ pub(crate) mod shared_client_tests {
                 }
                 NotRun::QueuedInRawMulti => {
                     client.send_command(&mut cmd("MULTI"), None).await.unwrap();
-                    let mut admin = create_client(
-                        &test_basics.server,
-                        TestConfiguration {
-                            shared_server: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                    let mut pause = cmd("CLIENT");
-                    pause.arg(&["PAUSE", "500", "ALL"]);
-                    admin.send_command(&mut pause, None).await.unwrap();
+                    pause_all_clients(&test_basics.server).await;
                     pipeline.add_command(cmd("CLIENT").arg("SETNAME").arg("changed").clone());
                     pipeline.add_command(cmd("PING"));
                     let result = client
@@ -745,22 +740,7 @@ pub(crate) mod shared_client_tests {
                     if matches!(failure, FailedChange::TimeoutInRawMulti) {
                         client.send_command(&mut cmd("MULTI"), None).await.unwrap();
                     }
-                    let mut admin = create_client(
-                        &test_basics.server,
-                        TestConfiguration {
-                            shared_server: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                    let mut pause = cmd("CLIENT");
-                    pause.arg(&["PAUSE", "500", "ALL"]);
-                    let all_nodes =
-                        RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
-                    admin
-                        .send_command(&mut pause, Some(all_nodes))
-                        .await
-                        .unwrap();
+                    pause_all_clients(&test_basics.server).await;
                     let result = client.send_command(&mut change, None).await;
                     assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
                 }
@@ -857,17 +837,7 @@ pub(crate) mod shared_client_tests {
                 }
                 ChangeNotRun::QueuedInRawMulti => {
                     client.send_command(&mut cmd("MULTI"), None).await.unwrap();
-                    let mut admin = create_client(
-                        &test_basics.server,
-                        TestConfiguration {
-                            shared_server: true,
-                            ..Default::default()
-                        },
-                    )
-                    .await;
-                    let mut pause = cmd("CLIENT");
-                    pause.arg(&["PAUSE", "500", "ALL"]);
-                    admin.send_command(&mut pause, None).await.unwrap();
+                    pause_all_clients(&test_basics.server).await;
                     let result = client.send_command(cmd("SELECT").arg(5), None).await;
                     assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
                     wait_until_ready(&client).await;
