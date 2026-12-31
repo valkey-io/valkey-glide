@@ -139,18 +139,6 @@ describe("IsolatedScope", () => {
     );
 
     it(
-        "acquire on a closed client throws ClosingError",
-        async () => {
-            const closed = await GlideClient.createClient(config);
-            closed.close();
-            await expect(IsolatedScope.acquire(closed)).rejects.toThrow(
-                ClosingError,
-            );
-        },
-        TIMEOUT,
-    );
-
-    it(
         "GET and SET",
         async () => {
             const scope = await IsolatedScope.acquire(client, connReqBytes);
@@ -484,13 +472,16 @@ describe("IsolatedScope", () => {
         TIMEOUT,
     );
 
-    it(
-        "scopedConnection() on a closed client rejects with ClosingError",
-        async () => {
+    it.each<[string, (c: GlideClient) => Promise<IsolatedScope>]>([
+        ["scopedConnection()", (c) => c.scopedConnection()],
+        ["IsolatedScope.acquire()", (c) => IsolatedScope.acquire(c)],
+    ])(
+        "%s on a closed client rejects with ClosingError",
+        async (_, acquire) => {
             const closedClient = await GlideClient.createClient(config);
             closedClient.close();
 
-            const attempt = closedClient.scopedConnection();
+            const attempt = acquire(closedClient);
             await expect(attempt).rejects.toBeInstanceOf(ClosingError);
         },
         TIMEOUT,
