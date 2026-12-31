@@ -198,6 +198,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     private volatile GlideClient glideClient; // Changed from final to volatile for lazy init
     private volatile boolean broken;
     private final boolean isPooled;
+    private volatile boolean loginChanged;
     private volatile String resourceId; // Changed from final to volatile for lazy init
     private final JedisClientConfig config;
 
@@ -933,33 +934,54 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Authenticate with the server.
+     * Authenticate with the server, keeping the credentials across reconnects until the next AUTH.
+     * Pooled connections get the pool's login back when they are returned.
      *
      * @param password the password
      * @return "OK" if successful
+     * @throws JedisException if the server rejects the credentials or the connection fails
      */
     public String auth(String password) {
-        checkNotClosed();
-        // TO DO: GLIDE handles auth differently. This is a placeholder for runtime authentication.
-        // In case of Glide, the auth is set in  ServerCredentials.
-        // Will need to call the constructor again for this to work.
-
-        return "OK";
+        return sendAuth("AUTH", password);
     }
 
     /**
-     * Authenticate with username and password.
+     * Authenticate with username and password, keeping the user across reconnects until the next
+     * AUTH. Pooled connections get the pool's login back when they are returned.
      *
      * @param user the username
      * @param password the password
      * @return "OK" if successful
+     * @throws JedisException if the server rejects the credentials or the connection fails
      */
     public String auth(String user, String password) {
+        return sendAuth("AUTH", user, password);
+    }
+
+    /**
+     * Sends AUTH. On a pooled connection, a success is undone when the pool takes the connection
+     * back, and a failure without a server error reply marks it broken, since the AUTH may still have
+     * been applied.
+     */
+    private String sendAuth(String... args) {
         checkNotClosed();
-        // TO DO: GLIDE handles auth differently. This is a placeholder for runtime authentication.
-        // In case of Glide, the auth is set in  ServerCredentials.
-        // Will need to call the constructor again for this to work.
-        return "OK";
+        boolean outcomeKnown = false;
+        try {
+            String reply =
+                    executeCommandWithGlide("AUTH", () -> (String) glideClient.customCommand(args).get());
+            outcomeKnown = true;
+            if (isPooled) {
+                loginChanged = true;
+            }
+            return reply;
+        } catch (JedisException e) {
+            outcomeKnown = e.getCause() instanceof RequestException;
+            throw e;
+        } finally {
+            if (isPooled && !outcomeKnown) {
+                broken = true;
+            }
+        }
     }
 
     /**
@@ -1418,6 +1440,36 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         if (glideClient != null) {
             glideClient.close();
         }
+    }
+
+    /**
+     * Sends AUTH with the pool's credentials if a successful {@code auth()} moved the connection off
+     * them. glide-core keeps them for reconnects, as it does after any successful AUTH.
+     *
+     * @param poolConfig the configuration the pool logs in with
+     * @throws JedisException if the pool has no password or the AUTH fails
+     */
+    void restorePoolLogin(JedisClientConfig poolConfig) {
+        if (!loginChanged) {
+            return;
+        }
+        String user = poolConfig.getUser();
+        String password = poolConfig.getPassword();
+        if (password == null || password.isEmpty()) {
+            throw new JedisException("The pool has no password to restore its login after AUTH");
+        }
+        boolean hasUser = user != null && !user.isEmpty();
+        String[] args =
+                hasUser ? new String[] {"AUTH", user, password} : new String[] {"AUTH", password};
+        try {
+            glideClient.customCommand(args).get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new JedisException("AUTH failed", e);
+        } catch (ExecutionException e) {
+            throw new JedisException("AUTH failed", e);
+        }
+        loginChanged = false;
     }
 
     /**

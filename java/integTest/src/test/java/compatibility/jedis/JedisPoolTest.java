@@ -308,6 +308,37 @@ public class JedisPoolTest {
     }
 
     @Test
+    void pool_restores_login_after_auth() {
+        String suffix = UUID.randomUUID().toString().replace("-", "");
+        String poolUser = "pooluser_" + suffix;
+        String otherUser = "otheruser_" + suffix;
+        String password = UUID.randomUUID().toString();
+        GenericObjectPoolConfig<Jedis> poolConfig = new GenericObjectPoolConfig<>();
+        poolConfig.setMaxTotal(1); // both borrowers get the same pooled connection
+        try (Jedis admin = new Jedis(valkeyHost, valkeyPort)) {
+            try {
+                admin.aclSetUser(poolUser, "on", ">" + password, "+@all", "~*");
+                admin.aclSetUser(otherUser, "on", ">" + password, "+@all", "~*");
+                try (JedisPool pool =
+                        new JedisPool(poolConfig, valkeyHost, valkeyPort, poolUser, password)) {
+                    Jedis first;
+                    try (Jedis jedis = pool.getResource()) {
+                        first = jedis;
+                        jedis.auth(otherUser, password);
+                        assertEquals(otherUser, jedis.aclWhoAmI(), "verify: auth() switched the user");
+                    }
+                    try (Jedis jedis = pool.getResource()) {
+                        assertSame(first, jedis, "verify: the connection is lent again after auth()");
+                        assertEquals(poolUser, jedis.aclWhoAmI(), "verify: auth() is undone on return");
+                    }
+                }
+            } finally {
+                admin.aclDelUser(poolUser, otherUser);
+            }
+        }
+    }
+
+    @Test
     void pool_returnBrokenResource_directly_invalidates_borrowed_connection() {
         try (JedisPool pool = new JedisPool(valkeyHost, valkeyPort)) {
             Jedis jedis = pool.getResource();
