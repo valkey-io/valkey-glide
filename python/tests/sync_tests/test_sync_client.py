@@ -13763,7 +13763,7 @@ class TestSyncScripts:
                 assert "role:master" in info
 
                 # Execute failover — returns OK immediately
-                result = client.failover()
+                result = client.failover(timeout=10000)
                 assert result == OK
 
                 # Wait for role to change to slave (failover completed)

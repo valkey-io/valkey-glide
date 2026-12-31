@@ -13648,7 +13648,7 @@ class TestScripts:
                 assert "role:master" in info
 
                 # Execute failover — returns OK immediately
-                result = await client.failover()
+                result = await client.failover(timeout=10000)
                 assert result == OK
 
                 # Wait for role to change to slave (failover completed)

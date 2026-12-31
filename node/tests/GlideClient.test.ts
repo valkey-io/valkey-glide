@@ -2704,7 +2704,7 @@ describe("GlideClient", () => {
                 expect(info).toContain("role:master");
 
                 // Execute failover — returns OK immediately
-                const result = await client.failover();
+                const result = await client.failover({ timeout: 10000 });
                 expect(result).toBe("OK");
 
                 // Wait for role to change to slave (failover completed)

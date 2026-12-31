@@ -2227,7 +2227,7 @@ public class CommandTests {
                 waitForRole(client, "master");
 
                 // FAILOVER with a timeout should succeed (returns OK immediately)
-                String result = client.failover().get();
+                String result = client.failover(FailoverOptions.timeout(10000)).get();
                 assertEquals(OK, result);
 
                 waitForRole(client, "slave");
