@@ -127,6 +127,7 @@ import glide.api.models.commands.stream.StreamTrimOptions.MinId;
 import glide.api.models.configuration.ProtocolVersion;
 import glide.api.models.configuration.RequestRoutingConfiguration;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotKeyRoute;
+import glide.api.models.exceptions.ExecAbortException;
 import glide.api.models.exceptions.RequestException;
 import glide.utils.Java8Utils;
 import java.time.Instant;
@@ -18585,6 +18586,31 @@ public class SharedCommandTests {
                         : ((GlideClient) client).exec((Batch) batch, true, (BatchOptions) options2).get();
 
         assertEquals(1, result.length);
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void batch_aborted_at_queue_time(BaseClient client) {
+        // The server rejects SET without a value while queueing, so EXEC runs nothing.
+        String[] setWithoutValue = {"SET", UUID.randomUUID().toString()};
+
+        ExecutionException exception =
+                assertThrows(
+                        ExecutionException.class,
+                        () -> {
+                            if (client instanceof GlideClusterClient) {
+                                ((GlideClusterClient) client)
+                                        .exec(new ClusterBatch(true).customCommand(setWithoutValue), false)
+                                        .get();
+                            } else {
+                                ((GlideClient) client)
+                                        .exec(new Batch(true).customCommand(setWithoutValue), false)
+                                        .get();
+                            }
+                        });
+        assertInstanceOf(ExecAbortException.class, exception.getCause());
+        assertTrue(exception.getCause().getMessage().contains("wrong number of arguments"));
     }
 
     @SneakyThrows

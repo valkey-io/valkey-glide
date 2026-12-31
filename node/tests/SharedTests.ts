@@ -26,6 +26,7 @@ import {
     ConditionalChange,
     Decoder,
     ElementAndScore,
+    ExecAbortError,
     ExpireOptions,
     FlushMode,
     GeoUnit,
@@ -14289,6 +14290,31 @@ export function runBaseTests(config: {
                       });
 
                 expect(result?.length).toBe(1);
+            }, protocol);
+        },
+        config.timeout,
+    );
+
+    it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
+        `batch aborted at queue time test_%p`,
+        async (protocol) => {
+            await runTest(async (client: BaseClient) => {
+                // The server rejects SET without a value while queueing, so EXEC runs nothing.
+                const setWithoutValue = ["SET", getRandomKey()];
+                const exec =
+                    client instanceof GlideClusterClient
+                        ? client.exec(
+                              new ClusterBatch(true).customCommand(
+                                  setWithoutValue,
+                              ),
+                              false,
+                          )
+                        : (client as GlideClient).exec(
+                              new Batch(true).customCommand(setWithoutValue),
+                              false,
+                          );
+                await expect(exec).rejects.toThrow(ExecAbortError);
+                await expect(exec).rejects.toThrow("wrong number of arguments");
             }, protocol);
         },
         config.timeout,
