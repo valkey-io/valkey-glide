@@ -36,8 +36,9 @@ class ClientSideCache:
     uses Time-To-Live (TTL) based expiration, where entries are automatically
     removed after a specified duration.
 
-    Cached entries expire based on TTL. Server-side key changes are not propagated
-    to the cache, so values may become stale before TTL expires.
+    By default, cached entries expire based on TTL only, so values may become stale
+    if updated on the server before the TTL expires. To have the server invalidate
+    entries when keys change, enable ``server_assisted``.
     Expiration is lazy — entries are removed when accessed after their TTL, not
     proactively in the background.
     Supported read commands: GET, MGET, HGETALL, SMEMBERS. An MGET response may
@@ -93,6 +94,11 @@ class ClientSideCache:
                 When enabled, GLIDE sends CLIENT TRACKING ON BCAST during connection setup
                 and the server sends invalidation messages when tracked keys are modified.
                 Requires RESP3 protocol.
+                ElastiCache Serverless does not support CLIENT TRACKING, so client creation
+                fails if this is enabled there. Without invalidation, a cached value can be
+                stale for up to ``entry_ttl_ms`` after the key changes on the server, so
+                choose a TTL no longer than the staleness you can accept. With an
+                ``entry_ttl_ms`` of 0, entries are never refreshed until evicted.
 
         Returns:
             ClientSideCache: A new ClientSideCache instance.
