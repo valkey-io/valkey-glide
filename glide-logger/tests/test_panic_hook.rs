@@ -17,6 +17,8 @@ use std::{
 fn panic_hook_logs_the_panic_and_its_location() {
     static PREVIOUS_HOOK_RAN: AtomicBool = AtomicBool::new(false);
     let dir = std::env::temp_dir().join(format!("glide-panic-hook-{}", std::process::id()));
+    // A run that was killed with the same process id must not leave a log line behind for us.
+    let _ = fs::remove_dir_all(&dir);
     unsafe { std::env::set_var("GLIDE_LOG_DIR", &dir) };
     panic::set_hook(Box::new(|_| {
         PREVIOUS_HOOK_RAN.store(true, Ordering::SeqCst)
@@ -56,11 +58,13 @@ fn panic_hook_logs_the_panic_and_its_location() {
     });
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
-        for _ in 0..1000 {
-            let _ = panic::catch_unwind(|| tracing::error!(target: "redis", "first line"));
-        }
-        let _ = panic::catch_unwind(|| panic!("unrelated panic"));
-        done.send(()).unwrap();
+        let logger_panics = (0..1000)
+            .filter(|_| {
+                panic::catch_unwind(|| tracing::error!(target: "redis", "first line")).is_err()
+            })
+            .count();
+        let unrelated_unwound = panic::catch_unwind(|| panic!("unrelated panic")).is_err();
+        done.send((logger_panics, unrelated_unwound)).unwrap();
     });
     let result = finished.recv_timeout(Duration::from_secs(10));
     STOP_INIT.store(true, Ordering::SeqCst);
@@ -76,4 +80,7 @@ fn panic_hook_logs_the_panic_and_its_location() {
         );
         std::process::exit(1);
     }
+    let (logger_panics, unrelated_unwound) = result.unwrap();
+    assert_eq!(logger_panics, 1000);
+    assert!(unrelated_unwound);
 }
