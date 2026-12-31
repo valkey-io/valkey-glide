@@ -95,7 +95,7 @@ public class ConnectionTests {
     @SneakyThrows
     public GlideClusterClient createAzTestClient(String az) {
         return GlideClusterClient.createClient(
-                        azClusterClientConfig()
+                        commonClusterClientConfig()
                                 .readFrom(ReadFrom.AZ_AFFINITY)
                                 .clientAZ(az)
                                 .requestTimeout(2000)
@@ -177,7 +177,8 @@ public class ConnectionTests {
 
         // Create client for setting the configs
         GlideClusterClient configSetClient =
-                GlideClusterClient.createClient(azClusterClientConfig().requestTimeout(2000).build()).get();
+                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(2000).build())
+                        .get();
         assertEquals(configSetClient.configResetStat().get(), OK);
 
         // Get Replica Count for current cluster
@@ -234,7 +235,8 @@ public class ConnectionTests {
         String getCmdstat = String.format("cmdstat_get:calls=%d", nGetCalls);
 
         GlideClusterClient configSetClient =
-                GlideClusterClient.createClient(azClusterClientConfig().requestTimeout(2000).build()).get();
+                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(2000).build())
+                        .get();
 
         // reset availability zone for all nodes
         configSetClient.configSet(Collections.singletonMap("availability-zone", ""), ALL_NODES).get();
@@ -278,16 +280,22 @@ public class ConnectionTests {
     @Test
     public void test_az_affinity_non_existing_az() {
         assumeTrue(SERVER_VERSION.isGreaterThanOrEqualTo("8.0.0"), "Skip for versions below 8");
+        // Windows integration tests has replicas set to zero due to resource limitations
+        // on Github Action using Windows runner with WSL
+        // TODO: Remove the skip after fixing Windows Replicas issues
+        // https://github.com/valkey-io/valkey-glide/issues/5210
+        assumeTrue(!isWindows(), "Skip on Windows");
 
-        int nGetCalls = 4;
         int nReplicaCalls = 1;
         String getCmdstat = String.format("cmdstat_get:calls=%d", nReplicaCalls);
 
         GlideClusterClient azTestClient = createAzTestClient("non-existing-az");
         assertEquals(azTestClient.configResetStat(ALL_NODES).get(), OK);
+        long nReplicas =
+                getReplicaCount(azTestClient, new RequestRoutingConfiguration.SlotKeyRoute("foo", PRIMARY));
 
-        // execute GET commands
-        for (int i = 0; i < nGetCalls; i++) {
+        // execute one GET command per replica
+        for (int i = 0; i < nReplicas; i++) {
             azTestClient.get("foo").get();
         }
 
@@ -300,14 +308,7 @@ public class ConnectionTests {
         //  We expect the calls to be distributed evenly among the replicas
         long matchingEntries =
                 infoData.values().stream().filter(value -> value.contains(getCmdstat)).count();
-        // TODO: Remove the override after fixing Windows Replicas issues
-        // https://github.com/valkey-io/valkey-glide/issues/5210
-        long expectedReplicas = 4;
-        if (isWindows()) {
-            expectedReplicas = 0;
-        }
-
-        assertEquals(expectedReplicas, matchingEntries);
+        assertEquals(nReplicas, matchingEntries);
         azTestClient.close();
     }
 
@@ -400,7 +401,8 @@ public class ConnectionTests {
 
         // Create client for setting the configs
         GlideClusterClient configSetClient =
-                GlideClusterClient.createClient(azClusterClientConfig().requestTimeout(2000).build()).get();
+                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(2000).build())
+                        .get();
 
         // Reset stats and set all nodes to other_az
         assertEquals(configSetClient.configResetStat().get(), OK);
@@ -432,7 +434,7 @@ public class ConnectionTests {
         // Create test client with AZ_AFFINITY_REPLICAS_AND_PRIMARY configuration
         GlideClusterClient azTestClient =
                 GlideClusterClient.createClient(
-                                azClusterClientConfig()
+                                commonClusterClientConfig()
                                         .readFrom(ReadFrom.AZ_AFFINITY_REPLICAS_AND_PRIMARY)
                                         .clientAZ(az)
                                         .requestTimeout(2000)
@@ -587,7 +589,8 @@ public class ConnectionTests {
 
         // Create client for setting the configs
         GlideClusterClient configSetClient =
-                GlideClusterClient.createClient(azClusterClientConfig().requestTimeout(2000).build()).get();
+                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(2000).build())
+                        .get();
 
         // Reset stats and set all nodes to other_az
         assertEquals(configSetClient.configResetStat().get(), OK);
@@ -643,7 +646,7 @@ public class ConnectionTests {
         // Create test client AFTER configuration so it picks up the AZs on connect
         GlideClusterClient azTestClient =
                 GlideClusterClient.createClient(
-                                azClusterClientConfig()
+                                commonClusterClientConfig()
                                         .readFrom(ReadFrom.AZ_AFFINITY_ALL_NODES)
                                         .clientAZ(az)
                                         .requestTimeout(2000)
@@ -722,7 +725,8 @@ public class ConnectionTests {
 
         // Create client for setting the configs
         GlideClusterClient configSetClient =
-                GlideClusterClient.createClient(azClusterClientConfig().requestTimeout(2000).build()).get();
+                GlideClusterClient.createClient(commonClusterClientConfig().requestTimeout(2000).build())
+                        .get();
 
         // Reset stats
         assertEquals(configSetClient.configResetStat().get(), OK);
@@ -757,7 +761,7 @@ public class ConnectionTests {
         // Client is in us-east-1b, same as the replica
         GlideClusterClient azTestClient =
                 GlideClusterClient.createClient(
-                                azClusterClientConfig()
+                                commonClusterClientConfig()
                                         .readFrom(ReadFrom.AZ_AFFINITY_REPLICAS_AND_PRIMARY)
                                         .clientAZ(clientAz)
                                         .requestTimeout(2000)

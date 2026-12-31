@@ -18391,7 +18391,8 @@ public class SharedCommandTests {
             }
             // ensure that commands do not time out, even if timeout > request timeout
             assertEquals(OK, testClient.set(key, "value").get());
-            assertEquals(clientReplicas, testClient.wait(1L, BLOCKING_TIMEOUT_MS).get());
+            // WAIT reports every replica that acknowledged, which can be more than the one asked for
+            assertTrue(testClient.wait(1L, BLOCKING_TIMEOUT_MS).get() >= clientReplicas);
 
             // with 0 timeout (no timeout) wait should block indefinitely,
             // but we wrap the test with timeout to avoid test failing or being stuck forever

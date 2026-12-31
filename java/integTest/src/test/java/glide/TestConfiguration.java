@@ -18,7 +18,6 @@ public final class TestConfiguration {
     public static final String[] CLUSTER_HOSTS = getHosts("test.server.cluster");
     public static final String[] STANDALONE_TLS_HOSTS = getHosts("test.server.standalone.tls");
     public static final String[] CLUSTER_TLS_HOSTS = getHosts("test.server.cluster.tls");
-    public static final String[] AZ_CLUSTER_HOSTS = getHosts("test.server.azcluster");
 
     public static final Semver SERVER_VERSION;
     public static final boolean TLS = Boolean.parseBoolean(System.getProperty("test.server.tls", ""));
@@ -36,7 +35,6 @@ public final class TestConfiguration {
         System.out.printf("CLUSTER_HOSTS = %s\n", String.join(",", CLUSTER_HOSTS));
         System.out.printf("STANDALONE_TLS_HOSTS = %s\n", String.join(",", STANDALONE_TLS_HOSTS));
         System.out.printf("CLUSTER_TLS_HOSTS = %s\n", String.join(",", CLUSTER_TLS_HOSTS));
-        System.out.printf("AZ_CLUSTER_HOSTS = %s\n", String.join(",", AZ_CLUSTER_HOSTS));
 
         Pair<Semver, Exception> result = getVersionFromStandalone();
         if (result.getKey() != null) {
