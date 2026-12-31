@@ -108,25 +108,35 @@ function slotForKey(key: Buffer): number {
  * The native `scopeAcquire` and `scopeExecute` rejections carry the core's
  * numeric `RequestErrorType` as a `<code>: ` prefix on the message (the napi
  * promise path pins the error's `code` to a napi status, so it cannot carry
- * ours). Strip it and pick the error class every other command path uses for it.
+ * ours). Strip it and give the error the class every other command path uses
+ * for it.
  *
+ * The native error takes the class's prototype instead of being copied into a
+ * new error, as `restoreErrorPrototype` in `BaseClient.ts` does for errors
+ * inside a reply: building a second error costs about 3 µs per failed command.
  * Reads `.message` by shape rather than `instanceof Error`: the rejection is
  * created in the addon's realm, so `instanceof` can be false under test runners
  * that isolate realms.
  */
 function toScopeError(e: unknown): Error {
-    const message =
-        typeof e === "object" && e !== null && "message" in e
-            ? String((e as { message: unknown }).message)
-            : String(e);
-    const prefix = /^(\d+): /.exec(message);
-
-    if (!prefix) {
-        return new RequestError(message);
+    if (typeof e !== "object" || e === null || !("message" in e)) {
+        return new RequestError(String(e));
     }
 
-    const ErrorClass = getRequestErrorClass(Number(prefix[1]));
-    return new ErrorClass(message.slice(prefix[0].length));
+    const error = e as Error;
+    const message = String(error.message);
+    const prefix = /^(\d+): /.exec(message);
+    const ErrorClass = prefix
+        ? getRequestErrorClass(Number(prefix[1]))
+        : RequestError;
+
+    Object.setPrototypeOf(error, ErrorClass.prototype);
+
+    if (prefix) {
+        error.message = message.slice(prefix[0].length);
+    }
+
+    return error;
 }
 
 // ─── IsolatedScope ───────────────────────────────────────────────────────────
