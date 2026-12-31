@@ -30,9 +30,9 @@ import redis.clients.jedis.exceptions.JedisException;
 /**
  * Verifies that every connection borrowed from the Jedis 5.x {@link JedisPool} starts on the pool's
  * configured database, following upstream Jedis {@code JedisFactory.activateObject}, that a
- * connection whose SELECT outcome is unknown, or that may have changed user through AUTH, is
- * destroyed instead of lent again, and that a destroyed connection closes its GLIDE client exactly
- * once. The GLIDE client is mocked, so no server is needed.
+ * connection whose SELECT or AUTH outcome is unknown is destroyed instead of lent again, that a
+ * successful AUTH is undone when the connection is returned, and that a destroyed connection closes
+ * its GLIDE client exactly once. The GLIDE client is mocked, so no server is needed.
  */
 class JedisPoolDatabaseRestoreTest {
 
@@ -41,6 +41,9 @@ class JedisPoolDatabaseRestoreTest {
 
     private static final JedisClientConfig CONFIG =
             DefaultJedisClientConfig.builder().database(CONFIGURED_DATABASE).build();
+
+    private static final JedisClientConfig LOGIN_CONFIG =
+            DefaultJedisClientConfig.builder().user("pooluser").password("poolpw").build();
 
     @Test
     void activateObject_selects_configured_database_when_database_differs() throws Exception {
@@ -191,7 +194,57 @@ class JedisPoolDatabaseRestoreTest {
     }
 
     @Test
-    void pool_destroys_connection_after_successful_auth() throws Exception {
+    void pool_restores_login_after_successful_auth() {
+        GlideClient client = mock(GlideClient.class);
+        when(client.customCommand(new String[] {"AUTH", "admin", "pw"}))
+                .thenReturn(CompletableFuture.completedFuture("OK"));
+        when(client.customCommand(new String[] {"AUTH", "pooluser", "poolpw"}))
+                .thenReturn(CompletableFuture.completedFuture("OK"));
+        try (JedisPool pool =
+                new JedisPool(singleConnection(), new MockClientFactory(LOGIN_CONFIG, client))) {
+            Jedis first;
+            try (Jedis jedis = pool.getResource()) {
+                first = jedis;
+                jedis.auth("admin", "pw");
+            }
+            try (Jedis jedis = pool.getResource()) {
+                assertSame(first, jedis, "a connection given back the pool's login must be lent again");
+            }
+            verify(client).customCommand(new String[] {"AUTH", "pooluser", "poolpw"});
+            assertEquals(1, pool.getCreatedCount());
+            assertEquals(0, pool.getDestroyedCount());
+        }
+    }
+
+    @Test
+    void pool_replaces_connection_when_restore_auth_fails() throws Exception {
+        GlideClient authedClient = mock(GlideClient.class);
+        when(authedClient.customCommand(new String[] {"AUTH", "admin", "pw"}))
+                .thenReturn(CompletableFuture.completedFuture("OK"));
+        CompletableFuture<Object> rejected = new CompletableFuture<>();
+        rejected.completeExceptionally(new RequestException("WRONGPASS invalid username-password"));
+        when(authedClient.customCommand(new String[] {"AUTH", "pooluser", "poolpw"}))
+                .thenReturn(rejected);
+        GlideClient freshClient = mock(GlideClient.class);
+        MockClientFactory factory = new MockClientFactory(LOGIN_CONFIG, authedClient, freshClient);
+        try (JedisPool pool = new JedisPool(singleConnection(), factory)) {
+            Jedis first;
+            try (Jedis jedis = pool.getResource()) {
+                first = jedis;
+                jedis.auth("admin", "pw");
+            }
+            try (Jedis jedis = pool.getResource()) {
+                assertNotSame(first, jedis, "a connection whose login was not restored must not be lent");
+            }
+            verify(authedClient).customCommand(new String[] {"AUTH", "pooluser", "poolpw"});
+            assertEquals(2, pool.getCreatedCount());
+            assertEquals(1, pool.getDestroyedCount());
+        }
+        verify(authedClient).close();
+    }
+
+    @Test
+    void pool_destroys_connection_after_auth_when_pool_has_no_login() throws Exception {
         assertAuthDestroysConnection(CompletableFuture.completedFuture("OK"));
     }
 
@@ -224,7 +277,7 @@ class JedisPoolDatabaseRestoreTest {
         verify(failingClient).close();
     }
 
-    /** An AUTH the server did not reject may have changed the user, so the pool must not reuse it. */
+    /** With no pool login to restore, an AUTH the server did not reject retires the connection. */
     private static void assertAuthDestroysConnection(CompletableFuture<Object> reply)
             throws Exception {
         GlideClient authedClient = mock(GlideClient.class);
@@ -279,7 +332,11 @@ class JedisPoolDatabaseRestoreTest {
         private final Deque<GlideClient> clients;
 
         MockClientFactory(GlideClient... clients) {
-            super("localhost", 6379, CONFIG);
+            this(CONFIG, clients);
+        }
+
+        MockClientFactory(JedisClientConfig config, GlideClient... clients) {
+            super("localhost", 6379, config);
             this.clients = new ArrayDeque<>(Arrays.asList(clients));
         }
 

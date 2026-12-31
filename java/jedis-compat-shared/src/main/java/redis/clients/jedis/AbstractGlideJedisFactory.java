@@ -137,10 +137,19 @@ public abstract class AbstractGlideJedisFactory<J extends AbstractGlideJedis>
         }
     }
 
+    /**
+     * Prepares a returned connection for the idle pool. After a successful {@code auth()}, logs the
+     * connection back in with the pool's user and password. If the pool has no password, or the AUTH
+     * fails, the exception propagates, so Commons Pool destroys the connection instead of keeping it.
+     *
+     * @param pooledObject the pooled connection being returned
+     * @throws Exception if the pool's login cannot be restored
+     */
     @Override
     public void passivateObject(PooledObject<J> pooledObject) throws Exception {
         J jedis = pooledObject.getObject();
         if (jedis != null) {
+            jedis.restorePoolLogin(clientConfig);
             jedis.resetForReuse();
         }
     }

@@ -198,6 +198,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     private volatile GlideClient glideClient; // Changed from final to volatile for lazy init
     private volatile boolean broken;
     private final boolean isPooled;
+    private volatile boolean loginChanged;
     private volatile String resourceId; // Changed from final to volatile for lazy init
     private final JedisClientConfig config;
 
@@ -933,8 +934,8 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Authenticate with the server, keeping the credentials across reconnects until the next AUTH,
-     * and mark a pooled connection {@link #isBroken() broken} unless the server rejects it.
+     * Authenticate with the server, keeping the credentials across reconnects until the next AUTH.
+     * Pooled connections get the pool's login back when they are returned.
      *
      * @param password the password
      * @return "OK" if successful
@@ -946,7 +947,7 @@ public abstract class AbstractGlideJedis extends JedisCommon {
 
     /**
      * Authenticate with username and password, keeping the user across reconnects until the next
-     * AUTH, and mark a pooled connection {@link #isBroken() broken} unless the server rejects it.
+     * AUTH. Pooled connections get the pool's login back when they are returned.
      *
      * @param user the username
      * @param password the password
@@ -958,19 +959,26 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     }
 
     /**
-     * Sends AUTH and marks a pooled connection broken unless the server rejected it, since the pool
-     * does not restore the user.
+     * Sends AUTH. On a pooled connection, a success is undone when the pool takes the connection
+     * back, and a failure without a server error reply marks it broken, since the AUTH may still have
+     * been applied.
      */
     private String sendAuth(String... args) {
         checkNotClosed();
-        boolean rejected = false;
+        boolean outcomeKnown = false;
         try {
-            return executeCommandWithGlide("AUTH", () -> (String) glideClient.customCommand(args).get());
+            String reply =
+                    executeCommandWithGlide("AUTH", () -> (String) glideClient.customCommand(args).get());
+            outcomeKnown = true;
+            if (isPooled) {
+                loginChanged = true;
+            }
+            return reply;
         } catch (JedisException e) {
-            rejected = e.getCause() instanceof RequestException;
+            outcomeKnown = e.getCause() instanceof RequestException;
             throw e;
         } finally {
-            if (isPooled && !rejected) {
+            if (isPooled && !outcomeKnown) {
                 broken = true;
             }
         }
@@ -1432,6 +1440,36 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         if (glideClient != null) {
             glideClient.close();
         }
+    }
+
+    /**
+     * Sends AUTH with the pool's credentials if a successful {@code auth()} moved the connection off
+     * them. glide-core keeps them for reconnects, as it does after any successful AUTH.
+     *
+     * @param poolConfig the configuration the pool logs in with
+     * @throws JedisException if the pool has no password or the AUTH fails
+     */
+    void restorePoolLogin(JedisClientConfig poolConfig) {
+        if (!loginChanged) {
+            return;
+        }
+        String user = poolConfig.getUser();
+        String password = poolConfig.getPassword();
+        if (password == null || password.isEmpty()) {
+            throw new JedisException("The pool has no password to restore its login after AUTH");
+        }
+        boolean hasUser = user != null && !user.isEmpty();
+        String[] args =
+                hasUser ? new String[] {"AUTH", user, password} : new String[] {"AUTH", password};
+        try {
+            glideClient.customCommand(args).get();
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+            throw new JedisException("AUTH failed", e);
+        } catch (ExecutionException e) {
+            throw new JedisException("AUTH failed", e);
+        }
+        loginChanged = false;
     }
 
     /**
