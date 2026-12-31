@@ -12,38 +12,60 @@ on:
             - release-*
             - v*
         paths:
+            # ffi: the sync client; core.py: both clients' `_graph_command`.
+            - ffi/src/**
             - glide-core/src/**
             - glide-core/redis-rs/redis/src/**
+            - python/glide-async/python/glide/async_commands/core.py
             - python/glide-async/python/glide/async_commands/ft.py
+            - python/glide-async/python/glide/async_commands/glide_graph.py
             - python/glide-async/python/glide/async_commands/glide_json.py
+            - python/glide-sync/glide_sync/sync_commands/core.py
             - python/glide-sync/glide_sync/sync_commands/ft.py
+            - python/glide-sync/glide_sync/sync_commands/glide_graph.py
             - python/glide-sync/glide_sync/sync_commands/glide_json.py
             - python/glide-shared/glide_shared/commands/server_modules/**
             - python/tests/async_tests/tests_server_modules/**
             - python/tests/sync_tests/tests_server_modules/**
+            - python/tests/test_graph_fixtures.py
+            - glide-core/tests/graph_fixtures/**
             - .github/workflows/python-modules.yml
             - .github/actions/build-python-wrapper/action.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
+            - .github/actions/start-falkordb-docker/action.yml
+            - utils/start-falkordb-docker.sh
     pull_request:
         paths:
+            # ffi: the sync client; core.py: both clients' `_graph_command`.
+            - ffi/src/**
             - glide-core/src/**
             - glide-core/redis-rs/redis/src/**
+            - python/glide-async/python/glide/async_commands/core.py
             - python/glide-async/python/glide/async_commands/ft.py
+            - python/glide-async/python/glide/async_commands/glide_graph.py
             - python/glide-async/python/glide/async_commands/glide_json.py
+            - python/glide-sync/glide_sync/sync_commands/core.py
             - python/glide-sync/glide_sync/sync_commands/ft.py
+            - python/glide-sync/glide_sync/sync_commands/glide_graph.py
             - python/glide-sync/glide_sync/sync_commands/glide_json.py
             - python/glide-shared/glide_shared/commands/server_modules/**
             - python/tests/async_tests/tests_server_modules/**
             - python/tests/sync_tests/tests_server_modules/**
+            - python/tests/test_graph_fixtures.py
+            - glide-core/tests/graph_fixtures/**
             - .github/workflows/python-modules.yml
             - .github/actions/build-python-wrapper/action.yml
+            - .github/actions/ensure-clean-tree/action.yml
             - .github/actions/install-protoc/action.yml
             - .github/actions/install-shared-dependencies/action.yml
             - .github/actions/install-engine/action.yml
             - .github/actions/start-valkey-docker/action.yml
+            - .github/actions/start-falkordb-docker/action.yml
+            - utils/start-falkordb-docker.sh
     workflow_dispatch:
         inputs:
             name:
@@ -66,6 +88,9 @@ jobs:
         name: Modules Tests (Linux)
         runs-on: ubuntu-24.04
         timeout-minutes: 35
+        # Runs third-party server images; it needs no OIDC token.
+        permissions:
+            contents: read
         steps:
             - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -106,6 +131,36 @@ jobs:
                     --async-backend=asyncio \
                     --html=pytest_report.html \
                     --self-contained-html
+
+            # FalkorDB graph commands, against a standalone primary and a cluster.
+            # The modules tests above skip them: those servers don't load FalkorDB.
+            # Pinned by version; bump it with glide-core.yml's graph job.
+            - uses: ./.github/actions/start-falkordb-docker
+              with:
+                  image: falkordb/falkordb:6.4.0
+
+            - name: Run graph tests
+              working-directory: ./python
+              run: |
+                  python3 dev.py test --args \
+                    --standalone-endpoints="${GRAPH_STANDALONE_ENDPOINTS%%,*}" \
+                    --cluster-endpoints="$GRAPH_CLUSTER_ENDPOINTS" \
+                    -k "graph" \
+                    --async-backend=asyncio
+
+            - name: FalkorDB server logs
+              if: failure()
+              run: |
+                  for name in $(docker ps -a --format '{{.Names}}' | grep '^glide-falkordb-'); do
+                      echo "::group::${name}"
+                      docker logs "$name" 2>&1 | tail -50
+                      echo "::endgroup::"
+                  done
+
+            - name: Ensure Python module build and tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Python module wrapper build and tests
 
             - name: Upload test reports
               if: always()
@@ -150,7 +205,12 @@ jobs:
             - name: Test with pytest
               working-directory: ./python
               run: |
-                  python3 dev.py test --args --tls --cluster-endpoints=${{ secrets.MEMDB_MODULES_ENDPOINT }} -k server_modules --html=pytest_report.html --self-contained-html
+                  python3 dev.py test --args --tls --cluster-endpoints=${{ secrets.MEMDB_MODULES_ENDPOINT }} -k "server_modules and not graph" --html=pytest_report.html --self-contained-html
+
+            - name: Ensure Python module build and tests leave the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: Python module wrapper build and tests
 
             - name: Upload test reports
               if: always()
