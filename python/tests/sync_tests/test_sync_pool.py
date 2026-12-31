@@ -887,11 +887,12 @@ class TestPoolCredentialProvider:
         finally:
             pool.close()
 
-    def test_a_timeout_on_a_fully_borrowed_pool_does_not_name_the_provider(
+    def test_a_timeout_on_a_pool_with_all_its_clients_does_not_name_the_provider(
         self, request
     ):
-        """When every client is borrowed, the timeout keeps the plain message
-        though the provider's last call failed."""
+        """A released client is neither borrowed nor idle until its reset
+        ends. A timeout then keeps the plain message though the provider's
+        last call failed."""
         failing = threading.Event()
 
         def provider():
@@ -908,12 +909,49 @@ class TestPoolCredentialProvider:
                 failing.set()
                 with pytest.raises(RequestError):
                     client.refresh_iam_token()
-                with pytest.raises(TimeoutError) as info:
-                    pool.acquire(timeout=0)
+                # The release resets the WATCH, and the pause holds that back.
+                client.watch([_make_key(False, "returning")])
+                client.custom_command(["CLIENT", "PAUSE", "1000", "ALL"])
+            assert pool.metrics() == {"idle": 0, "active": 0, "total": 1}
+            with pytest.raises(TimeoutError) as info:
+                pool.acquire(timeout=0)
             assert info.value.__cause__ is None
             assert not info.value.__suppress_context__
             assert "credential provider" not in str(info.value)
+            sync_wait_for(lambda: pool.idle_count == 1, "the client never returned")
         finally:
+            pool.close()
+
+    def test_a_timeout_while_the_provider_runs_names_its_last_error(self):
+        """A provider call that holds the pool's last slot does not hide the
+        error of the call before it."""
+        calls = []
+        running = threading.Event()
+        finish = threading.Event()
+
+        def provider():
+            calls.append(None)
+            if len(calls) > 1:
+                running.set()
+                finish.wait(10)
+            raise RuntimeError("no credentials")
+
+        def _provider_runs_again():
+            with pytest.raises(TimeoutError):
+                pool.acquire(timeout=0)
+            return running.is_set()
+
+        pool = ClientPool(
+            _unconnected_iam_config(provider), PoolConfig(max_size=1, min_idle=1)
+        )
+        try:
+            sync_wait_for(_provider_runs_again, "the provider never ran again")
+            with pytest.raises(TimeoutError) as info:
+                pool.acquire(timeout=0)
+            assert pool.total_count == 1
+            assert isinstance(info.value.__cause__, RuntimeError)
+        finally:
+            finish.set()
             pool.close()
 
 

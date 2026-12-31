@@ -264,9 +264,10 @@ class AsyncClientPool:
         which deadlocks the pool's release state reset.
 
         Raises:
-            TimeoutError: If no client available within timeout. When not
-                every client is borrowed and the credential provider raised
-                on its last call, that exception is the cause.
+            TimeoutError: If no client available within timeout. When the
+                credential provider raised on its last call, that exception
+                is the cause, unless the pool already has all its clients and
+                no provider call is running.
             RuntimeError: If pool is closed or invalid.
             ClosingError: If the pool was created before a fork().
         """
@@ -294,7 +295,7 @@ class AsyncClientPool:
                 owner = self._credential_owner
                 cause = owner.last_error if owner is not None else None
                 if cause is not None:
-                    raise pool_exhausted_error(timeout, self, cause)
+                    raise pool_exhausted_error(timeout, self, owner, cause)
                 raise TimeoutError(
                     f"Pool exhausted: could not acquire client within {timeout}s"
                 )

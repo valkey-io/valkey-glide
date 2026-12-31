@@ -154,8 +154,10 @@ EXCLUDED_TESTS = {
         "test_pool_rejects_rdma_config",
         # The sync client cannot run an async provider; the async pool accepts one.
         "test_pool_rejects_async_credential_provider_before_native_call",
-        # Both pools share the borrowed-pool check; the sync pool test covers it.
-        "test_a_timeout_on_a_fully_borrowed_pool_does_not_name_the_provider",
+        # Both pools share the check that names the provider; the sync pool
+        # tests cover it.
+        "test_a_timeout_on_a_pool_with_all_its_clients_does_not_name_the_provider",
+        "test_a_timeout_while_the_provider_runs_names_its_last_error",
         # `closed` exists so RDMA callers can tell whether a region can be
         # registered again; RDMA is sync-only, so the async client has no twin.
         "test_sync_closed_reports_whether_the_client_was_closed",

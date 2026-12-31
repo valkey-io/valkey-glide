@@ -119,6 +119,10 @@ class _CredentialProviderCallbackOwner:
         # in its chain or exception group is kept without its traceback,
         # whose frames can hold the credentials.
         self.last_error: Optional[BaseException] = None
+        # One entry per provider call that started after a failed call and
+        # has not returned. list.append and list.pop are atomic, so the
+        # trampoline keeps it without a lock.
+        self.calls_in_flight: list = []
         _credential_provider_owners.register(callback_id, self)
 
     def event_loop(self) -> Any:
@@ -836,6 +840,11 @@ def _get_credential_provider_trampoline(ffi: Any) -> Any:
             owner = _credential_provider_owners.get(int(client_id))
             if owner is None or not owner.is_open():
                 return _CREDENTIAL_CALLBACK_FAILURE
+            # Only a call after a failure can make a pool timeout name the
+            # provider, so calls on a healthy provider skip the count.
+            counted = owner.last_error is not None
+            if counted:
+                owner.calls_in_flight.append(None)
             try:
                 status = _invoke_credential_provider_owner(ffi, owner, buffers)
             except BaseException as error:
@@ -844,6 +853,9 @@ def _get_credential_provider_trampoline(ffi: Any) -> Any:
 
                 logging.getLogger(__name__).warning("IAM credential provider failed")
                 return _CREDENTIAL_CALLBACK_FAILURE
+            finally:
+                if counted:
+                    owner.calls_in_flight.pop()
             if status == _CREDENTIAL_CALLBACK_SUCCESS:
                 owner.last_error = None
             return status
@@ -874,16 +886,19 @@ def _without_tracebacks(error: BaseException) -> BaseException:
 
 
 def pool_exhausted_error(
-    timeout: float, pool: Any, cause: BaseException
+    timeout: float, pool: Any, credential_owner: Any, cause: BaseException
 ) -> TimeoutError:
     """The error a pool raises when no client came free within ``timeout``
     and its credential provider raised ``cause`` on its last call.
 
-    Unless every client is borrowed, the message says so and ``cause`` is
-    the cause.
+    The message says so and ``cause`` is the cause, unless the pool already
+    has all its clients and no provider call is running.
     """
     message = f"Pool exhausted: could not acquire client within {timeout}s"
-    if pool.active_count >= pool._pool_config.max_size:
+    if (
+        not credential_owner.calls_in_flight
+        and pool.total_count >= pool._pool_config.max_size
+    ):
         return TimeoutError(message)
     error = TimeoutError(f"{message}; the credential provider failed on its last call")
     error.__cause__ = cause
