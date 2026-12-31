@@ -2996,6 +2996,9 @@ func (suite *GlideTestSuite) TestScriptKillWithRoute() {
 	code := CreateLongRunningLuaScript(10, true)
 	script := options.NewScript(code)
 
+	// Make the server answer SCRIPT KILL about 100 ms into the script, far from the kill client's timeout
+	lowerBusyReplyThreshold(suite.T(), killClient)
+
 	// Start InvokeScript in a goroutine so it begins executing immediately
 	var invokeErr error
 	invokeDone := make(chan struct{})
