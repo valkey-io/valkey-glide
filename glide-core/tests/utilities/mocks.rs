@@ -104,7 +104,7 @@ fn is_command(value: &Value, expected_tokens: &[&[u8]]) -> bool {
 }
 
 /// The command name of a request, upper-cased, or `None` if it is not an array.
-fn command_name(value: &Value) -> Option<String> {
+pub fn command_name(value: &Value) -> Option<String> {
     let Value::Array(tokens) = value else {
         return None;
     };

@@ -7,10 +7,10 @@ mod utilities;
 mod standalone_client_tests {
     use super::*;
     use crate::constants::{IP_ADDRESS_V4, IP_ADDRESS_V6};
-    use crate::utilities::mocks::{Mock, ServerMock, SetInfoResponse};
+    use crate::utilities::mocks::{Mock, ServerMock, SetInfoResponse, command_name};
     use glide_core::{
         client::{Client as GlideClient, ConnectionError, StandaloneClient},
-        connection_request::{ProtocolVersion, ReadFrom},
+        connection_request::{NodeDiscoveryMode, ProtocolVersion, ReadFrom},
     };
     use redis::{FromRedisValue, Value};
     use rstest::rstest;
@@ -235,6 +235,167 @@ mod standalone_client_tests {
             let after = glide_core::Telemetry::total_connections();
             glide_core::Telemetry::decr_total_connections(10);
             assert_eq!(after, before, "the count moved by the client's connections");
+        });
+    }
+
+    /// Serves a mock node that answers INFO with `info` and counts its open
+    /// connections in `open`. While `fail_next_hello` is set, the next HELLO gets
+    /// an auth error. With `hold_ping`, PING never gets an answer.
+    fn serve_mock_node(
+        listener: tokio::net::TcpListener,
+        info: String,
+        fail_next_hello: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        hold_ping: bool,
+        open: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) {
+        use futures::StreamExt;
+        use std::sync::atomic::Ordering::SeqCst;
+        use tokio::io::AsyncWriteExt;
+        tokio::spawn(async move {
+            loop {
+                // Loud, so running out of file descriptors doesn't look like a node
+                // the client never reached.
+                let (stream, _) = listener.accept().await.expect("mock node accept failed");
+                let (info, fail_next_hello, open) =
+                    (info.clone(), fail_next_hello.clone(), open.clone());
+                tokio::spawn(async move {
+                    open.fetch_add(1, SeqCst);
+                    // As a real server does; replies would otherwise wait on delayed ACKs.
+                    stream.set_nodelay(true).unwrap();
+                    let (read, mut write) = stream.into_split();
+                    let mut commands =
+                        tokio_util::codec::FramedRead::new(read, redis::ValueCodec::default());
+                    while let Some(Ok(Ok(command))) = commands.next().await {
+                        let reply = match command_name(&command).as_deref() {
+                            Some("HELLO") if fail_next_hello.swap(false, SeqCst) => {
+                                "-WRONGPASS invalid username-password pair\r\n".to_string()
+                            }
+                            Some("HELLO") => {
+                                "%2\r\n$5\r\nproto\r\n:3\r\n$4\r\nrole\r\n$6\r\nmaster\r\n"
+                                    .to_string()
+                            }
+                            Some("PING") if hold_ping => continue,
+                            Some("PING") => "+PONG\r\n".to_string(),
+                            Some("INFO") => format!("${}\r\n{info}\r\n", info.len()),
+                            _ => "+OK\r\n".to_string(),
+                        };
+                        if write.write_all(reply.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    open.fetch_sub(1, SeqCst);
+                });
+            }
+        });
+    }
+
+    /// A node that DiscoverAll discards during creation doesn't keep its socket open
+    /// once the client is gone. The discarded node fails its first HELLO, so creation
+    /// drops it and a reconnect starts, and it never answers the reconnect's probe
+    /// PING. The socket leaks only when the reconnect task takes hold of the node
+    /// before creation drops it, which happens some of the time and only on a
+    /// multi-thread runtime, so the test creates many clients. Seeding the primary
+    /// discards the node in phase 2, from the seed's replica list; seeding a replica
+    /// discards it in phase 3, from the discovered primary's.
+    /// A-B: without the `kill()` on a discarded node, 45 to 314 of the 1000 sockets
+    /// stayed open in every run, on 2, 4 and 8 cores.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(LONG_STANDALONE_TEST_TIMEOUT)]
+    fn test_discover_all_closes_discarded_node(#[values(false, true)] seed_is_replica: bool) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst},
+        };
+        const CREATIONS: usize = 1000;
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let bind = || tokio::net::TcpListener::bind("127.0.0.1:0");
+            let bound = [bind().await, bind().await, bind().await, bind().await];
+            let [primary, replica, other_replica, discarded] = bound.map(Result::unwrap);
+            let port = |listener: &tokio::net::TcpListener| listener.local_addr().unwrap().port();
+            let (primary_port, replica_port) = (port(&primary), port(&replica));
+            let replica_info =
+                format!("role:slave\r\nmaster_host:127.0.0.1\r\nmaster_port:{primary_port}\r\n");
+            // The other replica connects next to the discarded node, as a real
+            // replica set would, which keeps the runtime's workers busy enough to
+            // run the reconnect task before the discard.
+            let mut primary_info = "role:master\r\nconnected_slaves:3\r\n".to_string();
+            for (i, listener) in [&replica, &other_replica, &discarded]
+                .into_iter()
+                .enumerate()
+            {
+                primary_info += &format!(
+                    "slave{i}:ip=127.0.0.1,port={},state=online,offset=0,lag=0\r\n",
+                    port(listener)
+                );
+            }
+            let fail_next_hello = Arc::new(AtomicBool::new(false));
+            let discarded_open = Arc::new(AtomicUsize::new(0));
+            let no_fail = Arc::new(AtomicBool::new(false));
+            let uncounted = Arc::new(AtomicUsize::new(0));
+            serve_mock_node(
+                primary,
+                primary_info,
+                no_fail.clone(),
+                false,
+                uncounted.clone(),
+            );
+            for listener in [replica, other_replica] {
+                let info = replica_info.clone();
+                serve_mock_node(listener, info, no_fail.clone(), false, uncounted.clone());
+            }
+            serve_mock_node(
+                discarded,
+                replica_info,
+                fail_next_hello.clone(),
+                true,
+                discarded_open.clone(),
+            );
+
+            let seed_port = if seed_is_replica {
+                replica_port
+            } else {
+                primary_port
+            };
+            let seed = redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), seed_port);
+            let mut request = create_connection_request(&[seed], &Default::default());
+            request.node_discovery_mode = NodeDiscoveryMode::DiscoverAll.into();
+            // Creation drops a discarded node microseconds after spawning its reconnect
+            // task, before a parked worker can wake up to run it. A task that keeps
+            // yielding until the runtime shuts down keeps a worker polling, so the
+            // reconnect task often takes hold of the node first, as on a busy client.
+            tokio::spawn(async {
+                loop {
+                    tokio::task::yield_now().await;
+                }
+            });
+            for _ in 0..CREATIONS {
+                fail_next_hello.store(true, SeqCst);
+                let client =
+                    StandaloneClient::create_client(request.clone().into(), None, None, None)
+                        .await
+                        .unwrap();
+                assert!(
+                    !fail_next_hello.load(SeqCst),
+                    "creation never tried the node it should discard"
+                );
+                // Closes the client's own sockets now rather than at its next
+                // connection check, so 1000 creations stay within the descriptor
+                // limit. The discarded node is not one of them.
+                client.kill();
+                drop(client);
+            }
+
+            let discarded_open = &discarded_open;
+            retry_until_timeout(
+                move || async move { (discarded_open.load(SeqCst) == 0).then_some(()) },
+                std::time::Duration::from_secs(5),
+            )
+            .await;
         });
     }
 

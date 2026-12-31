@@ -661,7 +661,10 @@ impl StandaloneClient {
                         }
                     }
                     Err(boxed_err) => {
-                        let (_connection, err) = *boxed_err;
+                        let (connection, err) = *boxed_err;
+                        // Killed, not just dropped: its reconnect task may hold it, for
+                        // example while a probe waits, and would keep the socket open.
+                        connection.kill();
                         log_warn(
                             "topology discovery",
                             format!(
@@ -714,7 +717,9 @@ impl StandaloneClient {
                     match result {
                         Ok((conn, _)) => nodes.push(conn),
                         Err(boxed_err) => {
-                            let (_conn, err) = *boxed_err;
+                            let (connection, err) = *boxed_err;
+                            // Killed for the same reason as a node discarded above.
+                            connection.kill();
                             log_warn(
                                 "topology discovery",
                                 format!(
