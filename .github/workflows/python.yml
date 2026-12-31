@@ -385,6 +385,11 @@ jobs:
                   # One async job publishes per Python version and target.
                   publish-wheels: ${{ env.PUBSUB_GROUP == 'async' && matrix.engine.version == fromJson(needs.get-matrices.outputs.engine-matrix-output)[0].version }}
 
+            # Pre-grow the macOS socket buffer pool before pubsub tests (#8527, #4902).
+            - name: Pre-grow the macOS socket buffer pool
+              if: ${{ matrix.host.OS == 'macos' }}
+              run: python3 utils/prewarm_macos_mbufs.py
+
             - name: Test pubsub with pytest
               if: ${{ env.RUN_FULL_MATRIX != 'true' && env.RUN_SYNC_ONLY == 'false' && env.RUN_ASYNC_ONLY == 'false' }}
               working-directory: ./python
