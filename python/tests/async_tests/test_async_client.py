@@ -383,6 +383,7 @@ class TestGlideClients:
             await glide_client.custom_command(["ACL", "DELUSER", username])
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.requires_cluster_databases
     async def test_select_database_id(self, request, cluster_mode):
         if cluster_mode:
             # Check version using a temporary standalone client
@@ -402,6 +403,7 @@ class TestGlideClients:
         await glide_client.close()
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.requires_cluster_databases
     async def test_select_database_id_custom_command(self, request, cluster_mode):
         if cluster_mode:
             # Check version using a temporary standalone client
@@ -525,6 +527,7 @@ class TestGlideClients:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     async def test_connection_timeout_when_client_is_blocked(
         self,
         request,
@@ -1104,6 +1107,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_cluster_databases
     async def test_select(self, glide_client: GlideClient, cluster_mode):
         if cluster_mode:
             if await check_if_server_version_lt(glide_client, "9.0.0"):
@@ -1123,6 +1127,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_cluster_databases
     async def test_move(self, glide_client: TGlideClient, cluster_mode):
         if cluster_mode:
             if await check_if_server_version_lt(glide_client, "9.0.0"):
@@ -9967,6 +9972,7 @@ class TestCommands:
     @pytest.mark.skip_if_version_below("9.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_cluster_databases
     async def test_cluster_copy_database(self, glide_client: GlideClusterClient):
         source = f"{{testKey}}-{get_random_string(10)}"
         destination = f"{{testKey}}-{get_random_string(10)}"
@@ -10730,6 +10736,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     async def test_latency_history(self, glide_client: TGlideClient):
         before_spike = await get_unix_seconds(glide_client)
         await trigger_latency_spike(glide_client)
@@ -10749,6 +10756,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     async def test_latency_latest(self, glide_client: TGlideClient):
         before_spike = await get_unix_seconds(glide_client)
         await trigger_latency_spike(glide_client)
@@ -10777,6 +10785,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     async def test_latency_reset(self, glide_client: TGlideClient):
 
         # Trigger spike then reset all events.
@@ -10800,6 +10809,7 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     async def test_latency_routing(self, glide_client: GlideClusterClient):
         await trigger_latency_spike(glide_client)
 

@@ -456,6 +456,7 @@ class TestSyncBatch:
     @pytest.mark.skip_if_version_below("9.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_cluster_databases
     def test_sync_cluster_move_transaction(self, glide_sync_client: GlideClusterClient):
         keyslot = get_random_string(3)
         key = "{{{}}}:{}".format(keyslot, get_random_string(10))  # to get the same slot
@@ -740,6 +741,7 @@ class TestSyncBatch:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("is_atomic", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    @pytest.mark.requires_debug_command
     def test_sync_batch_timeout(self, glide_sync_client: TGlideClient, is_atomic: bool):
         assert glide_sync_client.custom_command(["FLUSHALL"]) == OK
 
