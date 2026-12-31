@@ -686,7 +686,10 @@ pub(crate) mod shared_client_tests {
     /// and one cluster node rejecting a `SELECT` doesn't stop the others from
     /// running it. The connections then go back to the state the client
     /// recorded, which reconnects also use: database 3, the configured name
-    /// and RESP3 (which `RESET` changes to RESP2).
+    /// and RESP3 (which `RESET` changes to RESP2). The client-side cache is
+    /// flushed, since reads in between may have cached another database's
+    /// values; a TTL-only cache has no tracking connection whose close would
+    /// flush it.
     #[rstest]
     #[case::select_timeout("SELECT 5", FailedChange::Timeout, false)]
     #[case::reset_timeout("RESET", FailedChange::Timeout, false)]
@@ -700,6 +703,7 @@ pub(crate) mod shared_client_tests {
         #[case] failure: FailedChange,
         #[case] use_cluster: bool,
     ) {
+        use glide_core::connection_request::ClientSideCache;
         block_on_all(async move {
             if use_cluster {
                 // Cluster multi-DB requires Valkey 9.0+. Check version with a db=0 client
@@ -725,12 +729,25 @@ pub(crate) mod shared_client_tests {
                     // The default request timeout, which the pause outlasts. The
                     // cluster test client has a longer one.
                     request_timeout: Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32),
+                    client_side_cache: Some(ClientSideCache {
+                        cache_id: format!("r8419-{}", generate_random_string(6)).into(),
+                        max_cache_kb: 1024,
+                        server_assisted: false,
+                        ..Default::default()
+                    }),
                     ..Default::default()
                 },
             )
             .await;
             let mut client = test_basics.client.clone();
             let nodes = client_infos(&mut client).await.len();
+            let key = generate_random_string(6);
+            client
+                .send_command(cmd("SET").arg(&key).arg("db3"), None)
+                .await
+                .unwrap();
+            client.send_command(cmd("GET").arg(&key), None).await.unwrap();
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
             let args: Vec<&str> = command.split(' ').collect();
             let mut change = cmd(args[0]);
             change.arg(&args[1..]);
@@ -772,6 +789,7 @@ pub(crate) mod shared_client_tests {
             wait_until_ready(&client).await;
             // `CLIENT INFO` has no `resp` field before Redis 7.0. There a
             // `RESET` still shows in the database and the name.
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(0));
             let has_resp = version_greater_or_equal(&mut client, "7.0.0").await;
             let infos = client_infos(&mut client).await;
             assert_eq!(infos.len(), nodes, "{infos:?}");
