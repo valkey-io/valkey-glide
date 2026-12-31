@@ -1623,8 +1623,8 @@ impl Client {
             }
         };
         // Bounded like an eager creation, which waits for the subscriptions inside its
-        // timeout: a subscription that can't sync would otherwise hold every command, and a
-        // close() waiting for them, forever.
+        // timeout: a subscription that can't sync would otherwise hold the commands that waited
+        // for this first connect, and a close() waiting for them, forever.
         let sync_timeout_ms =
             u64::try_from(creation_timeout(&config).as_millis()).unwrap_or(u64::MAX);
 
