@@ -134,8 +134,11 @@ struct ConnectionBackend {
     /// The server's reason for rejecting the last reconnect attempt's credentials (WRONGPASS,
     /// NOAUTH), while the reconnect keeps trying. Waiting and new requests fail with it at once
     /// instead of waiting for a connection that the same credentials cannot open. `None` while
-    /// connected and after an attempt that failed for another reason.
+    /// connected, after an attempt that failed for another reason, and after a password update.
     reconnect_rejection: Mutex<Option<String>>,
+    /// Set with `reconnect_rejection` and cleared when it is dropped, so a password update
+    /// skips the lock when nothing was recorded. It may stay set after a reconnect succeeds.
+    may_hold_rejection: AtomicBool,
 }
 
 impl ConnectionBackend {
@@ -152,6 +155,9 @@ impl ConnectionBackend {
         let current = self.get_backend_client();
         let current = &current.get_connection_info().redis;
         if attempted.password == current.password && attempted.username == current.username {
+            // Stored under the `connection_info` read guard, so a password update, which takes
+            // the write lock first, sees it.
+            self.may_hold_rejection.store(true, Ordering::Relaxed);
             *rejection = Some(error.to_string());
             self.connection_available_signal.set();
         }
@@ -159,6 +165,7 @@ impl ConnectionBackend {
 
     /// Drops a recorded rejection, so requests wait for the reconnect again.
     fn forget_reconnect_rejection(&self, rejection: &mut Option<String>) {
+        self.may_hold_rejection.store(false, Ordering::Relaxed);
         if rejection.take().is_some() && !self.client_dropped_flagged.load(Ordering::Relaxed) {
             self.connection_available_signal.reset();
         }
@@ -535,6 +542,7 @@ impl ReconnectingConnection {
             iam_token_handle,
             cert_material_handle,
             reconnect_rejection: Mutex::new(None),
+            may_hold_rejection: AtomicBool::new(false),
         };
         create_connection(
             backend,
@@ -870,7 +878,9 @@ impl ReconnectingConnection {
             .write()
             .expect(WRITE_LOCK_ERR)
             .update_password(new_password);
-        backend.forget_reconnect_rejection(&mut backend.reconnect_rejection.lock().unwrap());
+        if backend.may_hold_rejection.load(Ordering::Relaxed) {
+            backend.forget_reconnect_rejection(&mut backend.reconnect_rejection.lock().unwrap());
+        }
     }
 
     /// Updates the database ID that's saved inside connection_info, that will be used in case of disconnection from the server.
@@ -1059,5 +1069,43 @@ mod reconnect_ownership_tests {
             redials, 0,
             "the reconnect loop kept redialling after its last owner dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod reconnect_rejection_tests {
+    use super::*;
+
+    /// An attempt that the server rejected with a password that was replaced meanwhile says
+    /// nothing about the new password, so it records no rejection.
+    #[test]
+    fn test_rejection_of_a_replaced_password_is_not_recorded() {
+        let client = |password: &str| {
+            redis::Client::open(redis::ConnectionInfo {
+                addr: redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), 6379),
+                redis: RedisConnectionInfo {
+                    password: Some(password.to_string()),
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+        };
+        let backend = ConnectionBackend {
+            connection_available_signal: ManualResetEvent::new(false),
+            connection_info: RwLock::new(client("new-password")),
+            client_dropped_flagged: AtomicBool::new(false),
+            kill_notify: Notify::new(),
+            iam_token_handle: None,
+            cert_material_handle: None,
+            reconnect_rejection: Mutex::new(None),
+            may_hold_rejection: AtomicBool::new(false),
+        };
+        let rejected = RedisError::from((
+            ErrorKind::AuthenticationFailed,
+            "Password authentication failed",
+        ));
+
+        backend.note_failed_reconnect(&rejected, &client("old-password"));
+        assert!(backend.reconnect_rejection_error().is_none());
     }
 }
