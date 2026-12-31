@@ -140,6 +140,7 @@ excluded_shared_symbols = [
     "create_c_batch_options",  # FunctionDef
     "create_address_resolver_callback",  # FunctionDef
     "create_credential_provider_callback",  # FunctionDef
+    "pool_exhausted_error",  # FunctionDef
     "handle_command_result",  # FunctionDef
     "parse_inline_pubsub",  # FunctionDef
     # python/glide-shared/glide_shared/request_type.py
