@@ -2190,7 +2190,9 @@ mod pool_credential_provider_tests {
             0,
             Some(recovering_provider),
             provider_id,
-        ) as u64;
+        );
+        assert!(pool_id > 0, "create returned {pool_id}");
+        let pool_id = pool_id as u64;
         assert!(glide_pool_try_acquire(pool_id) < 0);
         let deadline = Instant::now() + Duration::from_secs(10);
         while glide_pool_metrics(pool_id).total != 0 {
