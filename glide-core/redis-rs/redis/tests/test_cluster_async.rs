@@ -11045,6 +11045,7 @@ mod cluster_async {
             probe_error.to_string().contains("Connection in recovery"),
             "setup: the probe must be failed by the recovery queue, got {probe_error}"
         );
+        assert_eq!(probe_error.kind(), ErrorKind::ConnectionInRecovery);
         assert_eq!(
             in_flight,
             Ok(Some(2)),
@@ -12255,7 +12256,7 @@ mod cluster_async {
 
     /// Tests that concurrent commands arriving while the cluster is in
     /// `RecoverFuture::ReconnectToInitialNodes` recovery are **failed fast** with
-    /// `ClientError("Connection in recovery")`, not silently dropped or hung indefinitely.
+    /// `ConnectionInRecovery("Connection in recovery")`, not silently dropped or hung indefinitely.
     ///
     /// `ReconnectToInitialNodes` is a slow recovery path (may block for connection_timeout
     /// per attempt). Requests are intentionally failed immediately to preserve throughput,
@@ -12353,7 +12354,7 @@ mod cluster_async {
         let total_sets = set_count.load(atomic::Ordering::SeqCst);
 
         // With fail-fast behavior, requests that arrive during ReconnectToInitialNodes recovery
-        // get an immediate ClientError. We observe but do not assert on total_errors > 0 because
+        // get an immediate ConnectionInRecovery error. We observe but do not assert on total_errors > 0 because
         // on a loaded CI runner recovery may complete before any concurrent worker reaches
         // pending_requests_tx, yielding zero errors without indicating a bug.
         println!(
@@ -12522,7 +12523,7 @@ mod cluster_async {
     }
 
     /// Tests that concurrent commands buffered in `recovery_queue` during `RefreshingSlots`
-    /// are immediately failed with `ClientError` when the slot-refresh task completes with
+    /// are immediately failed with `ConnectionInRecovery` when the slot-refresh task completes with
     /// `AllConnectionsUnavailable` — verifying the `fail_recovery_queue()` path.
     ///
     /// ## Scenario
@@ -12532,7 +12533,7 @@ mod cluster_async {
     ///    `Poll::Pending` → concurrent requests pile up in `recovery_queue`.
     /// 3. After the delay CLUSTER SLOTS returns `AllConnectionsUnavailable` →
     ///    `poll_recover` calls `fail_recovery_queue()` → all buffered requests receive
-    ///    `ClientError("Connection in recovery")` immediately.
+    ///    `ConnectionInRecovery("Connection in recovery")` immediately.
     /// 4. Client escalates to `ReconnectToInitialNodes`.
     ///
     /// ## Assertions
@@ -12688,7 +12689,7 @@ mod cluster_async {
     }
 
     /// Tests that concurrent commands buffered in `recovery_queue` during `RefreshingSlots`
-    /// are immediately failed with `ClientError` when the slot-refresh task **panics** —
+    /// are immediately failed with `ConnectionInRecovery` when the slot-refresh task **panics** —
     /// verifying the `fail_recovery_queue()` panic-recovery path.
     ///
     /// ## Scenario
@@ -12701,7 +12702,7 @@ mod cluster_async {
     ///    and **panics inside the spawned refresh task**.
     /// 4. The `JoinHandle` resolves as `Err(join_err)` with `!join_err.is_cancelled()` →
     ///    `poll_recover` calls `fail_recovery_queue()` → all buffered requests receive
-    ///    `ClientError` immediately; client escalates to `ReconnectToInitialNodes`.
+    ///    `ConnectionInRecovery` immediately; client escalates to `ReconnectToInitialNodes`.
     ///
     /// ## Assertions
     ///

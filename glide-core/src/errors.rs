@@ -87,6 +87,7 @@ mod tests {
             (ErrorKind::NotBusy, Unspecified),
             (ErrorKind::AllConnectionsUnavailable, Disconnect),
             (ErrorKind::ConnectionNotFoundForRoute, Disconnect),
+            (ErrorKind::ConnectionInRecovery, Disconnect),
             (ErrorKind::RESP3NotSupported, Unspecified),
             (ErrorKind::NotAllSlotsCovered, Unspecified),
             (ErrorKind::UserOperationError, Unspecified),
