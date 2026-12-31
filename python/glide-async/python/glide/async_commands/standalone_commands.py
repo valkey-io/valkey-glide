@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Mapping, Optional, Union, cast
+from typing import Any, Dict, List, Mapping, Optional, Union, cast
 
 from glide._ffi_wrappers import Script
 from glide.async_commands.core import RequestType
@@ -974,7 +974,7 @@ class StandaloneCommands(CoreCommands):
         match: Optional[TEncodable] = None,
         count: Optional[int] = None,
         type: Optional[ObjectType] = None,
-    ) -> List[Union[bytes, List[bytes]]]:
+    ) -> List[Any]:
         """
         Incrementally iterate over a collection of keys.
         SCAN is a cursor based iterator. This means that at every call of the command,
@@ -1006,7 +1006,7 @@ class StandaloneCommands(CoreCommands):
             type (ObjectType): The type of object to scan for.
 
         Returns:
-            List[Union[bytes, List[bytes]]]: A List containing the next cursor value and a list of keys,
+            List[Any]: A list of two elements, the next cursor value (`bytes`) and a list of keys (`List[bytes]`),
             formatted as [cursor, [key1, key2, ...]]
 
         Examples:
@@ -1031,7 +1031,7 @@ class StandaloneCommands(CoreCommands):
         if type:
             args.extend(["TYPE", type.value])
         return cast(
-            List[Union[bytes, List[bytes]]],
+            List[Any],
             await self._execute_command(RequestType.Scan, args),
         )
 

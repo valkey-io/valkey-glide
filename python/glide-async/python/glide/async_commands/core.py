@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 from typing import (
+    Any,
     Dict,
     List,
     Mapping,
@@ -7174,7 +7175,7 @@ class CoreCommands(Protocol):
         cursor: TEncodable,
         match: Optional[TEncodable] = None,
         count: Optional[int] = None,
-    ) -> List[Union[bytes, List[bytes]]]:
+    ) -> List[Any]:
         """
         Iterates incrementally over a set.
 
@@ -7194,7 +7195,7 @@ class CoreCommands(Protocol):
                 as compact single-allocation packed encoding.
 
         Returns:
-            List[Union[bytes, List[bytes]]]: An `Array` of the `cursor` and the subset of the set held by `key`.
+            List[Any]: An `Array` of the `cursor` (`bytes`) and the subset of the set held by `key` (`List[bytes]`).
             The first element is always the `cursor` for the next iteration of results. `0` will be the `cursor`
             returned on the last iteration of the set. The second element is always an `Array` of the subset of the
             set held in `key`.
@@ -7202,20 +7203,18 @@ class CoreCommands(Protocol):
         Examples:
             Assume "key" contains a set with 130 members:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.sscan("key", "0", match="*")
-            ...     new_cursor = str(result [0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.sscan("key", cursor, match="*")
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor:  48
+            Cursor:  b'48'
             Members: [b'3', b'118', b'120', b'86', b'76', b'13', b'61', b'111', b'55', b'45']
-            Cursor: 24
+            Cursor:  b'24'
             Members: [b'38', b'109', b'11', b'119', b'34', b'24', b'40', b'57', b'20', b'17']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'47', b'122', b'1', b'53', b'10', b'14', b'80']
         """
         args: List[TEncodable] = [key, cursor]
@@ -7225,7 +7224,7 @@ class CoreCommands(Protocol):
             args += ["COUNT", str(count)]
 
         return cast(
-            List[Union[bytes, List[bytes]]],
+            List[Any],
             await self._execute_command(RequestType.SScan, args),
         )
 
@@ -7236,7 +7235,7 @@ class CoreCommands(Protocol):
         match: Optional[TEncodable] = None,
         count: Optional[int] = None,
         no_scores: bool = False,
-    ) -> List[Union[bytes, List[bytes]]]:
+    ) -> List[Any]:
         """
         Iterates incrementally over a sorted set.
 
@@ -7257,7 +7256,8 @@ class CoreCommands(Protocol):
             no_scores (bool): If `True`, the command will not return scores associated with the members. Since Valkey "8.0.0".
 
         Returns:
-            List[Union[bytes, List[bytes]]]: An `Array` of the `cursor` and the subset of the sorted set held by `key`.
+            List[Any]: An `Array` of the `cursor` (`bytes`) and the subset of the sorted set held by `key`
+            (`List[bytes]`).
             The first element is always the `cursor` for the next iteration of results. `0` will be the `cursor`
             returned on the last iteration of the sorted set. The second element is always an `Array` of the subset
             of the sorted set held in `key`. The `Array` in the second element is a flattened series of
@@ -7268,38 +7268,34 @@ class CoreCommands(Protocol):
         Examples:
             Assume "key" contains a sorted set with multiple members:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.zscan("key", "0", match="*", count=5)
-            ...     new_cursor = str(result [0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.zscan("key", cursor, match="*", count=5)
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor: 123
+            Cursor:  b'123'
             Members: [b'value 163', b'163', b'value 114', b'114', b'value 25', b'25', b'value 82', b'82', b'value 64', b'64']
-            Cursor: 47
+            Cursor:  b'47'
             Members: [b'value 39', b'39', b'value 127', b'127', b'value 43', b'43', b'value 139', b'139', b'value 211', b'211']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'value 55', b'55', b'value 24', b'24', b'value 90', b'90', b'value 113', b'113']
 
             Using no-score:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.zscan("key", "0", match="*", count=5, no_scores=True)
-            ...     new_cursor = str(result[0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.zscan("key", cursor, match="*", count=5, no_scores=True)
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor: 123
+            Cursor:  b'123'
             Members: [b'value 163', b'value 114', b'value 25', b'value 82', b'value 64']
-            Cursor: 47
+            Cursor:  b'47'
             Members: [b'value 39', b'value 127', b'value 43', b'value 139', b'value 211']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'value 55', b'value 24', b'value 90', b'value 113']
         """
         args: List[TEncodable] = [key, cursor]
@@ -7311,7 +7307,7 @@ class CoreCommands(Protocol):
             args.append("NOSCORES")
 
         return cast(
-            List[Union[bytes, List[bytes]]],
+            List[Any],
             await self._execute_command(RequestType.ZScan, args),
         )
 
@@ -7322,7 +7318,7 @@ class CoreCommands(Protocol):
         match: Optional[TEncodable] = None,
         count: Optional[int] = None,
         no_values: bool = False,
-    ) -> List[Union[bytes, List[bytes]]]:
+    ) -> List[Any]:
         """
         Iterates incrementally over a hash.
 
@@ -7343,7 +7339,7 @@ class CoreCommands(Protocol):
             no_values (bool): If `True`, the command will not return values the fields in the hash. Since Valkey "8.0.0".
 
         Returns:
-            List[Union[bytes, List[bytes]]]: An `Array` of the `cursor` and the subset of the hash held by `key`.
+            List[Any]: An `Array` of the `cursor` (`bytes`) and the subset of the hash held by `key` (`List[bytes]`).
             The first element is always the `cursor` for the next iteration of results. `0` will be the `cursor`
             returned on the last iteration of the hash. The second element is always an `Array` of the subset of the
             hash held in `key`. The `Array` in the second element is a flattened series of `String` pairs,
@@ -7354,38 +7350,34 @@ class CoreCommands(Protocol):
         Examples:
             Assume "key" contains a hash with multiple members:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.hscan("key", "0", match="*", count=3)
-            ...     new_cursor = str(result [0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.hscan("key", cursor, match="*", count=3)
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor: 1
+            Cursor:  b'1'
             Members: [b'field 79', b'value 79', b'field 20', b'value 20', b'field 115', b'value 115']
-            Cursor: 39
+            Cursor:  b'39'
             Members: [b'field 63', b'value 63', b'field 293', b'value 293', b'field 162', b'value 162']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'field 420', b'value 420', b'field 221', b'value 221']
 
             Use no-values:
 
-            >>> result_cursor = "0"
+            >>> cursor = "0"
             >>> while True:
-            ...     result = await client.hscan("key", "0", match="*", count=3, no_values=True)
-            ...     new_cursor = str(result [0])
-            ...     print("Cursor: ", new_cursor)
-            ...     print("Members: ", result[1])
-            ...     if new_cursor == "0":
+            ...     cursor, members = await client.hscan("key", cursor, match="*", count=3, no_values=True)
+            ...     print("Cursor: ", cursor)
+            ...     print("Members: ", members)
+            ...     if cursor == b"0":
             ...         break
-            ...     result_cursor = new_cursor
-            Cursor: 1
+            Cursor:  b'1'
             Members: [b'field 79',b'field 20', b'field 115']
-            Cursor: 39
+            Cursor:  b'39'
             Members: [b'field 63', b'field 293', b'field 162']
-            Cursor: 0
+            Cursor:  b'0'
             Members: [b'field 420', b'field 221']
         """
         args: List[TEncodable] = [key, cursor]
@@ -7397,7 +7389,7 @@ class CoreCommands(Protocol):
             args.append("NOVALUES")
 
         return cast(
-            List[Union[bytes, List[bytes]]],
+            List[Any],
             await self._execute_command(RequestType.HScan, args),
         )
 
