@@ -928,7 +928,7 @@ public class GlideClient extends BaseClient
         if (keys == null || keys.length == 0) {
             throw new IllegalArgumentException("keys must not be null or empty");
         }
-        return commandManager.submitNewCommand(
+        return commandManager.submitNewCommandWithResponseType(
                 Migrate,
                 new ArgsBuilder()
                         .add(destinationHost)
@@ -939,7 +939,8 @@ public class GlideClient extends BaseClient
                         .add(MigrateOptions.KEYS_VALKEY_API)
                         .add(keys)
                         .toArray(),
-                this::handleStringResponse);
+                this::handleStringResponse,
+                true);
     }
 
     @Override
@@ -952,7 +953,7 @@ public class GlideClient extends BaseClient
         if (keys == null || keys.length == 0) {
             throw new IllegalArgumentException("keys must not be null or empty");
         }
-        return commandManager.submitNewCommand(
+        return commandManager.submitNewCommandWithResponseType(
                 Migrate,
                 new ArgsBuilder()
                         .add(destinationHost)
@@ -963,7 +964,8 @@ public class GlideClient extends BaseClient
                         .add(MigrateOptions.KEYS_VALKEY_API)
                         .add(keys)
                         .toArray(),
-                this::handleStringResponse);
+                this::handleStringResponse,
+                true);
     }
 
     @Override
@@ -977,7 +979,7 @@ public class GlideClient extends BaseClient
         if (keys == null || keys.length == 0) {
             throw new IllegalArgumentException("keys must not be null or empty");
         }
-        return commandManager.submitNewCommand(
+        return commandManager.submitNewCommandWithResponseType(
                 Migrate,
                 new ArgsBuilder()
                         .add(destinationHost)
@@ -989,7 +991,8 @@ public class GlideClient extends BaseClient
                         .add(MigrateOptions.KEYS_VALKEY_API)
                         .add(keys)
                         .toArray(),
-                this::handleStringResponse);
+                this::handleStringResponse,
+                true);
     }
 
     @Override
@@ -1003,7 +1006,7 @@ public class GlideClient extends BaseClient
         if (keys == null || keys.length == 0) {
             throw new IllegalArgumentException("keys must not be null or empty");
         }
-        return commandManager.submitNewCommand(
+        return commandManager.submitNewCommandWithResponseType(
                 Migrate,
                 new ArgsBuilder()
                         .add(destinationHost)
@@ -1015,7 +1018,8 @@ public class GlideClient extends BaseClient
                         .add(MigrateOptions.KEYS_VALKEY_API)
                         .add(keys)
                         .toArray(),
-                this::handleStringResponse);
+                this::handleStringResponse,
+                true);
     }
 
     @Override

@@ -25,6 +25,7 @@ import static glide.api.models.commands.SortBaseOptions.OrderBy.ASC;
 import static glide.api.models.commands.SortBaseOptions.OrderBy.DESC;
 import static glide.utils.Java8Utils.createMap;
 import static glide.utils.Java8Utils.createSet;
+import static org.junit.jupiter.api.Assertions.assertAll;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -19165,6 +19166,24 @@ public class SharedCommandTests {
 
         // Clean up
         client.del(new String[] {key}).get();
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    public void migrate_missing_key_returns_nokey(BaseClient client) {
+        // MIGRATE replies NOKEY before it connects, so nothing listens on the destination port.
+        String key = "{key}:" + UUID.randomUUID();
+        long port = getFreePort();
+        MigrateOptions options = MigrateOptions.builder().copy(true).build();
+
+        assertAll(
+                () -> assertEquals("NOKEY", client.migrate("127.0.0.1", port, key, 0, 1000).get()),
+                () -> assertEquals("NOKEY", client.migrate("127.0.0.1", port, gs(key), 0, 1000).get()),
+                () -> assertEquals("NOKEY", client.migrate("127.0.0.1", port, key, 0, 1000, options).get()),
+                () ->
+                        assertEquals(
+                                "NOKEY", client.migrate("127.0.0.1", port, gs(key), 0, 1000, options).get()));
     }
 
     @SneakyThrows

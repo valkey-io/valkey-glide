@@ -211,7 +211,8 @@ public interface GenericCommands {
      * @param keys The keys to migrate. Must not be null or empty.
      * @param destinationDB The database index on the destination server.
      * @param timeout Maximum idle time in milliseconds for the bulk-transfer.
-     * @return <code>"OK"</code> on success.
+     * @return <code>"OK"</code> on success, or <code>"NOKEY"</code> if none of the keys were found in
+     *     the source instance.
      * @throws IllegalArgumentException if keys is null or empty.
      */
     CompletableFuture<String> migrate(
@@ -239,7 +240,8 @@ public interface GenericCommands {
      * @param destinationDB The database index on the destination server.
      * @param timeout Maximum idle time in milliseconds for the bulk-transfer.
      * @param migrateOptions Additional options.
-     * @return <code>"OK"</code> on success.
+     * @return <code>"OK"</code> on success, or <code>"NOKEY"</code> if none of the keys were found in
+     *     the source instance.
      * @throws IllegalArgumentException if keys is null or empty.
      */
     CompletableFuture<String> migrate(
