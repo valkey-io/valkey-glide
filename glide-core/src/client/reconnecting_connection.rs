@@ -75,8 +75,11 @@ impl IAMTokenHandle {
                 "IAM reconnect",
                 "Token expired, generating a fresh token before reconnection",
             );
-            match crate::iam::IAMTokenManager::generate_token_with_backoff(&self.iam_token_state)
-                .await
+            match crate::iam::IAMTokenManager::generate_token_with_backoff(
+                &self.iam_token_state,
+                crate::iam::ProviderCallSharing::Shared,
+            )
+            .await
             {
                 Ok(new_token) => {
                     {

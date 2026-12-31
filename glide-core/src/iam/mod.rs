@@ -71,7 +71,7 @@ fn validate_custom_credentials(
 }
 
 /// Custom error type for IAM operations in Glide
-#[derive(Debug, Error)]
+#[derive(Clone, Debug, Error)]
 pub enum GlideIAMError {
     /// Invalid refresh interval (must be 1 second to 12 hours)
     #[error(
@@ -214,6 +214,151 @@ pub(crate) struct IamTokenState {
     /// default AWS credential chain. The callback must be `Send + Sync` so that
     /// it can be called from the async background refresh task.
     pub(crate) credentials_provider: Option<CredentialsProvider>,
+    /// Shared by every clone, so the refresh task, the reconnect path and the
+    /// manager wait on one provider call.
+    provider_call: ProviderCall,
+}
+
+/// The most custom credentials provider calls that run at once in the process.
+/// A call that never returns keeps its slot, so hung providers hold at most this
+/// many blocked threads, however many clients are created or refreshed. Half of
+/// tokio's default blocking pool, so a healthy burst of creations is not slowed.
+const MAX_RUNNING_PROVIDER_CALLS: usize = 256;
+
+/// Rebuilt after `fork()`: a child does not get the threads that hold the
+/// parent's slots.
+static PROVIDER_CALL_SLOTS: crate::fork_slot::ForkSlot<Arc<tokio::sync::Semaphore>> =
+    crate::fork_slot::ForkSlot::new();
+
+/// A provider call and when its first caller stops waiting for it.
+struct RunningCall {
+    call: JoinHandle<(std::time::Instant, ProviderResult)>,
+    deadline: tokio::time::Instant,
+}
+
+/// A credentials provider call that is still running after its caller gave up
+/// (a timeout or a dropped future). The next caller waits on it instead of calling
+/// the provider again, so a provider that never returns holds one blocked thread
+/// per manager, and a slow one can finish across callers.
+#[derive(Clone, Default)]
+struct ProviderCall(Arc<tokio::sync::Mutex<ProviderSlot>>);
+
+#[derive(Default)]
+struct ProviderSlot {
+    running: Option<RunningCall>,
+    /// The last result and when it finished, for callers that queued behind its call.
+    last: Option<(std::time::Instant, ProviderResult)>,
+}
+
+type ProviderResult = Result<CustomCredentials, GlideIAMError>;
+
+/// Whether a token may use credentials from a provider call that was already
+/// running when the token was requested.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ProviderCallSharing {
+    /// Creation, background refresh and reconnect share a running or just-finished call.
+    Shared,
+    /// An explicit refresh waits for a running call, then calls the provider itself,
+    /// so it never returns credentials fetched before it was requested.
+    OwnCall,
+}
+
+impl ProviderCall {
+    /// Waits up to `timeout` on a new call. A caller that finds a call running waits
+    /// only until that call's first caller gave up, then fails at once, as the
+    /// bindings' providers do while an earlier invocation still runs.
+    async fn run(
+        &self,
+        provider: &CredentialsProvider,
+        timeout: Duration,
+        sharing: ProviderCallSharing,
+    ) -> ProviderResult {
+        let shared = sharing == ProviderCallSharing::Shared;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let arrived = std::time::Instant::now();
+        let still_running = || {
+            GlideIAMError::CredentialsError(
+                "Previous credentials provider call is still running".to_string(),
+            )
+        };
+        let mut slot = tokio::time::timeout_at(deadline, self.0.lock())
+            .await
+            .map_err(|_| still_running())?;
+        let slot = &mut *slot;
+        // A call that finished while this caller queued behind it answers for it too.
+        if shared
+            && slot.running.is_none()
+            && let Some((finished, result)) = &slot.last
+            && *finished >= arrived
+        {
+            return result.clone();
+        }
+        let running = &mut slot.running;
+        // A result nobody waited for is used only while it is fresh and its
+        // credentials have not expired. It leaves the slot before it is awaited, so
+        // a panicked call is reported once.
+        if let Some(kept) = running.take_if(|kept| kept.call.is_finished()) {
+            let (finished, result) = kept.call.await.map_err(provider_panicked)?;
+            slot.last = Some((finished, result.clone()));
+            if shared && finished.elapsed() <= timeout && !credentials_expired(&result) {
+                return result;
+            }
+        }
+        loop {
+            let started_here = running.is_none();
+            if started_here {
+                let slots = PROVIDER_CALL_SLOTS.get_or_init(|| {
+                    Arc::new(tokio::sync::Semaphore::new(MAX_RUNNING_PROVIDER_CALLS))
+                });
+                let permit = tokio::time::timeout_at(deadline, Arc::clone(slots).acquire_owned())
+                    .await
+                    .map_err(|_| {
+                        GlideIAMError::CredentialsError(format!(
+                            "Waited {timeout:?} for one of the {MAX_RUNNING_PROVIDER_CALLS} \
+                             credentials provider slots; other provider calls in this process \
+                             have not returned."
+                        ))
+                    })?
+                    .expect("the provider call semaphore is never closed");
+                let provider = Arc::clone(provider);
+                *running = Some(RunningCall {
+                    call: tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        let result = provider();
+                        (std::time::Instant::now(), result)
+                    }),
+                    deadline,
+                });
+            }
+            let kept = running.as_mut().expect("set above");
+            let Ok(joined) = tokio::time::timeout_at(kept.deadline, &mut kept.call).await else {
+                return Err(if started_here {
+                    GlideIAMError::CredentialsError(format!(
+                        "Custom credentials callback did not return within {timeout:?}, \
+                         counting any wait for an earlier provider call. \
+                         Check your GlideCredentialProvider implementation."
+                    ))
+                } else {
+                    still_running()
+                });
+            };
+            *running = None;
+            let (finished, result) = joined.map_err(provider_panicked)?;
+            slot.last = Some((finished, result.clone()));
+            // An explicit refresh that waited for an earlier call now makes its own.
+            if shared || started_here {
+                return result;
+            }
+        }
+    }
+}
+
+fn credentials_expired(result: &ProviderResult) -> bool {
+    matches!(result, Ok((.., Some(expires_at))) if *expires_at <= SystemTime::now())
+}
+
+fn provider_panicked(error: tokio::task::JoinError) -> GlideIAMError {
+    GlideIAMError::CredentialsError(format!("spawn_blocking panicked: {error}"))
 }
 
 impl std::fmt::Debug for IamTokenState {
@@ -316,10 +461,12 @@ impl IAMTokenManager {
             refresh_interval_seconds: validated_refresh_interval
                 .unwrap_or(DEFAULT_REFRESH_INTERVAL_SECONDS),
             credentials_provider,
+            provider_call: ProviderCall::default(),
         };
 
         // Generate initial token using the state
-        let initial_token = Self::generate_token_with_backoff(&state).await?;
+        let initial_token =
+            Self::generate_token_with_backoff(&state, ProviderCallSharing::Shared).await?;
 
         Ok(Self {
             cached_token: Arc::new(RwLock::new(initial_token)),
@@ -401,8 +548,9 @@ impl IAMTokenManager {
         token_created_at: &Arc<RwLock<tokio::time::Instant>>,
         token_changed: &Arc<AtomicBool>,
         token_generation: &Arc<AtomicU64>,
+        sharing: ProviderCallSharing,
     ) -> Result<(), GlideIAMError> {
-        let new_token = Self::generate_token_with_backoff(iam_token_state).await?;
+        let new_token = Self::generate_token_with_backoff(iam_token_state, sharing).await?;
         Self::set_cached_token_static(cached_token, new_token).await;
         {
             let mut ts = token_created_at.write().await;
@@ -427,6 +575,7 @@ impl IAMTokenManager {
             token_created_at,
             token_changed,
             token_generation,
+            ProviderCallSharing::Shared,
         )
         .await
         .is_err()
@@ -445,12 +594,13 @@ impl IAMTokenManager {
     /// Returns token on success, last error on failure.
     pub(crate) async fn generate_token_with_backoff(
         state: &IamTokenState,
+        sharing: ProviderCallSharing,
     ) -> Result<String, GlideIAMError> {
         let mut attempt: u32 = 0;
         let mut backoff_ms = TOKEN_GEN_INITIAL_BACKOFF_MS;
 
         loop {
-            match Self::generate_token_static(state).await {
+            match Self::generate_token_static(state, sharing).await {
                 Ok(token) => {
                     return Ok(token);
                 }
@@ -512,6 +662,10 @@ impl IAMTokenManager {
     /// Unlike the background refresh loop, explicit refresh reports provider or
     /// signing failures to its caller. A failure leaves the cached token and its
     /// generation unchanged.
+    ///
+    /// If a provider call is already running, it waits for that call and then calls
+    /// the provider again, so a refresh made after a credential rotation never signs
+    /// with credentials fetched before it.
     pub async fn refresh_token(&self) -> Result<(), GlideIAMError> {
         Self::refresh_cached_token(
             &self.iam_token_state,
@@ -519,6 +673,7 @@ impl IAMTokenManager {
             &self.token_created_at,
             &self.token_changed,
             &self.token_generation,
+            ProviderCallSharing::OwnCall,
         )
         .await
     }
@@ -578,7 +733,10 @@ impl IAMTokenManager {
     }
 
     /// Generate IAM authentication token using SigV4 signing (valid for 15 minutes)
-    async fn generate_token_static(state: &IamTokenState) -> Result<String, GlideIAMError> {
+    async fn generate_token_static(
+        state: &IamTokenState,
+        sharing: ProviderCallSharing,
+    ) -> Result<String, GlideIAMError> {
         let service_name: &'static str = state.service_type.into();
         let signing_time = SystemTime::now();
         let hostname = state.cluster_name.clone();
@@ -589,27 +747,15 @@ impl IAMTokenManager {
         // When a custom credentials callback is configured, use it; otherwise fall back to
         // the default AWS credential chain.
         let creds = if let Some(provider) = &state.credentials_provider {
-            let provider = Arc::clone(provider);
             // Bound the callback with a timeout so a slow or hung credentials
             // provider (e.g. an unreachable Vault endpoint) cannot block token
             // refresh indefinitely.  10 seconds is generous for a network round
             // trip while still being short enough to surface the problem quickly.
             const CREDENTIALS_CALLBACK_TIMEOUT: Duration = Duration::from_secs(10);
-            let credentials = tokio::time::timeout(
-                CREDENTIALS_CALLBACK_TIMEOUT,
-                tokio::task::spawn_blocking(move || provider()),
-            )
-            .await
-            .map_err(|_| {
-                GlideIAMError::CredentialsError(format!(
-                    "Custom credentials callback did not return within {:?}. \
-                     Check your GlideCredentialProvider implementation.",
-                    CREDENTIALS_CALLBACK_TIMEOUT
-                ))
-            })?
-            .map_err(|e| {
-                GlideIAMError::CredentialsError(format!("spawn_blocking panicked: {e}"))
-            })??;
+            let credentials = state
+                .provider_call
+                .run(provider, CREDENTIALS_CALLBACK_TIMEOUT, sharing)
+                .await?;
             let (access_key_id, secret_access_key, session_token, expires_at) =
                 validate_custom_credentials(credentials)?;
             aws_credential_types::Credentials::new(
@@ -704,6 +850,7 @@ fn strip_scheme(full: String) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::ProviderCallSharing::Shared;
     use super::*;
     use serde_json;
     use serial_test::serial;
@@ -806,6 +953,7 @@ mod tests {
             service_type,
             refresh_interval_seconds: DEFAULT_REFRESH_INTERVAL_SECONDS,
             credentials_provider: None,
+            provider_call: ProviderCall::default(),
         }
     }
 
@@ -1657,5 +1805,281 @@ mod tests {
         assert_eq!(manager.get_token().await, cached_token);
         assert_eq!(manager.token_generation(), generation);
         assert!(!manager.token_changed());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_token_refresh_does_not_call_a_hung_provider_again() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let counter = calls.clone();
+        let provider: CredentialsProvider = Arc::new(move || {
+            // The first call creates the manager, every later one hangs.
+            if counter.fetch_add(1, Ordering::SeqCst) > 0 {
+                let _ = released.lock().unwrap().recv();
+            }
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let manager = IAMTokenManager::new(
+            "test-cluster".to_string(),
+            "test-user".to_string(),
+            "us-east-1".to_string(),
+            ServiceType::ElastiCache,
+            None,
+            Some(provider),
+        )
+        .await
+        .unwrap();
+        // Each refresh gives up on the hung call, as one does after its timeout.
+        for _ in 0..3 {
+            let _ = tokio::time::timeout(Duration::from_millis(50), manager.refresh_token()).await;
+        }
+        let calls_made = calls.load(Ordering::SeqCst);
+        drop(release);
+        assert_eq!(calls_made, 2, "a refresh called the hung provider again");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_hung_providers_hold_a_bounded_number_of_threads() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Every provider call blocks until the test opens the gate.
+        let gate = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        // Each creation gives up on its hung call, as client creation does after
+        // its timeout, and a new manager never reuses an old manager's call.
+        let creations = (0..MAX_RUNNING_PROVIDER_CALLS + 4).map(|_| {
+            let (counter, gate) = (calls.clone(), gate.clone());
+            let provider: CredentialsProvider = Arc::new(move || {
+                counter.fetch_add(1, Ordering::SeqCst);
+                let (open, opened) = &*gate;
+                let _open = opened.wait_while(open.lock().unwrap(), |open| !*open);
+                Ok(("key".to_string(), "secret".to_string(), None, None))
+            });
+            let creation = IAMTokenManager::new(
+                "test-cluster".to_string(),
+                "test-user".to_string(),
+                "us-east-1".to_string(),
+                ServiceType::ElastiCache,
+                None,
+                Some(provider),
+            );
+            tokio::time::timeout(Duration::from_millis(200), creation)
+        });
+        futures::future::join_all(creations).await;
+        let calls_made = calls.load(Ordering::SeqCst);
+        // With every slot held, a new caller is told why it got none.
+        let healthy: CredentialsProvider =
+            Arc::new(|| Ok(("key".to_string(), "secret".to_string(), None, None)));
+        let full = ProviderCall::default()
+            .run(&healthy, Duration::from_millis(100), Shared)
+            .await;
+        *gate.0.lock().unwrap() = true;
+        gate.1.notify_all();
+        assert!(
+            calls_made <= MAX_RUNNING_PROVIDER_CALLS,
+            "{calls_made} provider calls are blocked"
+        );
+        assert!(
+            full.as_ref()
+                .is_err_and(|e| e.to_string().contains("provider slots")),
+            "{full:?}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_a_call_behind_a_hung_provider_call_fails_at_once() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let provider: CredentialsProvider = Arc::new(move || {
+            let _ = released.lock().unwrap().recv();
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let call = ProviderCall::default();
+        let timeout = Duration::from_millis(200);
+        assert!(call.run(&provider, timeout, Shared).await.is_err());
+        let started = std::time::Instant::now();
+        let error = call.run(&provider, timeout, Shared).await.unwrap_err();
+        let waited = started.elapsed();
+        drop(release);
+        assert!(waited < Duration::from_millis(100), "waited {waited:?}");
+        assert!(error.to_string().contains("still running"), "{error}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_a_provider_call_that_panicked_while_nobody_waited_is_cleared() {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let first_call = std::sync::atomic::AtomicBool::new(true);
+        let provider: CredentialsProvider = Arc::new(move || {
+            // Only the first call panics, after the test releases it.
+            if first_call.swap(false, Ordering::SeqCst) {
+                let _ = released.lock().unwrap().recv();
+                panic!("provider bug");
+            }
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let call = ProviderCall::default();
+        let timeout = Duration::from_millis(100);
+        assert!(call.run(&provider, timeout, Shared).await.is_err());
+        drop(release);
+        wait_until_finished(&call).await;
+        let error = call.run(&provider, timeout, Shared).await.unwrap_err();
+        assert!(error.to_string().contains("panicked"), "{error}");
+        // The next caller starts a new call instead of polling the finished one.
+        call.run(&provider, timeout, Shared).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_a_caller_queued_behind_a_provider_call_gets_its_result() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let counter = calls.clone();
+        let provider: CredentialsProvider = Arc::new(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            let _ = released.lock().unwrap().recv();
+            Ok(("key".to_string(), "secret".to_string(), None, None))
+        });
+        let call = ProviderCall::default();
+        let timeout = Duration::from_secs(5);
+        let first = call.run(&provider, timeout, Shared);
+        let queued = call.run(&provider, timeout, Shared);
+        tokio::pin!(first, queued);
+        // One poll each starts the call and queues the second caller behind it.
+        assert!(futures::poll!(&mut first).is_pending());
+        assert!(futures::poll!(&mut queued).is_pending());
+        drop(release);
+        let (first, queued) = tokio::join!(first, queued);
+        first.unwrap();
+        queued.unwrap();
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "the queued caller called the provider again"
+        );
+    }
+
+    /// An explicit refresh signs with credentials from a provider call made after it
+    /// arrived, whether the earlier call's first caller still waits, gave up while
+    /// the call runs, or gave up and left its result.
+    #[rstest::rstest]
+    #[case::first_caller_waits(true, false)]
+    #[case::call_still_running(false, false)]
+    #[case::call_finished(false, true)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_an_explicit_refresh_does_not_use_an_earlier_provider_call(
+        #[case] first_caller_waits: bool,
+        #[case] call_finishes_first: bool,
+    ) {
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let calls = std::sync::atomic::AtomicUsize::new(0);
+        let provider: CredentialsProvider = Arc::new(move || {
+            // Each call returns a new key, as after a rotation. The call after the
+            // manager's creation waits for the test.
+            let call = calls.fetch_add(1, Ordering::SeqCst) + 1;
+            if call == 2 {
+                let _ = released.lock().unwrap().recv();
+            }
+            Ok((format!("key{call}"), "secret".to_string(), None, None))
+        });
+        let manager = IAMTokenManager::new(
+            "test-cluster".to_string(),
+            "test-user".to_string(),
+            "us-east-1".to_string(),
+            ServiceType::ElastiCache,
+            None,
+            Some(provider),
+        )
+        .await
+        .unwrap();
+        let state = &manager.iam_token_state;
+        let mut first = Box::pin(IAMTokenManager::generate_token_with_backoff(state, Shared));
+        let mut explicit = Box::pin(manager.refresh_token());
+        assert!(futures::poll!(&mut first).is_pending());
+        if first_caller_waits {
+            // The explicit refresh queues behind the first caller.
+            assert!(futures::poll!(&mut explicit).is_pending());
+            drop(release);
+            first.await.unwrap();
+        } else {
+            drop(first);
+            if call_finishes_first {
+                drop(release);
+                wait_until_finished(&state.provider_call).await;
+            } else {
+                // The explicit refresh waits on the running call.
+                assert!(futures::poll!(&mut explicit).is_pending());
+                drop(release);
+            }
+        }
+        explicit.await.unwrap();
+        let token = manager.get_token().await;
+        assert!(token.contains("Credential=key3"), "{token}");
+    }
+
+    /// A result that finished while nobody waited is reused only while it is
+    /// younger than the caller's timeout and its credentials have not expired.
+    #[rstest::rstest]
+    #[case::young(false, Duration::ZERO, Duration::from_secs(10), 1)]
+    #[case::old(false, Duration::from_millis(200), Duration::from_millis(100), 2)]
+    #[case::expired(true, Duration::ZERO, Duration::from_secs(10), 2)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn test_a_provider_result_nobody_waited_for_expires(
+        #[case] credentials_expire: bool,
+        #[case] age: Duration,
+        #[case] timeout: Duration,
+        #[case] calls_made: usize,
+    ) {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let (release, released) = std::sync::mpsc::channel::<()>();
+        let released = std::sync::Mutex::new(released);
+        let counter = calls.clone();
+        let provider: CredentialsProvider = Arc::new(move || {
+            // Only the first call waits for the test, and its credentials can expire as it returns.
+            let first = counter.fetch_add(1, Ordering::SeqCst) == 0;
+            if first {
+                let _ = released.lock().unwrap().recv();
+            }
+            let expires_at = (first && credentials_expire).then(SystemTime::now);
+            Ok(("key".to_string(), "secret".to_string(), None, expires_at))
+        });
+        let call = ProviderCall::default();
+        let gave_up = call
+            .run(&provider, Duration::from_millis(100), Shared)
+            .await;
+        assert!(gave_up.is_err());
+        drop(release);
+        wait_until_finished(&call).await;
+        tokio::time::sleep(age).await;
+        call.run(&provider, timeout, Shared).await.unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), calls_made);
+    }
+
+    /// Polls until the call kept in the slot has finished.
+    async fn wait_until_finished(call: &ProviderCall) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !call
+            .0
+            .lock()
+            .await
+            .running
+            .as_ref()
+            .unwrap()
+            .call
+            .is_finished()
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the call never finished"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
