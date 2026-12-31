@@ -912,7 +912,7 @@ impl<C> Connections<C> {
     }
 }
 
-impl<C: Connect + Clone + Send + 'static> Connections<C> {
+impl<C: Connect + ConnectionLike + Clone + Send + 'static> Connections<C> {
     fn kill(&mut self) {
         self.closed = true;
         if let Some(refresh) = self.background_refresh.take() {
@@ -1880,6 +1880,7 @@ mod iam_token_refresh_tests {
             connection_timeout: None,
             connection_retry_strategy: None,
             tcp_nodelay: false,
+            track_unanswered: false,
             pubsub_synchronizer: None,
             iam_token_provider: provider,
             cert_params_provider: None,
@@ -2482,6 +2483,7 @@ where
             connection_timeout: Some(cluster_params.connection_timeout),
             connection_retry_strategy: Some(connection_retry_strategy),
             tcp_nodelay: cluster_params.tcp_nodelay,
+            track_unanswered: cluster_params.unresponsive_node_threshold.is_some(),
             pubsub_synchronizer,
             iam_token_provider,
             cert_params_provider,
@@ -2504,6 +2506,7 @@ where
                 Default::default(),
                 connections,
                 cluster_params.read_from_replicas.clone(),
+                cluster_params.unresponsive_node_threshold,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(cluster_params.clone()),
@@ -4021,12 +4024,17 @@ where
         let reconnecting =
             std::mem::take(&mut write_guard.refresh_conn_state.refresh_address_in_progress);
         new_slots.carry_over_ips_from(&write_guard.slot_map);
-        let read_from_replicas =
-            inner.get_cluster_param(|params| params.read_from_replicas.clone());
+        let (read_from_replicas, unresponsive_node_threshold) = inner.get_cluster_param(|params| {
+            (
+                params.read_from_replicas.clone(),
+                params.unresponsive_node_threshold,
+            )
+        });
         write_guard.container = ConnectionsContainer::new(
             new_slots,
             new_connections,
             read_from_replicas,
+            unresponsive_node_threshold,
             topology_hash,
         );
         write_guard.adopt_reconnect_tasks(reconnecting);
@@ -7207,6 +7215,7 @@ mod circular_moved_address_normalization_tests {
                 slot_map,
                 ConnectionsMap(DashMap::new()),
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(ClusterParams::default_for_test(None)),
@@ -7305,6 +7314,7 @@ mod circular_moved_address_normalization_tests {
                 slot_map,
                 ConnectionsMap(DashMap::new()),
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(ClusterParams::default_for_test(None)),
@@ -7629,6 +7639,7 @@ pub(super) mod refresh_task_resolution_tests {
                 slot_map,
                 connection_map,
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(params),
@@ -7854,6 +7865,7 @@ pub(super) mod refresh_task_resolution_tests {
                 ),
                 connection_map,
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(cluster_params.clone()),
@@ -7945,6 +7957,7 @@ pub(super) mod refresh_task_resolution_tests {
                 ),
                 connection_map,
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(ClusterParams::default_for_test(None)),
@@ -8324,6 +8337,7 @@ pub(super) mod refresh_task_resolution_tests {
                 slot_map,
                 ConnectionsMap(DashMap::new()),
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(cluster_params),
@@ -8379,6 +8393,7 @@ pub(super) mod refresh_task_resolution_tests {
                 slot_map,
                 ConnectionsMap(DashMap::new()),
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(cluster_params),
@@ -8506,6 +8521,7 @@ pub(super) mod refresh_task_resolution_tests {
                 slot_map,
                 connections,
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(params),
@@ -9116,6 +9132,7 @@ pub(super) mod refresh_task_resolution_tests {
             SlotMap::new(slots, HashMap::new(), strategy.clone()),
             ConnectionsMap(DashMap::new()),
             strategy,
+            None,
             0,
         );
         core
@@ -9399,6 +9416,7 @@ pub(super) mod refresh_task_resolution_tests {
                 slot_map,
                 ConnectionsMap(DashMap::new()),
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(cluster_params),
@@ -9807,6 +9825,7 @@ pub(super) mod refresh_task_resolution_tests {
             ),
             ConnectionsMap(DashMap::new()),
             ReadFromReplicaStrategy::RoundRobin,
+            None,
             0,
         );
         complete_refresh(&core, primary, 6381);
@@ -9898,7 +9917,7 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     /// A core holding one node, `address`, which owns every slot.
-    fn core_with_node<C: Clone + Send + 'static>(
+    fn core_with_node<C: ConnectionLike + Clone + Send + 'static>(
         address: &str,
         connection: C,
         initial_nodes: Vec<ConnectionInfo>,
@@ -9925,6 +9944,7 @@ pub(super) mod refresh_task_resolution_tests {
                 slot_map,
                 connections,
                 ReadFromReplicaStrategy::AlwaysFromPrimary,
+                None,
                 0,
             ))),
             cluster_params: ParkingLotRwLock::new(ClusterParams::default_for_test(None)),

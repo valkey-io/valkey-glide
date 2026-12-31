@@ -358,7 +358,7 @@ async fn handle_pipeline_multi_slot_routing<C>(
     slots: Vec<(Route, Vec<usize>)>,
 ) -> Result<(), (OperationTarget, RedisError)>
 where
-    C: Clone,
+    C: Clone + ConnectionLike,
 {
     // inner_index is used to keep track of the index of the sub-commands in the multi slot routing info vector.
     for (inner_index, (route, indices)) in slots.iter().enumerate() {

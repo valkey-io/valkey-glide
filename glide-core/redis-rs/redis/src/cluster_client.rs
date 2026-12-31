@@ -58,6 +58,7 @@ struct BuilderParams {
     rdma_fabric: Option<glide_rdma::RdmaFabric>,
     address_resolver: Option<Arc<dyn AddressResolver>>,
     recovery_requests_queue_size: Option<u32>,
+    unresponsive_node_threshold: Option<Duration>,
 }
 
 #[derive(Clone)]
@@ -170,6 +171,8 @@ pub struct ClusterParams {
     /// Optional callback for resolving addresses before connection.
     pub(crate) address_resolver: Option<Arc<dyn AddressResolver>>,
     pub(crate) recovery_requests_queue_size: Option<u32>,
+    /// See [`ClusterClientBuilder::unresponsive_node_threshold`].
+    pub(crate) unresponsive_node_threshold: Option<Duration>,
 }
 
 impl ClusterParams {
@@ -217,6 +220,7 @@ impl ClusterParams {
             rdma_fabric: value.rdma_fabric,
             address_resolver: value.address_resolver,
             recovery_requests_queue_size: value.recovery_requests_queue_size,
+            unresponsive_node_threshold: value.unresponsive_node_threshold,
         })
     }
 }
@@ -255,6 +259,7 @@ impl ClusterParams {
             rdma_fabric: None,
             address_resolver: None,
             recovery_requests_queue_size: None, // will use default of 1000 in buffer_pending_requests
+            unresponsive_node_threshold: None,
         }
     }
 }
@@ -600,6 +605,19 @@ impl ClusterClientBuilder {
     /// Defaults to true if not set.
     pub fn tcp_nodelay(mut self, tcp_nodelay: bool) -> ClusterClientBuilder {
         self.builder_params.tcp_nodelay = tcp_nodelay;
+        self
+    }
+
+    /// Skips a node in the read rotations (`ReadFromReplicaStrategy` other than
+    /// `AlwaysFromPrimary`) while the oldest request on its connection has waited at
+    /// least `threshold` for a reply, as if the node had no connection. A node that stops
+    /// answering but keeps its connection open (a frozen process or VM, a half-open
+    /// path) otherwise keeps its share of reads, each failing after the full response
+    /// timeout. The node rejoins as soon as it answers. Writes, routes to a given node and
+    /// fan-outs are unaffected, and when every candidate is skipped the read goes to the
+    /// primary. Unset by default.
+    pub fn unresponsive_node_threshold(mut self, threshold: Duration) -> ClusterClientBuilder {
+        self.builder_params.unresponsive_node_threshold = Some(threshold);
         self
     }
 

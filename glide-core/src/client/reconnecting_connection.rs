@@ -315,6 +315,7 @@ async fn create_connection(
     discover_az: bool,
     connection_timeout: Duration,
     tcp_nodelay: bool,
+    track_unanswered: bool,
     pubsub_synchronizer: Option<Arc<dyn crate::pubsub::PubSubSynchronizer>>,
     _rdma_fabric: Option<crate::rdma::Fabric>,
 ) -> Result<ReconnectingConnection, Box<(ReconnectingConnection, RedisError)>> {
@@ -337,6 +338,7 @@ async fn create_connection(
         connection_timeout: Some(connection_timeout),
         connection_retry_strategy: Some(retry_strategy),
         tcp_nodelay,
+        track_unanswered,
         pubsub_synchronizer,
         iam_token_provider: None,
         cert_params_provider: None,
@@ -458,6 +460,7 @@ impl ReconnectingConnection {
         connection_timeout: Duration,
         tls_params: Option<redis::TlsConnParams>,
         tcp_nodelay: bool,
+        track_unanswered: bool,
         pubsub_synchronizer: Option<Arc<dyn crate::pubsub::PubSubSynchronizer>>,
         address_resolver: Option<&std::sync::Arc<dyn AddressResolver>>,
         iam_token_handle: Option<IAMTokenHandle>,
@@ -491,6 +494,7 @@ impl ReconnectingConnection {
             discover_az,
             connection_timeout,
             tcp_nodelay,
+            track_unanswered,
             pubsub_synchronizer,
             rdma_fabric,
         )
@@ -558,6 +562,13 @@ impl ReconnectingConnection {
         } else {
             None
         }
+    }
+
+    /// How long the oldest request on the live connection has waited for a reply. See
+    /// [`redis::aio::ConnectionLike::unanswered_for`].
+    pub(super) fn unanswered_for(&self) -> Option<Duration> {
+        use redis::aio::ConnectionLike;
+        self.inner.live.load().as_ref()?.unanswered_for()
     }
 
     /// The live connection, or `None` while (re)connecting or after `kill`.
@@ -959,6 +970,7 @@ mod reconnect_ownership_tests {
             false,
             ATTEMPT_TIMEOUT,
             None,
+            false,
             false,
             None,
             None,

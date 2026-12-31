@@ -161,6 +161,8 @@ struct DropWrapper {
     primary_index: usize,
     nodes: Vec<ReconnectingConnection>,
     read_from: ReadFrom,
+    /// See `unresponsive_node_threshold_ms` in `ConnectionRequest`.
+    unresponsive_node_threshold: Option<Duration>,
     database_sync: DatabaseSync,
     /// When true, write commands are blocked and INFO REPLICATION is skipped during connection.
     read_only: bool,
@@ -357,6 +359,8 @@ impl StandaloneClient {
         let connection_timeout = connection_request.get_connection_timeout();
 
         let tcp_nodelay = connection_request.tcp_nodelay;
+        let unresponsive_node_threshold = connection_request.unresponsive_node_threshold;
+        let track_unanswered = unresponsive_node_threshold.is_some();
 
         let has_root_certs = !connection_request.root_certs.is_empty();
         let has_client_cert = !connection_request.client_cert.is_empty();
@@ -476,6 +480,7 @@ impl StandaloneClient {
                 let timeout = connection_timeout;
                 let params = tls_params.clone();
                 let nodelay = tcp_nodelay;
+                let track = track_unanswered;
                 let sync = pubsub_synchronizer.clone();
                 let skip_replication =
                     read_only || node_discovery_mode == NodeDiscoveryMode::Static;
@@ -494,6 +499,7 @@ impl StandaloneClient {
                         timeout,
                         params,
                         nodelay,
+                        track,
                         &sync,
                         skip_replication,
                         resolver.as_ref(),
@@ -622,6 +628,7 @@ impl StandaloneClient {
                             connection_timeout,
                             params,
                             tcp_nodelay,
+                            track_unanswered,
                             &sync,
                             false,
                             resolver.as_ref(),
@@ -697,6 +704,7 @@ impl StandaloneClient {
                                 connection_timeout,
                                 params,
                                 tcp_nodelay,
+                                track_unanswered,
                                 &sync,
                                 false,
                                 resolver.as_ref(),
@@ -831,6 +839,7 @@ impl StandaloneClient {
                 primary_index,
                 nodes,
                 read_from,
+                unresponsive_node_threshold,
                 database_sync,
                 read_only,
                 _cert_material_manager: cert_material_manager,
@@ -875,6 +884,23 @@ impl StandaloneClient {
         index == self.inner.primary_index || self.inner.database_sync.node_is_current(index)
     }
 
+    /// Whether the read rotations skip `node`: the oldest request on its connection has
+    /// waited at least [`DropWrapper::unresponsive_node_threshold`] for a reply.
+    fn stopped_answering(&self, node: &ReconnectingConnection) -> bool {
+        self.inner
+            .unresponsive_node_threshold
+            .is_some_and(|threshold| {
+                node.unanswered_for()
+                    .is_some_and(|waited| waited >= threshold)
+            })
+    }
+
+    /// Whether a read rotation can pick the node at `index`: connected, answering and on
+    /// the current database.
+    fn can_read_from(&self, index: usize, node: &ReconnectingConnection) -> bool {
+        self.is_on_current_database(index) && node.is_connected() && !self.stopped_answering(node)
+    }
+
     /// Round-robins through replicas (skipping the primary) and returns the first connected one
     /// that is on the current database. Falls back to the primary if there is none.
     fn round_robin_read_from_replica(
@@ -897,7 +923,7 @@ impl StandaloneClient {
             let Some(connection) = self.inner.nodes.get(index) else {
                 continue;
             };
-            if self.is_on_current_database(index) && connection.is_connected() {
+            if self.can_read_from(index, connection) {
                 let _ = latest_read_replica_index.compare_exchange_weak(
                     initial_index,
                     index,
@@ -926,7 +952,7 @@ impl StandaloneClient {
             let Some(connection) = self.inner.nodes.get(index) else {
                 continue;
             };
-            if self.is_on_current_database(index) && connection.is_connected() {
+            if self.can_read_from(index, connection) {
                 let _ = latest_read_node_index.compare_exchange_weak(
                     initial_index,
                     index,
@@ -969,7 +995,8 @@ impl StandaloneClient {
             let node = &self.inner.nodes[index];
 
             // Skip nodes that are not currently connected instead of awaiting their recovery.
-            if let Some(connection) = node.try_get_connection().await
+            if !self.stopped_answering(node)
+                && let Some(connection) = node.try_get_connection().await
                 && let Some(node_az) = connection.get_az().as_deref()
                 && node_az == client_az
             {
@@ -1015,7 +1042,8 @@ impl StandaloneClient {
 
         // Step 2: Check if primary is in the same AZ, skipping it if not currently connected.
         let primary = self.get_primary_connection();
-        if let Some(connection) = primary.try_get_connection().await
+        if !self.stopped_answering(primary)
+            && let Some(connection) = primary.try_get_connection().await
             && let Some(primary_az) = connection.get_az().as_deref()
             && primary_az == client_az
         {
@@ -1524,6 +1552,7 @@ async fn get_connection_and_replication_info(
     connection_timeout: Duration,
     tls_params: Option<redis::TlsConnParams>,
     tcp_nodelay: bool,
+    track_unanswered: bool,
     pubsub_synchronizer: &Option<Arc<dyn crate::pubsub::PubSubSynchronizer>>,
     skip_replication_check: bool,
     address_resolver: Option<&Arc<dyn AddressResolver>>,
@@ -1541,6 +1570,7 @@ async fn get_connection_and_replication_info(
         connection_timeout,
         tls_params,
         tcp_nodelay,
+        track_unanswered,
         pubsub_synchronizer.clone(),
         address_resolver,
         iam_token_handle,

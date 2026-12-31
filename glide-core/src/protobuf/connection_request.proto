@@ -189,6 +189,11 @@ message ConnectionRequest {
     bool search_coordinator = 37;
     // Connect in the background; commands fail at once until connected.
     bool connect_in_background = 38;
+    // When set (non-zero), the read rotations (every `read_from` but `Primary`) skip a
+    // node while the oldest request on its connection has waited this many milliseconds
+    // for a reply, and use it again once it answers. Unset: such a node keeps its share
+    // of reads until its connection closes.
+    optional uint32 unresponsive_node_threshold_ms = 39;
 }
 
 // Configuration for automatic reloading of the mTLS client certificate and key

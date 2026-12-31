@@ -850,6 +850,8 @@ pub fn create_connection_request(
     if let Some(strategy) = configuration.read_from {
         connection_request.read_from = strategy.into()
     }
+    connection_request.unresponsive_node_threshold_ms =
+        configuration.unresponsive_node_threshold_ms;
 
     connection_request.connection_retry_strategy =
         protobuf::MessageField::from_option(configuration.connection_retry_strategy.clone());
@@ -934,6 +936,7 @@ pub struct TestConfiguration {
     pub root_certs: Vec<Vec<u8>>,
     /// Cert reload interval in seconds (enables periodic re-read of client cert/key).
     pub cert_reload_interval_seconds: Option<u32>,
+    pub unresponsive_node_threshold_ms: Option<u32>,
 }
 
 pub(crate) async fn setup_test_basics_internal(configuration: &TestConfiguration) -> TestBasics {

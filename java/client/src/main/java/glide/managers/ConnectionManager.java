@@ -638,6 +638,9 @@ public class ConnectionManager {
             requestBuilder.setPubsubReconciliationIntervalMs(
                     advanced.getPubsubReconciliationIntervalMs());
         }
+        if (advanced != null && advanced.getUnresponsiveNodeThresholdMs() != null) {
+            requestBuilder.setUnresponsiveNodeThresholdMs(advanced.getUnresponsiveNodeThresholdMs());
+        }
 
         if (configuration instanceof GlideClientConfiguration) {
             GlideClientConfiguration standaloneConfig = (GlideClientConfiguration) configuration;

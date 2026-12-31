@@ -651,6 +651,17 @@ func (config *ClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequest, er
 		)
 	}
 
+	if config.AdvancedClientConfiguration.unresponsiveNodeThreshold != nil {
+		threshold, err := utils.DurationToMilliseconds(*config.AdvancedClientConfiguration.unresponsiveNodeThreshold)
+		if err == nil && threshold == 0 {
+			err = errors.New("the threshold must be at least 1 millisecond")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("setting unresponsive node threshold returned an error: %w", err)
+		}
+		request.UnresponsiveNodeThresholdMs = proto.Uint32(threshold)
+	}
+
 	// Handle TLS configuration
 	if config.AdvancedClientConfiguration.tlsConfig != nil {
 		if err := applyTlsConfig(config.AdvancedClientConfiguration.tlsConfig, request); err != nil {
@@ -943,6 +954,17 @@ func (config *ClusterClientConfiguration) ToProtobuf() (*protobuf.ConnectionRequ
 		request.PubsubReconciliationIntervalMs = proto.Uint32(
 			uint32(*config.AdvancedClusterClientConfiguration.pubsubReconciliationIntervalMs),
 		)
+	}
+
+	if config.AdvancedClusterClientConfiguration.unresponsiveNodeThreshold != nil {
+		threshold, err := utils.DurationToMilliseconds(*config.AdvancedClusterClientConfiguration.unresponsiveNodeThreshold)
+		if err == nil && threshold == 0 {
+			err = errors.New("the threshold must be at least 1 millisecond")
+		}
+		if err != nil {
+			return nil, fmt.Errorf("setting unresponsive node threshold returned an error: %w", err)
+		}
+		request.UnresponsiveNodeThresholdMs = proto.Uint32(threshold)
 	}
 
 	// Handle TLS configuration
@@ -1514,6 +1536,7 @@ type AdvancedClientConfiguration struct {
 	tlsConfig                      *TlsConfiguration
 	tcpNoDelay                     *bool
 	pubsubReconciliationIntervalMs *int
+	unresponsiveNodeThreshold      *time.Duration
 }
 
 // NewAdvancedClientConfiguration returns a new [AdvancedClientConfiguration] with default settings.
@@ -1568,6 +1591,25 @@ func (config *AdvancedClientConfiguration) WithPubSubReconciliationIntervalMs(
 	return config
 }
 
+// WithUnresponsiveNodeThreshold sets how long the oldest request on a node's connection may wait
+// for a reply before reads stop going to that node.
+//
+// A node that stops answering but keeps its connection open (a frozen process or VM, a half-open
+// network path) otherwise keeps its share of reads, and each of them fails after the full request
+// timeout until the connection closes. With this set, a read strategy other than [Primary] skips
+// such a node, as it skips a disconnected one, and uses it again as soon as it answers. If every
+// candidate node is skipped, the read goes to the primary. Writes and commands routed to a
+// specific node are not affected. The request timeout is a good value.
+//
+// If not set, reads are not moved off a node that stopped answering. Using a value that is not
+// positive or that exceeds 2^32 - 1 milliseconds will lead to an invalid configuration.
+func (config *AdvancedClientConfiguration) WithUnresponsiveNodeThreshold(
+	threshold time.Duration,
+) *AdvancedClientConfiguration {
+	config.unresponsiveNodeThreshold = &threshold
+	return config
+}
+
 // PeriodicChecksConfig is an interface implemented by [PeriodicChecksEnabled],
 // [PeriodicChecksDisabled], and [PeriodicChecksManualInterval] to configure
 // periodic topology checks for cluster clients.
@@ -1603,6 +1645,7 @@ type AdvancedClusterClientConfiguration struct {
 	tlsConfig                       *TlsConfiguration
 	tcpNoDelay                      *bool
 	pubsubReconciliationIntervalMs  *int
+	unresponsiveNodeThreshold       *time.Duration
 }
 
 // NewAdvancedClusterClientConfiguration returns a new [AdvancedClusterClientConfiguration] with default settings.
@@ -1681,5 +1724,24 @@ func (config *AdvancedClusterClientConfiguration) WithPubSubReconciliationInterv
 	intervalMs int,
 ) *AdvancedClusterClientConfiguration {
 	config.pubsubReconciliationIntervalMs = &intervalMs
+	return config
+}
+
+// WithUnresponsiveNodeThreshold sets how long the oldest request on a node's connection may wait
+// for a reply before reads stop going to that node.
+//
+// A node that stops answering but keeps its connection open (a frozen process or VM, a half-open
+// network path) otherwise keeps its share of reads, and each of them fails after the full request
+// timeout until the connection closes. With this set, a read strategy other than [Primary] skips
+// such a node, as it skips a disconnected one, and uses it again as soon as it answers. If every
+// candidate node is skipped, the read goes to the primary. Writes and commands routed to a
+// specific node are not affected. The request timeout is a good value.
+//
+// If not set, reads are not moved off a node that stopped answering. Using a value that is not
+// positive or that exceeds 2^32 - 1 milliseconds will lead to an invalid configuration.
+func (config *AdvancedClusterClientConfiguration) WithUnresponsiveNodeThreshold(
+	threshold time.Duration,
+) *AdvancedClusterClientConfiguration {
+	config.unresponsiveNodeThreshold = &threshold
 	return config
 }

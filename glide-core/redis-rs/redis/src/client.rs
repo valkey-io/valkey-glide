@@ -106,6 +106,10 @@ pub struct GlideConnectionOptions {
     /// TCP_NODELAY socket option. When true, disables Nagle's algorithm for lower latency.
     /// When false, enables Nagle's algorithm to reduce network overhead.
     pub tcp_nodelay: bool,
+    /// Record when the connection's oldest unanswered request was written, for
+    /// `aio::ConnectionLike::unanswered_for`. Off by default: it costs a clock
+    /// read per request.
+    pub track_unanswered: bool,
     /// Optional PubSub synchronizer for managing subscription state
     pub pubsub_synchronizer: Option<Arc<dyn PubSubSynchronizer>>,
     /// Optional async callback that returns a valid IAM token for authentication.

@@ -83,6 +83,13 @@ pub trait ConnectionLike {
     /// Returns the state of the connection
     fn is_closed(&self) -> bool;
 
+    /// How long the oldest request still waiting for a reply on this connection has
+    /// waited, or `None` if none is waiting or the connection doesn't track it (see
+    /// [`crate::GlideConnectionOptions::track_unanswered`]).
+    fn unanswered_for(&self) -> Option<Duration> {
+        None
+    }
+
     /// Get the connection availibility zone
     fn get_az(&self) -> Option<String> {
         None

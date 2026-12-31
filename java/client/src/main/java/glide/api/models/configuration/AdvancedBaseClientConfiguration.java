@@ -60,6 +60,23 @@ public abstract class AdvancedBaseClientConfiguration {
      */
     private final Integer pubsubReconciliationIntervalMs;
 
+    /**
+     * How long, in milliseconds, the oldest request on a node's connection may wait for a reply
+     * before reads stop going to that node.
+     *
+     * <p>A node that stops answering but keeps its connection open (a frozen process or VM, a
+     * half-open network path) otherwise keeps its share of reads, and each of them fails after the
+     * full request timeout until the connection closes. With this set, a read strategy other than
+     * {@link ReadFrom#PRIMARY} skips such a node, as it skips a disconnected one, and uses it again
+     * as soon as it answers. If every candidate node is skipped, the read goes to the primary. Writes
+     * and commands routed to a specific node are not affected. The request timeout is a good value.
+     *
+     * <p>If not explicitly set, reads are not moved off a node that stopped answering.
+     *
+     * <p>Must be a positive integer if set.
+     */
+    private final Integer unresponsiveNodeThresholdMs;
+
     /** Abstract builder class for {@link AdvancedBaseClientConfiguration}. */
     public abstract static class AdvancedBaseClientConfigurationBuilder<
             C extends AdvancedBaseClientConfiguration,
@@ -79,6 +96,23 @@ public abstract class AdvancedBaseClientConfiguration {
                                 + pubsubReconciliationIntervalMs);
             }
             this.pubsubReconciliationIntervalMs = pubsubReconciliationIntervalMs;
+            return self();
+        }
+
+        /**
+         * Sets how long, in milliseconds, the oldest request on a node's connection may wait for a
+         * reply before reads stop going to that node.
+         *
+         * @param unresponsiveNodeThresholdMs The threshold in milliseconds (must be positive)
+         * @return This builder
+         * @throws IllegalArgumentException if the value is not positive
+         */
+        public B unresponsiveNodeThresholdMs(Integer unresponsiveNodeThresholdMs) {
+            if (unresponsiveNodeThresholdMs != null && unresponsiveNodeThresholdMs <= 0) {
+                throw new IllegalArgumentException(
+                        "unresponsiveNodeThresholdMs must be positive, got: " + unresponsiveNodeThresholdMs);
+            }
+            this.unresponsiveNodeThresholdMs = unresponsiveNodeThresholdMs;
             return self();
         }
     }

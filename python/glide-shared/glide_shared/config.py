@@ -933,6 +933,14 @@ class AdvancedBaseClientConfiguration:
         pubsub_reconciliation_interval (Optional[int]): The interval in milliseconds between PubSub subscription
             reconciliation attempts. The reconciliation process ensures that the client's desired subscriptions
             match the actual subscriptions on the server.
+        unresponsive_node_threshold (Optional[int]): How long, in milliseconds, the oldest request on a node's
+            connection may wait for a reply before reads stop going to that node. A node that stops answering but
+            keeps its connection open (a frozen process or VM, a half-open network path) otherwise keeps its share
+            of reads, and each of them fails after the full request timeout until the connection closes. With this
+            set, a `read_from` strategy other than `ReadFrom.PRIMARY` skips such a node, as it skips a disconnected
+            one, and uses it again as soon as it answers. If every candidate node is skipped, the read goes to the
+            primary. Writes and commands routed to a specific node are not affected. The request timeout is a good
+            value. If not explicitly set, reads are not moved off a node that stopped answering.
     """
 
     def __init__(
@@ -941,6 +949,7 @@ class AdvancedBaseClientConfiguration:
         tls_config: Optional[TlsAdvancedConfiguration] = None,
         tcp_nodelay: Optional[bool] = None,
         pubsub_reconciliation_interval: Optional[int] = None,
+        unresponsive_node_threshold: Optional[int] = None,
     ):
         if (
             pubsub_reconciliation_interval is not None
@@ -953,6 +962,11 @@ class AdvancedBaseClientConfiguration:
         self.tls_config = tls_config
         self.tcp_nodelay = tcp_nodelay
         self.pubsub_reconciliation_interval = pubsub_reconciliation_interval
+        if unresponsive_node_threshold is not None and unresponsive_node_threshold <= 0:
+            raise ValueError(
+                f"unresponsive_node_threshold must be positive, got: {unresponsive_node_threshold}"
+            )
+        self.unresponsive_node_threshold = unresponsive_node_threshold
 
     def _create_a_protobuf_conn_request(
         self, request: ConnectionRequest
@@ -967,6 +981,9 @@ class AdvancedBaseClientConfiguration:
             request.pubsub_reconciliation_interval_ms = (
                 self.pubsub_reconciliation_interval
             )
+
+        if self.unresponsive_node_threshold is not None:
+            request.unresponsive_node_threshold_ms = self.unresponsive_node_threshold
 
         if self.tls_config is not None:
             self._apply_tls_config(request, self.tls_config)
@@ -1467,6 +1484,7 @@ class BaseClientConfiguration:
 class AdvancedGlideClientConfiguration(AdvancedBaseClientConfiguration):
     """
     Represents the advanced configuration settings for a Standalone Glide client.
+    See `AdvancedBaseClientConfiguration` for the attributes.
     """
 
     def __init__(
@@ -1475,10 +1493,15 @@ class AdvancedGlideClientConfiguration(AdvancedBaseClientConfiguration):
         tls_config: Optional[TlsAdvancedConfiguration] = None,
         tcp_nodelay: Optional[bool] = None,
         pubsub_reconciliation_interval: Optional[int] = None,
+        unresponsive_node_threshold: Optional[int] = None,
     ):
 
         super().__init__(
-            connection_timeout, tls_config, tcp_nodelay, pubsub_reconciliation_interval
+            connection_timeout,
+            tls_config,
+            tcp_nodelay,
+            pubsub_reconciliation_interval,
+            unresponsive_node_threshold,
         )
 
 
@@ -1727,6 +1750,14 @@ class AdvancedGlideClusterClientConfiguration(AdvancedBaseClientConfiguration):
         pubsub_reconciliation_interval (Optional[int]): The interval in milliseconds between PubSub subscription
             reconciliation attempts. The reconciliation process ensures that the client's desired subscriptions
             match the actual subscriptions on the server.
+        unresponsive_node_threshold (Optional[int]): How long, in milliseconds, the oldest request on a node's
+            connection may wait for a reply before reads stop going to that node. A node that stops answering but
+            keeps its connection open (a frozen process or VM, a half-open network path) otherwise keeps its share
+            of reads, and each of them fails after the full request timeout until the connection closes. With this
+            set, a `read_from` strategy other than `ReadFrom.PRIMARY` skips such a node, as it skips a disconnected
+            one, and uses it again as soon as it answers. If every candidate node is skipped, the read goes to the
+            primary. Writes and commands routed to a specific node are not affected. The request timeout is a good
+            value. If not explicitly set, reads are not moved off a node that stopped answering.
     """
 
     def __init__(
@@ -1736,9 +1767,14 @@ class AdvancedGlideClusterClientConfiguration(AdvancedBaseClientConfiguration):
         refresh_topology_from_initial_nodes: bool = False,
         tcp_nodelay: Optional[bool] = None,
         pubsub_reconciliation_interval: Optional[int] = None,
+        unresponsive_node_threshold: Optional[int] = None,
     ):
         super().__init__(
-            connection_timeout, tls_config, tcp_nodelay, pubsub_reconciliation_interval
+            connection_timeout,
+            tls_config,
+            tcp_nodelay,
+            pubsub_reconciliation_interval,
+            unresponsive_node_threshold,
         )
         self.refresh_topology_from_initial_nodes = refresh_topology_from_initial_nodes
 

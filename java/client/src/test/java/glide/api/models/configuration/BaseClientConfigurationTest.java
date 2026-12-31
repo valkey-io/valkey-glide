@@ -247,6 +247,15 @@ public class BaseClientConfigurationTest {
     }
 
     @Test
+    public void testUnresponsiveNodeThresholdMs_zero_throws() {
+        AdvancedGlideClientConfiguration.AdvancedGlideClientConfigurationBuilder builder =
+                AdvancedGlideClientConfiguration.builder();
+        IllegalArgumentException exception =
+                assertThrows(IllegalArgumentException.class, () -> builder.unresponsiveNodeThresholdMs(0));
+        assertEquals("unresponsiveNodeThresholdMs must be positive, got: 0", exception.getMessage());
+    }
+
+    @Test
     public void testNodeDiscoveryModeDefault() {
         GlideClientConfiguration config = GlideClientConfiguration.builder().build();
         assertEquals(NodeDiscoveryMode.STANDARD, config.getNodeDiscoveryMode());

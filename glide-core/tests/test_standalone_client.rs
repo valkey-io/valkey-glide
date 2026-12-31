@@ -1416,6 +1416,38 @@ mod standalone_client_tests {
         assert_eq!(servers[0].get_number_of_received_commands(), 2);
     }
 
+    /// With `unresponsive_node_threshold_ms` set, reads stop going to a replica that
+    /// holds them, after one of them times out on it.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_read_rotation_skips_a_replica_that_stopped_answering() {
+        let default_timeout = glide_core::client::DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32;
+        let servers = vec![
+            create_scripted_mock(create_primary_responses(), &[("GET", &["$-1\r\n"])]),
+            // The replica never answers GET.
+            create_scripted_mock(create_replica_response(), &[("GET", &[""])]),
+        ];
+        let mut connection_request =
+            create_replica_read_client_request(&servers, ReadFrom::AllNodes, Some(default_timeout));
+        connection_request.unresponsive_node_threshold_ms = Some(default_timeout);
+
+        block_on_all(async {
+            let mut client = GlideClient::new(connection_request.into(), None)
+                .await
+                .unwrap();
+            let mut timed_out = 0;
+            for _ in 0..10 {
+                match client.send_command(&mut get_cmd(), None).await {
+                    Ok(value) => assert_eq!(value, Value::Nil),
+                    Err(error) if error.is_timeout() => timed_out += 1,
+                    Err(error) => panic!("{error}"),
+                }
+            }
+            assert!(timed_out <= 1, "{timed_out} of 10 reads timed out");
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]

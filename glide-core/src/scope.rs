@@ -921,6 +921,8 @@ async fn build_scope_connection(
         connection_timeout: Some(SCOPE_CONNECT_TIMEOUT),
         connection_retry_strategy: None,
         tcp_nodelay: true,
+        // Scope connections are not in the read rotations.
+        track_unanswered: false,
         pubsub_synchronizer: None,
         iam_token_provider: None,
         // A plain multiplexed connection has no reconnect loop to re-read this on
