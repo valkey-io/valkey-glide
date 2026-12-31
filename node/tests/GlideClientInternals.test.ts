@@ -13,7 +13,6 @@ import {
     AZ_AFFINITY_READ_FROM_STRATEGIES,
     ConditionalChange,
     ConfigurationError,
-    ExecAbortError,
     GlideClusterClient,
     GlideClusterClientConfiguration,
     HashFieldConditionalChange,
@@ -22,11 +21,11 @@ import {
     MAX_REQUEST_ARGS_LEN,
     ReadFrom,
     applyTlsAdvancedConfiguration,
+    createNestedError,
     getRequestErrorClass,
     loadClientCertificateAndKeyFromFile,
     loadRootCertificatesFromFile,
     MutualTls,
-    restoreErrorPrototype,
 } from "../build-ts";
 import {
     createLeakedStringVec,
@@ -1230,33 +1229,16 @@ describe("TLS PEM file loaders", () => {
     });
 });
 
-describe("restoreErrorPrototype", () => {
+describe("createNestedError", () => {
     it.each([0, 1, 2, 3, 4, 5, 99])(
         "gives a nested error with code %p the class of a top-level error with that code",
         (code) => {
-            const error = Object.assign(new Error("nested"), {
-                errorType: code,
-            });
-
-            restoreErrorPrototype(error);
+            const error = createNestedError(code, "nested");
 
             const ErrorClass = getRequestErrorClass(code);
             expect(error).toBeInstanceOf(ErrorClass);
             expect(error.name).toBe(ErrorClass.name);
             expect(error.message).toBe("nested");
-            expect("errorType" in error).toBe(false);
         },
     );
-
-    it("gives an error nested in arrays and map entries its class", () => {
-        // The shape of an EXEC entry in a non-atomic batch, whose own reply
-        // holds a failed command, and of a map value.
-        const error = Object.assign(new Error("nested"), { errorType: 1 });
-        const entry = { key: "field", value: error };
-
-        restoreErrorPrototype([["OK", [entry]]]);
-
-        expect(error).toBeInstanceOf(ExecAbortError);
-        expect("errorType" in error).toBe(false);
-    });
 });
