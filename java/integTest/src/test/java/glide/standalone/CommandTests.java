@@ -2291,6 +2291,30 @@ public class CommandTests {
     @ParameterizedTest(autoCloseArguments = false)
     @MethodSource("getClients")
     @SneakyThrows
+    public void migrate_multi_keys_missing_returns_nokey(GlideClient regularClient) {
+        // MIGRATE replies NOKEY before it connects, so nothing listens on the destination port.
+        String[] keys = {"{migrate}" + UUID.randomUUID(), "{migrate}" + UUID.randomUUID()};
+        GlideString[] binaryKeys = {gs(keys[0]), gs(keys[1])};
+        long port = getFreePort();
+        MigrateOptions options = MigrateOptions.builder().copy(true).build();
+
+        assertAll(
+                () -> assertEquals("NOKEY", regularClient.migrate("127.0.0.1", port, keys, 0, 1000).get()),
+                () ->
+                        assertEquals(
+                                "NOKEY", regularClient.migrate("127.0.0.1", port, binaryKeys, 0, 1000).get()),
+                () ->
+                        assertEquals(
+                                "NOKEY", regularClient.migrate("127.0.0.1", port, keys, 0, 1000, options).get()),
+                () ->
+                        assertEquals(
+                                "NOKEY",
+                                regularClient.migrate("127.0.0.1", port, binaryKeys, 0, 1000, options).get()));
+    }
+
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    @SneakyThrows
     @Timeout(120)
     public void migrate_multi_keys_with_options_to_secondary(GlideClient regularClient) {
         try (ValkeyCluster secondary = new ValkeyCluster(false, false, 1, 0, null, null)) {

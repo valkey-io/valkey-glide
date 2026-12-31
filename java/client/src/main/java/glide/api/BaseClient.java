@@ -6438,7 +6438,7 @@ public abstract class BaseClient
             GlideString key,
             long destinationDB,
             long timeout) {
-        return commandManager.submitNewCommand(
+        return commandManager.submitNewCommandWithResponseType(
                 Migrate,
                 new ArgsBuilder()
                         .add(destinationHost)
@@ -6447,7 +6447,8 @@ public abstract class BaseClient
                         .add(destinationDB)
                         .add(timeout)
                         .toArray(),
-                this::handleStringResponse);
+                this::handleStringResponse,
+                true);
     }
 
     @Override
@@ -6458,7 +6459,7 @@ public abstract class BaseClient
             long destinationDB,
             long timeout,
             MigrateOptions migrateOptions) {
-        return commandManager.submitNewCommand(
+        return commandManager.submitNewCommandWithResponseType(
                 Migrate,
                 new ArgsBuilder()
                         .add(destinationHost)
@@ -6468,7 +6469,8 @@ public abstract class BaseClient
                         .add(Long.toString(timeout))
                         .add(migrateOptions.toArgs())
                         .toArray(),
-                this::handleStringResponse);
+                this::handleStringResponse,
+                true);
     }
 
     @Override
@@ -6479,7 +6481,7 @@ public abstract class BaseClient
             long destinationDB,
             long timeout,
             MigrateOptions migrateOptions) {
-        return commandManager.submitNewCommand(
+        return commandManager.submitNewCommandWithResponseType(
                 Migrate,
                 new ArgsBuilder()
                         .add(destinationHost)
@@ -6489,7 +6491,8 @@ public abstract class BaseClient
                         .add(timeout)
                         .add(migrateOptions.toArgs())
                         .toArray(),
-                this::handleStringResponse);
+                this::handleStringResponse,
+                true);
     }
 
     public CompletableFuture<String[]> aclCat() {

@@ -16772,7 +16772,7 @@ public class GlideClientTest {
         // setup
         CompletableFuture<String> testResponse = new CompletableFuture<>();
         testResponse.complete(OK);
-        when(commandManager.<String>submitNewCommand(
+        when(commandManager.<String>submitNewCommandWithResponseType(
                         eq(Migrate),
                         eq(
                                 new GlideString[] {
@@ -16786,7 +16786,8 @@ public class GlideClientTest {
                                     gs("key1"),
                                     gs("key2")
                                 }),
-                        any()))
+                        any(),
+                        eq(true)))
                 .thenReturn(testResponse);
         // exercise
         CompletableFuture<String> response =
@@ -16827,10 +16828,11 @@ public class GlideClientTest {
         // setup
         CompletableFuture<String> testResponse = new CompletableFuture<>();
         testResponse.complete(OK);
-        when(commandManager.<String>submitNewCommand(
+        when(commandManager.<String>submitNewCommandWithResponseType(
                         eq(Migrate),
                         eq(new GlideString[] {gs("host"), gs("6380"), gs("key"), gs("3"), gs("5000")}),
-                        any()))
+                        any(),
+                        eq(true)))
                 .thenReturn(testResponse);
 
         // exercise
@@ -16871,7 +16873,8 @@ public class GlideClientTest {
         GlideString[] args =
                 concatenateArrays(
                         new GlideString[] {gs("host"), gs("6380"), gs("key"), gs("3"), gs("5000")}, optionArgs);
-        when(commandManager.<String>submitNewCommand(eq(Migrate), eq(args), any()))
+        when(commandManager.<String>submitNewCommandWithResponseType(
+                        eq(Migrate), eq(args), any(), eq(true)))
                 .thenReturn(testResponse);
 
         // exercise
