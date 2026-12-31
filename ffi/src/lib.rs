@@ -5744,8 +5744,9 @@ unsafe fn convert_double_pointer_to_vec<'a, T: Copy>(
 ///
 /// # Safety
 ///
-/// `data` must point to `len` consecutive elements that stay valid for `'a`. It may be null, or
-/// dangling, when `len` is 0: a binding may pass null for an empty list or string (#7849).
+/// `data` and `len` must meet the safety requirements of [`from_raw_parts`], except that `data`
+/// may be null or dangling when `len` is 0: a binding may pass null for an empty list or string
+/// (#7849).
 unsafe fn ffi_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
     if len == 0 {
         &[]
