@@ -1083,13 +1083,12 @@ pub enum ScopeSubscription {
 #[allow(clippy::collapsible_if)]
 pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[&[u8]]) {
     match cmd.to_uppercase().as_str() {
+        // Recorded before the command is sent, so release cleans up after one that
+        // got no reply too. A WATCH the server refused costs a harmless UNWATCH, and
+        // a refused MULTI is undone from its reply. What ends a WATCH or MULTI
+        // (UNWATCH, DISCARD, EXEC) is settled from the reply (`update_state_for_reply`).
         "WATCH" => state.watch_active = true,
-        "UNWATCH" => state.watch_active = false,
         "MULTI" => state.multi_active = true,
-        "EXEC" | "DISCARD" => {
-            state.watch_active = false;
-            state.multi_active = false;
-        }
         "SELECT" => {
             if let Some(b) = args.first() {
                 if let Ok(s) = std::str::from_utf8(b) {
@@ -1117,6 +1116,65 @@ pub fn update_state_for_command(state: &mut ConnectionState, cmd: &str, args: &[
                 };
                 state.subscriptions.push(s);
             }
+        }
+        _ => {}
+    }
+}
+
+/// Update ConnectionState from the reply to a command already passed to
+/// [`update_state_for_command`], recording only what the server did.
+/// `multi_was_active` is `multi_active` from before that call.
+/// - MULTI the server refused opened nothing, so `multi_active` goes back to
+///   `multi_was_active`: a nested MULTI is refused and the outer one stays open.
+/// - UNWATCH answered `+OK` ends the WATCH.
+/// - DISCARD answered `+OK` ends the MULTI and the WATCH.
+/// - DISCARD or EXEC answered "without MULTI" shows no MULTI is open; the WATCH
+///   stays.
+/// - EXEC with any other answer from the server ends both: inside a MULTI the
+///   server ends the transaction on every EXEC it receives. That covers a reply
+///   (also one holding a queued command's error), EXECABORT and a cluster redirect.
+///   The exception is an EXEC the server does not know (renamed or disabled): it
+///   answers "unknown command 'EXEC'" and leaves the MULTI open. A queued
+///   script can return an "unknown command" error inside the reply too: one
+///   naming another command ends both, and one naming EXEC keeps both, which
+///   costs the connection on release.
+///
+/// Any other refusal of UNWATCH or DISCARD (an argument, an ACL denial), or no
+/// reply at all (a timeout, or a command dropped before it was sent), keeps the
+/// state recorded, so release still sends DISCARD or UNWATCH.
+pub fn update_state_for_reply(
+    state: &mut ConnectionState,
+    cmd: &str,
+    reply: &redis::RedisResult<redis::Value>,
+    multi_was_active: bool,
+) {
+    let is = |name: &str| cmd.eq_ignore_ascii_case(name);
+    match reply {
+        Err(e) if is("MULTI") && e.is_server_reply() => state.multi_active = multi_was_active,
+        Ok(redis::Value::Okay) if is("UNWATCH") => state.watch_active = false,
+        Ok(redis::Value::Okay) if is("DISCARD") => {
+            state.watch_active = false;
+            state.multi_active = false;
+        }
+        Err(e) if (is("EXEC") || is("DISCARD")) && crate::client::Client::is_without_multi(e) => {
+            state.multi_active = false;
+        }
+        Ok(_) if is("EXEC") => {
+            state.watch_active = false;
+            state.multi_active = false;
+        }
+        Err(e)
+            if is("EXEC")
+                && e.is_server_reply()
+                && !e.detail().is_some_and(|d| {
+                    // Skip the quote: ' on Valkey and Redis 7+, a backtick before.
+                    d.strip_prefix("unknown command ")
+                        .and_then(|name| name.get(1..5))
+                        .is_some_and(|name| name.eq_ignore_ascii_case("EXEC"))
+                }) =>
+        {
+            state.watch_active = false;
+            state.multi_active = false;
         }
         _ => {}
     }
@@ -2150,6 +2208,126 @@ mod connection_state_tests {
             selected.selected_db, 300,
             "SELECT tracking must not truncate"
         );
+    }
+
+    /// The transaction flags end only where the server ended the transaction or
+    /// WATCH, as its reply to UNWATCH, DISCARD or EXEC shows.
+    #[test]
+    fn transaction_flags_follow_what_the_server_accepted() {
+        let reply = |wire: &str| {
+            redis::parse_redis_value(wire.as_bytes()).and_then(redis::Value::extract_error)
+        };
+        let timed_out = || Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        let arity = |cmd: &str| {
+            reply(&format!(
+                "-ERR wrong number of arguments for '{cmd}' command\r\n"
+            ))
+        };
+        // (command, reply, (watch, multi) before, (watch, multi) after)
+        let cases: [(&str, redis::RedisResult<redis::Value>, _, _); 26] = [
+            ("UNWATCH", reply("+OK\r\n"), (true, false), (false, false)),
+            ("UNWATCH", arity("unwatch"), (true, false), (true, false)),
+            ("UNWATCH", timed_out(), (true, false), (true, false)),
+            ("DISCARD", reply("+OK\r\n"), (true, true), (false, false)),
+            ("discard", reply("+OK\r\n"), (true, true), (false, false)),
+            ("DISCARD", arity("discard"), (true, true), (true, true)),
+            (
+                "DISCARD",
+                reply("-NOPERM User u has no permissions to run the 'discard' command\r\n"),
+                (false, true),
+                (false, true),
+            ),
+            (
+                "DISCARD",
+                reply("-ERR DISCARD without MULTI\r\n"),
+                (true, true),
+                (true, false),
+            ),
+            ("DISCARD", timed_out(), (true, true), (true, true)),
+            ("EXEC", reply("*1\r\n+OK\r\n"), (true, true), (false, false)),
+            ("exec", reply("*-1\r\n"), (true, true), (false, false)),
+            (
+                "EXEC",
+                reply("-EXECABORT Transaction discarded because of previous errors.\r\n"),
+                (true, true),
+                (false, false),
+            ),
+            (
+                "EXEC",
+                reply("-ERR EXEC without MULTI\r\n"),
+                (true, true),
+                (true, false),
+            ),
+            (
+                "EXEC",
+                reply("-ERR EXEC without MULTI\r\n"),
+                (true, false),
+                (true, false),
+            ),
+            (
+                "EXEC",
+                reply(
+                    "*2\r\n+OK\r\n-WRONGTYPE Operation against a key holding the wrong kind of value\r\n",
+                ),
+                (true, true),
+                (false, false),
+            ),
+            (
+                "EXEC",
+                reply("-CROSSSLOT Keys in request don't hash to the same slot\r\n"),
+                (true, true),
+                (false, false),
+            ),
+            (
+                "EXEC",
+                reply("-ERR unknown command 'EXEC', with args beginning with: \r\n"),
+                (true, true),
+                (true, true),
+            ),
+            (
+                "exec",
+                reply("-ERR unknown command `exec`, with args beginning with: \r\n"),
+                (true, true),
+                (true, true),
+            ),
+            (
+                "EXEC",
+                reply("*1\r\n-ERR unknown command 'FOO', with args beginning with: \r\n"),
+                (true, true),
+                (false, false),
+            ),
+            ("EXEC", timed_out(), (true, true), (true, true)),
+            (
+                "EXEC",
+                Err((redis::ErrorKind::ResponseError, "refused locally").into()),
+                (true, true),
+                (true, true),
+            ),
+            ("MULTI", reply("+OK\r\n"), (true, false), (true, true)),
+            ("MULTI", arity("multi"), (true, false), (true, false)),
+            (
+                "MULTI",
+                reply("-ERR MULTI calls can not be nested\r\n"),
+                (true, true),
+                (true, true),
+            ),
+            ("MULTI", timed_out(), (true, false), (true, true)),
+            ("PING", reply("+OK\r\n"), (true, true), (true, true)),
+        ];
+        for (cmd, result, (watch, multi), after) in cases {
+            let mut state = ConnectionState {
+                watch_active: watch,
+                multi_active: multi,
+                ..Default::default()
+            };
+            super::update_state_for_command(&mut state, cmd, &[]);
+            super::update_state_for_reply(&mut state, cmd, &result, multi);
+            assert_eq!(
+                (state.watch_active, state.multi_active),
+                after,
+                "{cmd} answered {result:?}"
+            );
+        }
     }
 }
 
