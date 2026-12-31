@@ -4052,13 +4052,11 @@ fn sanitized_request_string(request: &ConnectionRequest) -> String {
         .map(|pubsub_subscriptions| format!("\nPubsub subscriptions: {pubsub_subscriptions:?}"))
         .unwrap_or_default();
 
-    let inflight_requests_limit = format_optional_value(
-        "\nInflight requests limit: {}",
-        request.inflight_requests_limit,
-    );
+    let inflight_requests_limit =
+        format_optional_value("Inflight requests limit", request.inflight_requests_limit);
 
     let recovery_requests_queue_size = format_optional_value(
-        "\nRecovery requests queue size: {}",
+        "Recovery requests queue size",
         request.recovery_requests_queue_size,
     );
 
@@ -5751,6 +5749,22 @@ mod tests {
         let sanitized = sanitized_request_string(&request);
         assert!(
             sanitized.contains("Addresses: unix:/tmp/valkey.sock, 10.0.0.1:6380"),
+            "{sanitized}"
+        );
+    }
+
+    #[test]
+    fn test_sanitized_request_string_formats_optional_limits() {
+        let request = ConnectionRequest {
+            inflight_requests_limit: Some(5),
+            recovery_requests_queue_size: Some(100),
+            ..Default::default()
+        };
+        let sanitized = sanitized_request_string(&request);
+        assert!(
+            sanitized.contains(
+                "\ndatabase ID: 0\nInflight requests limit: 5\nRecovery requests queue size: 100\nNode discovery mode:"
+            ),
             "{sanitized}"
         );
     }
