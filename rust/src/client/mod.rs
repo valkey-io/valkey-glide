@@ -271,7 +271,10 @@ impl GlideClient {
     /// [`PipelineExt::query_async`]. When `raise_on_error` is `true`, the
     /// first errored command aborts with an error; otherwise error replies are
     /// returned inline. An atomic pipeline that the server aborts while
-    /// queueing a command fails with [`crate::GlideError::ExecAbort`] either way.
+    /// queueing a command fails with [`crate::GlideError::ExecAbort`] either
+    /// way, unless the server rejected the command with an error the client
+    /// redirects or retries on, such as `READONLY` or `LOADING`. That error is
+    /// returned instead.
     pub async fn exec(
         &self,
         pipeline: &crate::pipeline::Pipeline,
