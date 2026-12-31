@@ -37,6 +37,7 @@ import {
     ProtocolVersion,
     RequestError,
     Script,
+    TimeoutError,
     convertGlideRecordToRecord,
 } from "../build-ts";
 import { CreateDirectClient } from "../build-ts/native";
@@ -1004,7 +1005,7 @@ describe("GlideClient", () => {
 
             // neither key exists
             expect(
-                await client.copy(source, destination, {
+                await client.copy(Buffer.from(source), destination, {
                     destinationDB: index1,
                     replace: false,
                 }),
@@ -1013,7 +1014,7 @@ describe("GlideClient", () => {
             // source exists, destination does not
             expect(await client.set(source, value1)).toEqual("OK");
             expect(
-                await client.copy(source, destination, {
+                await client.copy(Buffer.from(source), destination, {
                     destinationDB: index1,
                     replace: false,
                 }),
@@ -2788,6 +2789,76 @@ describe("GlideClient", () => {
             );
             const info = await client.clientTrackingInfo();
             assertClientTrackingInfo(info, true);
+        },
+        TIMEOUT,
+    );
+
+    it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
+        "close_after_timeout_releases_connection_with_other_client_open_%p",
+        async (protocol) => {
+            const affectedClientName = `timed_out_client_${protocol}_${getRandomKey()}`;
+            const healthy = await GlideClient.createClient(
+                getClientConfigurationOption(cluster.getAddresses(), protocol, {
+                    requestTimeout: 5000,
+                }),
+            );
+            const affected = await GlideClient.createClient(
+                getClientConfigurationOption(cluster.getAddresses(), protocol, {
+                    clientName: affectedClientName,
+                    requestTimeout: 1000,
+                }),
+            );
+            let affectedClosed = false;
+
+            try {
+                expect(await healthy.ping()).toEqual("PONG");
+                expect(await affected.ping()).toEqual("PONG");
+
+                // Pause writes so the server never replies to `affected.set(...)`
+                // while keeping the TCP connection healthy.
+                expect(
+                    await healthy.clientPause(30000, ClientPauseMode.WRITE),
+                ).toEqual("OK");
+
+                await expect(
+                    affected.set(getRandomKey(), "value"),
+                ).rejects.toThrow(TimeoutError);
+
+                affected.close();
+                affectedClosed = true;
+
+                // Poll CLIENT LIST until a deadline (leaving headroom for the
+                // 3-second periodic connection check in #8360).
+                const deadline = Date.now() + 6000;
+                let stillConnected = true;
+
+                while (Date.now() < deadline) {
+                    const result = await healthy.customCommand([
+                        "CLIENT",
+                        "LIST",
+                    ]);
+                    const clientList = Buffer.isBuffer(result)
+                        ? result.toString()
+                        : String(result);
+
+                    if (!clientList.includes(`name=${affectedClientName} `)) {
+                        stillConnected = false;
+                        break;
+                    }
+
+                    await sleep(100);
+                }
+
+                expect(stillConnected).toBe(false);
+                expect(await healthy.ping()).toEqual("PONG");
+            } finally {
+                if (!affectedClosed) {
+                    affected.close();
+                }
+
+                await healthy.clientUnpause().catch(() => undefined);
+                healthy.close();
+            }
         },
         TIMEOUT,
     );
