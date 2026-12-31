@@ -2510,10 +2510,10 @@ mod tests {
         );
     }
 
-    /// With the reply to `ASKING` discarded, an error between `MULTI` and `EXEC` (reported as
-    /// `EXECABORT`, or as itself for a `-ASK` or `-MOVED` redirect, which the cluster client
-    /// acts on), or `EXECABORT`, still reaches the caller, rather than the `ASKING` reply, and the next request on the
-    /// connection gets its own reply.
+    /// With the reply to `ASKING` discarded, a transaction's error still reaches the caller,
+    /// rather than the `ASKING` reply, and the next request on the connection gets its own
+    /// reply. An error between `MULTI` and `EXEC` is reported as `EXECABORT`, except a `-ASK`
+    /// or `-MOVED` redirect, which is kept for the cluster client to act on.
     #[cfg(feature = "cluster-async")]
     #[tokio::test]
     async fn test_asking_transaction_still_reports_the_transaction_error() {
