@@ -40,9 +40,9 @@ try:
 except ImportError:
     HAS_TRIO = False
 
+from glide._ffi_instance import _ASYNC_FFI
 from glide._ffi_wrappers import ClusterScanCursor
 from glide_shared._fast_response import parse_response as _c_parse_response
-from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.commands.command_args import ObjectType
 from glide_shared.commands.core_options import PubSubMsg
 from glide_shared.config import (
@@ -60,7 +60,6 @@ from glide_shared.constants import (
 from glide_shared.exceptions import (
     ClosingError,
     ConfigurationError,
-    ConnectionError,
     RequestError,
     get_connection_error_class,
     get_request_error_class,
@@ -85,9 +84,6 @@ from .logger import Level as LogLevel
 from .logger import Logger as ClientLogger
 from .opentelemetry import OpenTelemetry
 
-_ASYNC_FFI = _GlideFFI()  # Async client's own FFI instance
-
-
 if sys.version_info >= (3, 11):
     from typing import Self
 else:
@@ -96,8 +92,8 @@ else:
 
 # Pre-allocated null-terminated span name for the EVALSHA (`_execute_script`)
 # path. Kept at module scope so we do not re-allocate a `char[]` per sampled
-# call. `_ASYNC_FFI.ffi` is a process-wide singleton so this buffer is safe to
-# share across clients.
+# call. Every async client uses `_ASYNC_FFI`, so this buffer is safe to share
+# across clients.
 _EVALSHA_SPAN_NAME = _ASYNC_FFI.ffi.new("char[]", b"EVALSHA")
 
 
@@ -1194,9 +1190,12 @@ class BaseClient(CoreCommands):
         callback_id = self._get_callback_id()
         fut = _get_new_future_instance()
 
-        self._register_future(callback_id, fut)
-
         c_args, c_lengths, buffers = self._to_c_strings(args)
+        route_ptr, route_len, route_bytes = (
+            (self._ffi.NULL, 0, None)
+            if route is None
+            else self._to_c_route_ptr_and_len(route)
+        )
 
         # Sample before reading the caller's context. A sampled command span uses
         # the active OTel span as its parent when one is available.
@@ -1215,33 +1214,21 @@ class BaseClient(CoreCommands):
             if allow_partial_results
             else self._lib.command
         )
+        # Register only once the arguments have converted: a conversion error
+        # would otherwise leave this future pending until close().
+        self._register_future(callback_id, fut)
         try:
-            if route is None:
-                command(
-                    self._core_client,
-                    callback_id,
-                    request_type,
-                    len(args),
-                    c_args,
-                    c_lengths,
-                    self._ffi.NULL,
-                    0,
-                    span,
-                )
-            else:
-                route_ptr, route_len, route_bytes = self._to_c_route_ptr_and_len(route)
-                command(
-                    self._core_client,
-                    callback_id,
-                    request_type,
-                    len(args),
-                    c_args,
-                    c_lengths,
-                    route_ptr,
-                    route_len,
-                    span,
-                )
-
+            command(
+                self._core_client,
+                callback_id,
+                request_type,
+                len(args),
+                c_args,
+                c_lengths,
+                route_ptr,
+                route_len,
+                span,
+            )
             return await fut
         finally:
             if span:
@@ -1266,35 +1253,40 @@ class BaseClient(CoreCommands):
         callback_id = self._get_callback_id()
         fut = _get_new_future_instance()
 
-        self._register_future(callback_id, fut)
+        batch_info, batch_refs = convert_commands_to_c_batch_info(
+            self._ffi, commands, is_atomic
+        )
+        batch_options, opts_refs = create_c_batch_options(
+            self._ffi,
+            route,
+            retry_server_error=retry_server_error,
+            retry_connection_error=retry_connection_error,
+            timeout=timeout,
+        )
+        _refs = batch_refs + opts_refs  # noqa: F841  prevent GC
 
         span = 0
         if OpenTelemetry.is_tracing_enabled() and OpenTelemetry.should_sample():
             parent_ctx = OpenTelemetry._get_parent_span_context()
             span = _create_batch_span(self._ffi, self._lib, parent_ctx)
 
+        # Register after conversion, as in _execute_command.
+        self._register_future(callback_id, fut)
         try:
-            batch_info, batch_refs = convert_commands_to_c_batch_info(
-                self._ffi, commands, is_atomic
-            )
-            batch_options, opts_refs = create_c_batch_options(
-                self._ffi,
-                route,
-                retry_server_error=retry_server_error,
-                retry_connection_error=retry_connection_error,
-                timeout=timeout,
-            )
-            _refs = batch_refs + opts_refs  # noqa: F841  prevent GC
-
-            self._lib.batch(
-                self._core_client,
-                callback_id,
-                batch_info,
-                raise_on_error,
-                batch_options,
-                span,
-            )
-
+            try:
+                self._lib.batch(
+                    self._core_client,
+                    callback_id,
+                    batch_info,
+                    raise_on_error,
+                    batch_options,
+                    span,
+                )
+            except Exception:
+                # cffi rejects a non-bool raise_on_error before the native call
+                # runs, so no reply will remove this entry.
+                self._replace_pending_future(callback_id, fut, None)
+                raise
             return await fut
         finally:
             if span != 0:
@@ -1315,8 +1307,6 @@ class BaseClient(CoreCommands):
 
         callback_id = self._get_callback_id()
         fut = _get_new_future_instance()
-
-        self._register_future(callback_id, fut)
 
         if keys is None:
             keys = []
@@ -1340,6 +1330,8 @@ class BaseClient(CoreCommands):
                 self._ffi, self._lib, _EVALSHA_SPAN_NAME, parent_ctx
             )
 
+        # Register after conversion, as in _execute_command.
+        self._register_future(callback_id, fut)
         try:
             self._lib.invoke_script(
                 self._core_client,
@@ -1400,20 +1392,24 @@ class BaseClient(CoreCommands):
         callback_id = self._get_callback_id()
         fut = _get_new_future_instance()
 
-        self._register_future(callback_id, fut)
-
         c_password = (
             self._ffi.new("char[]", password.encode(ENCODING))
             if password is not None
             else self._ffi.new("char[]", b"")
         )
 
-        self._lib.update_connection_password(
-            self._core_client,
-            callback_id,
-            c_password,
-            immediate_auth,
-        )
+        self._register_future(callback_id, fut)
+        try:
+            self._lib.update_connection_password(
+                self._core_client,
+                callback_id,
+                c_password,
+                immediate_auth,
+            )
+        except Exception:
+            # cffi rejects a non-bool immediate_auth before the native call runs.
+            self._replace_pending_future(callback_id, fut, None)
+            raise
 
         result = await fut
         if result is OK:
@@ -1584,10 +1580,10 @@ class BaseClient(CoreCommands):
 
         Raises:
             TimeoutError: If no scope is available within the timeout.
-            ConnectionError: If the client is closed while waiting.
             RequestError: If the client's configuration cannot produce a
                 scoped connection.
-            ClosingError: If the client is already closed.
+            ClosingError: If the client is already closed or is closed while
+                waiting.
         """
         from .isolated_scope import AsyncIsolatedScope
 
@@ -1612,29 +1608,30 @@ class BaseClient(CoreCommands):
         self._register_future(callback_id, response)
 
         buf = self._ffi.from_buffer(conn_req_bytes)
-        rc = self._lib.glide_scope_acquire_pipe(
-            client_id,
-            self._ffi.cast("const uint8_t*", buf),
-            len(conn_req_bytes),
-            has_routing_slot,
-            routing_slot,
-            # uint64_t on the FFI side: a negative value would raise
-            # OverflowError instead of the documented TimeoutError.
-            # Negative means no wait.
-            max(0, int(timeout * 1000)),
-            callback_id,
-            self._pipe_client_id,
-        )
+        try:
+            rc = self._lib.glide_scope_acquire_pipe(
+                client_id,
+                self._ffi.cast("const uint8_t*", buf),
+                len(conn_req_bytes),
+                has_routing_slot,
+                routing_slot,
+                # uint64_t on the FFI side: a negative value would raise
+                # OverflowError instead of the documented TimeoutError.
+                # Negative means no wait.
+                max(0, int(timeout * 1000)),
+                callback_id,
+                self._pipe_client_id,
+            )
+        except Exception:
+            # A timeout that does not convert fails before the native call runs.
+            self._replace_pending_future(callback_id, response, None)
+            raise
         if rc != 0:
             self._replace_pending_future(callback_id, response, None)
             raise RuntimeError(f"Failed to queue scope acquire: error code {rc}")
 
         try:
             scope_id = await fut
-        except ClosingError as e:
-            # close() fails every pending future before core's Disconnect
-            # frame can arrive; keep the documented class.
-            raise ConnectionError(str(e) or "Client closed while waiting") from e
         except BaseException:
             response._abandon()
             raise
@@ -1712,8 +1709,6 @@ class GlideClusterClient(BaseClient, ClusterCommands):
         callback_id = self._get_callback_id()
         fut = _get_new_future_instance()
 
-        self._register_future(callback_id, fut)
-
         # Build scan args
         args = []
         if match is not None:
@@ -1738,6 +1733,7 @@ class GlideClusterClient(BaseClient, ClusterCommands):
             args_len_array = self._ffi.NULL
             arg_count = 0
 
+        self._register_future(callback_id, fut)
         self._lib.request_cluster_scan(
             self._core_client,
             callback_id,

@@ -67,7 +67,8 @@ pub enum Route {
         /// Primary or replica.
         slot_type: SlotType,
     },
-    /// Route to the node owning the given slot id (0..16383).
+    /// Route to the node owning the given slot id, 0 to 16383. A larger id fails the
+    /// request with [`GlideError::Request`](crate::GlideError::Request).
     SlotId {
         /// The slot id.
         slot_id: u16,

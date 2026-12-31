@@ -22,6 +22,7 @@ import {
     BaseClient as BaseClientClass,
     BaseClientConfiguration,
     AwsCredentials,
+    ConnectionError,
     GlideClient,
     GlideClusterClient,
     GlideCredentialProvider,
@@ -29,12 +30,14 @@ import {
     RequestError,
     ServiceType,
     IamAuthConfig,
+    TimeoutError,
 } from "../build-ts";
 import {
     assertConnected,
     flushAndCloseClient,
     getServerVersion,
     parseEndpoints,
+    waitFor,
 } from "./TestUtilities";
 import {
     IAM_TEST_CLUSTER_NAME,
@@ -149,6 +152,31 @@ describe("Auth tests", () => {
     ) {
         const result = await client.customCommand(["ACL", "DELUSER", username]);
         expect(result).toEqual(1);
+    }
+
+    // Immediate auth goes to every node within the request timeout, so retry it until
+    // each node's reconnect loop has connected with the updated password.
+    async function waitForImmediateAuth(client: BaseClient) {
+        await waitFor(async () => {
+            try {
+                return (
+                    (await client.updateConnectionPassword(
+                        NEW_PASSWORD,
+                        true,
+                    )) === "OK"
+                );
+            } catch (error) {
+                // A node that is still reconnecting fails the call with one of these
+                if (
+                    error instanceof TimeoutError ||
+                    error instanceof ConnectionError
+                ) {
+                    return false;
+                }
+
+                throw error;
+            }
+        }, "Immediate auth did not succeed after reconnect");
     }
 
     afterEach(async () => {
@@ -418,20 +446,9 @@ describe("Auth tests", () => {
 
             /**
              * Test changing server password when connection is lost before password update.
-             * Verifies that the client will not be able to reach the connection under the abstraction and return an error.
+             * Verifies that the reconnect loop uses the updated password, so immediate auth succeeds.
              *
-             * **Note: This test is only supported for standalone mode, bellow explanation why*
-             *
-             * Some explanation for the curious mind:
-             * Our library is abstracting a connection or connections, with a lot of mechanism around it, making it behave like what we call a "client".
-             * When using standalone mode, the client is a single connection, so on disconnection the first thing it planned to do is to reconnect.
-             * However, it will try to reconnect with the wrong password, and thus will fail to reconnect and won't have valid connection
-             * to server. Hence, authenticating with non-immediate auth will succeed, since it doesn't require an active connection
-             * to the server (it's an internal update), while immediate auth will fail (as would any command that requires an active server connection).
-             * For future versions, standalone will be considered as a different animal then it is now, since standalone is not necessarily one node.
-             * It can be replicated and have a lot of nodes, and to be what we like to call "one shard cluster".
-             * So, in the future, we will have many existing connection and request can be managed also when one connection is locked.
-             *
+             * Standalone only: cluster connections already reconnect with the stored password.
              */
             it("test_update_connection_password_connection_lost_before_password_update", async () => {
                 await runTest(
@@ -458,17 +475,12 @@ describe("Auth tests", () => {
                             setTimeout(resolve, 1000),
                         );
 
-                        // Try updating client password without immediate re-auth and with - non immediate should succeed,
-                        // immediate auth should fail (failing to reconnect)
-
                         const result = await client.updateConnectionPassword(
                             NEW_PASSWORD,
                             false,
                         );
                         expect(result).toEqual("OK");
-                        await expect(
-                            client.updateConnectionPassword(NEW_PASSWORD, true),
-                        ).rejects.toThrow(RequestError);
+                        await waitForImmediateAuth(client);
                     },
                     protocol,
                     clusterMode,
@@ -593,10 +605,10 @@ describe("Auth tests", () => {
                 );
             });
             /**
-             * Test changing server password when connection is lost before password update.
-             * Verifies that the client will not be able to reach the connection under the abstraction and return an error.
+             * Test changing server password when connection is lost before password update, with an acl user.
+             * Verifies that the reconnect loop uses the updated password, so immediate auth succeeds.
              *
-             * **Note: This test is only supported for standalone mode, see explanation at the parallel test above*
+             * Standalone only: cluster connections already reconnect with the stored password.
              */
 
             it("test_update_connection_password_connection_lost_before_password_update_acl_user", async () => {
@@ -625,17 +637,13 @@ describe("Auth tests", () => {
                             setTimeout(resolve, 1000),
                         );
 
-                        // Try updating client password without immediate re-auth and with - non immediate should succeed,
-                        // immediate auth should fail (failing to reconnect)
                         expect(
                             await client.updateConnectionPassword(
                                 NEW_PASSWORD,
                                 false,
                             ),
                         ).toEqual("OK");
-                        await expect(
-                            client.updateConnectionPassword(NEW_PASSWORD, true),
-                        ).rejects.toThrow(RequestError);
+                        await waitForImmediateAuth(client);
                     },
                     protocol,
                     clusterMode,

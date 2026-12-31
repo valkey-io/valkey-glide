@@ -99,6 +99,8 @@ from glide_shared import (
     GlideClusterClientConfiguration,
     GlideCredentialProvider,
     GlideError,
+    GraphResult,
+    GraphStatistics,
     HashFieldConditionalChange,
     HybridFilterPolicy,
     IamAuthConfig,
@@ -197,10 +199,11 @@ from glide_shared import (
     load_client_key_from_file,
     load_root_certificates_from_file,
 )
-from glide_shared._glide_ffi import _GlideFFI as _FFI
 
+from ._ffi_instance import _ASYNC_FFI
 from .async_commands import (
     ft,
+    glide_graph,
     glide_json,
 )
 from .client_pool import AsyncClientPool, PoolConfig
@@ -213,7 +216,7 @@ from .opentelemetry import OpenTelemetry
 
 
 def get_min_compressed_size() -> int:
-    return _FFI().lib.get_min_compressed_size()
+    return _ASYNC_FFI.lib.get_min_compressed_size()
 
 
 _glide_module = sys.modules[__name__]
@@ -434,6 +437,10 @@ __all__ = [
     # Monitor
     "MonitorClient",
     "MonitorMsg",
+    # Graph
+    "glide_graph",
+    "GraphResult",
+    "GraphStatistics",
     # Json
     "glide_json",
     "json_batch",

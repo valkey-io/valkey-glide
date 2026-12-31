@@ -105,8 +105,24 @@ mod tests {
     #[test]
     fn matches_routable_command_for_every_container() {
         for container in [
-            "XGROUP", "OBJECT", "SLOWLOG", "FUNCTION", "MODULE", "COMMAND", "PUBSUB", "CONFIG",
-            "MEMORY", "XINFO", "CLIENT", "ACL", "SCRIPT", "CLUSTER", "LATENCY", "SENTINEL",
+            "XGROUP",
+            "OBJECT",
+            "SLOWLOG",
+            "FUNCTION",
+            "MODULE",
+            "COMMAND",
+            "PUBSUB",
+            "CONFIG",
+            "MEMORY",
+            "XINFO",
+            "CLIENT",
+            "ACL",
+            "SCRIPT",
+            "CLUSTER",
+            "LATENCY",
+            "SENTINEL",
+            "GRAPH.CONFIG",
+            "GRAPH.UDF",
         ] {
             assert!(is_container_command(container.as_bytes()), "{container}");
             check(redis::cmd(&container.to_ascii_lowercase()).arg("sub"));

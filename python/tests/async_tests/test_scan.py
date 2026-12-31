@@ -73,8 +73,6 @@ async def function_scoped_cluster():
 
 
 # Since the cluster for slots covered is created separately, we need to create a client for the specific cluster
-# The client is created with 100 timeout so looping over the keys with scan will return the error before we finish the loop
-# otherwise the test will be flaky
 @pytest.fixture(scope="function")
 async def glide_client_scoped(
     request, function_scoped_cluster: ValkeyCluster, protocol: ProtocolVersion

@@ -4172,6 +4172,36 @@ func (suite *GlideTestSuite) TestExpire() {
 	})
 }
 
+func (suite *GlideTestSuite) TestExpire_TTLOfOneMillionSecondsOrMore() {
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
+	ttl := 1_000_000 * time.Second
+	testCases := []struct {
+		name   string
+		expire func(client interfaces.BaseClientCommands, key string) (bool, error)
+	}{
+		{"Expire", func(client interfaces.BaseClientCommands, key string) (bool, error) {
+			return client.Expire(context.Background(), key, ttl)
+		}},
+		{"ExpireWithOptions", func(client interfaces.BaseClientCommands, key string) (bool, error) {
+			return client.ExpireWithOptions(context.Background(), key, ttl, constants.HasNoExpiry)
+		}},
+	}
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		for _, tc := range testCases {
+			key := uuid.New().String()
+			suite.verifyOK(client.Set(context.Background(), key, "value"))
+
+			result, err := tc.expire(client, key)
+			suite.NoError(err, tc.name)
+			suite.True(result, tc.name)
+
+			remaining, err := client.TTL(context.Background(), key)
+			suite.NoError(err, tc.name)
+			suite.InDelta(1_000_000, remaining, 1, tc.name)
+		}
+	})
+}
+
 func (suite *GlideTestSuite) TestExpire_KeyDoesNotExist() {
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
 		key := uuid.New().String()
@@ -11452,6 +11482,26 @@ func (suite *GlideTestSuite) TestGeoPos() {
 	})
 }
 
+func (suite *GlideTestSuite) TestGeoPos_MissingMember() {
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		ctx := context.Background()
+		key := uuid.NewString()
+		_, err := client.GeoAdd(ctx, key, map[string]options.GeospatialData{
+			"Palermo": {Longitude: 13.361389, Latitude: 38.115556},
+			"Catania": {Longitude: 15.087269, Latitude: 37.502669},
+		})
+		suite.NoError(err)
+
+		actual, err := client.GeoPos(ctx, key, []string{"Palermo", "missing", "Catania"})
+		suite.NoError(err)
+		if suite.Len(actual, 3) && suite.Len(actual[0], 2) && suite.Len(actual[2], 2) {
+			suite.InDeltaSlice([]float64{13.361389338970184, 38.1155563954963}, actual[0], 1e-6)
+			suite.Nil(actual[1])
+			suite.InDeltaSlice([]float64{15.087267458438873, 37.50266842333162}, actual[2], 1e-6)
+		}
+	})
+}
+
 func (suite *GlideTestSuite) TestGeoSearch() {
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
 		key1 := "{key}-1-" + uuid.New().String()
@@ -11763,6 +11813,32 @@ func (suite *GlideTestSuite) TestGeoSearch() {
 			*resultOpts,
 		)
 		suite.Error(err)
+	})
+}
+
+func (suite *GlideTestSuite) TestGeoSearchWithEmptyInfoOptions() {
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		ctx := context.Background()
+		key := uuid.NewString()
+		_, err := client.GeoAdd(ctx, key, map[string]options.GeospatialData{
+			"Palermo": {Longitude: 13.361389, Latitude: 38.115556},
+			"Catania": {Longitude: 15.087269, Latitude: 37.502669},
+		})
+		if !suite.NoError(err) {
+			return
+		}
+
+		locations, err := client.GeoSearchWithFullOptions(
+			ctx,
+			key,
+			&options.GeoMemberOrigin{Member: "Catania"},
+			*options.NewCircleSearchShape(200, constants.GeoUnitKilometers),
+			*options.NewGeoSearchResultOptions().SetSortOrder(options.ASC),
+			*options.NewGeoSearchInfoOptions(),
+		)
+		if suite.NoError(err) {
+			suite.Equal([]options.Location{{Name: "Catania"}, {Name: "Palermo"}}, locations)
+		}
 	})
 }
 

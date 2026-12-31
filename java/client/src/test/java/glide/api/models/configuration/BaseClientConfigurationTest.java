@@ -278,6 +278,16 @@ public class BaseClientConfigurationTest {
     }
 
     @Test
+    void testCacheFastPathConfig() {
+        ClientSideCache cache = ClientSideCache.builder().maxCacheKb(1024).fastPath(true).build();
+        assertTrue(cache.isFastPath());
+
+        ClientSideCache cacheDefault = ClientSideCache.builder().maxCacheKb(1024).build();
+        assertFalse(cacheDefault.isFastPath(), "the fast path is opt-in");
+        assertFalse(ClientSideCache.create(1024, 60000).isFastPath());
+    }
+
+    @Test
     public void testRecoveryRequestsQueueSizeDefault() {
         // recoveryRequestsQueueSize should default to null when not specified
         GlideClusterClientConfiguration config =

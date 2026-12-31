@@ -145,6 +145,7 @@ from tests.utils.utils import (
     generate_lua_lib_code,
     get_first_result,
     get_random_string,
+    get_standalone_address,
     get_unix_seconds_sync,
     parse_int,
     round_values,
@@ -1137,6 +1138,26 @@ class TestCommands:
         with pytest.raises(RequestError) as e:
             glide_sync_client.custom_command(["HSET", key, "1", "bar"])
         assert "WRONGTYPE" in str(e)
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "fail",
+        [
+            lambda client, key: client.custom_command(["HSET", key, "1", "bar"]),
+            lambda client, key: client.get(key, buffer=memoryview(bytearray(8))),
+        ],
+        ids=["server_error", "conversion_error"],
+    )
+    def test_sync_failed_command_writes_nothing_to_stderr(
+        self, glide_sync_client: TGlideClient, capfd, fail
+    ):
+        key = get_random_string(10)
+        glide_sync_client.set(key, get_random_string(64))
+        capfd.readouterr()
+        with pytest.raises(RequestError):
+            fail(glide_sync_client, key)
+        assert capfd.readouterr().err == ""
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -9001,7 +9022,9 @@ class TestCommands:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_function_list(self, glide_sync_client: TGlideClient):
-        original_functions_count = len(glide_sync_client.function_list())
+        # Other tests can leave libraries on only some primaries, and an unrouted
+        # FUNCTION LIST reads one random node, so start from no libraries.
+        assert glide_sync_client.function_flush() == OK
 
         lib_name = f"mylib1C{get_random_string(5)}"
         func_name = f"myfunc1c{get_random_string(5)}"
@@ -9037,8 +9060,8 @@ class TestCommands:
 
         no_args_response = glide_sync_client.function_list()
         wildcard_pattern_response = glide_sync_client.function_list("*".encode(), False)
-        assert len(no_args_response) == original_functions_count + 1
-        assert len(wildcard_pattern_response) == original_functions_count + 1
+        assert len(no_args_response) == 1
+        assert len(wildcard_pattern_response) == 1
         check_function_list_response(
             no_args_response,
             lib_name,
@@ -9572,10 +9595,30 @@ class TestCommands:
             # use fcall(key) so that it makes a write operation
             test_client.fcall(func_name, keys=[lib_name])
 
+        # An unrouted FUNCTION KILL goes to every node and reports the last node's
+        # error, so it reports UNKILLABLE only when the function's node replies
+        # last. Send it to that node alone.
+        kill_client = create_sync_client(
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            request_timeout=15000,
+            addresses=(
+                None
+                if cluster_mode
+                else [get_standalone_address(request.config.getoption("--tls"))]
+            ),
+        )
+
         def wait_and_function_kill():
             def kill_reports_unkillable() -> bool:
                 try:
-                    glide_sync_client.function_kill()
+                    if isinstance(kill_client, GlideClusterClient):
+                        kill_client.function_kill(
+                            SlotKeyRoute(SlotType.PRIMARY, lib_name)
+                        )
+                    else:
+                        kill_client.function_kill()
                 except RequestError as e:
                     return "UNKILLABLE" in str(e)
                 return False
@@ -9592,6 +9635,7 @@ class TestCommands:
                 kill.result()
 
         test_client.close()
+        kill_client.close()
 
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
@@ -10165,17 +10209,19 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
-    def test_sync_migrate(self, glide_sync_client: TGlideClient):
+    def test_sync_migrate(self, glide_sync_client: TGlideClient, refused_port: int):
         key = get_random_string(10)
         value = get_random_string(5)
         glide_sync_client.set(key, value)
 
-        with pytest.raises(RequestError):
-            glide_sync_client.migrate("invalid-host", 6379, key, 0, 5000)
+        # Nothing listens on refused_port, so MIGRATE fails at once. A hostname would
+        # make the server block on DNS and stall every test sharing it (#6738).
+        with pytest.raises(RequestError, match="IOERR"):
+            glide_sync_client.migrate("127.0.0.1", refused_port, key, 0, 1000)
 
-        with pytest.raises(RequestError):
+        with pytest.raises(RequestError, match="IOERR"):
             glide_sync_client.migrate(
-                "invalid-host", 6379, key, 0, 5000, MigrateOptions(copy=True)
+                "127.0.0.1", refused_port, key, 0, 1000, MigrateOptions(copy=True)
             )
 
         with pytest.raises(ValueError):
@@ -10188,22 +10234,24 @@ class TestCommands:
             key3 = f"{hash_tag}b"
             glide_sync_client.set(key2, "value2")
             glide_sync_client.set(key3, "value3")
-            with pytest.raises(RequestError):
-                glide_sync_client.migrate("invalid-host", 6379, [key2, key3], 0, 5000)
+            with pytest.raises(RequestError, match="IOERR"):
+                glide_sync_client.migrate(
+                    "127.0.0.1", refused_port, [key2, key3], 0, 1000
+                )
 
             # Multi-key: empty keys list raises ValueError
             with pytest.raises(ValueError):
-                glide_sync_client.migrate("invalid-host", 6379, [], 0, 5000)
+                glide_sync_client.migrate("127.0.0.1", refused_port, [], 0, 1000)
 
             # Multi-key NOKEY: non-existent keys return NOKEY immediately (no connection made).
             non_existent1 = get_random_string(5)
             non_existent2 = get_random_string(5)
             result = glide_sync_client.migrate(
-                "invalid-host",
-                6379,
+                "127.0.0.1",
+                refused_port,
                 [non_existent1, non_existent2],
                 0,
-                5000,
+                1000,
             )
             assert result == b"NOKEY"
 
@@ -12063,10 +12111,22 @@ class TestSyncScripts:
             request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
         )
 
-        # Create a second client to kill the script
+        # Create a second client to kill the script. An unrouted SCRIPT KILL goes
+        # to every node and reports the last node's error, so it reports
+        # UNKILLABLE only when the script's node replies last. Send it to that
+        # node alone.
         test_client2 = create_sync_client(
-            request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=15000
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            request_timeout=15000,
+            addresses=(
+                None
+                if cluster_mode
+                else [get_standalone_address(request.config.getoption("--tls"))]
+            ),
         )
+        key = get_random_string(5)
 
         # Add test for script_kill with writing script
         writing_script = Script("""
@@ -12078,12 +12138,15 @@ class TestSyncScripts:
         """)
 
         def run_writing_script():
-            test_client.invoke_script(writing_script, keys=[get_random_string(5)])
+            test_client.invoke_script(writing_script, keys=[key])
 
         def attempt_kill_writing_script():
             def kill_reports_unkillable() -> bool:
                 try:
-                    test_client2.script_kill()
+                    if isinstance(test_client2, GlideClusterClient):
+                        test_client2.script_kill(SlotKeyRoute(SlotType.PRIMARY, key))
+                    else:
+                        test_client2.script_kill()
                 except RequestError as e:
                     return "UNKILLABLE" in str(e)
                 return False
@@ -12099,9 +12162,6 @@ class TestSyncScripts:
                 kill = pool.submit(attempt_kill_writing_script)
                 script.result()
                 kill.result()
-
-        test_client.close()
-        test_client2.close()
 
         test_client.close()
         test_client2.close()
@@ -13630,7 +13690,12 @@ class TestSyncScripts:
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     @pytest.mark.parametrize("inflight_requests_limit", [5, 100, 250])
     def test_sync_inflight_request_limit(
-        self, cluster_mode, protocol, inflight_requests_limit, request
+        self,
+        cluster_mode,
+        protocol,
+        inflight_requests_limit,
+        request,
+        glide_sync_client: TGlideClient,
     ):
         key1 = f"{{nonexistinglist}}1-{get_random_string(10)}"
         test_client = create_sync_client(
@@ -13642,30 +13707,39 @@ class TestSyncScripts:
 
         # Event to signal when a thread receives the inflight limit error
         max_reached = threading.Event()
+        errors: List[RequestError] = []
 
         def _blpop():
             try:
-                test_client.blpop([key1], 3)
+                # Block with no timeout so each request holds its slot until the push
+                # below, however long the other threads take to start.
+                test_client.blpop([key1], 0)
             except RequestError as e:
+                errors.append(e)
                 error_msg = str(e).lower()
                 if "maximum inflight requests" in error_msg:
                     max_reached.set()
-                # Ignore timeout errors - these are expected for blocked threads
 
         threads = []
-        for _ in range(inflight_requests_limit + 1):
-            thread = threading.Thread(target=_blpop, daemon=True)
-            thread.start()
-            threads.append(thread)
+        try:
+            for _ in range(inflight_requests_limit + 1):
+                thread = threading.Thread(target=_blpop, daemon=True)
+                thread.start()
+                threads.append(thread)
 
-        # Wait for the max inflight error to occur
-        assert max_reached.wait(timeout=10), "Expected inflight request limit error"
-
-        # Wait for threads to complete (they'll timeout after 3 seconds)
-        for thread in threads:
-            thread.join(timeout=4)
-
-        test_client.close()
+            # Wait for the max inflight error to occur
+            assert max_reached.wait(
+                timeout=10
+            ), f"Expected inflight request limit error, got {errors}"
+        finally:
+            # Push one element per request so every blocked thread returns, including
+            # when the limit was never hit and all of them are blocked.
+            glide_sync_client.lpush(key1, ["v"] * (inflight_requests_limit + 1))
+            for thread in threads:
+                thread.join(timeout=10)
+            test_client.close()
+        # Only request N + 1 fails: the other N each held a slot until the push.
+        assert len(errors) == 1, errors
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

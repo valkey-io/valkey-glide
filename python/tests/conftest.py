@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+import socket
 import sys
 import uuid
 from typing import Iterator, List
@@ -17,25 +18,8 @@ from tests.utils.cluster_skip_guard import (
 from tests.utils.ft_test_helpers import parse_emulate_release_level
 from tests.utils.utils import sync_check_if_server_version_lt
 
-DEFAULT_HOST = "localhost"
-DEFAULT_PORT = 6379
-
 
 def pytest_addoption(parser):
-    parser.addoption(
-        "--host",
-        default=DEFAULT_HOST,
-        action="store",
-        help="Server host endpoint, defaults to `%(default)s`",
-    )
-
-    parser.addoption(
-        "--port",
-        default=DEFAULT_PORT,
-        action="store",
-        help="Server port, defaults to `%(default)s`",
-    )
-
     parser.addoption(
         "--tls",
         default=False,
@@ -383,6 +367,18 @@ def anyio_backend(request):
         )
 
     return request.param[0]
+
+
+@pytest.fixture
+def refused_port() -> int:
+    """A free loopback port with nothing listening, so connects to it are refused.
+
+    The probe socket is closed before the test uses the port: macOS silently drops
+    connects to a socket that is bound but not listening, so they time out instead.
+    """
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        return probe.getsockname()[1]
 
 
 @pytest.fixture(autouse=True)

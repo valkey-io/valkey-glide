@@ -4,13 +4,13 @@ package integTest
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/stretchr/testify/require"
 	glide "github.com/valkey-io/valkey-glide/go/v2"
 	"github.com/valkey-io/valkey-glide/go/v2/config"
 	"github.com/valkey-io/valkey-glide/go/v2/constants"
@@ -93,6 +93,24 @@ func (suite *GlideTestSuite) TestBatchRaiseOnError() {
 		suite.Equal(int64(1), res[2])
 		suite.ErrorContains(glide.IsError(res[1]), "wrong kind of value")
 		suite.ErrorContains(glide.IsError(res[3]), "no such key")
+	})
+}
+
+func (suite *GlideTestSuite) TestBatchExpire_TTLOfOneMillionSecondsOrMore() {
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
+	suite.runBatchTest(func(client interfaces.BaseClientCommands, isAtomic bool, t *testing.T) {
+		key := "{BatchExpireLongTTL}" + uuid.NewString()
+		batch := pipeline.NewClusterBatch(isAtomic).
+			Set(key, "value").
+			Expire(key, 1_000_000*time.Second).
+			ExpireWithOptions(key, 2_000_000*time.Second, constants.NewExpiryGreaterThanCurrent).
+			TTL(key)
+
+		res, err := runBatchOnClient(client, batch, true, nil)
+
+		require.NoError(t, err)
+		suite.Equal([]any{"OK", true, true}, res[:3])
+		suite.InDelta(2_000_000, res[3], 1)
 	})
 }
 
@@ -435,6 +453,29 @@ func (suite *GlideTestSuite) TestBatchGeoSpatial() {
 		geoSearchFull := res[7]
 		suite.Len(geoSearchFull, 1)
 		suite.IsType([]options.Location{}, geoSearchFull)
+	})
+}
+
+func (suite *GlideTestSuite) TestBatchGeoSearchWithEmptyInfoOptions() {
+	suite.runBatchTest(func(client interfaces.BaseClientCommands, isAtomic bool, t *testing.T) {
+		key := uuid.NewString()
+		batch := pipeline.NewClusterBatch(isAtomic)
+		batch.GeoAdd(key, map[string]options.GeospatialData{
+			"Palermo": {Longitude: 13.361389, Latitude: 38.115556},
+			"Catania": {Longitude: 15.087269, Latitude: 37.502669},
+		})
+		batch.GeoSearchWithFullOptions(
+			key,
+			&options.GeoMemberOrigin{Member: "Catania"},
+			*options.NewCircleSearchShape(200, constants.GeoUnitKilometers),
+			*options.NewGeoSearchResultOptions().SetSortOrder(options.ASC),
+			*options.NewGeoSearchInfoOptions(),
+		)
+
+		res, err := runBatchOnClient(client, batch, true, nil)
+		require.NoError(t, err)
+		require.Len(t, res, 2)
+		require.Equal(t, []options.Location{{Name: "Catania"}, {Name: "Palermo"}}, res[1])
 	})
 }
 
@@ -2650,13 +2691,13 @@ func CreateScriptTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer str
 		batch.ScriptShow("abc")
 		testData = append(
 			testData,
-			CommandTestData{ExpectedResponse: errors.New(""), CheckTypeOnly: true, TestName: "ScriptShow()"},
+			CommandTestData{ExpectedResponse: &glide.RequestError{}, CheckTypeOnly: true, TestName: "ScriptShow()"},
 		)
 	}
 	batch.ScriptKill()
 	testData = append(
 		testData,
-		CommandTestData{ExpectedResponse: errors.New(""), CheckTypeOnly: true, TestName: "ScriptKill()"},
+		CommandTestData{ExpectedResponse: &glide.RequestError{}, CheckTypeOnly: true, TestName: "ScriptKill()"},
 	)
 
 	return BatchTestData{CommandTestData: testData, TestName: "Script commands"}
@@ -2729,20 +2770,20 @@ func CreateFunctionTest(batch *pipeline.ClusterBatch, isAtomic bool, serverVer s
 	batch.FunctionKill()
 	testData = append(
 		testData,
-		CommandTestData{ExpectedResponse: errors.New(""), CheckTypeOnly: true, TestName: "FunctionKill()"},
+		CommandTestData{ExpectedResponse: &glide.RequestError{}, CheckTypeOnly: true, TestName: "FunctionKill()"},
 	)
 	batch.FunctionDump()
 	testData = append(testData, CommandTestData{ExpectedResponse: "", CheckTypeOnly: true, TestName: "FunctionDump()"})
 	batch.FunctionRestore("payload")
 	testData = append(
 		testData,
-		CommandTestData{ExpectedResponse: errors.New(""), CheckTypeOnly: true, TestName: "FunctionRestore()"},
+		CommandTestData{ExpectedResponse: &glide.RequestError{}, CheckTypeOnly: true, TestName: "FunctionRestore()"},
 	)
 	batch.FunctionRestoreWithPolicy("payload", constants.FlushPolicy)
 	testData = append(
 		testData,
 		CommandTestData{
-			ExpectedResponse: errors.New(""),
+			ExpectedResponse: &glide.RequestError{},
 			CheckTypeOnly:    true,
 			TestName:         "FunctionRestoreWithPolicy(constants.FlushPolicy)",
 		},
