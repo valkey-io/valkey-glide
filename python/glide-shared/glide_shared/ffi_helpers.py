@@ -860,14 +860,16 @@ def _without_tracebacks(error: BaseException) -> BaseException:
     pending: list = [error]
     while pending:
         chained = pending.pop()
-        if not isinstance(chained, BaseException) or id(chained) in seen:
+        if chained is None or id(chained) in seen:
             continue
         seen.add(id(chained))
         chained.__traceback__ = None
         pending += (chained.__cause__, chained.__context__)
         members = getattr(chained, "exceptions", None)
         if isinstance(members, tuple):
-            pending += members
+            for member in members:
+                if isinstance(member, BaseException):
+                    pending.append(member)
     return error
 
 
