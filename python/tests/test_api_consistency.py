@@ -137,6 +137,9 @@ EXCLUDED_TESTS = {
         # event-loop pipe transport, which the sync client does not have.
         "test_unreferenced_client_releases_connection",
         "dropped_client_gone",
+        # Async-only: the cycle it guards runs through the pending future,
+        # and a sync call has no future.
+        "test_failed_request_is_freed_without_gc",
         # Async clients refuse a scope in a forked child; sync clients rebuild theirs
         "test_scope_on_inherited_client_raises_in_child",
     ],
