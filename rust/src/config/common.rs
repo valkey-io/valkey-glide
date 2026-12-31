@@ -154,6 +154,12 @@ pub enum NodeDiscoveryMode {
     Static,
 
     /// Discover the full topology from any starting node.
+    ///
+    /// Discovery connects to the addresses that the servers report in `INFO REPLICATION`. If the
+    /// client cannot reach them, as with managed services that report internal replication
+    /// addresses, the client uses only the nodes it reached (reads may go to the primary), or fails
+    /// with "No primary node found" when the primary is unreachable. In that case use
+    /// [`NodeDiscoveryMode::Standard`] with every node endpoint.
     DiscoverAll,
 }
 
