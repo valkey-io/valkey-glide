@@ -688,12 +688,12 @@ where
     /// connections a slot refresh moved to another address, gets a
     /// refresh that replaces its connections instead of reusing them, and
     /// stays out of the map until that refresh connects. Returns after one
-    /// connection attempt per node in the map, each bounded by the connection
-    /// timeout, and after a slot refresh that is rebuilding the connection map
-    /// at that moment. Requests already sent on the old connections still get
-    /// their replies.
-    pub async fn replace_all_connections(&self) {
-        ClusterConnInner::replace_all_connections(&self.inner_core).await
+    /// connection attempt per node in the map, each bounded by `dial_timeout`
+    /// or the connection timeout, whichever is shorter, and after a slot
+    /// refresh that is rebuilding the connection map at that moment. Requests
+    /// already sent on the old connections still get their replies.
+    pub async fn replace_all_connections(&self, dial_timeout: Duration) {
+        ClusterConnInner::replace_all_connections(&self.inner_core, dial_timeout).await
     }
 
     /// Get the username used to authenticate with all cluster servers
@@ -2959,7 +2959,7 @@ where
     }
 
     /// [`ClusterConnection::replace_all_connections`].
-    async fn replace_all_connections(inner: &Arc<InnerCore<C>>) {
+    async fn replace_all_connections(inner: &Arc<InnerCore<C>>, dial_timeout: Duration) {
         Self::refresh_iam_token_in_cluster_params(inner).await;
         Self::refresh_cert_params_in_cluster_params(inner).await;
         let params = inner.get_cluster_param(|params| params.clone());
@@ -2982,7 +2982,10 @@ where
                     .collect(),
             )
         };
-        let deadline = refresh_deadline(tokio::time::Instant::now(), params.connection_timeout);
+        let deadline = refresh_deadline(
+            tokio::time::Instant::now(),
+            params.connection_timeout.min(dial_timeout),
+        );
         let dialed = future::join_all(nodes.into_iter().map(|(address, old)| {
             let params = &params;
             async move {
@@ -8170,7 +8173,7 @@ pub(super) mod refresh_task_resolution_tests {
             let addr = format!("127.0.0.1:{port}");
             let core = core_with_single_node(port, user_only_node(1234));
             let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
-            let replace = ClusterConnInner::replace_all_connections(&core);
+            let replace = ClusterConnInner::replace_all_connections(&core, Duration::MAX);
             tokio::pin!(replace);
             // A slot refresh builds its map from the nodes it read.
             assert!(
@@ -8204,7 +8207,7 @@ pub(super) mod refresh_task_resolution_tests {
         core.conn_lock.read().remove_node(&addr.to_owned());
         insert_in_progress_refresh(&core, addr, true);
         let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
-        let replace = ClusterConnInner::replace_all_connections(&core);
+        let replace = ClusterConnInner::replace_all_connections(&core, Duration::MAX);
         tokio::pin!(replace);
         assert!(tokio::time::timeout(Duration::from_secs(1), &mut replace)
             .await
@@ -8233,7 +8236,7 @@ pub(super) mod refresh_task_resolution_tests {
         let _topology_check = core.topology_refresh_lock.lock().await;
         tokio::time::timeout(
             Duration::from_secs(1),
-            ClusterConnInner::replace_all_connections(&core),
+            ClusterConnInner::replace_all_connections(&core, Duration::MAX),
         )
         .await
         .expect("the swap doesn't wait for the topology check");
@@ -8245,7 +8248,7 @@ pub(super) mod refresh_task_resolution_tests {
         let addr = "127.0.0.1:6379";
         let core = core_with_single_node(6379, user_only_node(1234));
         core.conn_lock.write().kill();
-        ClusterConnInner::replace_all_connections(&core).await;
+        ClusterConnInner::replace_all_connections(&core, Duration::MAX).await;
         assert_eq!(user_connection_port(&core, addr).await, Some(1234));
     }
 
@@ -8257,7 +8260,7 @@ pub(super) mod refresh_task_resolution_tests {
         core.conn_lock.read().remove_node(&addr.to_owned());
         insert_in_progress_refresh(&core, addr, true);
 
-        ClusterConnInner::replace_all_connections(&core).await;
+        ClusterConnInner::replace_all_connections(&core, Duration::MAX).await;
         // It returns without waiting for the refresh, which keeps the node out of the map.
         assert_eq!(user_connection_port(&core, addr).await, None);
         let refreshed = core
@@ -8280,7 +8283,7 @@ pub(super) mod refresh_task_resolution_tests {
         // A dial of it would end only at the connection timeout (1 s).
         tokio::time::timeout(
             Duration::from_millis(500),
-            ClusterConnInner::replace_all_connections(&core),
+            ClusterConnInner::replace_all_connections(&core, Duration::MAX),
         )
         .await
         .expect("the swap doesn't wait for the held node");
@@ -8289,14 +8292,18 @@ pub(super) mod refresh_task_resolution_tests {
     #[tokio::test(start_paused = true)]
     async fn replacing_connections_refreshes_a_node_it_cannot_dial() {
         // A new connection to these ports fails its setup, or never finishes.
-        for port in [FAILING_COMMANDS_PORT, HANGING_CONNECT_PORT] {
+        // An attempt ends at the connection timeout (1 s), or at a shorter dial timeout.
+        for (port, dial_timeout, returns_within) in [
+            (FAILING_COMMANDS_PORT, Duration::MAX, Duration::from_secs(2)),
+            (HANGING_CONNECT_PORT, Duration::MAX, Duration::from_secs(2)),
+            (HANGING_CONNECT_PORT, Duration::from_millis(300), Duration::from_millis(500)),
+        ] {
             let addr = format!("127.0.0.1:{port}");
             let core = core_with_single_node(port, user_only_node(1234));
 
-            // Each attempt ends at the connection timeout (1 s).
             tokio::time::timeout(
-                Duration::from_secs(2),
-                ClusterConnInner::replace_all_connections(&core),
+                returns_within,
+                ClusterConnInner::replace_all_connections(&core, dial_timeout),
             )
             .await
             .expect("the swap returns");
@@ -8329,7 +8336,7 @@ pub(super) mod refresh_task_resolution_tests {
             )
             .await;
             let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
-            let replace = ClusterConnInner::replace_all_connections(&core);
+            let replace = ClusterConnInner::replace_all_connections(&core, Duration::MAX);
             tokio::pin!(replace);
             assert!(tokio::time::timeout(Duration::from_secs(1), &mut replace)
                 .await
@@ -8362,7 +8369,7 @@ pub(super) mod refresh_task_resolution_tests {
         let hostname = "localhost:6379";
         let core = core_with_single_node(6379, user_only_node(1234));
         let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
-        let replace = ClusterConnInner::replace_all_connections(&core);
+        let replace = ClusterConnInner::replace_all_connections(&core, Duration::MAX);
         tokio::pin!(replace);
         assert!(tokio::time::timeout(Duration::from_secs(1), &mut replace)
             .await

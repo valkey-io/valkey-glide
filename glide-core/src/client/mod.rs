@@ -5141,11 +5141,16 @@ impl Client {
     /// or every node for a command sent to all of them (`every_node`; a batch
     /// runs on the primary only). State glide-core doesn't restore on reconnect,
     /// such as a `WATCH` or an open raw `MULTI`, is lost with the old connection.
-    /// Requests already sent on the old connections still get their replies.
+    /// Requests already sent on the old connections still get their replies. A
+    /// cluster waits for each new connection for at most the request timeout; a
+    /// node not connected by then reconnects in the background, out of the
+    /// connection map meanwhile.
     async fn reconnect_to_recorded_state(&self, every_node: bool) {
         match self.get_or_initialize_client().await {
             Ok(ClientWrapper::Standalone(client)) => client.reconnect(every_node),
-            Ok(ClientWrapper::Cluster { client, .. }) => client.replace_all_connections().await,
+            Ok(ClientWrapper::Cluster { client, .. }) => {
+                client.replace_all_connections(self.request_timeout).await
+            }
             // The command initialized the client, so only a client its pool
             // discarded since then gets here, and it is never used again.
             Ok(ClientWrapper::Lazy(_)) | Err(_) => return,
