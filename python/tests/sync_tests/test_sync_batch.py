@@ -918,7 +918,9 @@ class TestSyncBatch:
 
         assert results == [OK, value_bytes]
 
-        # Check that no MOVED error occurred by inspecting errorstats on all nodes
+        # A batch sent to the wrong node gets MOVED, which the client follows without
+        # raising, so check that no node replied MOVED. Check only MOVED: other clients
+        # can get unrelated error replies from these nodes during the test.
         error_stats_dict = glide_sync_client.info(
             sections=[InfoSection.ERROR_STATS], route=AllNodes()
         )
@@ -926,11 +928,9 @@ class TestSyncBatch:
 
         for node_address, node_info in error_stats_dict.items():
             assert isinstance(node_info, bytes)
-            # Ensure the errorstats section indicates no errors reported for this test
-            # It should only contain the header line.
             assert (
-                node_info.strip() == b"# Errorstats"
-            ), f"Node {node_address.decode()} reported errors: {node_info.decode()}"
+                b"errorstat_MOVED:" not in node_info
+            ), f"Node {node_address.decode()} replied MOVED: {node_info.decode()}"
 
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
