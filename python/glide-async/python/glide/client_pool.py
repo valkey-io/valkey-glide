@@ -138,6 +138,12 @@ class AsyncClientPool:
         iam_config = getattr(credentials, "iam_config", None)
         credential_provider = getattr(iam_config, "credential_provider", None)
 
+        if client_config.address_resolver is not None:
+            raise ValueError(
+                "Pool clients cannot use a custom address resolver. "
+                "Resolve addresses before configuring the pool."
+            )
+
         # Reject pubsub subscriptions — pool state reset doesn't UNSUBSCRIBE
         if (
             hasattr(client_config, "pubsub_subscriptions")

@@ -199,9 +199,7 @@ fn create_pool_client(
         connection_request_bytes,
         client_type,
         None, // no pubsub callback for pooled clients (managed at pool level)
-        // No address resolver: the pool create calls take no resolver argument, so a
-        // resolver set by the caller is ignored (#8428).
-        None,
+        None, // The pool FFI takes no resolver callback and ignores address_resolver_key.
         credential_provider,
         callback_id,
         client_id as u64,
