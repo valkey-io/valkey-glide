@@ -455,6 +455,7 @@ impl std::fmt::Debug for InheritedCertMaterial {
 
 /// Whether the request configures custom TLS certificate material, in bytes or
 /// by path.
+#[cfg(feature = "proto")]
 fn request_configures_cert_material(request: &ConnectionRequest) -> bool {
     !request.root_certs.is_empty()
         || !request.client_cert.is_empty()
@@ -592,11 +593,13 @@ pub struct ClientShared {
     cert_material: Arc<OnceLock<InheritedCertMaterial>>,
     // Custom address resolver, if configured. A plain field, not a cell like
     // `cert_material`: it comes off the connection request, so it is known here.
+    #[cfg(feature = "proto")]
     address_resolver: Option<Arc<dyn AddressResolver>>,
     // Whether custom certificate material was configured, also straight off the
     // request. `cert_material` only says whether material is *reachable* yet, so
     // it cannot distinguish "nothing configured" from "configured but the parent
     // has not connected" — the scope guard needs that distinction.
+    #[cfg(feature = "proto")]
     configures_cert_material: bool,
     // The open fabric endpoint when RDMA is configured.
     #[cfg(feature = "rdma")]
@@ -4333,7 +4336,9 @@ impl Client {
                     read_only: request.read_only,
                     search_coordinator: request.search_coordinator,
                     cert_material: cert_material_cell.clone(),
+                    #[cfg(feature = "proto")]
                     address_resolver: request.address_resolver.clone(),
+                    #[cfg(feature = "proto")]
                     configures_cert_material: request_configures_cert_material(&request),
                     credentials: credentials::CredentialsHandle::new(
                         credentials::PasswordCredentials {
@@ -4479,6 +4484,7 @@ impl Client {
     /// configured — i.e. for inline (byte-based) certificate material; with
     /// path-based reload the handle is the source, since this snapshot goes stale
     /// at the first rotation.
+    #[cfg(feature = "proto")]
     pub(crate) fn tls_params(&self) -> Option<redis::TlsConnParams> {
         self.cert_material
             .get()
@@ -4490,6 +4496,7 @@ impl Client {
     /// it is created, rather than the `tls_params` snapshot taken at
     /// parent-connect. A live scope does not re-handshake, so it keeps the material
     /// it was created with until it is released.
+    #[cfg(feature = "proto")]
     pub(crate) fn cert_reload_handle(&self) -> Option<crate::tls_reload::CertReloadHandle> {
         self.cert_material
             .get()
@@ -4534,11 +4541,13 @@ impl Client {
 
     /// The configured custom address resolver, if any. Applied to a standalone
     /// scope's seed; see `scope::build_scope_connection_addr` for the cluster case.
+    #[cfg(feature = "proto")]
     pub(crate) fn address_resolver(&self) -> Option<Arc<dyn AddressResolver>> {
         self.address_resolver.clone()
     }
 
     /// Whether this client configured custom certificate material (see the field).
+    #[cfg(feature = "proto")]
     pub(crate) fn configures_cert_material(&self) -> bool {
         self.configures_cert_material
     }
@@ -5328,7 +5337,9 @@ impl Client {
                 read_only: false,
                 search_coordinator: false,
                 cert_material: Arc::default(),
+                #[cfg(feature = "proto")]
                 address_resolver: None,
+                #[cfg(feature = "proto")]
                 configures_cert_material: false,
                 #[cfg(feature = "rdma")]
                 rdma_fabric: None,
@@ -5418,7 +5429,9 @@ pub fn create_test_glide_client() -> Client {
             read_only: false,
             search_coordinator: false,
             cert_material: Arc::default(),
+            #[cfg(feature = "proto")]
             address_resolver: None,
+            #[cfg(feature = "proto")]
             configures_cert_material: false,
             #[cfg(feature = "rdma")]
             rdma_fabric: None,
@@ -6734,7 +6747,9 @@ mod tests {
                 read_only: false,
                 search_coordinator: false,
                 cert_material: Arc::default(),
+                #[cfg(feature = "proto")]
                 address_resolver: None,
+                #[cfg(feature = "proto")]
                 configures_cert_material: false,
                 #[cfg(feature = "rdma")]
                 rdma_fabric: None,

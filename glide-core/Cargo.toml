@@ -64,7 +64,7 @@ versions = "7"
 zstd = { version = "0.14" }
 
 [features]
-proto = ["protobuf"]
+proto = ["protobuf", "dep:protobuf-codegen"]
 # RDMA transfers through glide-rdma.
 # Needs libfabric at run time (see DEVELOPER.md).
 rdma = ["dep:glide-rdma", "glide-rdma/libfabric", "glide-core-engine/rdma"]
@@ -113,7 +113,7 @@ await_holding_lock = "deny"
 mutex_atomic = "warn"
 
 [build-dependencies]
-protobuf-codegen = "3"
+protobuf-codegen = { version = "3", optional = true }
 
 [[bench]]
 name = "rotating_buffer_benchmark"

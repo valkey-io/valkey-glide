@@ -30,19 +30,19 @@
 //! [`execute_scope_command`]) so every queued command reaches the server and its
 //! own EXECABORT governs the transaction, as on the non-scoped path.
 
-use crate::client::{AuthGeneration, Client, ScopeReauth, queued_scope_reauth_error};
+use crate::client::{Client, ScopeReauth, queued_scope_reauth_error};
 use crate::errors::RequestErrorType;
 use crate::pool::{
-    ScopeMutex, ScopedConnection, get_client_scope_pools, get_scope_registry, slot_for_key,
+    ScopedConnection, get_client_scope_pools, get_scope_registry, slot_for_key,
     update_state_for_command,
 };
 use redis::{Cmd, RedisError, RedisResult, Value};
 
 #[cfg(feature = "proto")]
-use crate::client::SlotAddressError;
+use crate::client::{AuthGeneration, SlotAddressError};
 #[cfg(feature = "proto")]
 use crate::pool::{
-    ConnectionState, PoolState, ScopeAcquire, ScopePool, ScopePoolHandle, ScopeTarget,
+    ConnectionState, PoolState, ScopeAcquire, ScopeMutex, ScopePool, ScopePoolHandle, ScopeTarget,
     ScopeTargetUnresolved,
 };
 #[cfg(feature = "proto")]

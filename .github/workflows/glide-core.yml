@@ -324,6 +324,16 @@ jobs:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
               name: lint glide-core
 
+            # The dev-dependencies turn on `proto`, so lint-rust's no-features
+            # `--all-targets` pass never lints the library the way the Rust client builds it.
+            # CARGO_BUILD_WARNINGS also fails on Cargo's own warnings, such as an unused
+            # build dependency.
+            - name: lint glide-core library without features
+              working-directory: glide-core
+              run: cargo clippy --locked --lib -- -D warnings
+              env:
+                  CARGO_BUILD_WARNINGS: deny
+
             - uses: ./.github/actions/lint-rust
               with:
                   cargo-toml-folder: benchmarks/rust
