@@ -73,7 +73,8 @@ impl PushMetricExporter for FileMetricExporter {
             OTelSdkError::InternalFailure(format!("Failed to serialize metrics to JSON: {e}"))
         })?;
 
-        writeln!(file, "{}", json_string)
+        // One write, so processes appending to the same file never interleave inside a line.
+        file.write_all(format!("{json_string}\n").as_bytes())
             .map_err(|e| OTelSdkError::InternalFailure(format!("File write error: {e}")))?;
 
         Ok(())

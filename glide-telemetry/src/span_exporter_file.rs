@@ -75,18 +75,17 @@ impl opentelemetry_sdk::trace::SpanExporter for SpanExporterFile {
             )));
         };
 
-        let spans = to_jsons(batch);
-
-        for span in &spans {
-            if let Ok(s) = serde_json::to_string(&span)
-                && let Err(e) = writeln!(file, "{}", s)
-            {
-                return Err(OTelSdkError::InternalFailure(format!(
-                    "File write error. {e}",
-                )));
+        // One write per batch, so processes appending to the same file (a
+        // forked child and its parent) never interleave inside a line.
+        let mut lines = String::new();
+        for span in to_jsons(batch) {
+            if let Ok(s) = serde_json::to_string(&span) {
+                lines.push_str(&s);
+                lines.push('\n');
             }
         }
-        Ok(())
+        file.write_all(lines.as_bytes())
+            .map_err(|e| OTelSdkError::InternalFailure(format!("File write error. {e}")))
     }
 
     fn shutdown(&self) -> OTelSdkResult {
@@ -237,7 +236,55 @@ fn format_event_timestamp(timestamp: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use opentelemetry::InstrumentationScope;
+    use opentelemetry::trace::{SpanContext, SpanId, SpanKind, Status};
+    use opentelemetry_sdk::trace::SpanExporter;
     use std::time::Duration;
+
+    /// Processes appending to the same file, such as a forked child and its
+    /// parent, each write whole lines.
+    #[test]
+    fn test_concurrent_exports_append_whole_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("spans.json");
+        let span = SpanData {
+            span_context: SpanContext::empty_context(),
+            parent_span_id: SpanId::INVALID,
+            parent_span_is_remote: false,
+            span_kind: SpanKind::Client,
+            name: "concurrent".into(),
+            start_time: UNIX_EPOCH,
+            end_time: UNIX_EPOCH,
+            attributes: Vec::new(),
+            dropped_attributes_count: 0,
+            events: Default::default(),
+            links: Default::default(),
+            status: Status::Unset,
+            instrumentation_scope: InstrumentationScope::builder("test").build(),
+        };
+        let (writers, exports, batch) = (8, 50, 20);
+        std::thread::scope(|scope| {
+            for _ in 0..writers {
+                scope.spawn(|| {
+                    let exporter = SpanExporterFile::new(path.clone()).unwrap();
+                    let runtime = tokio::runtime::Builder::new_current_thread()
+                        .build()
+                        .unwrap();
+                    for _ in 0..exports {
+                        runtime
+                            .block_on(exporter.export(vec![span.clone(); batch]))
+                            .unwrap();
+                    }
+                });
+            }
+        });
+        let content = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(lines.len(), writers * exports * batch);
+        for line in lines {
+            serde_json::from_str::<Value>(line).unwrap();
+        }
+    }
 
     #[test]
     fn test_format_event_timestamp() {
