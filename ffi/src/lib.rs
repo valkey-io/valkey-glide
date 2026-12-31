@@ -5977,9 +5977,9 @@ impl ResponseArena {
                 let error = server_error.into();
                 let msg = error_message(&error).into_bytes();
                 let (ptr, len) = self.store_string(msg);
-                // Only a node that did not answer in time or that the client has
-                // no connection to is marked, so a nested error without partial
-                // results keeps `int_value` 0.
+                // Only a node that did not answer in time or whose connection
+                // failed (in partial results or a cluster batch) is marked, so
+                // any other nested error keeps `int_value` 0.
                 let error_type = errors::error_type(&error);
                 if matches!(
                     error_type,

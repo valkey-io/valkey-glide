@@ -6,7 +6,10 @@ import glide.api.models.ClusterTransaction;
 import glide.api.models.commands.batch.ClusterBatchOptions;
 import glide.api.models.configuration.RequestRoutingConfiguration;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
+import glide.api.models.exceptions.ClosingException;
+import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.RequestException;
+import glide.api.models.exceptions.TimeoutException;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -109,12 +112,15 @@ public interface TransactionsClusterCommands {
      *
      * @param batch A {@link ClusterBatch} object containing a list of commands to be executed.
      * @param raiseOnError Determines how errors are handled within the batch response.
-     *     <p>When set to {@code true}, the first encountered error in the batch will be raised as an
-     *     exception of type {@link RequestException} after all retries and reconnections have been
-     *     executed.
-     *     <p>When set to {@code false}, errors will be included as part of the batch response,
-     *     allowing the caller to process both successful and failed commands together. In this case,
-     *     error details will be provided as instances of {@link RequestException}.
+     *     <p>When set to {@code true}, the first error in the batch is raised once all retries and
+     *     reconnections are done. A command's error is a {@link RequestException}, and a dropped
+     *     connection to a node is a {@link ClosingException}.
+     *     <p>When set to {@code false}, errors are included in the batch response, so the caller can
+     *     process successful and failed commands together. A command's error is a {@link
+     *     RequestException}. In a non-atomic batch, each command sent to a node whose connection
+     *     dropped holds a {@link ConnectionException}; an atomic batch that loses its connection
+     *     fails with a {@link ClosingException}.
+     *     <p>Either way, a batch that times out fails with a {@link TimeoutException}.
      * @return A {@link CompletableFuture} resolving to an array of results, where each entry
      *     corresponds to a command’s execution result.
      * @see <a href="https://valkey.io/docs/topics/transactions/">Valkey Transactions (Atomic
@@ -188,12 +194,15 @@ public interface TransactionsClusterCommands {
      *
      * @param batch A {@link ClusterBatch} containing the commands to execute.
      * @param raiseOnError Determines how errors are handled within the batch response.
-     *     <p>When set to {@code true}, the first encountered error in the batch will be raised as an
-     *     exception of type {@link RequestException} after all retries and reconnections have been
-     *     executed.
-     *     <p>When set to {@code false}, errors will be included as part of the batch response,
-     *     allowing the caller to process both successful and failed commands together. In this case,
-     *     error details will be provided as instances of {@link RequestException}.
+     *     <p>When set to {@code true}, the first error in the batch is raised once all retries and
+     *     reconnections are done. A command's error is a {@link RequestException}, and a dropped
+     *     connection to a node is a {@link ClosingException}.
+     *     <p>When set to {@code false}, errors are included in the batch response, so the caller can
+     *     process successful and failed commands together. A command's error is a {@link
+     *     RequestException}. In a non-atomic batch, each command sent to a node whose connection
+     *     dropped holds a {@link ConnectionException}; an atomic batch that loses its connection
+     *     fails with a {@link ClosingException}.
+     *     <p>Either way, a batch that times out fails with a {@link TimeoutException}.
      * @param options A {@link ClusterBatchOptions} object containing execution options.
      * @return A {@link CompletableFuture} resolving to an array of results, where each entry
      *     corresponds to a command’s execution result.

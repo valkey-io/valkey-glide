@@ -489,6 +489,10 @@ impl ServerError {
         let (code, detail) = match error.repr {
             ErrorRepr::IoError(err) => (format!("IoError {:?}", err.kind()), err.to_string()),
             ErrorRepr::WithDescription(kind, desc) => (kind.to_string(), desc.to_string()),
+            // Restored from a `ServerError` that this function made, so keep it as it was.
+            ErrorRepr::WithDescriptionAndDetail(kind, CLIENT_ERROR_DESCRIPTION, detail) => {
+                (kind.to_string(), detail)
+            }
             ErrorRepr::WithDescriptionAndDetail(kind, desc, detail) => {
                 (kind.to_string(), format!("{desc}: {detail}"))
             }

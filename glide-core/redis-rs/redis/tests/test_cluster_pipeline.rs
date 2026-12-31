@@ -12,7 +12,7 @@ mod test_cluster_pipeline {
         cluster_routing::{
             MultipleNodeRoutingInfo, Route, RoutingInfo, SingleNodeRoutingInfo, SlotAddr,
         },
-        cmd, Pipeline, PipelineRetryStrategy, Value,
+        cmd, Pipeline, PipelineRetryStrategy, RedisError, Value,
     };
 
     use crate::support::*;
@@ -791,7 +791,7 @@ mod test_cluster_pipeline {
     ///
     /// - **Without retry** (`retry_connection_error = false`):
     ///   - The pipeline is **not** retried.
-    ///   - `INCR` and `BLPOP` both hit a connection error and return `ServerError(FatalReceiveError)`.
+    ///   - `INCR` and `BLPOP` both hit a connection error and return a `ServerError` holding the `FatalReceiveError`.
     ///   - `SET` on `key3` succeeds (`Value::Okay`) because it targets a different node and completes before the kill.
     ///   - **Expected:**  
     ///     `[ServerError(FatalReceiveError), ServerError(FatalReceiveError), Value::Okay]`
@@ -874,7 +874,8 @@ mod test_cluster_pipeline {
                                 // As it is not blocked by the BLPOP, the connection will be killed after the SET command succeeded
                                 matches!(r, Value::Okay)
                             } else {
-                                matches!(r, Value::ServerError(ref err) if err.err_code() == "FatalReceiveError")
+                                matches!(r, Value::ServerError(err)
+                                    if RedisError::from(err.clone()).kind() == ErrorKind::FatalReceiveError)
                             }
                         }),
                         "Pipeline result did not match expected output.\n\

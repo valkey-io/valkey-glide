@@ -675,20 +675,20 @@ fn process_pipeline_responses(
                 RetryMethod::NoRetry,
             ),
 
-            // If we received a redis error, we will convert it to a ServerError and append it to the relevant indices
+            // If the node's request failed, its error is the result of each of its commands.
+            // It keeps its kind, so a connection error or a timeout is not a request error.
             Ok(Err(err)) => {
                 let retry_method = err.retry_method();
-                (err.into(), retry_method)
+                (ServerError::from_error_keeping_kind(err), retry_method)
             }
-            // If we received a receive (connection) error, we will create a ServerError and append it to the relevant indices.
+            // If the node's response was never delivered, the connection failed.
             // If the pipeline retry strategy is set to retry connection errors, we will retry the commands, if not, we will trigger reconnection.
             Err(err) => (
-                ServerError::ExtensionError {
-                    code: ("BrokenPipe".to_string()),
-                    detail: (Some(format!(
-                        "Cluster: Failed to receive command response from internal sender. {err:?}"
-                    ))),
-                },
+                ServerError::from_error_keeping_kind(RedisError::from((
+                    ErrorKind::FatalReceiveError,
+                    "Cluster: Failed to receive command response from internal sender",
+                    format!("{err:?}"),
+                ))),
                 if pipeline_retry_strategy.retry_connection_error {
                     RetryMethod::ReconnectAndRetry
                 } else {
@@ -1454,5 +1454,57 @@ mod tests {
             ReadyToDialAddress::new("resolved-node:6381".to_owned()),
         ));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn failed_node_response_keeps_its_error_kind_in_the_batch_entries() {
+        let class = |e: &RedisError| {
+            (
+                e.kind(),
+                e.is_timeout(),
+                e.is_unrecoverable_error(),
+                e.is_server_reply(),
+            )
+        };
+        let fatal_receive = || -> RedisError {
+            (
+                ErrorKind::FatalReceiveError,
+                "Failed to receive a response due to a fatal error",
+                "channel closed".to_string(),
+            )
+                .into()
+        };
+        let io_error = |kind| -> RedisError { std::io::Error::from(kind).into() };
+        let (sender, receiver) = oneshot::channel::<RedisResult<Response>>();
+        drop(sender);
+        let undelivered = receiver.now_or_never().unwrap().unwrap_err();
+        let cases: Vec<(Result<RedisResult<Response>, RecvError>, RedisError)> = vec![
+            (Ok(Err(fatal_receive())), fatal_receive()),
+            (
+                Ok(Err(io_error(std::io::ErrorKind::ConnectionReset))),
+                io_error(std::io::ErrorKind::ConnectionReset),
+            ),
+            (
+                Ok(Err(io_error(std::io::ErrorKind::TimedOut))),
+                io_error(std::io::ErrorKind::TimedOut),
+            ),
+            // A response that never arrives means the connection dropped.
+            (Err(undelivered), fatal_receive()),
+        ];
+        for (response, expected) in cases {
+            let label = format!("{response:?}");
+            let mut responses: PipelineResponses = vec![Vec::new()];
+            process_pipeline_responses(
+                &mut responses,
+                vec![response],
+                vec![("node:6379".to_string(), vec![(0, None, false)])],
+                PipelineRetryStrategy::new(false, false),
+            )
+            .unwrap();
+            let Value::ServerError(error) = responses[0][0].1.clone() else {
+                panic!("{label}: {responses:?}");
+            };
+            assert_eq!(class(&RedisError::from(error)), class(&expected), "{label}");
+        }
     }
 }

@@ -40,8 +40,8 @@ static GET_REQUEST_ERROR_CLASS: std::sync::OnceLock<PyClassPtr> = std::sync::Onc
 /// errors use. Returns a new reference, or null with no Python error set.
 unsafe fn request_error_class(error_type: i64) -> *mut ffi::PyObject {
     unsafe {
-        // `Unspecified` (0), the type of every nested error outside partial results, maps to
-        // RequestError; the cached class saves a Python call for each of those errors.
+        // `Unspecified` (0), the type of every nested error but a node's timeout or connection
+        // error, maps to RequestError; the cached class saves a Python call for each of those.
         if error_type == 0 {
             let cls = get_exceptions_attr(&REQUEST_ERROR_CLASS, c"RequestError");
             if !cls.is_null() {

@@ -4853,7 +4853,10 @@ pub(crate) mod shared_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_parallel_pipeline_and_kill_connection(#[values(false, true)] use_cluster: bool) {
+    fn test_parallel_pipeline_and_kill_connection(
+        #[values(false, true)] use_cluster: bool,
+        #[values(false, true)] raise_on_error: bool,
+    ) {
         block_on_all(async {
             let key = generate_random_string(10);
             let configuration = TestConfiguration {
@@ -4887,7 +4890,7 @@ pub(crate) mod shared_client_tests {
                     .send_pipeline(
                         &pipeline,
                         None,
-                        false,
+                        raise_on_error,
                         None,
                         PipelineRetryStrategy {
                             retry_server_error: true,
@@ -4898,23 +4901,46 @@ pub(crate) mod shared_client_tests {
             };
 
             let kill_future = async {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-                kill_connection_for_route(
-                    &mut client_for_kill,
-                    RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
-                        get_slot(key.as_bytes()),
-                        SlotAddr::Master,
-                    ))),
-                )
-                .await;
+                let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                    Route::new(get_slot(key.as_bytes()), SlotAddr::Master),
+                ));
+                // Kill only once the server shows the BLPOP blocking.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    let clients: String = redis::from_owned_redis_value(
+                        client_for_kill
+                            .send_command(
+                                cmd("CLIENT").arg("LIST").arg("TYPE").arg("normal"),
+                                Some(route.clone()),
+                            )
+                            .await
+                            .unwrap(),
+                    )
+                    .unwrap();
+                    if clients.contains("cmd=blpop") {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "the BLPOP never reached the server"
+                    );
+                }
+                kill_connection_for_route(&mut client_for_kill, route).await;
             };
 
             // Run both tasks concurrently.
             let (pipeline_result, _) = tokio::join!(pipeline_future, kill_future);
 
-            match use_cluster {
-                true => {
+            match (use_cluster, raise_on_error) {
+                (true, true) => {
+                    let error = pipeline_result.unwrap_err();
+                    assert_eq!(
+                        glide_core::errors::error_type(&error),
+                        glide_core::errors::RequestErrorType::Disconnect,
+                        "{error:?}"
+                    );
+                }
+                (true, false) => {
                     assert!(
                         pipeline_result.is_ok(),
                         "Pipeline failed: {pipeline_result:?}"
@@ -4925,12 +4951,13 @@ pub(crate) mod shared_client_tests {
                     };
 
                     assert!(
-                        result.iter().all(|r| matches!(r, Value::ServerError(e) if e.err_code() == "FatalReceiveError")
-                            ),
-                        "Not all responses are ServerError: {result:?}"
+                        result.iter().all(|r| matches!(r, Value::ServerError(e)
+                            if glide_core::errors::error_type(&e.clone().into())
+                                == glide_core::errors::RequestErrorType::Disconnect)),
+                        "Not all responses are connection errors: {result:?}"
                     );
                 }
-                false => {
+                (false, _) => {
                     assert!(
                         pipeline_result.is_err(),
                         "Pipeline should have failed: {pipeline_result:?}"
