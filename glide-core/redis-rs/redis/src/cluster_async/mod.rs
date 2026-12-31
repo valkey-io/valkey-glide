@@ -6467,6 +6467,7 @@ mod partial_results_tests {
                 "Connection not found",
             )
                 .into(),
+            (ErrorKind::ConnectionInRecovery, "Connection in recovery").into(),
         ];
         for plain in plain_errors {
             let class = |e: &RedisError| {
@@ -6965,11 +6966,11 @@ mod recovery_queue_tests {
     }
 
     // Locks in the drain behavior both escalation tests miss (PR #6770 review):
-    // fail_queued_senders must fail every buffered request with a ClientError
-    // carrying the given message and leave the queue empty. If the drain call is
+    // fail_queued_senders must fail every buffered request with the given kind
+    // and message and leave the queue empty. If the drain call is
     // ever removed or turned into a no-op, this fails deterministically.
     #[tokio::test]
-    async fn fail_queued_senders_fails_all_with_client_error_and_empties() {
+    async fn fail_queued_senders_fails_all_with_the_given_error_and_empties() {
         let mut queue: VecDeque<PendingRequest<MultiplexedConnection>> = VecDeque::new();
         let mut receivers = Vec::new();
         for _ in 0..5 {
@@ -6978,8 +6979,11 @@ mod recovery_queue_tests {
             receivers.push(rx);
         }
 
-        let failed =
-            fail_queued_senders(&mut queue, ErrorKind::ClientError, "Connection in recovery");
+        let failed = fail_queued_senders(
+            &mut queue,
+            ErrorKind::ConnectionInRecovery,
+            "Connection in recovery",
+        );
 
         assert_eq!(failed, 5, "should report every buffered request as failed");
         assert!(queue.is_empty(), "queue must be drained");
@@ -6987,7 +6991,7 @@ mod recovery_queue_tests {
         for rx in receivers {
             let result = rx.await.expect("sender should have sent, not dropped");
             let err = result.expect_err("buffered request must fail");
-            assert_eq!(err.kind(), ErrorKind::ClientError);
+            assert_eq!(err.kind(), ErrorKind::ConnectionInRecovery);
             assert!(
                 err.to_string().contains("Connection in recovery"),
                 "unexpected message: {err}"
@@ -6998,8 +7002,11 @@ mod recovery_queue_tests {
     #[tokio::test]
     async fn fail_queued_senders_on_empty_queue_is_noop() {
         let mut queue: VecDeque<PendingRequest<MultiplexedConnection>> = VecDeque::new();
-        let failed =
-            fail_queued_senders(&mut queue, ErrorKind::ClientError, "Connection in recovery");
+        let failed = fail_queued_senders(
+            &mut queue,
+            ErrorKind::ConnectionInRecovery,
+            "Connection in recovery",
+        );
         assert_eq!(failed, 0);
         assert!(queue.is_empty());
     }
