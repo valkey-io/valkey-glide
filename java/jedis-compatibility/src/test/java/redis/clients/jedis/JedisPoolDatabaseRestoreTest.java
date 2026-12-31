@@ -30,9 +30,9 @@ import redis.clients.jedis.exceptions.JedisException;
 /**
  * Verifies that every connection borrowed from the Jedis 5.x {@link JedisPool} starts on the pool's
  * configured database, following upstream Jedis {@code JedisFactory.activateObject}, that a
- * connection whose SELECT outcome is unknown is destroyed instead of lent again, and that a
- * destroyed connection closes its GLIDE client exactly once. The GLIDE client is mocked, so no
- * server is needed.
+ * connection whose SELECT outcome is unknown, or that may have changed user through AUTH, is
+ * destroyed instead of lent again, and that a destroyed connection closes its GLIDE client exactly
+ * once. The GLIDE client is mocked, so no server is needed.
  */
 class JedisPoolDatabaseRestoreTest {
 
@@ -190,6 +190,18 @@ class JedisPoolDatabaseRestoreTest {
         }
     }
 
+    @Test
+    void pool_destroys_connection_after_successful_auth() throws Exception {
+        assertAuthDestroysConnection(CompletableFuture.completedFuture("OK"));
+    }
+
+    @Test
+    void pool_destroys_connection_when_auth_times_out() throws Exception {
+        CompletableFuture<Object> timedOut = new CompletableFuture<>();
+        timedOut.completeExceptionally(new TimeoutException("Request timed out"));
+        assertAuthDestroysConnection(timedOut);
+    }
+
     private static void assertSelectFailureDestroysConnection(GlideException failure)
             throws Exception {
         GlideClient failingClient = mock(GlideClient.class);
@@ -210,6 +222,33 @@ class JedisPoolDatabaseRestoreTest {
             assertEquals(1, pool.getDestroyedCount());
         }
         verify(failingClient).close();
+    }
+
+    /** An AUTH the server did not reject may have changed the user, so the pool must not reuse it. */
+    private static void assertAuthDestroysConnection(CompletableFuture<Object> reply)
+            throws Exception {
+        GlideClient authedClient = mock(GlideClient.class);
+        when(authedClient.customCommand(new String[] {"AUTH", "admin", "pw"})).thenReturn(reply);
+        GlideClient freshClient = mock(GlideClient.class);
+        try (JedisPool pool =
+                new JedisPool(singleConnection(), new MockClientFactory(authedClient, freshClient))) {
+            Jedis first;
+            try (Jedis jedis = pool.getResource()) {
+                first = jedis;
+                try {
+                    jedis.auth("admin", "pw");
+                } catch (JedisException e) {
+                    // The timeout case; the connection is checked below.
+                }
+            }
+            try (Jedis jedis = pool.getResource()) {
+                assertNotSame(
+                        first, jedis, "a connection that may have changed user must not be lent again");
+            }
+            assertEquals(2, pool.getCreatedCount());
+            assertEquals(1, pool.getDestroyedCount());
+        }
+        verify(authedClient).close();
     }
 
     private static GlideJedisFactory newFactory() {

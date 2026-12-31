@@ -4466,6 +4466,29 @@ public class JedisTest {
     }
 
     @Test
+    void auth_switches_user() {
+        String username = "testuser_" + UUID.randomUUID().toString().replace("-", "");
+        String password = UUID.randomUUID().toString();
+
+        try {
+            jedis.aclSetUser(username, "on", ">" + password, "+@all", "~*");
+
+            try (Jedis authJedis = new Jedis(valkeyHost, valkeyPort)) {
+                assertEquals("OK", authJedis.auth(username, password));
+                assertEquals(username, authJedis.aclWhoAmI());
+
+                assertThrows(JedisException.class, () -> authJedis.auth(username, "wrong"));
+                assertEquals(username, authJedis.aclWhoAmI());
+            }
+        } finally {
+            try {
+                jedis.aclDelUser(username);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    @Test
     void acl_dryrun() {
         assumeTrue(SERVER_VERSION.isGreaterThanOrEqualTo("7.0.0"), "ACL DRYRUN added in version 7.0");
 
