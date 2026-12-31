@@ -737,9 +737,9 @@ pub(crate) mod shared_client_tests {
             }
             FailedChange::RejectedByOneNode => {
                 let one_node = || {
-                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
-                        Route::new(16000, SlotAddr::Master),
-                    )))
+                    Some(RoutingInfo::SingleNode(
+                        SingleNodeRoutingInfo::SpecificNode(Route::new(16000, SlotAddr::Master)),
+                    ))
                 };
                 let mut acl = cmd("ACL");
                 acl.arg(SELECT_3_ONLY);
