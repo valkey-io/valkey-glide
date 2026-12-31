@@ -179,10 +179,15 @@ func handlePubSubCallback(
 		pat = models.CreateStringResult(C.GoStringN((*C.char)(pattern), C.int(patternLen)))
 	}
 
-	go func() {
-		pubsubMessage := models.NewPubSubMessageWithPattern(msg, cha, pat)
+	pubsubMessage := models.NewPubSubMessageWithPattern(msg, cha, pat)
+	if handler.callback == nil {
+		// Push directly to preserve FIFO message order from CGo.
 		handler.handleMessage(pubsubMessage)
-	}()
+	} else {
+		go func() {
+			handler.handleMessage(pubsubMessage)
+		}()
+	}
 	return true
 }
 
