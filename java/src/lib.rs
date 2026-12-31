@@ -2498,9 +2498,10 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_refreshIamToken(
             return Some(());
         };
 
-        let mut accepted = jni_client::accept_request(handle_id, false);
+        // Not accepted as a request: a refresh sends nothing to the server, so closeClient
+        // does not wait for it.
         get_runtime().spawn(async move {
-            let client_result = accepted.client().await;
+            let client_result = ensure_client_for_handle(handle_id).await;
             match client_result {
                 Ok(mut client) => {
                     let result = client

@@ -334,15 +334,18 @@ enum WorkerMessage {
 }
 
 impl WorkerMessage {
-    /// A blocking command, or a batch with one, which `close()` cuts off instead of waiting for.
-    fn is_blocking(&self) -> bool {
+    /// Whether `close()` lets this request end before it kills the client. Not for a blocking
+    /// command, or a batch with one, which the kill cuts off, nor for an IAM token refresh,
+    /// which sends nothing to the server and can take far longer than a request.
+    fn close_waits_for(&self) -> bool {
         match self {
-            WorkerMessage::Command(msg) => glide_core::client::is_blocking_command(&msg.cmd),
-            WorkerMessage::Batch(msg) => msg
+            WorkerMessage::Command(msg) => !glide_core::client::is_blocking_command(&msg.cmd),
+            WorkerMessage::Batch(msg) => !msg
                 .commands
                 .iter()
                 .any(glide_core::client::is_blocking_command),
-            _ => false,
+            WorkerMessage::RefreshIamToken(_) => false,
+            _ => true,
         }
     }
 }
@@ -1134,7 +1137,7 @@ fn run_worker_message(
     track: bool,
 ) {
     // Counted before the task is spawned, so the kill after the message loop waits for it.
-    let unfinished = (track && !msg.is_blocking()).then(|| client.track_request());
+    let unfinished = (track && msg.close_waits_for()).then(|| client.track_request());
     match msg {
         WorkerMessage::Command(cmd_msg) => {
             let mut client_clone = client.clone();
