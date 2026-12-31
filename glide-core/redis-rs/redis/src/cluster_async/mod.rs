@@ -4641,7 +4641,8 @@ where
                     response_policy,
                 ) {
                     Ok(value) => value,
-                    Err(err) => Value::ServerError(err.into()),
+                    // Usually a node's error held in its entry, so it keeps its kind.
+                    Err(err) => Value::ServerError(ServerError::from_error_keeping_kind(err)),
                 };
 
                 final_responses.push(aggregated_response);
@@ -6544,7 +6545,7 @@ mod pipeline_routing_tests {
         },
         cmd,
         types::{ServerError, ServerErrorKind},
-        Value,
+        ErrorKind, RedisError, Value,
     };
 
     #[test]
@@ -6727,11 +6728,48 @@ mod pipeline_routing_tests {
             vec![
                 Value::ServerError(ServerError::KnownError {
                     kind: ServerErrorKind::Moved,
-                    detail: Some("An error was signalled by the server: 127.0.0.1".to_string()),
+                    detail: Some("127.0.0.1".to_string()),
                 }),
                 Value::BulkString(b"unchanged".to_vec().into()),
             ]
         );
+    }
+
+    #[test]
+    fn multi_node_batch_entry_keeps_a_node_connection_error_unchanged() {
+        let node_errors: Vec<RedisError> = vec![
+            (
+                ErrorKind::FatalReceiveError,
+                "Failed to receive a response due to a fatal error",
+                "channel closed".to_string(),
+            )
+                .into(),
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset).into(),
+            std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+        ];
+        for node_error in node_errors {
+            let entry = Value::ServerError(ServerError::from_error_keeping_kind(node_error));
+            let pipeline_responses: PipelineResponses = vec![vec![
+                (Some("node1".to_string()), Value::Int(3)),
+                (Some("node2".to_string()), entry.clone()),
+            ]];
+            let response_policies = HashMap::from([(
+                0,
+                (
+                    MultipleNodeRoutingInfo::AllMasters,
+                    Some(ResponsePolicy::Aggregate(AggregateOp::Sum)),
+                ),
+            )]);
+
+            let responses = block_on(
+                ClusterConnInner::<MultiplexedConnection>::aggregate_pipeline_multi_node_commands(
+                    pipeline_responses,
+                    response_policies,
+                ),
+            );
+
+            assert_eq!(responses, vec![entry]);
+        }
     }
 
     #[test]

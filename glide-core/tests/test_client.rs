@@ -4853,7 +4853,10 @@ pub(crate) mod shared_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_parallel_pipeline_and_kill_connection(#[values(false, true)] use_cluster: bool) {
+    fn test_parallel_pipeline_and_kill_connection(
+        #[values(false, true)] use_cluster: bool,
+        #[values(false, true)] raise_on_error: bool,
+    ) {
         block_on_all(async {
             let key = generate_random_string(10);
             let configuration = TestConfiguration {
@@ -4887,7 +4890,7 @@ pub(crate) mod shared_client_tests {
                     .send_pipeline(
                         &pipeline,
                         None,
-                        false,
+                        raise_on_error,
                         None,
                         PipelineRetryStrategy {
                             retry_server_error: true,
@@ -4898,83 +4901,14 @@ pub(crate) mod shared_client_tests {
             };
 
             let kill_future = async {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-
-                kill_connection_for_route(
-                    &mut client_for_kill,
-                    RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
-                        get_slot(key.as_bytes()),
-                        SlotAddr::Master,
-                    ))),
-                )
-                .await;
-            };
-
-            // Run both tasks concurrently.
-            let (pipeline_result, _) = tokio::join!(pipeline_future, kill_future);
-
-            match use_cluster {
-                true => {
-                    assert!(
-                        pipeline_result.is_ok(),
-                        "Pipeline failed: {pipeline_result:?}"
-                    );
-                    let result = match pipeline_result.unwrap() {
-                        Value::Array(res) => res,
-                        _ => panic!("Expected an array of values"),
-                    };
-
-                    assert!(
-                        result.iter().all(|r| matches!(r, Value::ServerError(e)
-                            if glide_core::errors::error_type(&e.clone().into())
-                                == glide_core::errors::RequestErrorType::Disconnect)),
-                        "Not all responses are connection errors: {result:?}"
-                    );
-                }
-                false => {
-                    assert!(
-                        pipeline_result.is_err(),
-                        "Pipeline should have failed: {pipeline_result:?}"
-                    );
-                    assert!(
-                        pipeline_result
-                            .unwrap_err()
-                            .to_string()
-                            .contains("FatalReceiveError"),
-                    );
-                }
-            }
-        });
-    }
-
-    #[rstest]
-    #[serial_test::serial]
-    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_cluster_pipeline_raising_on_error_reports_a_killed_connection_as_disconnect() {
-        block_on_all(async {
-            let key = generate_random_string(10);
-            let configuration = TestConfiguration {
-                shared_server: true,
-                request_timeout: Some(3000),
-                ..Default::default()
-            };
-            let mut test_basics = setup_test_basics(true, configuration.clone()).await;
-            let BackingServer::Cluster(cluster) = &test_basics.server else {
-                unreachable!("a cluster was requested");
-            };
-            let mut killer = create_cluster_client(cluster.as_ref(), configuration).await;
-            let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(Route::new(
-                get_slot(key.as_bytes()),
-                SlotAddr::Master,
-            )));
-
-            let mut pipeline = Pipeline::new();
-            pipeline.blpop(&key, 2.0);
-            let kill_blocked_connection = async {
+                let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                    Route::new(get_slot(key.as_bytes()), SlotAddr::Master),
+                ));
+                // Kill only once the server shows the BLPOP blocking.
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
                 loop {
                     let clients: String = redis::from_owned_redis_value(
-                        killer
+                        client_for_kill
                             .send_command(
                                 cmd("CLIENT").arg("LIST").arg("TYPE").arg("normal"),
                                 Some(route.clone()),
@@ -4991,21 +4925,51 @@ pub(crate) mod shared_client_tests {
                         "the BLPOP never reached the server"
                     );
                 }
-                kill_connection_for_route(&mut killer, route.clone()).await;
+                kill_connection_for_route(&mut client_for_kill, route).await;
             };
-            let (result, ()) = tokio::join!(
-                test_basics
-                    .client
-                    .send_pipeline(&pipeline, None, true, None, Default::default()),
-                kill_blocked_connection
-            );
 
-            let error = result.unwrap_err();
-            assert_eq!(
-                glide_core::errors::error_type(&error),
-                glide_core::errors::RequestErrorType::Disconnect,
-                "{error:?}"
-            );
+            // Run both tasks concurrently.
+            let (pipeline_result, _) = tokio::join!(pipeline_future, kill_future);
+
+            match (use_cluster, raise_on_error) {
+                (true, true) => {
+                    let error = pipeline_result.unwrap_err();
+                    assert_eq!(
+                        glide_core::errors::error_type(&error),
+                        glide_core::errors::RequestErrorType::Disconnect,
+                        "{error:?}"
+                    );
+                }
+                (true, false) => {
+                    assert!(
+                        pipeline_result.is_ok(),
+                        "Pipeline failed: {pipeline_result:?}"
+                    );
+                    let result = match pipeline_result.unwrap() {
+                        Value::Array(res) => res,
+                        _ => panic!("Expected an array of values"),
+                    };
+
+                    assert!(
+                        result.iter().all(|r| matches!(r, Value::ServerError(e)
+                            if glide_core::errors::error_type(&e.clone().into())
+                                == glide_core::errors::RequestErrorType::Disconnect)),
+                        "Not all responses are connection errors: {result:?}"
+                    );
+                }
+                (false, _) => {
+                    assert!(
+                        pipeline_result.is_err(),
+                        "Pipeline should have failed: {pipeline_result:?}"
+                    );
+                    assert!(
+                        pipeline_result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("FatalReceiveError"),
+                    );
+                }
+            }
         });
     }
 
