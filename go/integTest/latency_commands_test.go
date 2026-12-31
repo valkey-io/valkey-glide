@@ -184,8 +184,7 @@ func (suite *GlideTestSuite) TestLatencyLatest() {
 	assert.GreaterOrEqual(t, commandInfo.MaxDuration, commandInfo.LatestDuration)
 
 	// Only Valkey 8.1+ populates Sum and Count.
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "8.1.0" {
+	if compareServerVersions(suite.serverVersion, "8.1.0") >= 0 {
 		assert.False(t, commandInfo.Sum.IsNil())
 		assert.False(t, commandInfo.Count.IsNil())
 		assert.Greater(t, commandInfo.Sum.Value(), time.Duration(0))
@@ -325,8 +324,7 @@ func (suite *GlideTestSuite) TestLatencyLatest_Cluster() {
 	assert.GreaterOrEqual(t, commandInfo.MaxDuration, commandInfo.LatestDuration)
 
 	// Only Valkey 8.1+ populates Sum and Count.
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "8.1.0" {
+	if compareServerVersions(suite.serverVersion, "8.1.0") >= 0 {
 		assert.False(t, commandInfo.Sum.IsNil())
 		assert.False(t, commandInfo.Count.IsNil())
 		assert.Greater(t, commandInfo.Sum.Value(), time.Duration(0))

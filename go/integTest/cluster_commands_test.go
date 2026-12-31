@@ -90,8 +90,7 @@ func (suite *GlideTestSuite) TestInfoCluster() {
 
 	// info with option or with multiple options without route
 	sections := []constants.Section{constants.Cpu}
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "7.0.0" {
+	if compareServerVersions(suite.serverVersion, "7.0.0") >= 0 {
 		sections = append(sections, constants.Memory)
 	}
 	opts := options.ClusterInfoOptions{
@@ -127,8 +126,7 @@ func (suite *GlideTestSuite) TestInfoCluster() {
 	// Valkey 9.2+ fields
 	// ------------------
 
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion < "9.2.0" {
+	if compareServerVersions(suite.serverVersion, "9.2.0") < 0 {
 		return
 	}
 
@@ -1433,8 +1431,7 @@ func (suite *GlideTestSuite) TestLolwutWithOptions_WithRandomRoute() {
 func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_AllNodes() {
 	client := suite.defaultClusterClient()
 	// Test LOLWUT version 9 (available in Valkey 9.0.0+)
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "9.0.0" {
+	if compareServerVersions(suite.serverVersion, "9.0.0") >= 0 {
 		options := options.ClusterLolwutOptions{
 			LolwutOptions: &options.LolwutOptions{
 				Version: 9,
@@ -1458,8 +1455,7 @@ func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_AllNodes() {
 func (suite *GlideTestSuite) TestLolwutWithOptions_Version9_RandomNode() {
 	client := suite.defaultClusterClient()
 	// Test LOLWUT version 9 (available in Valkey 9.0.0+)
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion >= "9.0.0" {
+	if compareServerVersions(suite.serverVersion, "9.0.0") >= 0 {
 		options := options.ClusterLolwutOptions{
 			LolwutOptions: &options.LolwutOptions{
 				Version: 9,
@@ -3440,8 +3436,7 @@ func (suite *GlideTestSuite) TestClusterShards() {
 	t := suite.T()
 
 	// CLUSTER SHARDS requires Valkey 7.0+
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion < "7.0.0" {
+	if compareServerVersions(suite.serverVersion, "7.0.0") < 0 {
 		t.Skip("CLUSTER SHARDS requires Valkey 7.0 or above")
 	}
 
@@ -3466,8 +3461,7 @@ func (suite *GlideTestSuite) TestClusterShardsWithRoute() {
 	t := suite.T()
 
 	// CLUSTER SHARDS requires Valkey 7.0+
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion < "7.0.0" {
+	if compareServerVersions(suite.serverVersion, "7.0.0") < 0 {
 		t.Skip("CLUSTER SHARDS requires Valkey 7.0 or above")
 	}
 
@@ -3551,8 +3545,7 @@ func (suite *GlideTestSuite) TestClusterMyShardId() {
 	t := suite.T()
 
 	// CLUSTER MYSHARDID requires Valkey 7.2+
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion < "7.2.0" {
+	if compareServerVersions(suite.serverVersion, "7.2.0") < 0 {
 		t.Skip("CLUSTER MYSHARDID requires Valkey 7.2 or above")
 	}
 
@@ -3630,8 +3623,7 @@ func (suite *GlideTestSuite) TestClusterLinks() {
 	t := suite.T()
 
 	// CLUSTER LINKS requires Valkey 7.0+
-	// TODO #5368: Compare versions semantically, not as strings.
-	if suite.serverVersion < "7.0.0" {
+	if compareServerVersions(suite.serverVersion, "7.0.0") < 0 {
 		t.Skip("CLUSTER LINKS requires Valkey 7.0 or above")
 	}
 

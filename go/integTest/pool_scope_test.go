@@ -49,53 +49,6 @@ func (suite *GlideTestSuite) compressedClusterNodeConfig() *config.ClientConfigu
 	return cfg.WithCompressionConfiguration(compressionConfig)
 }
 
-func getClusterServerVersion(t *testing.T, client *glide.ClusterClient) string {
-	ctx := context.Background()
-	info, err := client.CustomCommand(ctx, []string{"INFO", "SERVER"})
-	if err != nil {
-		t.Skipf("Cannot get server version: %v", err)
-		return "0.0.0"
-	}
-	var infoStr string
-	if info.IsSingleValue() {
-		infoStr = fmt.Sprintf("%v", info.SingleValue())
-	} else {
-		for _, v := range info.MultiValue() {
-			infoStr = fmt.Sprintf("%v", v)
-			break
-		}
-	}
-	for _, line := range strings.Split(infoStr, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "valkey_version:") {
-			return strings.TrimPrefix(line, "valkey_version:")
-		}
-	}
-	for _, line := range strings.Split(infoStr, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "redis_version:") {
-			return strings.TrimPrefix(line, "redis_version:")
-		}
-	}
-	return "0.0.0"
-}
-
-func versionLessThan(ver string, target string) bool {
-	verParts := strings.Split(ver, ".")
-	targetParts := strings.Split(target, ".")
-	for i := 0; i < len(targetParts) && i < len(verParts); i++ {
-		v, _ := strconv.Atoi(verParts[i])
-		tv, _ := strconv.Atoi(targetParts[i])
-		if v < tv {
-			return true
-		}
-		if v > tv {
-			return false
-		}
-	}
-	return false
-}
-
 // scopeModes returns the table of modes for parameterized scope tests.
 func scopeModes() []struct {
 	name    string
@@ -935,13 +888,7 @@ func (suite *GlideTestSuite) TestScopeDatabaseInheritance() {
 
 			if tc.cluster {
 				// SELECT in cluster requires Valkey 9+
-				checkClient, err := glide.NewClusterClient(suite.defaultClusterClientConfig())
-				require.NoError(t, err)
-				ver := getClusterServerVersion(t, checkClient)
-				checkClient.Close()
-				if versionLessThan(ver, "9.0.0") {
-					t.Skipf("SELECT in cluster requires Valkey 9+ (got %s)", ver)
-				}
+				suite.SkipIfServerVersionLowerThan("9.0.0", t)
 			}
 
 			// Client configured for database 2
@@ -1073,13 +1020,7 @@ func (suite *GlideTestSuite) TestScopeReleaseResetsDatabase() {
 
 			if tc.cluster {
 				// SELECT in cluster requires Valkey 9+
-				checkClient, err := glide.NewClusterClient(suite.defaultClusterClientConfig())
-				require.NoError(t, err)
-				ver := getClusterServerVersion(t, checkClient)
-				checkClient.Close()
-				if versionLessThan(ver, "9.0.0") {
-					t.Skipf("SELECT in cluster requires Valkey 9+ (got %s)", ver)
-				}
+				suite.SkipIfServerVersionLowerThan("9.0.0", t)
 			}
 
 			client := suite.newScopeClient(t, tc.cluster)
