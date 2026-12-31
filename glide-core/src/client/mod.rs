@@ -3546,17 +3546,15 @@ pub(super) fn combine_root_certs(root_certs: &[Vec<u8>]) -> RedisResult<Option<V
     if root_certs.is_empty() {
         return Ok(None);
     }
-    let mut combined = Vec::new();
-    for cert in root_certs {
-        if cert.is_empty() {
-            return Err(RedisError::from((
-                ErrorKind::InvalidClientConfig,
-                "Root certificate cannot be empty byte string",
-            )));
-        }
-        combined.extend_from_slice(cert);
+    if root_certs.iter().any(|cert| cert.is_empty()) {
+        return Err(RedisError::from((
+            ErrorKind::InvalidClientConfig,
+            "Root certificate cannot be empty byte string",
+        )));
     }
-    Ok(Some(combined))
+    // Without a newline between entries, an entry's END line runs into the next
+    // entry's BEGIN line and the PEM reader silently skips the next certificate.
+    Ok(Some(root_certs.join(&b'\n')))
 }
 
 /// Validate the combination of byte-based and path-based mTLS client material.
@@ -5444,6 +5442,12 @@ mod tests {
     use std::time::Duration;
 
     use redis::Cmd;
+
+    #[test]
+    fn test_combine_root_certs_rejects_empty_entry() {
+        let err = super::combine_root_certs(&[b"cert".to_vec(), Vec::new()]).unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::InvalidClientConfig);
+    }
 
     /// A command's reply can land after the pool discarded its client and
     /// swapped in the placeholder; its bookkeeping must not panic.
