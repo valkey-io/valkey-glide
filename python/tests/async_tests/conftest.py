@@ -46,8 +46,9 @@ MAX_BACKOFF_TIME = 8  # seconds
 # connection overhead. Clients are reused across tests with the same parameters;
 # the pipe reader is re-registered on the current event loop before each test.
 #
-# xdist compatibility: Each pytest-xdist worker gets its own key prefix via
-# the worker_id fixture, preventing data races between parallel workers.
+# xdist compatibility: each pytest-xdist worker starts its own servers
+# (tests/conftest.py create_clusters), so a worker's teardown FLUSHALL never
+# reaches another worker's keys.
 _client_pool: dict = {}
 _client_pool_lock = threading.Lock()
 

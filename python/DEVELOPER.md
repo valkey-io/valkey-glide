@@ -270,6 +270,8 @@ python3 dev.py test --args \
   --standalone-endpoints=localhost:6379
 ```
 
+With `--cluster-endpoints` or `--standalone-endpoints`, every xdist worker uses the same servers and each test flushes them on teardown, so a worker would delete keys another worker's test still needs. The harness refuses these options with `-n` of 2 or more. Drop `-n` to run on one worker, or drop the endpoints so each worker starts its own servers.
+
 ## Manually Running Tests
 
 ---

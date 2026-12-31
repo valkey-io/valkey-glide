@@ -236,14 +236,22 @@ def call_before_all_pytests(request):
 
 
 def pytest_configure(config):
-    if config.getoption("--unix-socket") and (
-        config.getoption("--tls")
-        or config.getoption("--cluster-endpoints")
-        or config.getoption("--standalone-endpoints")
-    ):
+    endpoints = config.getoption("--cluster-endpoints") or config.getoption(
+        "--standalone-endpoints"
+    )
+    if config.getoption("--unix-socket") and (config.getoption("--tls") or endpoints):
         raise pytest.UsageError(
             "--unix-socket can't be combined with --tls, --cluster-endpoints or "
             "--standalone-endpoints"
+        )
+    # Without endpoints every xdist worker starts its own servers. Endpoints are
+    # shared by all workers, so one worker's per-test FLUSHALL and server-wide tests
+    # would delete or change another worker's keys and server state.
+    if endpoints and (getattr(config.option, "numprocesses", None) or 0) > 1:
+        raise pytest.UsageError(
+            "--cluster-endpoints and --standalone-endpoints can't be combined with "
+            "more than one xdist worker; drop -n, or drop the endpoints so that each "
+            "worker starts its own servers"
         )
 
 
