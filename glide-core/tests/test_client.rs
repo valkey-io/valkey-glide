@@ -7364,7 +7364,6 @@ pub(crate) mod shared_client_tests {
             |cmd| cmd.spawn().expect("Failed to spawn server"),
         );
         let addr = server.get_client_addr();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (host, port) = match &addr {
             redis::ConnectionAddr::TcpTls { host, port, .. } => (host.clone(), *port),
             other => panic!("Expected a TLS test server address, got: {other:?}"),
