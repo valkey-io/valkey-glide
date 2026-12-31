@@ -731,6 +731,73 @@ func Example_clusterFtAggregateLoadField() {
 	// widget 9
 }
 
+func Example_clusterFtAggregateCountDistinctishAndQuantile() {
+	if !*vssTest {
+		fmt.Println("3 30")
+		return
+	}
+	var client *ClusterClient = getExampleClusterClient()
+	ctx := context.Background()
+
+	if !probeSearchInKeysSupportCluster(ctx, client) {
+		fmt.Println("3 30")
+		return
+	}
+
+	prefix := "{reducers-" + uuid.New().String() + "}:"
+	index := prefix + "index"
+
+	_, err := glideft.ClusterFtCreate(
+		ctx, client, index,
+		[]options.Field{
+			options.NewTagField("color"),
+			options.NewNumericField("price"),
+		},
+		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}},
+	)
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+
+	client.HSet(ctx, prefix+"1", map[string]string{"color": "red", "price": "10"})
+	client.HSet(ctx, prefix+"2", map[string]string{"color": "blue", "price": "20"})
+	client.HSet(ctx, prefix+"3", map[string]string{"color": "red", "price": "30"})
+	client.HSet(ctx, prefix+"4", map[string]string{"color": "green", "price": "40"})
+	client.HSet(ctx, prefix+"5", map[string]string{"color": "blue", "price": "50"})
+
+	time.Sleep(time.Second)
+
+	median, err := options.NewQuantileReducer("@price", 0.5, "median_price")
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+
+	rows, err := glideft.ClusterFtAggregate(
+		ctx, client, index, "*",
+		&options.FtAggregateOptions{
+			Clauses: []options.FtAggregateClause{
+				&options.FtAggregateGroupBy{
+					Reducers: []options.FtAggregateReducer{
+						options.NewCountDistinctishReducer("@color", "colors"),
+						median,
+					},
+				},
+			},
+		},
+	)
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+	}
+	if len(rows) > 0 {
+		fmt.Println(rows[0]["colors"], rows[0]["median_price"])
+	}
+
+	glideft.ClusterFtDropIndex(ctx, client, index)
+
+	// Output:
+	// 3 30
+}
+
 func classifyInkeysProbeError(msg string) bool {
 	return strings.Contains(msg, "Unexpected") && strings.Contains(msg, "INKEYS")
 }

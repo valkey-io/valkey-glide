@@ -2643,6 +2643,109 @@ func (suite *GlideTestSuite) TestModuleFtAggregateTypedReducers() {
 	glideft.ClusterFtDropIndex(ctx, client, index)
 }
 
+func (suite *GlideTestSuite) TestModuleFtAggregateCountDistinctishAndQuantileReducers() {
+	client := suite.defaultClusterClient()
+	ctx := context.Background()
+	if !suite.probeSearchInKeysSupportCluster(ctx, client) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
+
+	prefix := "{" + uuid.New().String() + "}:"
+	index := prefix + "index"
+
+	_, err := glideft.ClusterFtCreate(ctx, client, index,
+		[]options.Field{options.NewTagField("color"), options.NewNumericField("price")},
+		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
+	require.NoError(suite.T(), err)
+	defer glideft.ClusterFtDropIndex(ctx, client, index)
+
+	for i, color := range []string{"red", "blue", "red", "green", "blue"} {
+		_, err = client.HSet(ctx, fmt.Sprintf("%s%d", prefix, i),
+			map[string]string{"color": color, "price": strconv.Itoa((i + 1) * 10)})
+		require.NoError(suite.T(), err)
+	}
+	suite.waitFor(func() bool {
+		res, err := glideft.ClusterFtSearch(ctx, client, index, "*", nil)
+		return err == nil && res.TotalResults == 5
+	}, "documents were not indexed")
+
+	suite.assertCountDistinctishAndQuantileReplies(func(reducers []options.FtAggregateReducer) ([]map[string]any, error) {
+		return glideft.ClusterFtAggregate(ctx, client, index, "*", &options.FtAggregateOptions{
+			Clauses: []options.FtAggregateClause{&options.FtAggregateGroupBy{Reducers: reducers}},
+		})
+	})
+}
+
+func (suite *GlideTestSuite) TestModuleFtAggregateCountDistinctishAndQuantileReducersStandalone() {
+	if len(suite.standaloneHosts) == 0 {
+		suite.T().Skip("No standalone server configured")
+	}
+	client := suite.defaultClient()
+	ctx := context.Background()
+
+	prefix := "reducers-" + uuid.New().String() + ":"
+	index := prefix + "index"
+
+	_, err := glideft.FtCreate(ctx, client, index,
+		[]options.Field{options.NewTagField("color"), options.NewNumericField("price")},
+		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
+	require.NoError(suite.T(), err)
+	defer glideft.FtDropIndex(ctx, client, index)
+
+	_, err = client.CustomCommand(ctx, []string{"FT.SEARCH", index, "*", "INKEYS", "0"})
+	if err != nil && classifyInkeysProbeError(err.Error()) {
+		suite.T().Skip("search module present but pre-1.3 (INKEYS probe rejected it)")
+	}
+	require.NoError(suite.T(), err, "search 1.3 capability probe got an unexpected error")
+
+	for i, color := range []string{"red", "blue", "red", "green", "blue"} {
+		_, err = client.HSet(ctx, fmt.Sprintf("%s%d", prefix, i),
+			map[string]string{"color": color, "price": strconv.Itoa((i + 1) * 10)})
+		require.NoError(suite.T(), err)
+	}
+	suite.waitFor(func() bool {
+		res, err := glideft.FtSearch(ctx, client, index, "*", nil)
+		return err == nil && res.TotalResults == 5
+	}, "documents were not indexed")
+
+	suite.assertCountDistinctishAndQuantileReplies(func(reducers []options.FtAggregateReducer) ([]map[string]any, error) {
+		return glideft.FtAggregate(ctx, client, index, "*", &options.FtAggregateOptions{
+			Clauses: []options.FtAggregateClause{&options.FtAggregateGroupBy{Reducers: reducers}},
+		})
+	})
+}
+
+func (suite *GlideTestSuite) assertCountDistinctishAndQuantileReplies(
+	aggregate func([]options.FtAggregateReducer) ([]map[string]any, error),
+) {
+	quantile := func(q float64) options.FtAggregateReducer {
+		reducer, err := options.NewQuantileReducer("@price", q, "result")
+		require.NoError(suite.T(), err)
+		return reducer
+	}
+	cases := map[string]struct {
+		reducer options.FtAggregateReducer
+		want    float64
+	}{
+		"COUNT_DISTINCTISH": {options.NewCountDistinctishReducer("@color", "result"), 3},
+		"QUANTILE 0":        {quantile(0), 10},
+		"QUANTILE 0.5":      {quantile(0.5), 30},
+		"QUANTILE 1":        {quantile(1), 50},
+	}
+
+	for name, tc := range cases {
+		suite.Run(name, func() {
+			rows, err := aggregate([]options.FtAggregateReducer{tc.reducer})
+			require.NoError(suite.T(), err)
+			require.Equal(suite.T(), 1, len(rows))
+
+			got, err := strconv.ParseFloat(fmt.Sprintf("%v", rows[0]["result"]), 64)
+			require.NoError(suite.T(), err)
+			assert.Equal(suite.T(), tc.want, got)
+		})
+	}
+}
+
 func (suite *GlideTestSuite) TestModuleFtCreateFilterScoreField() {
 	client := suite.defaultClusterClient()
 	ctx := context.Background()
