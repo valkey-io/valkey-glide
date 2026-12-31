@@ -73,6 +73,28 @@ GLIDE_TEST_UNIX_SOCKET=1 cargo test --features "proto,socket-layer,standalone_he
 Unset it or use any other value to keep the default TCP transport.
 Tests that start a TCP server of their own still use TCP. CI runs this in the nightly full matrix.
 
+### Valgrind Tests
+
+`.github/workflows/glide-core-valgrind.yml` runs selected tests under Valgrind (memcheck) on pull requests that touch glide-core, nightly and on demand.
+Valgrind runs on Linux only. To reproduce a report locally, build a test binary and run it under Valgrind:
+
+```bash
+cargo test --no-run --features "proto,socket-layer,standalone_heartbeat" --lib   # or --test <name>
+valgrind --leak-check=full --show-leak-kinds=definite --errors-for-leak-kinds=definite \
+    --error-exitcode=99 --num-callers=40 --track-fds=yes --fair-sched=yes \
+    --suppressions=../.github/valgrind/glide-core.supp <test binary> --test-threads=1 --skip fork   # --skip fork: lib only
+```
+
+Cargo prints the binary path on its `Executable` line. Only the test process is traced, not the servers it starts.
+The `lib` tests that fork are skipped: a forked child stays under Valgrind and exits with the error code.
+Valgrind slows execution 10-50x, so a test with a tight timeout can fail for that reason alone: exit code 99 means a
+memory error or a definite leak, any other non-zero exit is a test failure. In the workflow, `workflow_dispatch` takes
+a `tests` input to run other targets (`lib` runs the unit tests).
+
+To triage a run, open the `valgrind-reports` artifact and fix errors in GLIDE code. Suppress only third-party noise:
+copy the `{ ... }` block that `--gen-suppressions=all` prints into `.github/valgrind/glide-core.supp` and add a
+comment saying why it is safe. Never suppress a leak or an error in GLIDE code.
+
 ### RDMA Tests
 
 RDMA is opt-in at build time through the `rdma` feature. `libfabric` 2.4 or newer is

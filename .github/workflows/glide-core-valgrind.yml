@@ -1,0 +1,230 @@
+name: glide-core Valgrind
+
+# Memory-error and leak check of glide-core under Valgrind.
+# Valgrind slows execution 10-50x. It runs on every PR that touches glide-core or its Rust
+# dependencies (about 20 minutes), nightly, and on demand.
+
+permissions:
+    contents: read
+
+on:
+    schedule:
+        - cron: "0 3 * * *"
+    pull_request:
+        paths:
+            # The same code paths as glide-core CI, so a PR that touches the core is checked
+            - glide-core/**
+            - glide-logger/**
+            - glide-telemetry/**
+            - deny.toml
+            - .cargo/config.toml
+
+            # The Valgrind setup itself, and what it builds on
+            - .github/workflows/glide-core-valgrind.yml
+            - .github/valgrind/**
+            - .github/actions/install-shared-dependencies/action.yml
+            - .github/actions/install-engine/action.yml
+            - .github/actions/install-protoc/action.yml
+            - .github/actions/install-rust/action.yml
+            - .github/actions/ensure-clean-tree/action.yml
+            - utils/cluster_manager.py
+
+            # Exclusions
+            - "!**/*.md"
+            - "!**/THIRD_PARTY_LICENSES*"
+    workflow_dispatch:
+        inputs:
+            tests:
+                description: "Space-separated targets: 'lib' (the unit tests) or glide-core integration test names"
+                type: string
+                # Keep in sync with VALGRIND_TESTS below.
+                default: "lib test_compression test_unix_socket"
+            name:
+                required: false
+                type: string
+                description: "(Optional) Test run name"
+
+concurrency:
+    group: glide-core-valgrind-${{ github.head_ref || github.ref }}
+    # A manual run on main must not cancel the nightly, nor the reverse.
+    cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+    CARGO_TERM_COLOR: always
+
+run-name: ${{ github.event_name == 'workflow_dispatch' && inputs.name != '' && inputs.name || '' }}
+
+jobs:
+    valgrind:
+        # Avoid running the nightly on forks
+        if: github.repository_owner == 'valkey-io' || github.event_name != 'schedule'
+        runs-on: ubuntu-24.04
+        timeout-minutes: 120
+        env:
+            CARGO_INCREMENTAL: "0"
+            # Targets that run under Valgrind; override through workflow_dispatch.
+            # Tests with wall-clock timeouts (test_pubsub, test_standalone_client,
+            # test_socket_listener) are left out: the slowdown fails them without any memory
+            # error. They can still be run through workflow_dispatch.
+            VALGRIND_TESTS: ${{ inputs.tests || 'lib test_compression test_unix_socket' }}
+
+        steps:
+            - name: Validate the test targets
+              run: |
+                  if [[ ! "$VALGRIND_TESTS" =~ ^[a-z0-9_]+( [a-z0-9_]+)*$ ]]; then
+                      echo "::error::tests must be space-separated names made of [a-z0-9_]"
+                      exit 1
+                  fi
+
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+              with:
+                  persist-credentials: false
+
+            - name: Install shared software dependencies
+              uses: ./.github/actions/install-shared-dependencies
+              with:
+                  os: ubuntu
+                  target: x86_64-unknown-linux-gnu
+                  engine-version: "9.2"
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+
+            # Restore only: the glide-core `tests` job builds the same dev profile and
+            # saves this entry, so a second entry of our own would only push others out.
+            - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      glide-core/target
+                  key: x86_64-unknown-linux-gnu-glide-core-v2-${{ hashFiles('glide-core/Cargo.lock') }}
+                  restore-keys: |
+                      x86_64-unknown-linux-gnu-glide-core-v2-
+
+            # The package index is already fresh from the step above; jq is preinstalled.
+            - name: Install Valgrind
+              run: |
+                  sudo apt-get install -y valgrind
+                  valgrind --version
+
+            # The dev profile keeps debug symbols, which Valgrind needs for readable stacks.
+            # json-render-diagnostics keeps the artifact records for jq and prints compiler
+            # errors to the log.
+            - name: Build the test binaries
+              working-directory: ./glide-core
+              run: |
+                  set -f
+                  args=()
+                  for t in $VALGRIND_TESTS; do
+                      if [[ "$t" == lib ]]; then args+=(--lib); else args+=(--test "$t"); fi
+                  done
+                  cargo test --locked --no-run --features "proto,socket-layer,standalone_heartbeat" \
+                      "${args[@]}" --message-format=json-render-diagnostics > "$RUNNER_TEMP/build.json"
+
+            # Only the test process runs under Valgrind. The servers that the tests spawn
+            # through cluster_manager.py are not traced (no --trace-children).
+            # Exit 99 means Valgrind found an error or a definite leak. Any other non-zero
+            # exit is a test failure or a missing binary. The lib tests that fork are skipped:
+            # a forked child stays under Valgrind and exits with 99 when it reports an error,
+            # which those tests read as a failure. A few cases are skipped because Valgrind's
+            # slowdown outlasts their timeouts; see the case statement below.
+            - name: Run the tests under Valgrind
+              working-directory: ./glide-core
+              env:
+                  SUPPRESSIONS: ${{ github.workspace }}/.github/valgrind/glide-core.supp
+              run: |
+                  set -f -o pipefail
+                  mkdir -p "$RUNNER_TEMP/valgrind"
+                  status=0
+                  for t in $VALGRIND_TESTS; do
+                      bin=$(jq -r --arg t "$t" \
+                          'select(.reason == "compiler-artifact" and .profile.test == true
+                                  and (if $t == "lib" then (.target.kind | index("lib") != null) else .target.name == $t end))
+                           | .executable' \
+                          "$RUNNER_TEMP/build.json" | head -1)
+                      if [[ -z "$bin" || "$bin" == "null" ]]; then
+                          echo "::error::No test binary found for $t"
+                          status=1
+                          continue
+                      fi
+                      extra=()
+                      case "$t" in
+                          lib) extra=(--skip fork) ;;
+                          # The TLS handshake (aws-lc) outlasts the 2 s connection timeout under Valgrind.
+                          test_unix_socket) extra=(--skip use_tls_2_true) ;;
+                      esac
+                      out="$RUNNER_TEMP/valgrind/$t.out"
+                      echo "::group::test output under Valgrind: $t"
+                      rc=0
+                      valgrind \
+                          --leak-check=full \
+                          --show-leak-kinds=definite \
+                          --errors-for-leak-kinds=definite \
+                          --error-exitcode=99 \
+                          --num-callers=40 \
+                          --track-fds=yes \
+                          --fair-sched=yes \
+                          --gen-suppressions=all \
+                          --suppressions="$SUPPRESSIONS" \
+                          --log-file="$RUNNER_TEMP/valgrind/$t.%p.log" \
+                          "$bin" --test-threads=1 "${extra[@]}" 2>&1 | tee "$out" || rc=$?
+                      echo "::endgroup::"
+                      echo "$t: exit code $rc"
+                      failed=$(grep -m1 "^test result: FAILED" "$out" || true)
+                      if [[ -n "$failed" ]]; then
+                          echo "::error::$t: ${failed}"
+                          status=1
+                      fi
+                      case "$rc" in
+                          0) ;;
+                          99) echo "::error::$t: Valgrind reported memory errors or definite leaks"; status=1 ;;
+                          *) echo "::error::$t: the run failed with exit code $rc (a test failure or a timeout, not necessarily a memory error)"; status=1 ;;
+                      esac
+                  done
+                  exit "$status"
+
+            - name: Print the Valgrind reports
+              if: always()
+              run: |
+                  for f in "$RUNNER_TEMP"/valgrind/*.log; do
+                      [[ -e "$f" ]] || continue
+                      name=$(basename "$f" .log)
+                      # One log per process (%p). A forked child that execs a server never writes a summary.
+                      grep -q "ERROR SUMMARY" "$f" || continue
+                      echo "::group::$name"
+                      # The --track-fds listing can fill the first hundreds of lines and push the
+                      # errors out of view, so leave it out here. It is kept in the artifact.
+                      awk '/^==[0-9]+== FILE DESCRIPTORS/ {print; skip = 1; next}
+                           /^==[0-9]+== HEAP SUMMARY/ {skip = 0}
+                           !skip' "$f" | head -n 600
+                      echo "::endgroup::"
+                      # Surface the totals as annotations.
+                      summary=$(grep -m1 "ERROR SUMMARY" "$f" || true)
+                      if [[ -n "$summary" && "$summary" != *"ERROR SUMMARY: 0 errors"* ]]; then
+                          echo "::error title=Valgrind $name::${summary#*== }"
+                      fi
+                      # --track-fds lists the descriptors still open at exit; they are not
+                      # reported as errors. Descriptors inherited from the runner are not ours.
+                      open=$(grep -cE "Open (file descriptor|AF_[A-Z0-9]+ socket|pf-[0-9]+ socket) [0-9]+:" "$f" || true)
+                      inherited=$(grep -c "<inherited from parent>" "$f" || true)
+                      if [[ $((open - inherited)) -gt 0 ]]; then
+                          echo "::warning title=Valgrind $name::$((open - inherited)) file descriptor(s) opened by the test are still open at exit"
+                          # Show what they are, without the ones inherited from the runner.
+                          echo "::group::open descriptors: $name"
+                          awk '/^==[0-9]+== Open / {blk = $0 ORS; keep = 1; inb = 1; next}
+                               inb && /^==[0-9]+== *$/ {if (keep) printf "%s\n", blk; inb = 0; next}
+                               inb {if ($0 ~ /<inherited from parent>/) keep = 0; blk = blk $0 ORS}' "$f" | head -n 200
+                          echo "::endgroup::"
+                      fi
+                  done
+
+            - name: Upload the Valgrind reports
+              if: always()
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: valgrind-reports
+                  path: ${{ runner.temp }}/valgrind/
+                  if-no-files-found: ignore
+                  retention-days: 7
+
+            - name: Ensure the Valgrind run leaves the worktree clean
+              uses: ./.github/actions/ensure-clean-tree
+              with:
+                  context: glide-core Valgrind tests
