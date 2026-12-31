@@ -16,7 +16,7 @@ use utilities::block_on_all;
 use utilities::cluster::{
     ClusterTopology, LONG_CLUSTER_TEST_TIMEOUT, PubSubTestSetup, RedisCluster,
     generate_test_subscriptions_different_slots, migrate_channel_to_different_node,
-    migrate_channels_to_different_nodes, subscribe_and_wait, trigger_failover,
+    migrate_channels_to_different_nodes, migrate_slot, subscribe_and_wait, trigger_failover,
     verify_subscription_addresses_changed, wait_for_node_to_become_primary, wait_for_pubsub_state,
     wait_for_subscriptions_to_move,
 };
@@ -298,6 +298,52 @@ fn test_pattern_subscriptions_survive_slot_migrations(#[case] num_patterns: usiz
             changed, num_patterns,
             "All {} pattern subscriptions should have moved to different addresses",
             num_patterns
+        );
+    });
+}
+
+/// After `migrate_slot` the target's config epoch is above the old owner's, so a heartbeat the old
+/// owner sent before it gave the slot up cannot win the slot back on another node.
+#[rstest]
+#[serial_test::serial]
+#[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+fn test_migrate_slot_raises_target_config_epoch_above_old_owner() {
+    block_on_all(async {
+        let cluster = RedisCluster::new(false, &None, Some(3), Some(0));
+        let addresses = cluster.get_server_addresses();
+        let mut setup = PubSubTestSetup::new(&addresses).await;
+
+        let topology = ClusterTopology::from_connection(&mut setup.connection).await;
+        // Move a slot off the highest-epoch primary, so the target starts with a lower epoch.
+        let owner = topology
+            .primary_nodes
+            .iter()
+            .max_by_key(|node| node.config_epoch)
+            .expect("cluster has primaries");
+        let target = topology
+            .find_different_primary(&owner.node_id)
+            .expect("cluster has a second primary");
+        migrate_slot(
+            &mut setup.connection,
+            owner.slot_ranges[0].0,
+            owner,
+            target,
+            &topology.all_node_addresses,
+        )
+        .await;
+
+        let after = ClusterTopology::from_connection(&mut setup.connection).await;
+        let epoch = |id: &str| {
+            after
+                .nodes
+                .iter()
+                .find(|node| node.node_id == id)
+                .map(|node| node.config_epoch)
+        };
+        let (target_epoch, owner_epoch) = (epoch(&target.node_id), epoch(&owner.node_id));
+        assert!(
+            target_epoch > owner_epoch,
+            "target config epoch {target_epoch:?} should be above the old owner's {owner_epoch:?}"
         );
     });
 }
