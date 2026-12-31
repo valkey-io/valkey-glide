@@ -5731,21 +5731,27 @@ unsafe fn convert_double_pointer_to_vec<'a, T: Copy>(
     data_len: *const c_ulong,
     to_ptr: fn(T) -> *const u8,
 ) -> Vec<&'a [u8]> {
-    // A binding may pass null for an empty list or an empty string (#7849).
+    let string_ptrs = unsafe { ffi_slice(data, len as usize) };
+    let string_lengths = unsafe { ffi_slice(data_len, len as usize) };
+    string_ptrs
+        .iter()
+        .zip(string_lengths)
+        .map(|(&str_ptr, &str_len)| unsafe { ffi_slice(to_ptr(str_ptr), str_len as usize) })
+        .collect()
+}
+
+/// Borrows an array a binding passed as a pointer and an element count.
+///
+/// # Safety
+///
+/// `data` must point to `len` consecutive elements that stay valid for `'a`. It may be null, or
+/// dangling, when `len` is 0: a binding may pass null for an empty list or string (#7849).
+unsafe fn ffi_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
     if len == 0 {
-        return Vec::new();
+        &[]
+    } else {
+        unsafe { from_raw_parts(data, len) }
     }
-    let string_ptrs = unsafe { from_raw_parts(data, len as usize) };
-    let string_lengths = unsafe { from_raw_parts(data_len, len as usize) };
-    let mut result = Vec::<&[u8]>::with_capacity(string_ptrs.len());
-    for (i, &str_ptr) in string_ptrs.iter().enumerate() {
-        let slice: &[u8] = match string_lengths[i] {
-            0 => &[],
-            len => unsafe { from_raw_parts(to_ptr(str_ptr), len as usize) },
-        };
-        result.push(slice);
-    }
-    result
 }
 
 #[cfg(test)]
@@ -5764,6 +5770,17 @@ mod tests_convert_double_pointer_to_vec {
             )
         };
         assert!(args.is_empty());
+    }
+
+    /// The Go client sends an empty batch as a null command list.
+    #[test]
+    fn null_command_list_is_empty_batch() {
+        let batch = BatchInfo {
+            cmd_count: 0,
+            cmds: std::ptr::null(),
+            is_atomic: false,
+        };
+        assert!(unsafe { create_pipeline(&batch, None) }.is_ok());
     }
 }
 
@@ -8003,9 +8020,9 @@ pub(crate) unsafe fn create_cmd(
 ///
 /// # Safety
 /// * `ptr` must be able to be safely casted to a valid [`BatchInfo`].
-/// * `cmds` in a referred [`BatchInfo`] structure must not be `null`.
+/// * `cmds` in a referred [`BatchInfo`] structure must not be `null`, unless `cmd_count` is 0.
 /// * `cmds` in a referred [`BatchInfo`] structure must point to `cmd_count` consecutive [`CmdInfo`] pointers.
-///   They must be able to be safely casted to a valid to a slice of the corresponding type via [`from_raw_parts`]. See the safety documentation of [`from_raw_parts`].
+///   See the safety documentation of [`ffi_slice`].
 /// * Every pointer stored in `cmds` must not be `null` and must point to a valid [`CmdInfo`] structure.
 /// * All data in referred [`CmdInfo`] structure(s) should be valid. See the safety documentation of [`create_cmd`].
 /// * `route_info` in each [`CmdInfo`] could be `null`, but if it is not `null`, it must be a valid pointer to a
@@ -8015,7 +8032,7 @@ pub(crate) unsafe fn create_pipeline(
     compression_manager: Option<&std::sync::Arc<glide_core::compression::CompressionManager>>,
 ) -> Result<Pipeline, String> {
     let info = unsafe { *ptr };
-    let cmd_pointers = unsafe { from_raw_parts(info.cmds, info.cmd_count) };
+    let cmd_pointers = unsafe { ffi_slice(info.cmds, info.cmd_count) };
     let mut pipeline = Pipeline::with_capacity(info.cmd_count);
     for (i, cmd_ptr) in cmd_pointers.iter().enumerate() {
         let cmd = match unsafe { create_cmd(*cmd_ptr, compression_manager) } {
