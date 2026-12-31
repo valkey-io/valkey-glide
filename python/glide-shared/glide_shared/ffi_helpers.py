@@ -926,11 +926,17 @@ def create_credential_provider_callback(
     return _get_credential_provider_trampoline(ffi), callback_owner
 
 
-def _encode_credential_fields(*fields: str) -> tuple:
+def _encode_credential_fields(
+    access_key_id: str, secret_access_key: str, session_token: str
+) -> tuple:
     """Encode the credential fields. The error for one that cannot be encoded
     names no value: a UnicodeEncodeError would carry the whole field."""
     try:
-        return tuple(field.encode(ENCODING) for field in fields)
+        return (
+            access_key_id.encode(ENCODING),
+            secret_access_key.encode(ENCODING),
+            session_token.encode(ENCODING),
+        )
     except UnicodeEncodeError:
         pass
     raise ValueError("Credential fields must be encodable as UTF-8")
