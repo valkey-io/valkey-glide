@@ -11,12 +11,17 @@ use redis::{
     cluster_routing::SingleNodeRoutingInfo,
 };
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, RwLock as TokioRwLock};
 
 const LOCK_ERR: &str = "Lock poisoned";
 const DEFAULT_RECONCILIATION_INTERVAL: Duration = Duration::from_secs(3);
+/// Pause after a reconciliation pass in which a command failed. A failed command can fail
+/// at once (no connection, a rejected reconnect), and a waiter triggers the next pass as
+/// soon as one ends, so without it the two would retry with no pause.
+const FAILED_PASS_RETRY_DELAY: Duration = Duration::from_millis(100);
 
 /// Static slices for subscription kinds - no allocation
 const CLUSTER_SUBSCRIPTION_KINDS: &[PubSubSubscriptionKind] = &[
@@ -464,6 +469,10 @@ pub struct GlidePubSubSynchronizer {
 
     /// Request timeout for non-blocking operations
     request_timeout: Duration,
+
+    /// Set when a subscription command fails, so the reconciliation task waits before its
+    /// next pass
+    pass_failed: AtomicBool,
 }
 
 impl GlidePubSubSynchronizer {
@@ -493,6 +502,7 @@ impl GlidePubSubSynchronizer {
             pending_unsubscribes: RwLock::new(HashMap::new()),
             reconciliation_interval: interval,
             request_timeout,
+            pass_failed: AtomicBool::new(false),
         });
 
         sync.start_reconciliation_task();
@@ -600,6 +610,10 @@ impl GlidePubSubSynchronizer {
 
                 sync.check_and_record_sync_state();
                 sync.reconciliation_complete_notify.notify_waiters();
+                if sync.pass_failed.swap(false, Ordering::Relaxed) {
+                    drop(sync);
+                    tokio::time::sleep(FAILED_PASS_RETRY_DELAY).await;
+                }
             }
         });
 
@@ -727,6 +741,7 @@ impl GlidePubSubSynchronizer {
         match self.apply_pubsub(&mut cmd, routing).await {
             Ok(_) => {}
             Err(e) => {
+                self.pass_failed.store(true, Ordering::Relaxed);
                 log_error(
                     "pubsub_synchronizer",
                     format!("Failed to {} {:?} channels: {:?}", action, kind, e),
@@ -1719,6 +1734,29 @@ mod tests {
         let state = sync.state.read().unwrap();
         assert_eq!(state.held, state.full_held());
         assert_eq!(state.out_of_sync, state.full_out_of_sync());
+    }
+
+    #[tokio::test]
+    async fn test_failed_passes_are_spaced_while_a_blocking_subscribe_waits() {
+        // No internal client, so every subscribe fails at once
+        let sync = synchronizer();
+        let mut cmd = redis::cmd("SUBSCRIBE_BLOCKING");
+        cmd.arg(ch(1)).arg(500);
+
+        let mut passes = 0;
+        tokio::select! {
+            result = sync.intercept_pubsub_command(&cmd) => {
+                assert!(result.is_some_and(|r| r.is_err_and(|e| e.is_timeout())));
+            }
+            _ = async {
+                loop {
+                    sync.reconciliation_complete_notify.notified().await;
+                    passes += 1;
+                }
+            } => {}
+        }
+        // One pass per FAILED_PASS_RETRY_DELAY is about 5 in 500 ms
+        assert!(passes <= 10, "{passes} passes in 500 ms");
     }
 
     #[tokio::test]
