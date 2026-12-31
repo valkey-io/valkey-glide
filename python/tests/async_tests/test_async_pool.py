@@ -1033,7 +1033,10 @@ class TestAsyncPoolCredentialProvider:
             try:
                 raise KeyError("sdk")
             except KeyError as error:
-                raise RuntimeError("no credentials") from error
+                failure = error
+            # Raised after the except block, as after a retry loop, so only
+            # __cause__ reaches the KeyError.
+            raise RuntimeError("no credentials") from failure
 
         timeouts = []
 
