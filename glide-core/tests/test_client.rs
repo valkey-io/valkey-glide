@@ -844,13 +844,13 @@ pub(crate) mod shared_client_tests {
                     SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master)),
                 ))
             };
-            let mut acl = cmd("ACL");
-            acl.arg(SELECT_3_ONLY);
-            client.send_command(&mut acl, on_slot(16000)).await.unwrap();
             client
                 .send_command(&mut cmd("MULTI"), on_slot(0))
                 .await
                 .unwrap();
+            let mut acl = cmd("ACL");
+            acl.arg(SELECT_3_ONLY);
+            client.send_command(&mut acl, on_slot(16000)).await.unwrap();
             let result = client.send_command(cmd("SELECT").arg(5), None).await;
             // Before any assertion, so the shared cluster gets its ACL back.
             let mut restore = cmd("ACL");
