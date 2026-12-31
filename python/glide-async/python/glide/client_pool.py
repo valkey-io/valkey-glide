@@ -284,7 +284,11 @@ class AsyncClientPool:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise pool_exhausted_error(timeout, self._credential_owner)
+                raise pool_exhausted_error(
+                    timeout,
+                    self._credential_owner,
+                    self.active_count < self._pool_config.max_size,
+                )
 
             # Yield to event loop — allows pipe reader to process release responses
             await anyio.sleep(min(backoff, remaining))

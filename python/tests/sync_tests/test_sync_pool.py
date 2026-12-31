@@ -30,7 +30,7 @@ from glide_shared.config import (
     ServerCredentials,
     ServiceType,
 )
-from glide_shared.exceptions import ClosingError, ConfigurationError
+from glide_shared.exceptions import ClosingError, ConfigurationError, RequestError
 from glide_shared.routes import AllNodes
 from glide_sync.client_pool import ClientPool, PoolConfig
 from glide_sync.glide_client import GlideClient, GlideClusterClient
@@ -884,6 +884,62 @@ class TestPoolCredentialProvider:
             )
             names_provider = "credential provider" in str(timeouts[-1])
             assert names_provider is not recovers
+        finally:
+            pool.close()
+
+    def test_a_timeout_cause_holds_no_key_that_utf8_cannot_encode(self):
+        """A key that cannot be encoded fails the fetch with an error that does
+        not contain the key."""
+        key = "AKIAEXAMPLE\udcff"
+
+        def provider():
+            return AwsCredentials(key, "test_secret_key")
+
+        timeouts = []
+
+        def _timeout_has_a_cause():
+            with pytest.raises(TimeoutError) as info:
+                pool.acquire(timeout=0)
+            timeouts.append(info.value)
+            return info.value.__cause__ is not None
+
+        pool = ClientPool(
+            _unconnected_iam_config(provider), PoolConfig(max_size=1, min_idle=1)
+        )
+        try:
+            sync_wait_for(_timeout_has_a_cause, "the timeout never had a cause")
+            cause = timeouts[-1].__cause__
+            assert "AKIAEXAMPLE" not in repr(cause)
+            assert cause.__context__ is None
+        finally:
+            pool.close()
+
+    def test_a_timeout_on_a_fully_borrowed_pool_does_not_name_the_provider(
+        self, request
+    ):
+        """When every client is borrowed, the timeout keeps the plain message
+        though the provider's last call failed."""
+        failing = threading.Event()
+
+        def provider():
+            if failing.is_set():
+                raise RuntimeError("no credentials")
+            return AwsCredentials("test_access_key", "test_secret_key")
+
+        pool = ClientPool(
+            _iam_pool_config(request, False, provider),
+            PoolConfig(max_size=1, min_idle=0),
+        )
+        try:
+            with pool.borrow() as client:
+                failing.set()
+                with pytest.raises(RequestError):
+                    client.refresh_iam_token()
+                with pytest.raises(TimeoutError) as info:
+                    pool.acquire(timeout=0)
+            assert info.value.__cause__ is None
+            assert not info.value.__suppress_context__
+            assert "credential provider" not in str(info.value)
         finally:
             pool.close()
 

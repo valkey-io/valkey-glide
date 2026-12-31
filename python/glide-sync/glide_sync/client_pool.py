@@ -263,9 +263,9 @@ class ClientPool:
             borrow gets a new one, even of the same connection.
 
         Raises:
-            TimeoutError: If no client available within timeout. When the
-                credential provider raised on its last call, that exception
-                is the cause.
+            TimeoutError: If no client available within timeout. When not
+                every client is borrowed and the credential provider raised
+                on its last call, that exception is the cause.
             RuntimeError: If pool is closed or invalid.
             ClosingError: If the pool was created before a fork().
         """
@@ -285,7 +285,11 @@ class ClientPool:
         if client_id == -2:
             raise RuntimeError("Invalid pool_id — pool was destroyed")
 
-        raise pool_exhausted_error(timeout, self._credential_owner)
+        raise pool_exhausted_error(
+            timeout,
+            self._credential_owner,
+            self.active_count < self._pool_config.max_size,
+        )
 
     def _release_borrow(self, client_id: int) -> None:
         if self._create_pid == os.getpid():

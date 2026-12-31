@@ -115,8 +115,9 @@ class _CredentialProviderCallbackOwner:
         self._lock = threading.Lock()
         self._closed = False
         # What the provider raised on its last call, or None once a call
-        # succeeds. A pool names it when an acquire times out. It is kept
-        # without its traceback, whose frames can hold the credentials.
+        # succeeds. A pool names it when an acquire times out. Every exception
+        # in its chain is kept without its traceback, whose frames can hold
+        # the credentials.
         self.last_error: Optional[BaseException] = None
         _credential_provider_owners.register(callback_id, self)
 
@@ -838,7 +839,7 @@ def _get_credential_provider_trampoline(ffi: Any) -> Any:
             try:
                 status = _invoke_credential_provider_owner(ffi, owner, buffers)
             except BaseException as error:
-                owner.last_error = error.with_traceback(None)
+                owner.last_error = _without_tracebacks(error)
                 import logging
 
                 logging.getLogger(__name__).warning("IAM credential provider failed")
@@ -852,17 +853,36 @@ def _get_credential_provider_trampoline(ffi: Any) -> Any:
         return callback
 
 
-def pool_exhausted_error(timeout: float, credential_owner: Any) -> TimeoutError:
+def _without_tracebacks(error: BaseException) -> BaseException:
+    """Clear the traceback of ``error`` and of every exception chained to it."""
+    seen = set()
+    pending: list = [error]
+    while pending:
+        chained = pending.pop()
+        if chained is None or id(chained) in seen:
+            continue
+        seen.add(id(chained))
+        chained.__traceback__ = None
+        pending += (chained.__cause__, chained.__context__)
+    return error
+
+
+def pool_exhausted_error(
+    timeout: float, credential_owner: Any, could_create: bool
+) -> TimeoutError:
     """The error a pool raises when no client came free within ``timeout``.
 
-    When the pool's credential provider raised on its last call, the message
-    says so and that exception is the cause.
+    When the pool could have created a client (not every client is borrowed)
+    and its credential provider raised on its last call, the message says so
+    and that exception is the cause.
     """
-    cause = credential_owner.last_error if credential_owner is not None else None
+    cause = None
+    if could_create and credential_owner is not None:
+        cause = credential_owner.last_error
     message = f"Pool exhausted: could not acquire client within {timeout}s"
-    if cause is not None:
-        message += "; the credential provider failed on its last call"
-    error = TimeoutError(message)
+    if cause is None:
+        return TimeoutError(message)
+    error = TimeoutError(f"{message}; the credential provider failed on its last call")
     error.__cause__ = cause
     return error
 
@@ -906,6 +926,16 @@ def create_credential_provider_callback(
     return _get_credential_provider_trampoline(ffi), callback_owner
 
 
+def _encode_credential_fields(*fields: str) -> tuple:
+    """Encode the credential fields. The error for one that cannot be encoded
+    names no value: a UnicodeEncodeError would carry the whole field."""
+    try:
+        return tuple(field.encode(ENCODING) for field in fields)
+    except UnicodeEncodeError:
+        pass
+    raise ValueError("Credential fields must be encodable as UTF-8")
+
+
 def _write_credentials_to_buffers(
     ffi,
     credentials,
@@ -945,15 +975,11 @@ def _write_credentials_to_buffers(
     ):
         raise ValueError("expires_at_epoch_millis must be a signed 64-bit integer")
 
-    encoded_access_key_id = access_key_id.encode(ENCODING)
-    encoded_secret_access_key = secret_access_key.encode(ENCODING)
-    encoded_session_token = (
-        session_token.encode(ENCODING) if session_token is not None else b""
+    encoded_fields = _encode_credential_fields(
+        access_key_id, secret_access_key, session_token or ""
     )
-    encoded_fields = (
-        encoded_access_key_id,
-        encoded_secret_access_key,
-        encoded_session_token,
+    encoded_access_key_id, encoded_secret_access_key, encoded_session_token = (
+        encoded_fields
     )
     lengths = tuple(len(field) for field in encoded_fields)
 

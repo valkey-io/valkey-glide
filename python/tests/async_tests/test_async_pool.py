@@ -1026,11 +1026,14 @@ class TestAsyncPoolCredentialProvider:
             pool.close()
 
     async def test_a_timeout_names_the_provider_error_of_its_last_call(self):
-        """An acquire timeout has the failing provider's exception as its cause."""
-        failure = RuntimeError("no credentials")
+        """An acquire timeout has the failing provider's exception as its cause,
+        with no traceback anywhere in its chain."""
 
         def provider():
-            raise failure
+            try:
+                raise KeyError("sdk")
+            except KeyError as error:
+                raise RuntimeError("no credentials") from error
 
         timeouts = []
 
@@ -1038,7 +1041,7 @@ class TestAsyncPoolCredentialProvider:
             with pytest.raises(TimeoutError) as info:
                 await pool.acquire(timeout=0)
             timeouts.append(info.value)
-            return info.value.__cause__ is failure
+            return isinstance(info.value.__cause__, RuntimeError)
 
         pool = AsyncClientPool(
             _unconnected_iam_config(provider), PoolConfig(max_size=1, min_idle=1)
@@ -1048,6 +1051,9 @@ class TestAsyncPoolCredentialProvider:
                 _timeout_has_the_failure_as_cause, "the timeout never had that cause"
             )
             assert "credential provider" in str(timeouts[-1])
+            cause = timeouts[-1].__cause__
+            assert cause.__traceback__ is None
+            assert cause.__cause__.__traceback__ is None
         finally:
             pool.close()
 
