@@ -87,13 +87,22 @@ impl GlideError {
 
     pub(crate) fn from_connection_error(err: glide_core::client::ConnectionError) -> Self {
         use glide_core::client::ConnectionError as CE;
+        use glide_core::client::StandaloneClientConnectionError as SCE;
         match err {
             CE::Timeout => GlideError::Timeout("connection attempt timed out".to_string()),
             CE::Configuration(msg) | CE::CompressionConfiguration(msg) => {
                 GlideError::Configuration(msg)
             }
-            // TODO #7665: Map connection errors caused by `InvalidClientConfig` to
-            // `GlideError::Configuration`.
+            CE::Cluster(ref redis_err) if redis_err.kind() == ErrorKind::InvalidClientConfig => {
+                GlideError::Configuration(redis_err.to_string())
+            }
+            CE::Standalone(SCE::FailedConnection(ref errs))
+                if errs
+                    .iter()
+                    .any(|(_, e)| e.kind() == ErrorKind::InvalidClientConfig) =>
+            {
+                GlideError::Configuration(err.to_string())
+            }
             other => GlideError::Connection(other.to_string()),
         }
     }
@@ -219,8 +228,6 @@ mod tests {
         assert_eq!(g.class_name(), "TimeoutError");
     }
 
-    // TODO #7665: Test that `ConnectionError::Standalone` and `ConnectionError::Cluster` errors
-    // caused by `ErrorKind::InvalidClientConfig` map to `GlideError::Configuration`.
     #[test]
     fn connection_configuration_maps_to_configuration() {
         let g = GlideError::from_connection_error(CE::Configuration("nope".to_string()));
@@ -248,6 +255,43 @@ mod tests {
         let redis_err = RedisError::from((ErrorKind::ResponseError, "cluster boom"));
         let g = GlideError::from_connection_error(CE::Cluster(redis_err));
         assert!(matches!(g, GlideError::Connection(_)));
+    }
+
+    #[test]
+    fn connection_cluster_invalid_config_maps_to_configuration() {
+        let redis_err = RedisError::from((ErrorKind::InvalidClientConfig, "mixed passwords"));
+        let g = GlideError::from_connection_error(CE::Cluster(redis_err));
+        assert!(matches!(g, GlideError::Configuration(_)));
+    }
+
+    #[test]
+    fn connection_standalone_failed_connection_maps_to_connection() {
+        use glide_core::client::StandaloneClientConnectionError as SCE;
+        let redis_err = RedisError::from((ErrorKind::IoError, "refused"));
+        let g = GlideError::from_connection_error(CE::Standalone(SCE::FailedConnection(vec![(
+            None, redis_err,
+        )])));
+        assert!(matches!(g, GlideError::Connection(_)));
+    }
+
+    #[test]
+    fn connection_standalone_with_one_invalid_config_node_maps_to_configuration() {
+        use glide_core::client::StandaloneClientConnectionError as SCE;
+        let g = GlideError::from_connection_error(CE::Standalone(SCE::FailedConnection(vec![
+            (
+                Some("a:6379".to_string()),
+                RedisError::from((ErrorKind::IoError, "refused")),
+            ),
+            (
+                Some("b:6379".to_string()),
+                RedisError::from((ErrorKind::InvalidClientConfig, "no CA")),
+            ),
+            (
+                Some("c:6379".to_string()),
+                RedisError::from((ErrorKind::IoError, "refused")),
+            ),
+        ])));
+        assert!(matches!(g, GlideError::Configuration(_)));
     }
 
     // ---- class_name() / message() for every variant --------------------

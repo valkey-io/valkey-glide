@@ -1,7 +1,5 @@
-use std::io::{Error, ErrorKind as IOErrorKind};
-
 use rustls::RootCertStore;
-use rustls_pki_types::pem::PemObject;
+use rustls_pki_types::pem::{self, PemObject};
 use rustls_pki_types::{CertificateDer, PrivateKeyDer};
 
 use crate::{Client, ConnectionAddr, ConnectionInfo, ErrorKind, RedisError, RedisResult};
@@ -57,6 +55,19 @@ pub(crate) fn inner_build_with_tls(
     Ok(Client { connection_info })
 }
 
+/// Describes a PEM parse error. Two variants carry an input line, which can
+/// hold a private key (for example a certificate and key in one PEM), so they
+/// get a fixed text instead.
+fn pem_error_detail(e: pem::Error) -> String {
+    match e {
+        pem::Error::MissingSectionEnd { .. } | pem::Error::IllegalSectionStart { .. } => {
+            "malformed PEM section: a BEGIN or END line is missing, badly formed, mismatched or not on its own line"
+                .to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 /// Retrieve TLS connection parameters from certificates.
 ///
 /// Parses the provided TLS certificates and returns connection parameters
@@ -75,18 +86,26 @@ pub fn retrieve_tls_certificates(certificates: TlsCertificates) -> RedisResult<T
         // Parse certificates using rustls-pki-types v1.9.0+ API
         let certs = CertificateDer::pem_slice_iter(&client_cert);
         let client_cert_chain = certs.collect::<Result<Vec<_>, _>>().map_err(|e| {
-            Error::new(
-                IOErrorKind::Other,
-                format!("Failed to parse certificate: {}", e),
-            )
+            RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "Failed to parse certificate",
+                pem_error_detail(e),
+            ))
         })?;
+        if client_cert_chain.is_empty() {
+            return Err(RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "Failed to parse certificate: no certificates found",
+            )));
+        }
 
         // Parse private key using rustls-pki-types v1.9.0+ API
         let client_key = PrivateKeyDer::from_pem_slice(&client_key).map_err(|e| {
-            Error::new(
-                IOErrorKind::Other,
-                format!("Failed to parse private key: {}", e),
-            )
+            RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "Failed to parse private key",
+                pem_error_detail(e),
+            ))
         })?;
 
         Some(ClientTlsParams {
@@ -103,16 +122,24 @@ pub fn retrieve_tls_certificates(certificates: TlsCertificates) -> RedisResult<T
         let mut root_cert_store = RootCertStore::empty();
         for result in certs {
             let cert = result.map_err(|e| {
-                Error::new(
-                    IOErrorKind::Other,
-                    format!("Failed to parse root certificate: {}", e),
-                )
+                RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "Failed to parse root certificate",
+                    pem_error_detail(e),
+                ))
             })?;
             if root_cert_store.add(cert.to_owned()).is_err() {
-                return Err(
-                    Error::new(IOErrorKind::Other, "Unable to parse TLS trust anchors").into(),
-                );
+                return Err(RedisError::from((
+                    ErrorKind::InvalidClientConfig,
+                    "Unable to parse TLS trust anchors",
+                )));
             }
+        }
+        if root_cert_store.is_empty() {
+            return Err(RedisError::from((
+                ErrorKind::InvalidClientConfig,
+                "Failed to parse root certificate: no certificates found",
+            )));
         }
 
         Some(root_cert_store)
@@ -213,6 +240,66 @@ impl TlsConnParams {
                 .map(|cert| cert.as_ref())
                 .collect(),
             None => Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn root_cert_without_a_certificate_is_rejected() {
+        let error = retrieve_tls_certificates(TlsCertificates {
+            client_tls: None,
+            root_cert: Some(b"not a certificate".to_vec()),
+        })
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::InvalidClientConfig, "{error}");
+    }
+
+    #[test]
+    fn pem_parse_error_does_not_echo_the_key() {
+        let cert = b"-----BEGIN CERTIFICATE-----\nAA==\n-----END CERTIFICATE-----\n";
+        // A certificate and key in one PEM, with literal `\n`s for its line breaks.
+        let bundle = &b"-----BEGIN CERTIFICATE-----\\nAA==\\n-----END CERTIFICATE-----\\n-----BEGIN PRIVATE KEY-----\\nSECRET\\n-----END PRIVATE KEY-----\\n"[..];
+        let identity = |client_cert: &[u8], client_key: &[u8]| {
+            Some(ClientTlsConfig {
+                client_cert: client_cert.to_vec(),
+                client_key: client_key.to_vec(),
+            })
+        };
+        for (client_tls, root_cert, field) in [
+            // A key pasted without its line breaks, or with literal `\n`s.
+            (
+                identity(
+                    cert,
+                    b"-----BEGIN PRIVATE KEY-----SECRET-----END PRIVATE KEY-----",
+                ),
+                None,
+                "private key",
+            ),
+            (
+                identity(
+                    cert,
+                    b"-----BEGIN PRIVATE KEY-----\\nSECRET\\n-----END PRIVATE KEY-----\\n",
+                ),
+                None,
+                "private key",
+            ),
+            (identity(bundle, bundle), None, "certificate"),
+            (None, Some(bundle.to_vec()), "root certificate"),
+        ] {
+            let error = retrieve_tls_certificates(TlsCertificates {
+                client_tls,
+                root_cert,
+            })
+            .unwrap_err()
+            .to_string();
+            assert_eq!(
+                error,
+                format!("Failed to parse {field} - InvalidClientConfig: malformed PEM section: a BEGIN or END line is missing, badly formed, mismatched or not on its own line")
+            );
         }
     }
 }
