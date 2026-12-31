@@ -322,37 +322,36 @@ public class StandaloneClientTests {
             setNewAclUserPassword(adminClient, username, pwd);
 
             // Create client with ACL user credentials
-            GlideClient testClient =
+            try (GlideClient testClient =
                     GlideClient.createClient(
                                     commonClientConfig()
                                             .credentials(
                                                     ServerCredentials.builder().username(username).password(pwd).build())
                                             .requestTimeout(5000)
                                             .build())
-                            .get();
+                            .get()) {
+                // Validate client works
+                assertNotNull(testClient.info().get());
 
-            // Validate client works
-            assertNotNull(testClient.info().get());
+                // Update the password of the client with non immediate auth
+                assertEquals(OK, testClient.updateConnectionPassword(newPwd, false).get());
 
-            // Update the password of the client with non immediate auth
-            assertEquals(OK, testClient.updateConnectionPassword(newPwd, false).get());
+                // Delete the user (which will cause reconnection) and reset it with the new password
+                deleteAclUser(adminClient, username);
+                setNewAclUserPassword(adminClient, username, newPwd);
 
-            // Delete the user (which will cause reconnection) and reset it with the new password
-            deleteAclUser(adminClient, username);
-            setNewAclUserPassword(adminClient, username, newPwd);
+                // Sleep to ensure password change in server and client reconnection
+                Thread.sleep(2000);
 
-            // Sleep to ensure password change in server and client reconnection
-            Thread.sleep(2000);
+                // Validate client reconnected succsessfuly
+                assertNotNull(testClient.info().get());
 
-            // Validate client reconnected succsessfuly
-            assertNotNull(testClient.info().get());
+                // Verify immediate auth with the same password works
+                assertEquals(OK, testClient.updateConnectionPassword(newPwd, true).get());
 
-            // Verify immediate auth with the same password works
-            assertEquals(OK, testClient.updateConnectionPassword(newPwd, true).get());
-
-            // Validate client still working
-            assertNotNull(testClient.info().get());
-
+                // Validate client still working
+                assertNotNull(testClient.info().get());
+            }
         } finally {
             deleteAclUser(adminClient, username);
             adminClient.close();
@@ -374,7 +373,7 @@ public class StandaloneClientTests {
 
             // Create client with ACL user credentials. A short reconnect backoff keeps the
             // reconnect inside the 5 s request timeout of the immediate auth below.
-            GlideClient testClient =
+            try (GlideClient testClient =
                     GlideClient.createClient(
                                     commonClientConfig()
                                             .credentials(
@@ -387,25 +386,24 @@ public class StandaloneClientTests {
                                                             .exponentBase(2)
                                                             .build())
                                             .build())
-                            .get();
+                            .get()) {
+                // Validate client works
+                assertNotNull(testClient.info().get());
 
-            // Validate client works
-            assertNotNull(testClient.info().get());
+                // Delete user name and reset with new  password (this will cause disconnection)
+                deleteAclUser(adminClient, username);
+                setNewAclUserPassword(adminClient, username, newPwd);
 
-            // Delete user name and reset with new  password (this will cause disconnection)
-            deleteAclUser(adminClient, username);
-            setNewAclUserPassword(adminClient, username, newPwd);
+                // Sleep so the client is disconnected and retrying with the old password
+                Thread.sleep(2000);
 
-            // Sleep so the client is disconnected and retrying with the old password
-            Thread.sleep(2000);
+                // Ensure client can still update the password with non-immediate auth (this doesn't require
+                // server connection)
+                assertEquals(OK, testClient.updateConnectionPassword(newPwd, false).get());
 
-            // Ensure client can still update the password with non-immediate auth (this doesn't require
-            // server connection)
-            assertEquals(OK, testClient.updateConnectionPassword(newPwd, false).get());
-
-            // Reconnect loop uses the updated password, so immediate auth succeeds
-            assertEquals(OK, testClient.updateConnectionPassword(newPwd, true).get());
-
+                // Reconnect loop uses the updated password, so immediate auth succeeds
+                assertEquals(OK, testClient.updateConnectionPassword(newPwd, true).get());
+            }
         } finally {
             deleteAclUser(adminClient, username);
             adminClient.close();
@@ -426,23 +424,22 @@ public class StandaloneClientTests {
             setNewAclUserPassword(adminClient, username, pwd);
 
             // Create client with ACL user credentials
-            GlideClient testClient =
+            try (GlideClient testClient =
                     GlideClient.createClient(
                                     commonClientConfig()
                                             .credentials(
                                                     ServerCredentials.builder().username(username).password(pwd).build())
                                             .build())
-                            .get();
+                            .get()) {
+                // Validate client works
+                assertNotNull(testClient.info().get());
 
-            // Validate client works
-            assertNotNull(testClient.info().get());
+                // Add a new password to the client
+                setNewAclUserPassword(adminClient, username, newPwd);
 
-            // Add a new password to the client
-            setNewAclUserPassword(adminClient, username, newPwd);
-
-            // Ensure client can authenticate immediately with the new password
-            assertEquals(OK, testClient.updateConnectionPassword(newPwd, true).get());
-
+                // Ensure client can authenticate immediately with the new password
+                assertEquals(OK, testClient.updateConnectionPassword(newPwd, true).get());
+            }
         } finally {
             deleteAclUser(adminClient, username);
             adminClient.close();
@@ -463,23 +460,24 @@ public class StandaloneClientTests {
             setNewAclUserPassword(adminClient, username, pwd);
 
             // Create client with ACL user credentials
-            GlideClient testClient =
+            try (GlideClient testClient =
                     GlideClient.createClient(
                                     commonClientConfig()
                                             .credentials(
                                                     ServerCredentials.builder().username(username).password(pwd).build())
                                             .build())
-                            .get();
+                            .get()) {
+                ExecutionException emptyPasswordException =
+                        assertThrows(
+                                ExecutionException.class,
+                                () -> testClient.updateConnectionPassword("", true).get());
+                assertInstanceOf(RequestException.class, emptyPasswordException.getCause());
 
-            ExecutionException emptyPasswordException =
-                    assertThrows(
-                            ExecutionException.class, () -> testClient.updateConnectionPassword("", true).get());
-            assertInstanceOf(RequestException.class, emptyPasswordException.getCause());
-
-            ExecutionException noPasswordException =
-                    assertThrows(
-                            ExecutionException.class, () -> testClient.updateConnectionPassword(true).get());
-            assertInstanceOf(RequestException.class, noPasswordException.getCause());
+                ExecutionException noPasswordException =
+                        assertThrows(
+                                ExecutionException.class, () -> testClient.updateConnectionPassword(true).get());
+                assertInstanceOf(RequestException.class, noPasswordException.getCause());
+            }
         } finally {
             deleteAclUser(adminClient, username);
             adminClient.close();
