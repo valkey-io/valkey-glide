@@ -479,8 +479,21 @@ fn client_error_kind(code: &str) -> Option<Result<io::ErrorKind, ErrorKind>> {
     }
     KEPT_CLIENT_ERROR_KINDS
         .into_iter()
-        .find(|kind| kind.to_string() == name)
+        .find(|kind| is_named(*kind, name))
         .map(Err)
+}
+
+/// Whether `kind` displays as `name`, compared without allocating a string.
+fn is_named(kind: ErrorKind, name: &str) -> bool {
+    struct Rest<'a>(&'a str);
+    impl fmt::Write for Rest<'_> {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            self.0 = self.0.strip_prefix(s).ok_or(fmt::Error)?;
+            Ok(())
+        }
+    }
+    let mut rest = Rest(name);
+    fmt::write(&mut rest, format_args!("{kind}")).is_ok() && rest.0.is_empty()
 }
 
 impl ServerError {
