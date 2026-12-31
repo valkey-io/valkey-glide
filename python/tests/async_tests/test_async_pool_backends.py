@@ -111,7 +111,7 @@ class TestPoolBorrowBackends:
                 async with pool.borrow(timeout=5.0) as client:
                     replies.append(await client.ping())
 
-            async def _backed_off() -> bool:
+            async def _waiting() -> bool:
                 return len(failed_attempts) >= 2
 
             with anyio.fail_after(10):
@@ -119,11 +119,42 @@ class TestPoolBorrowBackends:
                 failed_attempts.clear()
                 async with anyio.create_task_group() as tg:
                     tg.start_soon(_second_borrower)
-                    # Two failed attempts mean the backoff sleep ran between them.
-                    await wait_for(_backed_off, "second borrower never backed off")
+                    # Two failed attempts mean it re-checked and is waiting.
+                    await wait_for(_waiting, "second borrower never waited")
                     assert replies == []
                     pool.release(held)
             assert replies == [b"PONG"]
+        finally:
+            pool.close()
+
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    async def test_waiting_acquire_takes_a_release_at_once(self, cluster_mode):
+        """A release wakes an acquire waiting on an exhausted pool; it does not
+        wait out a polling back-off."""
+        pool = await AsyncClientPool.create(
+            _config(cluster_mode), PoolConfig(max_size=1, min_idle=1)
+        )
+        try:
+            leases = []
+
+            async def _acquire():
+                leases.append(await pool.acquire(timeout=10))
+
+            with anyio.fail_after(10):
+                held = await pool.acquire()
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(_acquire)
+                    while not pool._waiters:  # until the acquire waits
+                        await anyio.sleep(0)
+
+                    pool.release(held)
+                    # A few scheduler turns, far less than the back-off's 5 ms.
+                    for _ in range(10):
+                        if leases:
+                            break
+                        await anyio.sleep(0)
+                    assert leases, "the waiting acquire did not wake on the release"
+            pool.release(leases[0])
         finally:
             pool.close()
 

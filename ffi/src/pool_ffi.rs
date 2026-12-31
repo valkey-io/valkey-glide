@@ -571,8 +571,9 @@ pub extern "C" fn glide_pool_acquire_blocking(pool_id: u64, timeout_ms: u64) -> 
     }
 }
 
-/// Release a borrow back to the pool. The lease ends before this returns; the
-/// connection-state reset is a server round-trip, so it runs on the pool
+/// Release a borrow back to the pool. The lease ends before this returns. A
+/// borrow that left no connection state to undo rejoins idle before this
+/// returns; otherwise the reset is a server round-trip, so it runs on the pool
 /// runtime and the client rejoins idle when that finishes. A lease whose
 /// borrow already ended is ignored.
 #[unsafe(no_mangle)]

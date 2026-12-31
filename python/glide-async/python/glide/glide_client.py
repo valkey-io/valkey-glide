@@ -135,8 +135,8 @@ class _CompatFuture:
         self._is_done.set()
 
     def _set_done_threadsafe(self) -> None:
-        """Set the completion event, hopping to the trio thread when needed."""
-        if self._token is None or trio.lowlevel.in_trio_task():
+        """Set the completion event, hopping to the owning trio run when needed."""
+        if self._token is None or self._in_owning_run():
             self._is_done.set()
             return
         try:
@@ -144,6 +144,14 @@ class _CompatFuture:
         except trio.RunFinishedError:
             # The owning trio.run() already exited; nobody is left to wake.
             pass
+
+    def _in_owning_run(self) -> bool:
+        # Another trio run on another thread is still "in a trio task", but
+        # setting this run's event from there fails.
+        try:
+            return trio.lowlevel.current_trio_token() is self._token
+        except RuntimeError:
+            return False
 
     def set_result(self, result: Any) -> None:
         self._result = result
