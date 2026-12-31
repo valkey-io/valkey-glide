@@ -99,6 +99,33 @@ public class ValkeyCluster implements AutoCloseable {
             List<List<String>> addresses,
             boolean tlsAuthClients)
             throws IOException, InterruptedException {
+        this(tls, clusterMode, shardCount, replicaCount, loadModule, addresses, tlsAuthClients, false);
+    }
+
+    /**
+     * Creates a new ValkeyCluster instance, optionally listening only on Unix domain sockets.
+     *
+     * @param tls Whether to use TLS
+     * @param clusterMode Whether to use cluster mode
+     * @param shardCount Number of shards (default 3)
+     * @param replicaCount Number of replicas (default 1)
+     * @param loadModule Optional list of module paths to load
+     * @param addresses Optional list of existing cluster addresses
+     * @param tlsAuthClients Passes --tls-auth-clients to cluster_manager.py so the server rejects TLS
+     *     connections that do not present a valid client certificate.
+     * @param unixSocket Passes --unix-socket to cluster_manager.py, so each standalone server listens
+     *     only on a Unix domain socket and {@link #getNodesAddr()} returns the socket addresses.
+     */
+    public ValkeyCluster(
+            boolean tls,
+            boolean clusterMode,
+            int shardCount,
+            int replicaCount,
+            List<String> loadModule,
+            List<List<String>> addresses,
+            boolean tlsAuthClients,
+            boolean unixSocket)
+            throws IOException, InterruptedException {
 
         if (addresses != null && !addresses.isEmpty()) {
             initFromExistingCluster(addresses);
@@ -123,6 +150,10 @@ public class ValkeyCluster implements AutoCloseable {
 
             if (tlsAuthClients) {
                 command.add("--tls-auth-clients");
+            }
+
+            if (unixSocket) {
+                command.add("--unix-socket");
             }
 
             if (loadModule != null && !loadModule.isEmpty()) {
@@ -201,6 +232,14 @@ public class ValkeyCluster implements AutoCloseable {
                     }
                     this.nodesAddr.add(
                             NodeAddress.builder().host(hostPort[0]).port(Integer.parseInt(hostPort[1])).build());
+                }
+            }
+
+            // Printed after CLUSTER_NODES, whose ports only name the socket servers' folders.
+            if (line.startsWith("UNIX_SOCKETS=")) {
+                this.nodesAddr = new ArrayList<>();
+                for (String path : line.substring("UNIX_SOCKETS=".length()).split(",")) {
+                    this.nodesAddr.add(NodeAddress.builder().unixSocketPath(path).build());
                 }
             }
         }
