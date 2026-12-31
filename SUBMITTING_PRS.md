@@ -137,6 +137,27 @@ The repository uses two merge strategies depending on the context:
 
 When opening your PR, make sure you select the correct merge strategy. Most contributor PRs will use squash and merge.
 
+## Backporting Fixes
+
+New work always targets `main`. Each release line has a `release-X.Y` branch, cut from `main` when that release starts, and it only takes the fixes its next patch release needs.
+
+A fix is backported to the latest release line when it is a security fix, fixes a bug that breaks users (a crash, hang, data loss, wrong result, or regression from an earlier release), or is a CI or CD fix needed to release from that branch. Older release lines only get security fixes and the CI or CD fixes needed to release from them. Everything else stays on `main` and ships in the next minor release.
+
+The reviewer says in the review which release branches a fix needs. After the fix merges on `main`, its author opens one backport PR per release branch. If the author can't, a maintainer does it.
+
+To backport a fix, cherry-pick its commit on `main` onto a branch from the release branch:
+
+```bash
+git remote add upstream https://github.com/valkey-io/valkey-glide.git  # once
+git fetch upstream
+git checkout -b backport-<PR number>-release-X.Y upstream/release-X.Y
+git cherry-pick -x -s <commit on main>
+```
+
+Resolve any conflicts, run the affected tests, push the branch to your fork and open the PR against `release-X.Y`. Title it as described in [PR titles and release notes](#pr-titles-and-release-notes), and say in the description which conflicts you resolved, if any.
+
+A fix that lands on a release branch first, for example during release stabilization, is ported to `main` the same way: cherry-pick it with `-x` onto a branch from `main` and open the PR against `main`. To port several fixes in one PR, cherry-pick them onto the same branch in the order they landed on the release branch. That PR is the "Release branch into `main`" case in [Merge Strategies](#merge-strategies), so it gets a merge commit and each fix keeps its own commit. `main` only accepts signed commits, so sign each cherry-pick with `-S` as well.
+
 ## CI Checks
 
 After opening your PR, automated CI checks will run. Before requesting a review:

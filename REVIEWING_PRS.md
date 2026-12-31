@@ -48,6 +48,8 @@ The repository uses two merge strategies depending on the branch context:
 
 Most contributor PRs target `main` from a feature branch, so squash and merge is the typical path. The maintainer merging the PR will select the appropriate strategy.
 
+If the fix needs to reach a release line, say which `release-X.Y` branches in your review. See [Backporting Fixes](SUBMITTING_PRS.md#backporting-fixes) for which fixes qualify.
+
 ## Resolving Review Comments
 
 The original commenter is responsible for resolving their own review comments. This ensures the person who raised the feedback can verify that it has been adequately addressed or responded to before the conversation is marked as resolved.
