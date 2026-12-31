@@ -5,7 +5,9 @@
 //! This is a thin adapter that converts JNI types and delegates all logic
 //! to `glide_core::scope` for cross-language reuse.
 
-use crate::jni_client::{JVM, complete_callback, get_runtime};
+use crate::jni_client::{
+    JVM, complete_callback, get_runtime, spawn_command, starts_in_submission_order,
+};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
 use jni::sys::{jboolean, jint, jlong};
@@ -92,15 +94,17 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlideScopeResolver_glideScopeExe
         None => return -1,
     };
 
-    let runtime = get_runtime();
     let jvm = JVM.get().unwrap().clone();
     // The scope's parent id is its pooled client_id; marked before spawning so the
     // abandon monitor never sees the gap.
-    let blocking_guard = glide_core::scope::scope_parent_id(sid).and_then(|parent| {
+    let parent = glide_core::scope::scope_parent_id(sid);
+    let blocking_guard = parent.and_then(|parent| {
         glide_core::pool::track_scope_command_by_client(parent, &cmd_name, &args)
     });
+    // A scope's commands follow its parent client's setting.
+    let ordered = parent.is_some_and(starts_in_submission_order);
 
-    runtime.spawn(async move {
+    spawn_command(ordered, async move {
         let _blocking_guard = blocking_guard;
         let mut args = args;
         let result =

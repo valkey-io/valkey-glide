@@ -48,6 +48,27 @@ public abstract class AdvancedBaseClientConfiguration {
     private final Boolean tcpNoDelay;
 
     /**
+     * Controls whether the client starts its commands in the order they were submitted.
+     *
+     * <p>When true, commands that the client receives without waiting for earlier replies (for
+     * example futures issued back to back from one thread) start, and are sent, in the order they
+     * were submitted. This holds with one native runtime worker thread (the default) and while a node
+     * connection's request queue has room: a command that finds it full waits, and a later command
+     * that finds room is sent first. It costs throughput when the runtime worker is saturated.
+     *
+     * <p>A client created with {@code lazyConnect(true)} connects when its first command arrives;
+     * commands submitted while it is still connecting can start in any order. Wait for one command to
+     * complete before relying on the order.
+     *
+     * <p>When false, each command starts as soon as the runtime picks up its task, which can reorder
+     * commands submitted close together.
+     *
+     * <p>If not explicitly set, the {@code GLIDE_SUBMISSION_ORDER} environment variable decides, read
+     * when the client is created: {@code 1} turns it on; unset or any other value leaves it off.
+     */
+    private final Boolean submissionOrder;
+
+    /**
      * The interval in milliseconds between PubSub subscription reconciliation attempts.
      *
      * <p>The reconciliation process ensures that the client's desired subscriptions match the actual
