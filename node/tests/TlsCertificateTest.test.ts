@@ -17,7 +17,11 @@ import {
     Logger,
     ProtocolVersion,
 } from "../build-ts";
-import { IP_ADDRESS_V4, IP_ADDRESS_V6 } from "./Constants";
+import {
+    CLUSTER_START_TIMEOUT,
+    IP_ADDRESS_V4,
+    IP_ADDRESS_V6,
+} from "./Constants";
 import {
     assertConnected,
     getCaCertificateData,
@@ -26,7 +30,6 @@ import {
 } from "./TestUtilities";
 
 const TIMEOUT = 50000;
-const CLUSTER_CREATION_TIMEOUT = 120000; // Increased timeout for TLS cluster creation
 const TLS_REQUEST_TIMEOUT = 10000;
 
 const getTlsClientConfigurationOption = (addresses: [string, number][]) =>
@@ -83,7 +86,7 @@ describe.skip("TLS with custom certificates", () => {
 
         // Small delay to ensure cluster is fully ready after TLS setup
         await new Promise((resolve) => setTimeout(resolve, 1000));
-    }, CLUSTER_CREATION_TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterEach(async () => {
         if (standaloneClient) {

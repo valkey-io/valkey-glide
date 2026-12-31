@@ -40,6 +40,7 @@ import {
     waitFor,
 } from "./TestUtilities";
 import {
+    CLUSTER_START_TIMEOUT,
     IAM_TEST_CLUSTER_NAME,
     IAM_TEST_REGION_US_EAST_1,
     IAM_USERNAME,
@@ -121,7 +122,7 @@ describe("Auth tests", () => {
         managementClientCME = await GlideClusterClient.createClient({
             addresses: formatAddresses(cmeCluster.getAddresses()),
         });
-    }, 40000);
+    }, CLUSTER_START_TIMEOUT);
 
     const formatAddresses = (
         addresses: AddressEntry[],
@@ -720,7 +721,7 @@ describe("IAM Auth: Mock Credentials", () => {
                 await cluster.close();
             }
         },
-        TIMEOUT,
+        CLUSTER_START_TIMEOUT,
     );
 
     iamIt(
@@ -780,7 +781,7 @@ describe("IAM Auth: Mock Credentials", () => {
                 await cluster.close();
             }
         },
-        TIMEOUT,
+        CLUSTER_START_TIMEOUT,
     );
 
     iamIt(
@@ -1113,7 +1114,7 @@ describe("IAM Auth: Direct Custom Credential Providers", () => {
             true,
             IAM_TLS_CONFIG,
         );
-    }, TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterAll(async () => {
         await standaloneServer?.close();

@@ -18,6 +18,7 @@ import {
     GlideClusterClient,
     ProtocolVersion,
 } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     flushAndCloseClient,
     getClientConfigurationOption,
@@ -58,8 +59,7 @@ describe("ClientSideCache", () => {
                   getServerVersion,
               )
             : await ValkeyCluster.createCluster(true, 3, 1, getServerVersion);
-        // Use TIMEOUT to allow for cluster spin-up; not a behavioral change.
-    }, TIMEOUT);
+    }, CLUSTER_START_TIMEOUT);
 
     afterAll(async () => {
         await standaloneCluster.close();

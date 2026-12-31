@@ -8,14 +8,18 @@ use std::time::Duration;
 /// otherwise block the whole CI job indefinitely. This bounds every test the
 /// way glide-core's `#[timeout(...)]` attribute does.
 ///
-/// Overridable via `GLIDE_TEST_TIMEOUT_SECS` (default 120s — generous so it
-/// never false-trips under `llvm-cov` instrumentation, yet still catches a
-/// genuine hang, which is unbounded).
+/// Overridable via `GLIDE_TEST_TIMEOUT_SECS`. The default, 180s, is generous so
+/// it never false-trips under `llvm-cov` instrumentation, yet still catches a
+/// genuine hang, which is unbounded. It is also longer than the 120s
+/// `--cluster create` limit in `cluster_manager.py`
+/// (`CLUSTER_CREATE_TIMEOUT_SECONDS`), so a stuck create in a test that starts
+/// a `ClusterHarness` fails in the script, which reports the cause and stops
+/// its servers.
 pub fn test_timeout() -> Duration {
     let secs = std::env::var("GLIDE_TEST_TIMEOUT_SECS")
         .ok()
         .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(120);
+        .unwrap_or(180);
     Duration::from_secs(secs)
 }
 

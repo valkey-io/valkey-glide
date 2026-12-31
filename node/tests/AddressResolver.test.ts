@@ -5,6 +5,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "@jest/globals";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
 import { GlideClient, GlideClusterClient, ProtocolVersion } from "../build-ts";
+import { CLUSTER_START_TIMEOUT } from "./Constants";
 import {
     getClientConfigurationOption,
     getServerVersion,
@@ -36,7 +37,7 @@ describe("AddressResolver", () => {
                   getServerVersion,
               )
             : await ValkeyCluster.createCluster(true, 3, 1, getServerVersion);
-    }, 120000);
+    }, CLUSTER_START_TIMEOUT);
 
     afterAll(async () => {
         if (standaloneCluster) {
