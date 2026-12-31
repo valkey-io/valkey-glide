@@ -9,7 +9,7 @@ use glide_logger::{log_debug, log_error, log_trace, log_warn};
 use glide_telemetry::Telemetry;
 use redis::aio::{DisconnectNotifier, MultiplexedConnection};
 use redis::{
-    AddressResolver, GlideConnectionOptions, PushInfo, RedisConnectionInfo, RedisError,
+    AddressResolver, ErrorKind, GlideConnectionOptions, PushInfo, RedisConnectionInfo, RedisError,
     RedisResult, RetryStrategy,
 };
 use std::fmt;
@@ -131,6 +131,67 @@ struct ConnectionBackend {
     /// Optional handle to the reloaded mTLS certificate cache for refreshing the
     /// client TLS params before reconnection.
     cert_material_handle: Option<crate::tls_reload::CertReloadHandle>,
+    /// The server's reason for rejecting the last reconnect attempt's credentials (WRONGPASS,
+    /// NOAUTH), while the reconnect keeps trying. Waiting and new requests fail with it at once
+    /// instead of waiting for a connection that the same credentials cannot open. `None` while
+    /// connected, after an attempt that failed for another reason, and after a password update.
+    reconnect_rejection: Mutex<Option<String>>,
+    /// Set with `reconnect_rejection` and cleared when it is dropped, so a password update
+    /// skips the lock when nothing was recorded. It may stay set after a reconnect succeeds.
+    may_hold_rejection: AtomicBool,
+}
+
+impl ConnectionBackend {
+    /// Records why a reconnect attempt with `attempted` failed. A credentials rejection wakes the
+    /// requests waiting for the reconnect, so they fail with it; any other failure makes them wait
+    /// again. A rejection of credentials replaced during the attempt is not recorded.
+    fn note_failed_reconnect(&self, error: &RedisError, attempted: &redis::Client) {
+        let mut rejection = self.reconnect_rejection.lock().unwrap();
+        if !is_credentials_rejection(error) {
+            self.forget_reconnect_rejection(&mut rejection);
+            return;
+        }
+        let attempted = &attempted.get_connection_info().redis;
+        let current = self.get_backend_client();
+        let current = &current.get_connection_info().redis;
+        if attempted.password == current.password && attempted.username == current.username {
+            // Stored under the `connection_info` read guard, so a password update, which takes
+            // the write lock first, sees it.
+            self.may_hold_rejection.store(true, Ordering::Relaxed);
+            *rejection = Some(error.to_string());
+            self.connection_available_signal.set();
+        }
+    }
+
+    /// Drops a recorded rejection, so requests wait for the reconnect again.
+    fn forget_reconnect_rejection(&self, rejection: &mut Option<String>) {
+        self.may_hold_rejection.store(false, Ordering::Relaxed);
+        if rejection.take().is_some() && !self.client_dropped_flagged.load(Ordering::Relaxed) {
+            self.connection_available_signal.reset();
+        }
+    }
+
+    /// The error a request gets while the server rejects the reconnect's credentials.
+    fn reconnect_rejection_error(&self) -> Option<RedisError> {
+        let rejection = self.reconnect_rejection.lock().unwrap();
+        rejection.as_ref().map(|reason| {
+            RedisError::from((
+                ErrorKind::AuthenticationFailed,
+                "The server rejected the reconnect",
+                reason.clone(),
+            ))
+        })
+    }
+}
+
+/// Whether the server rejected the connection's credentials, which retrying with the same
+/// credentials cannot fix.
+fn is_credentials_rejection(error: &RedisError) -> bool {
+    if error.kind() == ErrorKind::AuthenticationFailed {
+        return true;
+    }
+    let text = error.to_string();
+    text.contains("NOAUTH") || text.contains("WRONGPASS")
 }
 
 /// State of the current connection. Allows the user to use a connection only when a reconnect isn't in progress or has failed.
@@ -352,11 +413,8 @@ async fn create_connection(
                 // Don't retry errors that won't resolve with retries
                 let is_permanent = matches!(
                     e.kind(),
-                    redis::ErrorKind::AuthenticationFailed
-                        | redis::ErrorKind::InvalidClientConfig
-                        | redis::ErrorKind::RESP3NotSupported
-                ) || e.to_string().contains("NOAUTH")
-                    || e.to_string().contains("WRONGPASS")
+                    redis::ErrorKind::InvalidClientConfig | redis::ErrorKind::RESP3NotSupported
+                ) || is_credentials_rejection(&e)
                     || e.is_tls_certificate_error();
                 if is_permanent {
                     RetryError::permanent(e)
@@ -483,6 +541,8 @@ impl ReconnectingConnection {
             kill_notify: Notify::new(),
             iam_token_handle,
             cert_material_handle,
+            reconnect_rejection: Mutex::new(None),
+            may_hold_rejection: AtomicBool::new(false),
         };
         create_connection(
             backend,
@@ -581,6 +641,11 @@ impl ReconnectingConnection {
                     "Client was closed while waiting for a connection",
                 )));
             }
+            if self.try_get_live().is_none()
+                && let Some(rejection) = self.inner.backend.reconnect_rejection_error()
+            {
+                return Err(rejection);
+            }
         }
     }
 
@@ -595,6 +660,9 @@ impl ReconnectingConnection {
             }
             if let Some(connection) = self.try_get_connection().await {
                 return Ok(connection);
+            }
+            if let Some(rejection) = self.inner.backend.reconnect_rejection_error() {
+                return Err(rejection);
             }
         }
     }
@@ -715,50 +783,57 @@ impl ReconnectingConnection {
                 // write into it, and so can `update_connection_password` while the loop runs.
                 let client = conn.backend.get_backend_client().clone();
 
-                if let Ok(connection) =
-                    get_multiplexed_connection(&client, &connection_options).await
-                {
-                    // `notify_waiters` stores no permit: register before the
-                    // dropped check, so a kill during the dial or probe is seen.
-                    let killed = conn.backend.kill_notify.notified();
-                    tokio::pin!(killed);
-                    killed.as_mut().enable();
-                    if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
-                        connection.kill();
-                        conn.backend.connection_available_signal.set();
-                        return;
-                    }
-                    let ping = redis::cmd("PING");
-                    let probe = tokio::select! {
-                        biased;
-                        _ = &mut killed => None,
-                        result = connection.send_packed_command(&ping) => Some(result),
-                    };
-                    match probe {
-                        Some(Err(_)) => connection.kill(),
-                        // `None` is killed mid-probe: the dropped check below closes it.
-                        None | Some(Ok(_)) => {
-                            {
-                                let mut guard = conn.state.lock().unwrap();
-                                // Under the lock `kill` takes after setting the flag, so a
-                                // kill that found `Reconnecting` is seen here.
-                                if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
-                                    drop(guard);
-                                    connection.kill();
-                                    conn.backend.connection_available_signal.set();
-                                    return;
-                                }
-                                log_debug("reconnect", "completed successfully");
-                                conn.backend.connection_available_signal.set();
-                                // Publish to the lock-free mirror in the same critical
-                                // section as the state.
-                                conn.live.store(Some(Arc::new(connection.clone())));
-                                *guard = ConnectionState::Connected(connection);
-                                // Under the lock, so a reconnect that starts right after
-                                // counts this connection out.
-                                conn.count_in();
-                            }
+                match get_multiplexed_connection(&client, &connection_options).await {
+                    Err(error) => conn.backend.note_failed_reconnect(&error, &client),
+                    Ok(connection) => {
+                        // `notify_waiters` stores no permit: register before the
+                        // dropped check, so a kill during the dial or probe is seen.
+                        let killed = conn.backend.kill_notify.notified();
+                        tokio::pin!(killed);
+                        killed.as_mut().enable();
+                        if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
+                            connection.kill();
+                            conn.backend.connection_available_signal.set();
                             return;
+                        }
+                        let ping = redis::cmd("PING");
+                        let probe = tokio::select! {
+                            biased;
+                            _ = &mut killed => None,
+                            result = connection.send_packed_command(&ping) => Some(result),
+                        };
+                        match probe {
+                            Some(Err(error)) => {
+                                // A server that requires credentials the client lacks accepts
+                                // the connection but answers NOAUTH.
+                                conn.backend.note_failed_reconnect(&error, &client);
+                                connection.kill();
+                            }
+                            // `None` is killed mid-probe: the dropped check below closes it.
+                            None | Some(Ok(_)) => {
+                                {
+                                    let mut guard = conn.state.lock().unwrap();
+                                    // Under the lock `kill` takes after setting the flag, so a
+                                    // kill that found `Reconnecting` is seen here.
+                                    if conn.backend.client_dropped_flagged.load(Ordering::Relaxed) {
+                                        drop(guard);
+                                        connection.kill();
+                                        conn.backend.connection_available_signal.set();
+                                        return;
+                                    }
+                                    log_debug("reconnect", "completed successfully");
+                                    *conn.backend.reconnect_rejection.lock().unwrap() = None;
+                                    conn.backend.connection_available_signal.set();
+                                    // Publish to the lock-free mirror in the same critical
+                                    // section as the state.
+                                    conn.live.store(Some(Arc::new(connection.clone())));
+                                    *guard = ConnectionState::Connected(connection);
+                                    // Under the lock, so a reconnect that starts right after
+                                    // counts this connection out.
+                                    conn.count_in();
+                                }
+                                return;
+                            }
                         }
                     }
                 }
@@ -795,14 +870,17 @@ impl ReconnectingConnection {
     }
 
     /// Updates the password that's saved inside connection_info, that will be used in case of disconnection from the server.
+    /// A rejection of the old password no longer applies, so requests wait for the reconnect again.
     pub(crate) fn update_connection_password(&self, new_password: Option<String>) {
-        let mut client = self
-            .inner
-            .backend
+        let backend = &self.inner.backend;
+        backend
             .connection_info
             .write()
-            .expect(WRITE_LOCK_ERR);
-        client.update_password(new_password);
+            .expect(WRITE_LOCK_ERR)
+            .update_password(new_password);
+        if backend.may_hold_rejection.load(Ordering::Relaxed) {
+            backend.forget_reconnect_rejection(&mut backend.reconnect_rejection.lock().unwrap());
+        }
     }
 
     /// Updates the database ID that's saved inside connection_info, that will be used in case of disconnection from the server.
@@ -991,5 +1069,43 @@ mod reconnect_ownership_tests {
             redials, 0,
             "the reconnect loop kept redialling after its last owner dropped"
         );
+    }
+}
+
+#[cfg(test)]
+mod reconnect_rejection_tests {
+    use super::*;
+
+    /// An attempt that the server rejected with a password that was replaced meanwhile says
+    /// nothing about the new password, so it records no rejection.
+    #[test]
+    fn test_rejection_of_a_replaced_password_is_not_recorded() {
+        let client = |password: &str| {
+            redis::Client::open(redis::ConnectionInfo {
+                addr: redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), 6379),
+                redis: RedisConnectionInfo {
+                    password: Some(password.to_string()),
+                    ..Default::default()
+                },
+            })
+            .unwrap()
+        };
+        let backend = ConnectionBackend {
+            connection_available_signal: ManualResetEvent::new(false),
+            connection_info: RwLock::new(client("new-password")),
+            client_dropped_flagged: AtomicBool::new(false),
+            kill_notify: Notify::new(),
+            iam_token_handle: None,
+            cert_material_handle: None,
+            reconnect_rejection: Mutex::new(None),
+            may_hold_rejection: AtomicBool::new(false),
+        };
+        let rejected = RedisError::from((
+            ErrorKind::AuthenticationFailed,
+            "Password authentication failed",
+        ));
+
+        backend.note_failed_reconnect(&rejected, &client("old-password"));
+        assert!(backend.reconnect_rejection_error().is_none());
     }
 }
