@@ -359,6 +359,33 @@ mod zero_copy {
         RedisError::from((ErrorKind::ParseError, "parse error", detail))
     }
 
+    /// Counts what the general paths handle, so tests can see the shortcuts
+    /// taken: a shortcut gives the same result as the general path, so its
+    /// output cannot tell them apart.
+    #[cfg(test)]
+    pub(super) mod general_path {
+        use std::cell::Cell;
+        use std::thread::LocalKey;
+
+        thread_local! {
+            /// Lines `line_int` parsed through `str::parse`.
+            pub(crate) static LINE_INT: Cell<usize> = const { Cell::new(0) };
+            /// Elements `scan_resume` handled in its main loop.
+            pub(crate) static SCAN: Cell<usize> = const { Cell::new(0) };
+            /// Calls to `parse_value`.
+            pub(crate) static PARSE: Cell<usize> = const { Cell::new(0) };
+        }
+
+        pub(crate) fn hit(counter: &'static LocalKey<Cell<usize>>) {
+            counter.with(|c| c.set(c.get() + 1));
+        }
+
+        /// The count since the last `take`.
+        pub(crate) fn take(counter: &'static LocalKey<Cell<usize>>) -> usize {
+            counter.with(|c| c.replace(0))
+        }
+    }
+
     /// Find the `\r\n`-terminated line starting at `pos`.
     /// Returns `(line_content_end, next_pos)` — content excludes the CRLF.
     ///
@@ -380,6 +407,14 @@ mod zero_copy {
     }
 
     fn line_int(buf: &[u8], start: usize, end: usize) -> RedisResult<i64> {
+        // A line of 1 to 18 ASCII digits always parses to the same value as the
+        // general path below (nothing to trim, no sign, no overflow).
+        let line = &buf[start..end];
+        if (1..=18).contains(&line.len()) && line.iter().all(u8::is_ascii_digit) {
+            return Ok(line.iter().fold(0i64, |n, &d| n * 10 + i64::from(d - b'0')));
+        }
+        #[cfg(test)]
+        general_path::hit(&general_path::LINE_INT);
         line_str(buf, start, end)?
             .trim()
             .parse::<i64>()
@@ -406,6 +441,33 @@ mod zero_copy {
     fn blob_size(size: i64) -> RedisResult<usize> {
         usize::try_from(size)
             .map_err(|_| parse_error("blob length exceeds platform limits".to_string()))
+    }
+
+    /// The `$<len>\r\n` header of a bulk string at `pos`, when it is the common
+    /// form: 1 to 9 ASCII digits then CRLF. Returns the payload's start and
+    /// length. Anything else (a negative or long length, garbage, a header
+    /// not yet complete) returns `None` and goes through the general path,
+    /// which handles it exactly as before.
+    #[inline(always)]
+    fn plain_bulk_header(buf: &[u8], pos: usize) -> Option<(usize, usize)> {
+        if buf.get(pos) != Some(&b'$') {
+            return None;
+        }
+        // At most 9 digits, so `n` cannot overflow even a 32-bit `usize`; a
+        // 10th digit then fails the CR check.
+        let mut i = pos + 1;
+        let mut n = 0usize;
+        while i <= pos + 9 {
+            match buf.get(i) {
+                Some(&b) if b.is_ascii_digit() => n = n * 10 + usize::from(b - b'0'),
+                _ => break,
+            }
+            i += 1;
+        }
+        if i == pos + 1 || buf.get(i) != Some(&b'\r') || buf.get(i + 1) != Some(&b'\n') {
+            return None;
+        }
+        Some((i + 2, n))
     }
 
     /// Resumable scan state, persisted across `decode` calls so bytes of an
@@ -509,6 +571,8 @@ mod zero_copy {
                 return Ok(None);
             }
             let b = buf[pos];
+            #[cfg(test)]
+            general_path::hit(&general_path::SCAN);
             // `depth` equals the recursion depth the old recursive
             // scanner would have had (root entry counts as depth 1).
             if matches!(b, b'*' | b'%' | b'|' | b'~' | b'>') && depth > MAX_RECURSE_DEPTH {
@@ -551,6 +615,20 @@ mod zero_copy {
                     }
                     *remaining -= 1;
                     st.pos = end;
+                    // Siblings that are complete plain bulk strings are skipped
+                    // here without going round the loop; anything else is left
+                    // to the general path above.
+                    while *remaining > 0 {
+                        let Some((start, len)) = plain_bulk_header(buf, st.pos) else {
+                            break;
+                        };
+                        let end = start + len + 2;
+                        if end > buf.len() || &buf[end - 2..end] != b"\r\n" {
+                            break;
+                        }
+                        *remaining -= 1;
+                        st.pos = end;
+                    }
                 }
                 // Aggregates: array, map, attribute, set, push.
                 b'*' | b'%' | b'|' | b'~' | b'>' => {
@@ -574,10 +652,25 @@ mod zero_copy {
         }
     }
 
+    /// The payload of a plain bulk string at `pos` (see [`plain_bulk_header`]),
+    /// moving `pos` past it; `None` leaves `pos` for [`parse_value`].
+    #[inline(always)]
+    fn plain_bulk(frame: &Bytes, pos: &mut usize) -> Option<Bytes> {
+        let (start, len) = plain_bulk_header(frame, *pos)?;
+        let end = start + len;
+        if end + 2 > frame.len() {
+            return None;
+        }
+        *pos = end + 2;
+        Some(frame.slice(start..end))
+    }
+
     /// Build a [`Value`] from a complete frame, slicing bulk-string payloads
     /// out of `frame` with zero copies. `scan_resume` must have validated the
     /// frame is complete; bounds are still checked defensively.
     pub(super) fn parse_value(frame: &Bytes, pos: &mut usize, depth: usize) -> RedisResult<Value> {
+        #[cfg(test)]
+        general_path::hit(&general_path::PARSE);
         let buf = &frame[..];
         if *pos >= buf.len() {
             return Err(parse_error("unexpected end of frame".to_string()));
@@ -690,7 +783,10 @@ mod zero_copy {
                     b'*' | b'~' => {
                         let mut items = Vec::with_capacity(n as usize);
                         for _ in 0..n {
-                            items.push(parse_value(frame, pos, depth + 1)?);
+                            match plain_bulk(frame, pos) {
+                                Some(b) => items.push(Value::BulkString(b)),
+                                None => items.push(parse_value(frame, pos, depth + 1)?),
+                            }
                         }
                         Ok(if b == b'*' {
                             Value::Array(items)
@@ -701,9 +797,14 @@ mod zero_copy {
                     b'%' => {
                         let mut items = Vec::with_capacity(n as usize);
                         for _ in 0..n {
-                            let k = parse_value(frame, pos, depth + 1)?;
-                            let v = parse_value(frame, pos, depth + 1)?;
-                            items.push((k, v));
+                            let k = match plain_bulk(frame, pos) {
+                                Some(b) => Value::BulkString(b),
+                                None => parse_value(frame, pos, depth + 1)?,
+                            };
+                            match plain_bulk(frame, pos) {
+                                Some(b) => items.push((k, Value::BulkString(b))),
+                                None => items.push((k, parse_value(frame, pos, depth + 1)?)),
+                            }
                         }
                         Ok(Value::Map(items))
                     }
@@ -2304,6 +2405,142 @@ mod tests {
             );
             assert!(bytes.is_empty(), "codec must consume the whole frame");
         }
+    }
+
+    #[cfg(feature = "aio")]
+    fn bulk(payload: &'static [u8]) -> Value {
+        Value::BulkString(bytes::Bytes::from_static(payload))
+    }
+
+    /// Decodes `wire`, which must hold exactly one frame, with the codec.
+    #[cfg(feature = "aio")]
+    fn decode_one(wire: &[u8]) -> RedisResult<Value> {
+        use tokio_util::codec::Decoder;
+        let mut bytes = bytes::BytesMut::from(wire);
+        let value = ValueCodec::default()
+            .decode(&mut bytes)?
+            .expect("a complete frame")?;
+        assert!(bytes.is_empty(), "codec must consume the whole frame");
+        Ok(value)
+    }
+
+    /// Bulk lengths the shortcuts do not take (a sign, spaces, too many
+    /// digits, a broken CRLF) decode as they always have, after a plain
+    /// sibling the shortcuts did take.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn bulk_lengths_the_shortcuts_decline_decode_as_before() {
+        let cases: &[(&[u8], Option<Value>)] = &[
+            (b"$ 3\r\nabc\r\n", Some(bulk(b"abc"))),
+            (b"$3 \r\nabc\r\n", Some(bulk(b"abc"))),
+            (b"$+3\r\nabc\r\n", Some(bulk(b"abc"))),
+            (b"$-1\r\n", Some(Value::Nil)),
+            (b"$0000000003\r\nabc\r\n", Some(bulk(b"abc"))),
+            (b"$0000000000000000003\r\nabc\r\n", Some(bulk(b"abc"))),
+            (b"$00000000000000000003\r\nabc\r\n", Some(bulk(b"abc"))),
+            (b"$9223372036854775808\r\nabc\r\n", None),
+            (b"$99999999999999999999\r\nabc\r\n", None),
+            (b"$\r\n\r\n", None),
+            (b"$x\r\n", None),
+            (b"$3\rXabc\r\n", None),
+            (b"$3X\nabc\r\n", None),
+            (b"$3\r\nabcXY", None),
+            (b"$2\r\nabc\r\n", None),
+        ];
+        for (element, expected) in cases {
+            let wire = [&b"*2\r\n$1\r\na\r\n"[..], element].concat();
+            let decoded = decode_one(&wire);
+            let label = String::from_utf8_lossy(element);
+            match expected {
+                Some(value) => assert_eq!(
+                    decoded.expect(&label),
+                    Value::Array(vec![bulk(b"a"), value.clone()]),
+                    "{label}"
+                ),
+                None => assert_eq!(
+                    decoded.expect_err(&label).kind(),
+                    ErrorKind::ParseError,
+                    "{label}"
+                ),
+            }
+        }
+    }
+
+    /// `line_int` folds a line of plain digits itself, without `str::parse`.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn line_int_folds_plain_digits_itself() {
+        use super::zero_copy::general_path::{take, LINE_INT};
+        take(&LINE_INT);
+        assert_eq!(
+            decode_one(b"*1\r\n$3\r\nabc\r\n").unwrap(),
+            Value::Array(vec![bulk(b"abc")])
+        );
+        assert_eq!(take(&LINE_INT), 0);
+    }
+
+    /// The scan skips the plain bulk strings that follow one in its inner
+    /// loop: its main loop handles only the array header and the first
+    /// element.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn scan_skips_plain_bulk_siblings_in_its_inner_loop() {
+        use super::zero_copy::general_path::{take, SCAN};
+        use super::zero_copy::{scan_resume, ScanState, Scanned};
+        let wire = b"*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n";
+        take(&SCAN);
+        assert_eq!(
+            scan_resume(wire, &mut ScanState::default()).unwrap(),
+            Some(Scanned::Complete(wire.len()))
+        );
+        assert_eq!(take(&SCAN), 2);
+    }
+
+    /// `parse_value` slices the plain bulk strings of an array or a set
+    /// itself, without a call per element.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn parse_value_slices_plain_bulk_items_of_arrays_and_sets() {
+        use super::zero_copy::general_path::{take, PARSE};
+        use super::zero_copy::parse_value;
+        let items = vec![bulk(b"a"), bulk(b"b"), bulk(b"c")];
+        let cases: [(&[u8], Value); 2] = [
+            (
+                b"*3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n",
+                Value::Array(items.clone()),
+            ),
+            (
+                b"~3\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n",
+                Value::Set(items),
+            ),
+        ];
+        for (wire, expected) in cases {
+            let frame = bytes::Bytes::from_static(wire);
+            let mut pos = 0;
+            take(&PARSE);
+            assert_eq!(parse_value(&frame, &mut pos, 1).unwrap(), expected);
+            assert_eq!(pos, wire.len());
+            assert_eq!(take(&PARSE), 1, "{expected:?}");
+        }
+    }
+
+    /// `parse_value` slices the plain bulk keys and values of a map itself,
+    /// without a call per key or value.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn parse_value_slices_plain_bulk_keys_and_values_of_maps() {
+        use super::zero_copy::general_path::{take, PARSE};
+        use super::zero_copy::parse_value;
+        let wire = b"%2\r\n$1\r\na\r\n$1\r\nb\r\n$1\r\nc\r\n$1\r\nd\r\n";
+        let frame = bytes::Bytes::from_static(wire);
+        let mut pos = 0;
+        take(&PARSE);
+        assert_eq!(
+            parse_value(&frame, &mut pos, 1).unwrap(),
+            Value::Map(vec![(bulk(b"a"), bulk(b"b")), (bulk(b"c"), bulk(b"d"))])
+        );
+        assert_eq!(pos, wire.len());
+        assert_eq!(take(&PARSE), 1);
     }
 }
 
