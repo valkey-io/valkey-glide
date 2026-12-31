@@ -6,7 +6,7 @@ use glide_core::client::{MonitorClient, MonitorLine, MonitorLineCallback, NodeAd
 use glide_core::cluster_scan_container::get_cluster_scan_cursor;
 use glide_core::compression::process_command_args_for_compression;
 use glide_core::connection_request;
-use glide_core::errors::{RequestErrorType, error_message, error_type};
+use glide_core::errors::{error_message, error_type};
 use glide_core::otel_db_semantics::{set_db_attributes, set_db_batch_attributes};
 use glide_core::worker_pool::socket_listener_pool_size;
 use glide_core::{
@@ -2652,7 +2652,12 @@ pub fn init(level: Option<Level>, file_name: Option<String>) -> Level {
 /// With `string_decoder`, a bulk string that is valid UTF-8 becomes a JS string, as in
 /// `resp_value_to_js`. One that is not valid UTF-8 becomes a `Buffer` instead of an error, so a
 /// binary pub/sub message is delivered and not dropped. Other values convert as usual.
-fn push_item_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Result<Unknown<'a>> {
+fn push_item_to_js<'a>(
+    val: Value,
+    js_env: &'a Env,
+    string_decoder: bool,
+    set_error_class: &SetErrorClass<'a>,
+) -> Result<Unknown<'a>> {
     match val {
         Value::BulkString(data) if string_decoder => match std::str::from_utf8(data.as_ref()) {
             Ok(str) => js_env
@@ -2662,11 +2667,20 @@ fn push_item_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Res
                 BufferSlice::from_data(js_env, redis::bytes_into_vec(data))?.into_unknown(js_env)
             }
         },
-        other => resp_value_to_js(other, js_env, string_decoder),
+        other => resp_value_to_js(other, js_env, string_decoder, set_error_class),
     }
 }
 
-fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Result<Unknown<'a>> {
+/// The JS function (`setErrorClass` in `BaseClient.ts`) that gives an error nested in a reply the
+/// class a top-level error with its `RequestErrorType` code gets, and returns it.
+type SetErrorClass<'a> = Function<'a, FnArgs<(Object<'a>, i32)>, Unknown<'a>>;
+
+fn resp_value_to_js<'a>(
+    val: Value,
+    js_env: &'a Env,
+    string_decoder: bool,
+    set_error_class: &SetErrorClass<'a>,
+) -> Result<Unknown<'a>> {
     match val {
         Value::Nil => Null.into_unknown(js_env),
         Value::SimpleString(str) => {
@@ -2702,7 +2716,7 @@ fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Re
             for (index, item) in array.into_iter().enumerate() {
                 js_array_view.set_element(
                     index as u32,
-                    resp_value_to_js(item, js_env, string_decoder)?,
+                    resp_value_to_js(item, js_env, string_decoder, set_error_class)?,
                 )?;
             }
             js_array_view.into_unknown(js_env)
@@ -2714,8 +2728,14 @@ fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Re
             let mut js_array = js_env.create_array(map.len() as u32)?;
             for (idx, (key, value)) in (0_u32..).zip(map) {
                 let mut obj = Object::new(js_env)?;
-                obj.set_named_property("key", resp_value_to_js(key, js_env, string_decoder)?)?;
-                obj.set_named_property("value", resp_value_to_js(value, js_env, string_decoder)?)?;
+                obj.set_named_property(
+                    "key",
+                    resp_value_to_js(key, js_env, string_decoder, set_error_class)?,
+                )?;
+                obj.set_named_property(
+                    "value",
+                    resp_value_to_js(value, js_env, string_decoder, set_error_class)?,
+                )?;
                 js_array.set_element(idx, obj)?;
             }
             js_array.into_unknown(js_env)
@@ -2752,17 +2772,22 @@ fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Re
             for (index, item) in array.into_iter().enumerate() {
                 js_array_view.set_element(
                     index as u32,
-                    resp_value_to_js(item, js_env, string_decoder)?,
+                    resp_value_to_js(item, js_env, string_decoder, set_error_class)?,
                 )?;
             }
             js_array_view.into_unknown(js_env)
         }
         Value::Attribute { data, attributes } => {
             let mut obj = Object::new(js_env)?;
-            let value = resp_value_to_js(*data, js_env, string_decoder)?;
+            let value = resp_value_to_js(*data, js_env, string_decoder, set_error_class)?;
             obj.set_named_property("value", value)?;
 
-            let value = resp_value_to_js(Value::Map(attributes), js_env, string_decoder)?;
+            let value = resp_value_to_js(
+                Value::Map(attributes),
+                js_env,
+                string_decoder,
+                set_error_class,
+            )?;
             obj.set_named_property("attributes", value)?;
 
             obj.into_unknown(js_env)
@@ -2772,22 +2797,15 @@ fn resp_value_to_js<'a>(val: Value, js_env: &'a Env, string_decoder: bool) -> Re
             obj.set_named_property("kind", format!("{kind:?}"))?;
             let js_array_view = data
                 .into_iter()
-                .map(|item| push_item_to_js(item, js_env, string_decoder))
+                .map(|item| push_item_to_js(item, js_env, string_decoder, set_error_class))
                 .collect::<Result<Vec<_>, _>>()?;
             obj.set_named_property("values", js_array_view)?;
             obj.into_unknown(js_env)
         }
         Value::ServerError(error) => {
             let error = error.into();
-            let name = match error_type(&error) {
-                RequestErrorType::Timeout => "TimeoutError",
-                RequestErrorType::Disconnect => "ConnectionError",
-                _ => "RequestError",
-            };
-            let err = Error::new(Status::Ok, error_message(&error));
-            let mut js_error = js_env.create_error(err)?;
-            js_error.set_named_property("name", name)?;
-            js_error.into_unknown(js_env)
+            let js_error = js_env.create_error(Error::new(Status::Ok, error_message(&error)))?;
+            set_error_class.call(FnArgs::from((js_error, error_type(&error) as i32)))
         }
     }
 }
@@ -2807,6 +2825,8 @@ pub fn value_from_pointer<'a>(
     js_env: &'a Env,
     pointer_number: i64,
     string_decoder: bool,
+    #[napi(ts_arg_type = "(error: Error, errorType: number) => Error")]
+    set_error_class: SetErrorClass<'a>,
 ) -> Result<Unknown<'a>> {
     if pointer_number == 0 {
         return Err(napi::Error::new(
@@ -2815,7 +2835,7 @@ pub fn value_from_pointer<'a>(
         ));
     }
     let value = unsafe { Box::from_raw(pointer_number as *mut Value) };
-    resp_value_to_js(*value, js_env, string_decoder)
+    resp_value_to_js(*value, js_env, string_decoder, &set_error_class)
 }
 
 #[napi(
@@ -2826,6 +2846,8 @@ pub fn value_from_split_pointer<'a>(
     high_bits: u32,
     low_bits: u32,
     string_decoder: bool,
+    #[napi(ts_arg_type = "(error: Error, errorType: number) => Error")]
+    set_error_class: SetErrorClass<'a>,
 ) -> Result<Unknown<'a>> {
     let mut bytes = [0_u8; 8];
     (&mut bytes[..4])
@@ -2842,7 +2864,7 @@ pub fn value_from_split_pointer<'a>(
         ));
     }
     let value = unsafe { Box::from_raw(pointer as *mut Value) };
-    resp_value_to_js(*value, js_env, string_decoder)
+    resp_value_to_js(*value, js_env, string_decoder, &set_error_class)
 }
 
 // Split a pointer into [low, high] u32 pair for testing utilities.

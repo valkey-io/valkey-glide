@@ -8,7 +8,7 @@ from datetime import date, timedelta
 from typing import List, Optional, Union, cast
 
 import pytest
-from glide_shared import RequestError, TimeoutError
+from glide_shared import ExecAbortError, RequestError, TimeoutError
 from glide_shared.commands.batch import (
     BaseBatch,
     Batch,
@@ -989,6 +989,24 @@ class TestSyncBatch:
         )
         yield cluster
         del cluster
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_batch_error_entry_has_the_class_of_its_code(
+        self, glide_sync_client: TGlideClient
+    ):
+        # A pipeline that sends MULTI, a command the server rejects and EXEC gets
+        # the server's EXECABORT as its last entry.
+        key = get_random_string(10)
+        batch = Batch(is_atomic=False)
+        batch.custom_command(["MULTI"])
+        batch.custom_command(["SET", key])
+        batch.custom_command(["EXEC"])
+
+        result = exec_batch(glide_sync_client, batch, raise_on_error=False)
+
+        assert result is not None
+        assert isinstance(result[2], ExecAbortError), repr(result[2])
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

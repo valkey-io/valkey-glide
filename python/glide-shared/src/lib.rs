@@ -32,23 +32,45 @@ struct PyClassPtr(*mut ffi::PyObject);
 unsafe impl Sync for PyClassPtr {}
 unsafe impl Send for PyClassPtr {}
 
-static REQUEST_ERROR_CLASS: std::sync::OnceLock<PyClassPtr> = std::sync::OnceLock::new();
 static GET_REQUEST_ERROR_CLASS: std::sync::OnceLock<PyClassPtr> = std::sync::OnceLock::new();
+
+/// The class of each `RequestErrorType` code below this is looked up once. It is above every code
+/// glide-core sends, so a new code needs no change here.
+const CACHED_ERROR_TYPES: usize = 16;
+static ERROR_CLASS_BY_TYPE: [std::sync::OnceLock<PyClassPtr>; CACHED_ERROR_TYPES] =
+    [const { std::sync::OnceLock::new() }; CACHED_ERROR_TYPES];
 
 /// The exception class for glide-core's `RequestErrorType` `error_type` (an error node's
 /// `int_value`), from `glide_shared.exceptions.get_request_error_class`, the mapping top-level
-/// errors use. Returns a new reference, or null with no Python error set.
+/// errors use. A known code's class is cached, which saves a Python call for each nested
+/// error. Returns a new reference, or null with no Python error set.
 unsafe fn request_error_class(error_type: i64) -> *mut ffi::PyObject {
     unsafe {
-        // `Unspecified` (0), the type of every nested error outside partial results, maps to
-        // RequestError; the cached class saves a Python call for each of those errors.
-        if error_type == 0 {
-            let cls = get_exceptions_attr(&REQUEST_ERROR_CLASS, c"RequestError");
-            if !cls.is_null() {
-                ffi::Py_INCREF(cls);
-            }
-            return cls;
+        let Some(cache) = usize::try_from(error_type)
+            .ok()
+            .and_then(|index| ERROR_CLASS_BY_TYPE.get(index))
+        else {
+            return lookup_request_error_class(error_type);
+        };
+        if let Some(cached) = cache.get() {
+            ffi::Py_INCREF(cached.0);
+            return cached.0;
         }
+        // Not `get_or_init`: the lookup runs Python code, which can let another thread take
+        // the GIL and then wait on this cache while holding it. A failed lookup is not cached.
+        let cls = lookup_request_error_class(error_type);
+        if !cls.is_null() && cache.set(PyClassPtr(cls)).is_ok() {
+            // The cache keeps its own reference for the life of the process.
+            ffi::Py_INCREF(cls);
+        }
+        cls
+    }
+}
+
+/// Calls `get_request_error_class(error_type)`. Returns a new reference, or null with no Python
+/// error set.
+unsafe fn lookup_request_error_class(error_type: i64) -> *mut ffi::PyObject {
+    unsafe {
         let lookup = get_exceptions_attr(&GET_REQUEST_ERROR_CLASS, c"get_request_error_class");
         if lookup.is_null() {
             return std::ptr::null_mut();

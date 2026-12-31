@@ -25,11 +25,13 @@ import {
     ConfigurationError,
     ConnectionError,
     Decoder,
+    ExecAbortError,
     FlushMode,
     FunctionRestorePolicy,
     GlideClient,
     GlideClientConfiguration,
     GlideRecord,
+    GlideReturnType,
     GlideString,
     InfoOptions,
     ListDirection,
@@ -744,6 +746,35 @@ describe("GlideClient", () => {
             expectedRes.push(["select(0)", "OK"]);
 
             validateBatchResponse(result, expectedRes);
+            client.close();
+        },
+    );
+
+    it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
+        "errors nested in a batch reply have the class of their code_%p",
+        async (protocol) => {
+            client = await GlideClient.createClient(
+                getClientConfigurationOption(cluster.getAddresses(), protocol),
+            );
+            const key = getRandomKey();
+            // A pipeline of two MULTI ... EXEC blocks: the first EXEC's reply holds
+            // the WRONGTYPE error of its LPUSH, and the second EXEC gets EXECABORT
+            // because the server rejected a queued command.
+            const batch = new Batch(false)
+                .customCommand(["MULTI"])
+                .customCommand(["SET", key, "value"])
+                .customCommand(["LPUSH", key, "element"])
+                .customCommand(["EXEC"])
+                .customCommand(["MULTI"])
+                .customCommand(["SET", key])
+                .customCommand(["EXEC"]);
+
+            const result = await client.exec(batch, false);
+
+            expect((result?.[3] as GlideReturnType[])[1]).toBeInstanceOf(
+                RequestError,
+            );
+            expect(result?.[6]).toBeInstanceOf(ExecAbortError);
             client.close();
         },
     );

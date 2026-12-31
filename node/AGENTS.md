@@ -36,7 +36,7 @@ This is the Node.js/TypeScript client binding for Valkey GLIDE, providing both s
 5. Response is pushed to a per-client `ResponseBuffer` (parking_lot mutex-protected `Vec<CommandResponse>`)
 6. If the buffer was empty, a `ThreadsafeFunction` wake callback fires to JS (one wake per batch, not per response)
 7. JS `handleResponsesAvailable` calls `clientHandle.drainResponses()` to get all pending `CommandResponse` objects
-8. For responses with value pointers, JS calls `valueFromSplitPointer(high, low, stringDecoder)` to reclaim and decode the `redis::Value`
+8. For responses with value pointers, JS calls `valueFromSplitPointer(high, low, stringDecoder, setErrorClass)` to reclaim and decode the `redis::Value`; the native layer passes each error nested in the reply to `setErrorClass` with its error code
 
 Other NAPI entry points: `sendBatch`, `invokeScript`, `clusterScan`, `updateConnectionPassword`, `refreshIamToken`, plus the pool/scope surface in `rust-client/src/pool.rs` (`createPool`, `poolTryAcquire`, `poolAcquireBlocking`, `poolRelease`, `scopeTryAcquire`, `scopeExecute`, …) exposed on the TS side via `src/ClientPool.ts` / `src/IsolatedScope.ts`.
 

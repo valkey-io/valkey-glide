@@ -19,7 +19,6 @@ import {
     PubSubMsg,
     convertGlideRecordToRecord,
     isGlideRecord,
-    restoreErrorPrototype,
 } from "./BaseClient";
 import { RequestError } from "./Errors";
 import { ClusterBatch } from "./Batch";
@@ -1242,9 +1241,7 @@ export class GlideClusterClient extends BaseClient {
             false,
             true,
         );
-        const result = convertGlideRecordToRecord(res);
-        Object.values(result).forEach(restoreErrorPrototype);
-        return result;
+        return convertGlideRecordToRecord(res);
     }
 
     /**

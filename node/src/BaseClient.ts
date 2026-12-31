@@ -1615,22 +1615,16 @@ type WritePromiseOptions =
 
 /**
  * @internal
- * Errors inside a reply come from the native layer as plain `Error` objects
- * whose `name` is the GLIDE error class. Gives such an error that class's
- * prototype, so `instanceof` checks work. Other values are left as they are.
+ * Gives an error found inside a reply, such as a failed batch entry or a node's
+ * entry in partial results, the class {@link getRequestErrorClass} picks for the
+ * core's `RequestErrorType` code, as a top-level error gets. The native layer
+ * calls it for each such error, at any depth, and returns what it returns.
  */
-export function restoreErrorPrototype(value: unknown): void {
-    // Compare by name: the native `Error` can come from another realm (e.g. jest's VM).
-    const error = value as Error | undefined;
-    if (error?.constructor?.name !== "Error") return;
-
-    if (error.name === "TimeoutError") {
-        Object.setPrototypeOf(error, TimeoutError.prototype);
-    } else if (error.name === "ConnectionError") {
-        Object.setPrototypeOf(error, ConnectionError.prototype);
-    } else if (error.name === "RequestError") {
-        Object.setPrototypeOf(error, RequestError.prototype);
-    }
+export function setErrorClass(error: Error, errorType: number): Error {
+    return Object.setPrototypeOf(
+        error,
+        getRequestErrorClass(errorType).prototype,
+    ) as Error;
 }
 
 /**
@@ -1904,6 +1898,7 @@ export class BaseClient {
                         response.respPointerHigh,
                         response.respPointerLow,
                         decoder === Decoder.String,
+                        setErrorClass,
                     ),
                 );
             } catch (err: unknown) {
@@ -1994,16 +1989,7 @@ export class BaseClient {
         }
 
         // Batch commands
-        return this.sendBatch<T>(command, options, isAtomic, raiseOnError).then(
-            (result: T) => {
-                // Patch error prototypes in batch results.
-                if (Array.isArray(result)) {
-                    result.forEach(restoreErrorPrototype);
-                }
-
-                return result;
-            },
-        );
+        return this.sendBatch<T>(command, options, isAtomic, raiseOnError);
     }
 
     /**
@@ -2544,11 +2530,13 @@ export class BaseClient {
                     ? (valueFromPointer(
                           responsePointer,
                           isStringDecoder,
+                          setErrorClass,
                       ) as Record<string, unknown>)
                     : (valueFromSplitPointer(
                           responsePointer.high,
                           responsePointer.low,
                           isStringDecoder,
+                          setErrorClass,
                       ) as Record<string, unknown>);
 
             const messageKind = nextPushNotificationValue["kind"];
