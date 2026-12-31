@@ -2,6 +2,7 @@ import json
 import os
 import random
 import string
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
@@ -17,6 +18,7 @@ from typing import (
     Mapping,
     Optional,
     Set,
+    Tuple,
     TypeVar,
     Union,
     cast,
@@ -127,6 +129,23 @@ ClusterPubSubChannelModes = GlideClusterClientConfiguration.PubSubChannelModes
 StandalonePubSubChannelModes = GlideClientConfiguration.PubSubChannelModes
 
 version_str = ""
+
+
+@contextmanager
+def caught_unraisable() -> Iterator[List[Tuple[type, str]]]:
+    """Collects the type and message of each exception that reaches
+    sys.unraisablehook in the block, such as a warning a finalizer raises under
+    an "error" warnings filter. It keeps the message rather than the exception,
+    which would create a reference cycle."""
+    caught: List[Tuple[type, str]] = []
+    previous = sys.unraisablehook
+    sys.unraisablehook = lambda unraisable: caught.append(
+        (unraisable.exc_type, str(unraisable.exc_value))
+    )
+    try:
+        yield caught
+    finally:
+        sys.unraisablehook = previous
 
 
 def is_single_response(response: T, single_res: T) -> bool:

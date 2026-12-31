@@ -142,6 +142,7 @@ from tests.utils.utils import (
     assert_memory_stats_fields,
     assert_responses_in,
     build_client_side_cache,
+    caught_unraisable,
     check_function_list_response,
     check_function_stats_response,
     check_if_server_version_lt,
@@ -227,12 +228,20 @@ class TestGlideClients:
         pipe_client_id = client._pipe_client_id
         # Under "error" the warning raises inside the finalizer and reaches
         # sys.unraisablehook, so only the closed connection proves it still ran.
-        with warnings.catch_warnings(record=True) as caught:
+        with (
+            caught_unraisable() as unraisable,
+            warnings.catch_warnings(record=True) as caught,
+        ):
             warnings.simplefilter(resource_warning_filter, ResourceWarning)
             del client
             gc.collect()
         if resource_warning_filter == "always":
             assert any(issubclass(w.category, ResourceWarning) for w in caught)
+        else:
+            assert any(
+                exc_type is ResourceWarning and "GlideClient" in message
+                for exc_type, message in unraisable
+            )
         assert pipe_client_id not in _client_registry
         await wait_for(
             dropped_client_gone,
@@ -389,7 +398,7 @@ class TestGlideClients:
             temp_client = await create_client(request, cluster_mode=False)
             if await check_if_server_version_lt(temp_client, "9.0.0"):
                 await temp_client.close()
-                return pytest.mark.skip(
+                pytest.skip(
                     reason="Database ID selection in cluster mode requires Valkey >= 9.0.0"
                 )
             await temp_client.close()
@@ -408,7 +417,7 @@ class TestGlideClients:
             temp_client = await create_client(request, cluster_mode=False)
             if await check_if_server_version_lt(temp_client, "9.0.0"):
                 await temp_client.close()
-                return pytest.mark.skip(
+                pytest.skip(
                     reason="Database ID selection in cluster mode requires Valkey >= 9.0.0"
                 )
             await temp_client.close()
@@ -1107,7 +1116,7 @@ class TestCommands:
     async def test_select(self, glide_client: GlideClient, cluster_mode):
         if cluster_mode:
             if await check_if_server_version_lt(glide_client, "9.0.0"):
-                return pytest.mark.skip(
+                pytest.skip(
                     reason="Database ID selection in cluster mode requires Valkey >= 9.0.0"
                 )
 
@@ -1126,7 +1135,7 @@ class TestCommands:
     async def test_move(self, glide_client: TGlideClient, cluster_mode):
         if cluster_mode:
             if await check_if_server_version_lt(glide_client, "9.0.0"):
-                return pytest.mark.skip(
+                pytest.skip(
                     reason="Database ID selection in cluster mode requires Valkey >= 9.0.0"
                 )
 
@@ -5530,9 +5539,7 @@ class TestCommands:
         if isinstance(
             glide_client, GlideClusterClient
         ) and await check_if_server_version_lt(glide_client, "8.0.0"):
-            return pytest.mark.skip(
-                reason="Valkey version required in cluster mode>= 8.0.0"
-            )
+            pytest.skip(reason="Valkey version required in cluster mode>= 8.0.0")
         key = "{user}" + get_random_string(10)
         store = "{user}" + get_random_string(10)
         user_key1, user_key2, user_key3, user_key4, user_key5 = (

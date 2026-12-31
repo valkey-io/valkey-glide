@@ -370,7 +370,7 @@ class TestGlideClients:
     def test_sync_select(self, glide_sync_client: GlideClient, cluster_mode):
         if cluster_mode:
             if sync_check_if_server_version_lt(glide_sync_client, "9.0.0"):
-                return pytest.mark.skip(
+                pytest.skip(
                     reason="Database ID selection in cluster mode requires Valkey >= 9.0.0"
                 )
 

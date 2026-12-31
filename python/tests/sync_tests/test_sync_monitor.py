@@ -15,7 +15,11 @@ from glide_shared.config import (
 from glide_sync import MonitorClient
 
 from tests.sync_tests.conftest import create_sync_client
-from tests.utils.utils import create_sync_client_config, sync_wait_for
+from tests.utils.utils import (
+    caught_unraisable,
+    create_sync_client_config,
+    sync_wait_for,
+)
 
 
 def _client_list_contains_monitor(client_list: bytes, expected_lib_name: str) -> bool:
@@ -130,7 +134,10 @@ class TestMonitorSync:
             # Under "error" the warning raises inside the finalizer and goes to
             # sys.unraisablehook, so only the closed connection shows the close
             # still ran.
-            with warnings.catch_warnings(record=True) as caught:
+            with (
+                caught_unraisable() as unraisable,
+                warnings.catch_warnings(record=True) as caught,
+            ):
                 warnings.simplefilter(resource_warning_filter, ResourceWarning)
                 sync_wait_for(
                     _dropped_is_collected, "The dropped monitor was never collected"
@@ -140,6 +147,11 @@ class TestMonitorSync:
                     issubclass(w.category, ResourceWarning)
                     and "MonitorClient" in str(w.message)
                     for w in caught
+                )
+            else:
+                assert any(
+                    exc_type is ResourceWarning and "MonitorClient" in message
+                    for exc_type, message in unraisable
                 )
             sync_wait_for(
                 _monitor_is_gone,

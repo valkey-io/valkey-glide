@@ -799,10 +799,11 @@ class TestBatch:
         value = get_random_string(10)
 
         transaction: Union[Transaction, ClusterTransaction]
-        if isinstance(glide_client, GlideClient):
-            transaction = Transaction()
-        else:
-            transaction = ClusterTransaction()
+        with pytest.warns(DeprecationWarning, match=r"Batch\(is_atomic=True\)"):
+            if isinstance(glide_client, GlideClient):
+                transaction = Transaction()
+            else:
+                transaction = ClusterTransaction()
 
         assert transaction.is_atomic is True
 
