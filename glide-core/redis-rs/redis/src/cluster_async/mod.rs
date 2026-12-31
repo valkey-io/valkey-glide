@@ -6168,7 +6168,9 @@ where
             topology_values,
             curr_retry,
             tls_mode,
-            num_of_nodes_to_query,
+            // Count the nodes actually queried, which can be fewer than requested:
+            // refreshing from one seed address queries one node.
+            topology_join_results.len(),
             read_from_replicas,
             address_resolver.as_ref().map(Arc::as_ref),
         ),
