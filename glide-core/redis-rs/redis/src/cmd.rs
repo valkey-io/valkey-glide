@@ -59,11 +59,9 @@ pub struct Cmd {
     /// (and discards) the extra reply; set it only for commands sent there, never in a
     /// pipeline.
     asking: bool,
-    /// Whether this is a blocking command (e.g. XREAD BLOCK, BLPOP). When true,
-    /// the response-wait warning in the multiplexed connection is suppressed for
-    /// waits that are within the blocking window, because long waits are expected
-    /// and not indicative of a slow connection.
-    is_blocking: bool,
+    /// Per-dispatch flags, packed into one byte to keep `Cmd` within 104 bytes:
+    /// see [`Cmd::set_is_blocking`] and [`Cmd::set_keep_nested_errors`].
+    dispatch_flags: u8,
     /// Whether glide-core's graph hook builds and decodes this command: set only
     /// for typed graph calls, never for a raw `GRAPH.*` command. Batches and
     /// scoped connections refuse a marked command.
@@ -99,7 +97,7 @@ impl Clone for Cmd {
             span: self.span.clone(),
             is_fenced: self.is_fenced,
             asking: self.asking,
-            is_blocking: self.is_blocking,
+            dispatch_flags: self.dispatch_flags,
             is_typed_graph_call: self.is_typed_graph_call,
             response_timeout: self.response_timeout,
             allow_partial_results: self.allow_partial_results,
@@ -566,7 +564,7 @@ impl Cmd {
             span: None,
             is_fenced: false,
             asking: false,
-            is_blocking: false,
+            dispatch_flags: 0,
             is_typed_graph_call: false,
             response_timeout: None,
             allow_partial_results: false,
@@ -587,7 +585,7 @@ impl Cmd {
             span: None,
             is_fenced: false,
             asking: false,
-            is_blocking: false,
+            dispatch_flags: 0,
             is_typed_graph_call: false,
             response_timeout: None,
             allow_partial_results: false,
@@ -1015,14 +1013,44 @@ impl Cmd {
     /// for these commands to avoid spurious noise.
     #[inline]
     pub fn set_is_blocking(&mut self, blocking: bool) -> &mut Cmd {
-        self.is_blocking = blocking;
+        self.set_dispatch_flag(Self::BLOCKING, blocking);
         self
     }
 
     /// Check whether this command is a blocking command.
     #[inline]
     pub fn is_blocking(&self) -> bool {
-        self.is_blocking
+        self.dispatch_flags & Self::BLOCKING != 0
+    }
+
+    const BLOCKING: u8 = 1;
+    const KEEP_NESTED_ERRORS: u8 = 1 << 1;
+
+    #[inline]
+    fn set_dispatch_flag(&mut self, flag: u8, enabled: bool) {
+        if enabled {
+            self.dispatch_flags |= flag;
+        } else {
+            self.dispatch_flags &= !flag;
+        }
+    }
+
+    /// Return this command's reply as is, instead of turning a reply that holds
+    /// a server error into that error. A top-level error then arrives as
+    /// `Ok(Value::ServerError)`. Only a single command sent with
+    /// `MultiplexedConnection::send_packed_command` honours it, not a fenced one
+    /// or a pipeline. glide-core sets it on a raw `EXEC` whose queued commands it
+    /// matches to their replies.
+    #[inline]
+    pub fn set_keep_nested_errors(&mut self, keep: bool) -> &mut Cmd {
+        self.set_dispatch_flag(Self::KEEP_NESTED_ERRORS, keep);
+        self
+    }
+
+    /// See [`Cmd::set_keep_nested_errors`].
+    #[inline]
+    pub fn keeps_nested_errors(&self) -> bool {
+        self.dispatch_flags & Self::KEEP_NESTED_ERRORS != 0
     }
 
     /// Mark this command as a typed graph call, which glide-core's graph hook
@@ -1303,6 +1331,20 @@ mod tests {
 
         cmd.set_is_blocking(false);
         assert!(!cmd.is_blocking());
+    }
+
+    #[test]
+    fn test_dispatch_flags_are_independent_and_cloned() {
+        for mut cmd in [Cmd::new(), Cmd::with_capacity(2, 8)] {
+            assert!(!cmd.keeps_nested_errors());
+            cmd.set_is_blocking(true).set_keep_nested_errors(true);
+            let mut cloned = cmd.clone();
+            assert!(cloned.is_blocking() && cloned.keeps_nested_errors());
+            cloned.set_is_blocking(false);
+            assert!(cloned.keeps_nested_errors());
+            cmd.set_keep_nested_errors(false);
+            assert!(cmd.is_blocking());
+        }
     }
 
     #[test]

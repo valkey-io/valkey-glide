@@ -579,6 +579,9 @@ pub struct ClientShared {
     // `defer_reauth`; the scope path also defers RESP2 subscribed mode, which is out
     // of contract for a pooled client (see `reset_connection_state`).
     multi_active: Arc<AtomicBool>,
+    // The connection-state commands a raw MULTI queued, recorded from EXEC's
+    // reply instead of their QUEUED one (#8354).
+    queued_state_changes: std::sync::Mutex<QueuedStateChanges>,
     // Whether this client is in cluster mode (immutable).
     is_cluster: bool,
     // Whether this client is in read-only mode (immutable).
@@ -609,6 +612,61 @@ pub struct ClientShared {
     // outside those layers. Unused by IAM clients, whose scopes read the token
     // manager.
     credentials: credentials::CredentialsHandle,
+}
+
+/// A raw transaction's queued connection-state commands (`SELECT`, `CLIENT
+/// SETNAME`, `AUTH`, `HELLO`). The server applies one only if `EXEC` runs it,
+/// so it is recorded from its `EXEC` reply, not from its `QUEUED` one (#8354).
+#[derive(Debug, Default)]
+struct QueuedStateChanges {
+    /// Commands answered `QUEUED` since the transaction opened: the position in
+    /// the `EXEC` reply of the next one.
+    queued: usize,
+    /// The connection-state commands among them, with their positions.
+    pending: Vec<(usize, Cmd)>,
+}
+
+impl ClientShared {
+    fn lock_queued_state_changes(&self) -> std::sync::MutexGuard<'_, QueuedStateChanges> {
+        self.queued_state_changes
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+/// Whether a command ends a raw transaction whatever its reply. `RESET` runs at
+/// once, even in a `MULTI`.
+fn ends_raw_transaction(name: &[u8]) -> bool {
+    matches!(name, b"EXEC" | b"DISCARD" | b"RESET")
+}
+
+/// Clears the raw transaction's log unless disarmed once the reply of the
+/// `EXEC`, `DISCARD` or `RESET` that ends it has been tracked. If the call is
+/// dropped, times out or loses its connection, the server still ends the
+/// transaction (or the connection already did), so nothing is left for the
+/// next transaction's `EXEC` to match.
+struct ClearQueuedUnlessAnswered(Option<Arc<ClientShared>>);
+
+impl ClearQueuedUnlessAnswered {
+    fn new(shared: &Arc<ClientShared>) -> Self {
+        Self(Some(Arc::clone(shared)))
+    }
+
+    /// Disarms the guard when the reply was tracked, and clears the log now
+    /// when it wasn't.
+    fn resolve(mut self, answered: bool) {
+        if answered {
+            self.0 = None;
+        }
+    }
+}
+
+impl Drop for ClearQueuedUnlessAnswered {
+    fn drop(&mut self) {
+        if let Some(shared) = self.0.take() {
+            *shared.lock_queued_state_changes() = Default::default();
+        }
+    }
 }
 
 /// Where the borrow's WATCHes may be, for the release UNWATCH.
@@ -1818,8 +1876,12 @@ impl Client {
         }
 
         // Post-hooks: only the connection-state commands carry a `Client` clone
-        // (see `needs_post_hook`); the checks themselves are unchanged.
-        if let Some(mut self_clone) = self_clone {
+        // (see `needs_post_hook`); the checks themselves are unchanged. A command
+        // a raw MULTI queued is recorded from the EXEC reply instead
+        // (`track_queued_state_change`).
+        if let Some(mut self_clone) = self_clone
+            && !Self::is_queued(&value)
+        {
             if self_clone.is_client_set_name_command(cmd) {
                 self_clone.handle_client_set_name_command(cmd).await?;
             }
@@ -2006,7 +2068,7 @@ impl Client {
             .await?
             .reserve(self)?;
         let cmd_name = CmdName::of(cmd);
-        self.dispatch(permit, cmd, cmd_name, routing).await
+        self.dispatch(permit, cmd, &cmd_name, routing).await
     }
 
     /// Ungated dispatch: everything `send_command` does after the borrow gate. The
@@ -2058,13 +2120,121 @@ impl Client {
         // The request-timeout lookup in `dispatch` refuses only blocking and WAIT
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());
-        let result = self.dispatch(permit, cmd, cmd_name, routing).await;
+        let name = name_bytes(&cmd_name);
+        // A raw EXEC keeps the errors in its reply, so each queued
+        // connection-state command is matched to its own reply, even one whose
+        // QUEUED reply is read after the EXEC is sent. Set on every dispatch and
+        // cleared after it, so a `Cmd` sent again doesn't keep it.
+        let keeps_exec_replies = name == b"EXEC";
+        cmd.set_keep_nested_errors(keeps_exec_replies);
+        let clear_unless_answered =
+            ends_raw_transaction(name).then(|| ClearQueuedUnlessAnswered::new(&self.shared));
+        let mut result = self.dispatch(permit, cmd, &cmd_name, routing).await;
         if let (Some(was_active), Err(err)) = (multi_was_active, &result)
             && err.is_server_reply()
         {
             self.multi_active.store(was_active, Ordering::Release);
         }
+        let pending = self.track_queued_state_change(name, cmd, result.as_ref().ok());
+        if let Some(guard) = clear_unless_answered {
+            guard.resolve(result.is_ok());
+        }
+        if let Some(pending) = pending
+            && let Ok(Value::Array(replies)) = &result
+            && let Some(db) = self.record_exec_state_changes(pending, replies).await
+        {
+            self.apply_batch_db_change(db).await;
+        }
+        if keeps_exec_replies {
+            cmd.set_keep_nested_errors(false);
+            result = result.and_then(Value::extract_error);
+        }
         result
+    }
+
+    /// Follow a raw transaction from one command's reply (#8354); `name` is the
+    /// command's `Routable::command()` bytes and `reply` is `None` when the
+    /// command failed. A connection-state command answered `QUEUED` is kept with
+    /// its position. `EXEC` returns the kept commands when its reply is an array
+    /// with one reply per queued command. `MULTI`, `DISCARD` and `RESET` (which
+    /// runs at once, even in a `MULTI`) drop them. When one of `EXEC`, `DISCARD`
+    /// or `RESET` gets no reply to track, `ClearQueuedUnlessAnswered` drops
+    /// them instead. Assumes one raw transaction at a time on the connection, as
+    /// `multi_active` does.
+    ///
+    /// Positions follow the order replies are tracked, which is the server's
+    /// order only while the transaction's commands are awaited one at a time.
+    fn track_queued_state_change(
+        &self,
+        name: &[u8],
+        cmd: &Cmd,
+        reply: Option<&Value>,
+    ) -> Option<Vec<(usize, Cmd)>> {
+        // EXEC ends the transaction whatever its outcome.
+        if name == b"EXEC" {
+            let log = std::mem::take(&mut *self.lock_queued_state_changes());
+            let Some(Value::Array(replies)) = reply else {
+                return None;
+            };
+            if log.pending.is_empty() {
+                return None;
+            }
+            // A count that differs means the log missed a queued command (one
+            // that timed out, or sent concurrently), so the positions can't be
+            // trusted and nothing is recorded.
+            if log.queued != replies.len() {
+                log_warn(
+                    "track_queued_state_change",
+                    format!(
+                        "EXEC returned {} replies for {} commands seen queued, so the SELECT, CLIENT SETNAME, AUTH or HELLO it ran are not recorded",
+                        replies.len(),
+                        log.queued
+                    ),
+                );
+                return None;
+            }
+            return Some(log.pending);
+        }
+        let reply = reply?;
+        // Only a plain reply: scanning every map reply would cost every command.
+        if Self::is_queued(reply) {
+            let mut log = self.lock_queued_state_changes();
+            let position = log.queued;
+            log.queued += 1;
+            if needs_post_hook(name) {
+                // Without the in-flight slot (cluster) and span the command
+                // carries, which the log would otherwise hold until EXEC.
+                let mut kept = cmd.clone();
+                kept.clear_inflight_tracker();
+                kept.set_span(None);
+                log.pending.push((position, kept));
+            }
+        } else if !matches!(reply, Value::ServerError(_))
+            && matches!(name, b"MULTI" | b"DISCARD" | b"RESET")
+        {
+            *self.lock_queued_state_changes() = Default::default();
+        }
+        None
+    }
+
+    /// Record what a raw `EXEC` ran from `track_queued_state_change`'s commands,
+    /// each with its reply in the `EXEC` array, as a batch's replies are. Returns
+    /// the database the last recorded `SELECT` moved the connection to, for the
+    /// caller to apply with `apply_batch_db_change`.
+    async fn record_exec_state_changes(
+        &mut self,
+        pending: Vec<(usize, Cmd)>,
+        replies: &[Value],
+    ) -> Option<u32> {
+        let mut last_database = None;
+        for (position, cmd) in pending {
+            let db = self.selected_database(&cmd);
+            last_database = self
+                .apply_connection_state_change(&cmd, &replies[position], db)
+                .await
+                .or(last_database);
+        }
+        last_database
     }
 
     /// Send `cmd` with the client and in-flight slot in `permit`.
@@ -2079,11 +2249,11 @@ impl Client {
         &'a mut self,
         permit: DispatchPermit,
         cmd: &'a mut Cmd,
-        cmd_name: Option<CmdName>,
+        cmd_name: &'a Option<CmdName>,
         mut routing: Option<RoutingInfo>,
     ) -> RedisResult<Value> {
         let (client, slot) = permit.into_parts();
-        let name = name_bytes(&cmd_name);
+        let name = name_bytes(cmd_name);
         let request_timeout = get_request_timeout_named(cmd, name, self.request_timeout)?;
 
         // Log at debug level when inflight usage crosses a 10% threshold.
@@ -2452,6 +2622,9 @@ impl Client {
         // waits past its threshold — mirrors the multiplexed path (see
         // `set_is_blocking` above in `send_command`).
         cmd_to_send.set_is_blocking(is_blocking_command(cmd));
+        // `send_command` sets this flag on a raw `EXEC` for its own use, and it
+        // stays on the caller's `Cmd` if the call's future is dropped mid-send.
+        cmd_to_send.set_keep_nested_errors(false);
 
         // Send with timeout
         let raw_value = match request_timeout {
@@ -3032,8 +3205,11 @@ impl Client {
             // earlier (as a command or in a batch) and not yet closed must queue this
             // batch, so it also pins this batch to the primary.
             let multi_open = self.multi_active.load(Ordering::Acquire);
+            let mut ends_transaction = false;
             for (index, cmd) in pipeline.cmd_iter().enumerate() {
-                self.track_transaction_state(name_bytes(&CmdName::of(cmd)));
+                let name = CmdName::of(cmd);
+                self.track_transaction_state(name_bytes(&name));
+                ends_transaction |= ends_raw_transaction(name_bytes(&name));
                 self.track_unresettable(cmd);
                 // A batch may split across nodes, so its WATCH target is unknown,
                 // unless the batch routing may send it to a replica. Unlike a single
@@ -3070,6 +3246,8 @@ impl Client {
                 )));
             }
 
+            let clear_unless_answered =
+                ends_transaction.then(|| ClearQueuedUnlessAnswered::new(&self.shared));
             let raw_values = run_with_timeout(
                 Some(to_duration(pipeline_timeout, self.request_timeout)),
                 async move {
@@ -3119,6 +3297,9 @@ impl Client {
             if let Ok(values) = &raw_values {
                 self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
                     .await;
+            }
+            if let Some(guard) = clear_unless_answered {
+                guard.resolve(raw_values.is_ok());
             }
             let result = raw_values.and_then(|values| {
                 Client::convert_pipeline_values_to_expected_types(
@@ -4329,6 +4510,7 @@ impl Client {
                     pool_discarded: Arc::new(AtomicBool::new(false)),
                     iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                     multi_active: Arc::new(AtomicBool::new(false)),
+                    queued_state_changes: Default::default(),
                     is_cluster: request.cluster_mode_enabled,
                     read_only: request.read_only,
                     search_coordinator: request.search_coordinator,
@@ -4614,8 +4796,10 @@ impl Client {
             {
                 return discard_result.map(|_| ());
             }
-            // The reset isn't tracked, so close the re-AUTH defer here.
+            // The reset isn't tracked, so close the re-AUTH defer and the queued
+            // state changes here.
             self.multi_active.store(false, Ordering::Release);
+            *self.lock_queued_state_changes() = Default::default();
             // The aggregate keeps only the first node's error, so a sibling's
             // "without MULTI" can mask a real one from the node holding the MULTI.
             // Every node must answer PONG: QUEUED means a MULTI is still open.
@@ -4964,10 +5148,8 @@ impl Client {
             .cmd_iter()
             .enumerate()
             .filter_map(|(idx, cmd)| {
-                if self.is_select_command(cmd) {
-                    self.extract_database_id_from_select(cmd)
-                        .ok()
-                        .map(|db| (idx, db as u32))
+                if let Some(db) = self.selected_database(cmd) {
+                    Some((idx, db))
                 } else if self.is_reset_command(cmd) {
                     Some((idx, 0))
                 } else {
@@ -4977,10 +5159,23 @@ impl Client {
             .collect()
     }
 
+    /// The database a `SELECT` moves the connection to; `None` for any other
+    /// command or an index that doesn't parse.
+    fn selected_database(&self, cmd: &Cmd) -> Option<u32> {
+        if !self.is_select_command(cmd) {
+            return None;
+        }
+        self.extract_database_id_from_select(cmd)
+            .ok()
+            .map(|db| db as u32)
+    }
+
     /// Apply each successful connection-state command from a batch in execution
     /// order. `values` are the raw replies, one per command (a transaction's are
     /// the unpacked `EXEC` array), read before `raise_on_error` conversion, so a
     /// later command error does not hide state changes the server already applied.
+    /// An `EXEC` in the batch records what its raw transaction ran
+    /// (`record_exec_state_changes`).
     ///
     /// A batch that fails as a whole (a timeout, or a reply nested deeper than the
     /// parser's limit) has no replies to read, so a `SELECT`, `RESET`, `AUTH`,
@@ -4999,54 +5194,86 @@ impl Client {
     ) {
         let mut last_database = None;
         for (idx, cmd) in pipeline.cmd_iter().enumerate() {
-            if !needs_post_hook(name_bytes(&CmdName::of(cmd))) {
-                continue;
-            }
             let Some(reply) = values.get(idx) else {
                 continue;
             };
-            if self.is_reset_command(cmd) && Self::batch_reset_reply_applied(reply) {
-                if let Err(error) = self.handle_reset_command().await {
-                    log_warn(
-                        "apply_batch_connection_state_changes",
-                        format!("failed to handle batch RESET: {error}"),
-                    );
-                }
-                last_database = Some(0);
-            } else if self.is_select_command(cmd)
-                && matches!(reply, Value::Okay)
-                && let Some((_, db)) = db_changes.iter().find(|(change_idx, _)| *change_idx == idx)
+            let name = CmdName::of(cmd);
+            let name = name_bytes(&name);
+            // A batch sent into a raw transaction keeps the queued positions
+            // right, and an EXEC in it records what the transaction ran.
+            if let Some(pending) = self.track_queued_state_change(name, cmd, Some(reply))
+                && let Value::Array(replies) = reply
             {
-                last_database = Some(*db);
-            } else if self.is_hello_command(cmd) && Self::batch_hello_reply_applied(reply) {
-                if let Err(error) = self.handle_hello_command(cmd).await {
-                    log_warn(
-                        "apply_batch_connection_state_changes",
-                        format!("failed to handle batch HELLO: {error}"),
-                    );
-                }
-            } else if self.is_auth_command(cmd) && matches!(reply, Value::Okay) {
-                if let Err(error) = self.handle_auth_command(cmd).await {
-                    log_warn(
-                        "apply_batch_connection_state_changes",
-                        format!("failed to handle batch AUTH: {error}"),
-                    );
-                }
-            } else if self.is_client_set_name_command(cmd)
-                && matches!(reply, Value::Okay)
-                && let Err(error) = self.handle_client_set_name_command(cmd).await
-            {
-                log_warn(
-                    "apply_batch_connection_state_changes",
-                    format!("failed to handle batch CLIENT SETNAME: {error}"),
-                );
+                last_database = self
+                    .record_exec_state_changes(pending, replies)
+                    .await
+                    .or(last_database);
             }
+            if !needs_post_hook(name) {
+                continue;
+            }
+            let db = db_changes
+                .iter()
+                .find(|(change_idx, _)| *change_idx == idx)
+                .map(|(_, db)| *db);
+            last_database = self
+                .apply_connection_state_change(cmd, reply, db)
+                .await
+                .or(last_database);
         }
         // The primary has already executed the batch. Replicas need only its
         // final database, even when it includes several successful changes.
         if let Some(db) = last_database {
             self.apply_batch_db_change(db).await;
         }
+    }
+
+    /// Record one connection-state command of a batch or a raw `EXEC` when its
+    /// reply shows the server applied it. Returns the database a `SELECT` (`db`
+    /// is its index) or a `RESET` moved the connection to; the caller applies the
+    /// last one (`apply_batch_db_change`).
+    async fn apply_connection_state_change(
+        &mut self,
+        cmd: &Cmd,
+        reply: &Value,
+        db: Option<u32>,
+    ) -> Option<u32> {
+        if self.is_reset_command(cmd) && Self::batch_reset_reply_applied(reply) {
+            if let Err(error) = self.handle_reset_command().await {
+                log_warn(
+                    "apply_batch_connection_state_changes",
+                    format!("failed to handle batch RESET: {error}"),
+                );
+            }
+            return Some(0);
+        }
+        if self.is_select_command(cmd) && matches!(reply, Value::Okay) {
+            return db;
+        }
+        if self.is_hello_command(cmd) && Self::batch_hello_reply_applied(reply) {
+            if let Err(error) = self.handle_hello_command(cmd).await {
+                log_warn(
+                    "apply_batch_connection_state_changes",
+                    format!("failed to handle batch HELLO: {error}"),
+                );
+            }
+        } else if self.is_auth_command(cmd) && matches!(reply, Value::Okay) {
+            if let Err(error) = self.handle_auth_command(cmd).await {
+                log_warn(
+                    "apply_batch_connection_state_changes",
+                    format!("failed to handle batch AUTH: {error}"),
+                );
+            }
+        } else if self.is_client_set_name_command(cmd)
+            && matches!(reply, Value::Okay)
+            && let Err(error) = self.handle_client_set_name_command(cmd).await
+        {
+            log_warn(
+                "apply_batch_connection_state_changes",
+                format!("failed to handle batch CLIENT SETNAME: {error}"),
+            );
+        }
+        None
     }
 
     /// Record a batch `SELECT` or `RESET`'s db, mirroring the single-command
@@ -5087,12 +5314,14 @@ impl Client {
     /// Whether any node answered QUEUED, in a reply from `ResponsePolicy::Special`:
     /// a map of node address to reply (a single reply is checked as is).
     fn queued_on_any_node(reply: &Value) -> bool {
-        let queued =
-            |value: &Value| matches!(value, Value::SimpleString(status) if status == "QUEUED");
         match reply {
-            Value::Map(replies) => replies.iter().any(|(_, value)| queued(value)),
-            other => queued(other),
+            Value::Map(replies) => replies.iter().any(|(_, value)| Self::is_queued(value)),
+            other => Self::is_queued(other),
         }
+    }
+
+    fn is_queued(reply: &Value) -> bool {
+        matches!(reply, Value::SimpleString(status) if status == "QUEUED")
     }
 
     /// Reconcile per-borrow IAM authentication on the first command after a borrow.
@@ -5324,6 +5553,7 @@ impl Client {
                 pool_discarded: Arc::new(AtomicBool::new(false)),
                 iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                 multi_active: Arc::new(AtomicBool::new(false)),
+                queued_state_changes: Default::default(),
                 is_cluster: false,
                 read_only: false,
                 search_coordinator: false,
@@ -5414,6 +5644,7 @@ pub fn create_test_glide_client() -> Client {
             pool_discarded: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
             multi_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            queued_state_changes: Default::default(),
             is_cluster: false,
             read_only: false,
             search_coordinator: false,
@@ -6730,6 +6961,7 @@ mod tests {
                 pool_discarded: Arc::new(AtomicBool::new(false)),
                 iam_reconcile_lock: Arc::new(tokio::sync::Mutex::new(())),
                 multi_active: Arc::new(AtomicBool::new(false)),
+                queued_state_changes: Default::default(),
                 is_cluster: false,
                 read_only: false,
                 search_coordinator: false,
@@ -7256,6 +7488,71 @@ mod tests {
                 "{cmd:?}"
             );
         }
+    }
+
+    /// Feeds one command and its reply to `track_queued_state_change`, as
+    /// `send_command_ungated` does (`None` for an error reply).
+    fn track_queued(
+        client: &Client,
+        args: &[&str],
+        reply: Option<redis::Value>,
+    ) -> Option<Vec<(usize, Cmd)>> {
+        let mut cmd = Cmd::new();
+        for arg in args {
+            cmd.arg(*arg);
+        }
+        let name = super::CmdName::of(&cmd);
+        client.track_queued_state_change(super::name_bytes(&name), &cmd, reply.as_ref())
+    }
+
+    fn queued() -> redis::Value {
+        redis::Value::SimpleString("QUEUED".into())
+    }
+
+    /// A transaction that ends without EXEC drops what it queued, so the next
+    /// transaction's EXEC returns only its own commands, at their own positions.
+    #[rstest::rstest]
+    #[case::multi(&["MULTI"], redis::Value::Okay)]
+    #[case::discard(&["DISCARD"], redis::Value::Okay)]
+    #[case::reset(&["RESET"], redis::Value::SimpleString("RESET".into()))]
+    fn queued_state_changes_end_with_the_transaction(
+        #[case] end: &[&str],
+        #[case] reply: redis::Value,
+    ) {
+        let client = create_test_client();
+        track_queued(&client, &["SELECT", "5"], Some(queued()));
+        track_queued(&client, end, Some(reply));
+        track_queued(&client, &["MULTI"], Some(redis::Value::Okay));
+        track_queued(&client, &["SELECT", "6"], Some(queued()));
+        let kept = track_queued(
+            &client,
+            &["EXEC"],
+            Some(redis::Value::Array(vec![redis::Value::Okay])),
+        )
+        .expect("EXEC returns the command it ran");
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].0, 0);
+        assert_eq!(kept[0].1.arg_idx(1), Some(&b"6"[..]));
+    }
+
+    /// An EXEC whose reply isn't one reply per queued command records nothing
+    /// and drops the queued commands: an abort, a WATCH abort, a count that
+    /// doesn't match.
+    #[rstest::rstest]
+    #[case::exec_abort(Some(redis::Value::ServerError(redis::ServerError::ExtensionError {
+        code: "EXECABORT".into(),
+        detail: None,
+    })))]
+    #[case::watch_abort(Some(redis::Value::Nil))]
+    #[case::count_mismatch(Some(redis::Value::Array(vec![redis::Value::Okay, redis::Value::Okay])))]
+    #[case::failed(None)]
+    fn exec_without_a_reply_per_queued_command_records_nothing(
+        #[case] reply: Option<redis::Value>,
+    ) {
+        let client = create_test_client();
+        track_queued(&client, &["SELECT", "5"], Some(queued()));
+        assert!(track_queued(&client, &["EXEC"], reply).is_none());
+        assert!(client.lock_queued_state_changes().pending.is_empty());
     }
 
     /// `track_transaction_state` must set `multi_active` on MULTI and clear it on
@@ -8889,7 +9186,7 @@ mod tests {
         cmd.arg("key").arg("value");
         permit.attach_slot_to(&mut cmd);
         let name = super::CmdName::of(&cmd);
-        let reply = client.dispatch(permit, &mut cmd, name, None).await;
+        let reply = client.dispatch(permit, &mut cmd, &name, None).await;
         assert_eq!(reply, Ok(redis::Value::Okay));
         assert_eq!(client.available_inflight_count(), limit - 1);
         drop(cmd);
@@ -8946,7 +9243,7 @@ mod tests {
         let mut sent = redis::cmd("SET");
         sent.arg("key").arg("value");
         let sent_name = super::CmdName::of(&sent);
-        let reply = client.dispatch(permit, &mut sent, sent_name, None).await;
+        let reply = client.dispatch(permit, &mut sent, &sent_name, None).await;
         assert_eq!(reply, Ok(redis::Value::Okay));
     }
 

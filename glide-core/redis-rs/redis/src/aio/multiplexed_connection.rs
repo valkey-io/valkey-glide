@@ -277,6 +277,9 @@ struct InFlight {
     fenced_result: Option<RedisResult<Value>>,
     /// The request was written after `ASKING`, whose reply comes first and is discarded.
     asking: bool,
+    /// A single command's reply is returned as is, errors nested in it included
+    /// (`Cmd::set_keep_nested_errors`).
+    keep_nested_errors: bool,
 }
 
 // A single message sent through the pipeline
@@ -288,6 +291,7 @@ struct PipelineMessage<S> {
     is_transaction: bool,
     is_fenced: bool,
     asking: bool,
+    keep_nested_errors: bool,
 }
 
 /// Wrapper around a `Stream + Sink` where each item sent through the `Sink` results in one or more
@@ -526,10 +530,12 @@ where
 
         match &mut entry.response_aggregate {
             ResponseAggregate::SingleCommand => {
-                entry
-                    .output
-                    .send(result.and_then(|v| v.extract_error()))
-                    .ok();
+                let result = if entry.keep_nested_errors {
+                    result
+                } else {
+                    result.and_then(|v| v.extract_error())
+                };
+                entry.output.send(result).ok();
             }
             ResponseAggregate::Pipeline {
                 expected_response_count,
@@ -716,6 +722,7 @@ where
             is_transaction,
             is_fenced,
             asking,
+            keep_nested_errors,
         }: PipelineMessage<SinkItem>,
     ) -> Result<(), Self::Error> {
         // A message was pulled from the channel into the sink, so a channel slot
@@ -770,6 +777,7 @@ where
                     is_fenced,
                     fenced_result: None,
                     asking,
+                    keep_nested_errors,
                 };
 
                 // TODO #7666: Stop a request that never gets a reply (e.g. an empty command)
@@ -939,8 +947,17 @@ where
         is_fenced: bool,
         is_blocking: bool,
     ) -> RedisResult<Value> {
-        self.send_recv(item, None, timeout, true, is_fenced, is_blocking, false)
-            .await
+        self.send_recv(
+            item,
+            None,
+            timeout,
+            true,
+            is_fenced,
+            is_blocking,
+            false,
+            false,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -955,6 +972,8 @@ where
         is_blocking: bool,
         // The input starts with `ASKING`, whose reply is discarded.
         asking: bool,
+        // A single command's reply keeps its nested errors.
+        keep_nested_errors: bool,
     ) -> Result<Value, RedisError> {
         let (sender, receiver) = oneshot::channel();
 
@@ -1040,6 +1059,7 @@ where
             is_transaction: is_atomic,
             is_fenced,
             asking,
+            keep_nested_errors,
         });
         let send_elapsed = send_start.elapsed();
         let send_warn_threshold = std::cmp::min(timeout / 4, std::time::Duration::from_millis(500));
@@ -1322,6 +1342,7 @@ impl MultiplexedConnection {
                 cmd.is_fenced(),
                 cmd.is_blocking(),
                 cmd.is_asking(),
+                cmd.keeps_nested_errors(),
             )
             .await;
         if self.protocol != ProtocolVersion::RESP2 {
@@ -1362,6 +1383,7 @@ impl MultiplexedConnection {
                 false,
                 false,
                 cmd.is_asking(),
+                false,
             )
             .await;
 
@@ -2110,6 +2132,7 @@ mod tests {
                 is_transaction: false,
                 is_fenced: false,
                 asking: false,
+                keep_nested_errors: false,
             });
             (
                 sink,
