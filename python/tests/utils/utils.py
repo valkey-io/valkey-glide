@@ -435,6 +435,58 @@ def sync_wait_for(
     raise TimeoutError(failure)
 
 
+async def wait_for_function_stats(
+    glide_client: Any,
+    lib_count: int,
+    function_count: int,
+    timeout: float = _WAIT_FOR_TIMEOUT_SEC,
+) -> None:
+    """Polls FUNCTION STATS until every node reports the expected library and function counts."""
+    expected = {
+        b"LUA": {b"libraries_count": lib_count, b"functions_count": function_count}
+    }
+
+    async def _condition() -> bool:
+        response = await glide_client.function_stats()
+        return bool(response) and all(
+            cast(TFunctionStatsSingleNodeResponse, node_response).get(b"engines")
+            == expected
+            for node_response in response.values()
+        )
+
+    await wait_for(
+        _condition,
+        f"Timed out waiting for all nodes to report libraries_count={lib_count}, functions_count={function_count}",
+        timeout=timeout,
+    )
+
+
+def sync_wait_for_function_stats(
+    glide_sync_client: Any,
+    lib_count: int,
+    function_count: int,
+    timeout: float = _WAIT_FOR_TIMEOUT_SEC,
+) -> None:
+    """Polls FUNCTION STATS until every node reports the expected library and function counts."""
+    expected = {
+        b"LUA": {b"libraries_count": lib_count, b"functions_count": function_count}
+    }
+
+    def _condition() -> bool:
+        response = glide_sync_client.function_stats()
+        return bool(response) and all(
+            cast(TFunctionStatsSingleNodeResponse, node_response).get(b"engines")
+            == expected
+            for node_response in response.values()
+        )
+
+    sync_wait_for(
+        _condition,
+        f"Timed out waiting for all nodes to report libraries_count={lib_count}, functions_count={function_count}",
+        timeout=timeout,
+    )
+
+
 def assert_unix_socket_client(client_info: object) -> str:
     """Asserts that a CLIENT INFO reply flags the connection as a Unix socket (`U`)."""
     text = client_info.decode() if isinstance(client_info, bytes) else str(client_info)

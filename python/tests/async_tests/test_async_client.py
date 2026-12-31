@@ -144,6 +144,7 @@ from tests.utils.utils import (
     build_client_side_cache,
     check_function_list_response,
     check_function_stats_response,
+    wait_for_function_stats,
     check_if_server_version_lt,
     compare_maps,
     convert_bytes_to_string_object,
