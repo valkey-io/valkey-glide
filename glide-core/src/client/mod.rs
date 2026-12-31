@@ -2640,6 +2640,17 @@ impl Client {
         Ok(())
     }
 
+    /// The error a blocking command's timeout argument raises before the command
+    /// is sent: missing, unparsable, negative, or above `u32::MAX`.
+    ///
+    /// `Ok(())` for every other command, including a blocking command whose
+    /// timeout is zero (block forever) or in range. Scope dispatch runs this
+    /// before anything is written so a refusal inside `MULTI` can still flag the
+    /// transaction; [`get_request_timeout`] repeats the check on the way out.
+    pub(crate) fn reject_invalid_blocking_timeout(&self, cmd: &Cmd) -> RedisResult<()> {
+        get_request_timeout(cmd, self.request_timeout).map(|_| ())
+    }
+
     /// [`Self::reject_write_in_read_only`] with the command's `Routable::command()`
     /// bytes already computed (`&[]` for a command with no arguments), so the
     /// `send_command` path does not allocate the name again.
