@@ -520,7 +520,20 @@ where
 
         // Handle fenced commands
         if entry.is_fenced {
-            Self::handle_fenced_command(entry, result, self_.in_flight, self_.response_sync_lost);
+            Self::handle_fenced_command(
+                entry,
+                result,
+                self_.in_flight,
+                self_.response_sync_lost,
+                self_.is_stream_closed,
+            );
+            // A desync ends the connection's use, as EOF does: wake glide's
+            // connection checker, which replaces a connection that reads closed.
+            if *self_.response_sync_lost {
+                if let Some(disconnect_notifier) = self_.disconnect_notifier {
+                    disconnect_notifier.notify_disconnect();
+                }
+            }
             return;
         }
 
@@ -592,10 +605,17 @@ where
         result: RedisResult<Value>,
         in_flight: &mut VecDeque<InFlight>,
         response_sync_lost: &mut bool,
+        is_stream_closed: &AtomicBool,
     ) {
         // Check if we already have a stored result (this is the second response - PONG)
         if let Some(stored_result) = entry.fenced_result.take() {
-            Self::handle_fenced_second_response(entry, result, stored_result, response_sync_lost);
+            Self::handle_fenced_second_response(
+                entry,
+                result,
+                stored_result,
+                response_sync_lost,
+                is_stream_closed,
+            );
         } else {
             // This is the first response from the fenced command
             Self::handle_fenced_first_response(entry, result, in_flight);
@@ -638,6 +658,7 @@ where
         pong_result: RedisResult<Value>,
         stored_result: RedisResult<Value>,
         response_sync_lost: &mut bool,
+        is_stream_closed: &AtomicBool,
     ) {
         // Verify we got PONG
         let is_pong = matches!(
@@ -648,6 +669,8 @@ where
         if !is_pong {
             // Set the flag - all future commands will fail
             *response_sync_lost = true;
+            // Before the caller is woken, as for a read error.
+            is_stream_closed.store(true, Ordering::Relaxed);
 
             log_error(
                 "Fenced command",
@@ -749,8 +772,7 @@ where
             return Err(());
         }
 
-        // The flag is left to the destructor, which runs when this `Err` ends the
-        // driver, so the caller woken here may read `false` until then.
+        // The closed flag was stored when the desync was detected.
         if *self_.response_sync_lost {
             let err = RedisError::from((
                 crate::ErrorKind::ProtocolDesync,
@@ -1096,10 +1118,10 @@ where
 
     /// Whether the pipeline can no longer carry a request.
     ///
-    /// Set by the sink before it fails a request on a write error, a read error
-    /// or EOF, and before it notifies the EOF disconnect; by the sink's destructor
-    /// before its in-flight requests are dropped (a driver that exits, is aborted
-    /// or is dropped unfinished); and by [`Self::kill`].
+    /// Set by the sink before it fails a request on a write error, a read error,
+    /// a protocol desync or EOF, and before it notifies the disconnect; by the
+    /// sink's destructor before its in-flight requests are dropped (a driver that
+    /// exits, is aborted or is dropped unfinished); and by [`Self::kill`].
     pub fn is_closed(&self) -> bool {
         self.is_stream_closed.load(Ordering::Relaxed)
     }
@@ -2845,6 +2867,53 @@ mod tests {
         // The server closes the connection.
         drop(response_tx);
         driver.await.unwrap();
+
+        assert_eq!(*seen.lock().unwrap(), Some(true));
+    }
+
+    /// A desync is reported as EOF is, so the checker replaces the connection
+    /// even when no command follows.
+    #[tokio::test]
+    async fn desync_sets_the_closed_flag_and_notifies_the_disconnect() {
+        let flag = Arc::new(std::sync::OnceLock::new());
+        let seen = Arc::new(std::sync::Mutex::new(None));
+        let notifier: Box<dyn DisconnectNotifier> = Box::new(ClosedAtNotify {
+            flag: flag.clone(),
+            seen: seen.clone(),
+        });
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let (mut response_tx, response_rx) = futures_mpsc::channel(2);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, Some(notifier), None);
+        flag.set(pipeline.is_stream_closed.clone()).unwrap();
+        tokio::spawn(driver);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .with_response_timeout(Duration::from_secs(5))
+            .build()
+            .await
+            .unwrap();
+
+        let fenced = tokio::spawn({
+            let connection = connection.clone();
+            async move {
+                let mut command = crate::cmd("GET");
+                command.arg("key").set_fenced(true);
+                connection.send_packed_command(&command).await
+            }
+        });
+        command_rx
+            .recv()
+            .await
+            .expect("fenced command must be sent");
+        response_tx
+            .try_send(Ok(Value::BulkString(b"value".to_vec().into())))
+            .unwrap();
+        response_tx.try_send(Ok(Value::Okay)).unwrap();
+        let desynced = fenced.await.unwrap().expect_err("the fence was not PONG");
+        assert_eq!(desynced.kind(), crate::ErrorKind::ProtocolDesync);
 
         assert_eq!(*seen.lock().unwrap(), Some(true));
     }
