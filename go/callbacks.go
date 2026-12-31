@@ -79,15 +79,39 @@ func takeRequest(requestID uintptr) (chan payload, bool) {
 
 // Registry to track clients by their pointer address
 var (
-	clientRegistry   = make(map[uintptr]*baseClient)
+	clientRegistry = make(map[uintptr]*baseClient)
+	// earlyPushes holds Pub/Sub messages that arrive for a client pointer before
+	// createClient registers it. The core starts forwarding pushes before
+	// create_client returns that pointer.
+	earlyPushes      = make(map[uintptr][]*models.PubSubMessage)
 	clientRegistryMu sync.RWMutex
 )
 
 // registerClient registers a client in the registry using its pointer value
+// and delivers any messages that arrived for it before registration.
 func registerClient(client *baseClient, ptrValue uintptr) {
 	clientRegistryMu.Lock()
 	defer clientRegistryMu.Unlock()
 	clientRegistry[ptrValue] = client
+	if messages, ok := earlyPushes[ptrValue]; ok {
+		delete(earlyPushes, ptrValue)
+		for _, message := range messages {
+			deliverPubSubMessage(client.getMessageHandler(), message)
+		}
+	}
+}
+
+// holdEarlyPush delivers message to the client registered under ptrValue, or keeps it
+// for registerClient if there is none yet. Close stops the core's callbacks before it
+// unregisters a client, so a pointer with no client belongs to one still being created.
+func holdEarlyPush(ptrValue uintptr, message *models.PubSubMessage) {
+	clientRegistryMu.Lock()
+	defer clientRegistryMu.Unlock()
+	if client := clientRegistry[ptrValue]; client != nil {
+		deliverPubSubMessage(client.getMessageHandler(), message)
+		return
+	}
+	earlyPushes[ptrValue] = append(earlyPushes[ptrValue], message)
 }
 
 // unregisterClient removes a client from the registry
@@ -163,8 +187,8 @@ func handlePubSubCallback(
 
 	client := getClientByPtr(callbackID)
 	if client == nil {
-		log.Print("PubSub client not found")
-		return false
+		holdEarlyPush(callbackID, copyPubSubMessage(message, messageLen, channel, channelLen, pattern, patternLen))
+		return true
 	}
 	handler := client.getMessageHandler()
 	if handler == nil {
@@ -184,6 +208,36 @@ func handlePubSubCallback(
 		handler.handleMessage(pubsubMessage)
 	}()
 	return true
+}
+
+// copyPubSubMessage builds a message from copies of the borrowed fields, for a push
+// that has to wait for its client to be registered.
+func copyPubSubMessage(
+	message unsafe.Pointer,
+	messageLen int64,
+	channel unsafe.Pointer,
+	channelLen int64,
+	pattern unsafe.Pointer,
+	patternLen int64,
+) *models.PubSubMessage {
+	pat := models.CreateNilStringResult()
+	if patternLen > 0 {
+		pat = models.CreateStringResult(C.GoStringN((*C.char)(pattern), C.int(patternLen)))
+	}
+	return models.NewPubSubMessageWithPattern(
+		C.GoStringN((*C.char)(message), C.int(messageLen)),
+		C.GoStringN((*C.char)(channel), C.int(channelLen)),
+		pat,
+	)
+}
+
+// deliverPubSubMessage hands message to handler off the core's thread.
+func deliverPubSubMessage(handler *MessageHandler, message *models.PubSubMessage) {
+	if handler == nil {
+		log.Print("PubSub handler not found")
+		return
+	}
+	go handler.handleMessage(message)
 }
 
 //export pubSubCallback
