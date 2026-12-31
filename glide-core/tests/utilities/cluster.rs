@@ -200,7 +200,7 @@ impl RedisCluster {
         Some(line[prefix.len()..].to_string())
     }
 
-    fn parse_start_script_output(output: &str, _errors: &str) -> (String, Vec<ValkeyServerInfo>) {
+    fn parse_start_script_output(output: &str, errors: &str) -> (String, Vec<ValkeyServerInfo>) {
         let prefixes = vec!["CLUSTER_FOLDER", "SERVERS_JSON"];
         let mut values = std::collections::HashMap::<String, String>::new();
         let lines: Vec<&str> = output.split('\n').map(|line| line.trim()).collect();
@@ -216,8 +216,11 @@ impl RedisCluster {
             }
         }
 
-        let cluster_folder = values.get("CLUSTER_FOLDER").unwrap();
-        let cluster_nodes_json = values.get("SERVERS_JSON").unwrap();
+        let (Some(cluster_folder), Some(cluster_nodes_json)) =
+            (values.get("CLUSTER_FOLDER"), values.get("SERVERS_JSON"))
+        else {
+            panic!("cluster_manager.py start failed:\n{errors}");
+        };
         let servers: Vec<ValkeyServerInfo> = serde_json::from_str(cluster_nodes_json).unwrap();
         (cluster_folder.clone(), servers)
     }
@@ -1056,5 +1059,14 @@ CLUSTER_NODES=127.0.0.1:39163,127.0.0.1:23178,127.0.0.1:25186,127.0.0.1:52500,12
         assert_eq!(server_0.port, 39163);
         assert_eq!(server_0.host, "127.0.0.1");
         assert!(server_0.is_primary);
+    }
+
+    #[test]
+    #[should_panic(expected = "to know all hosts")]
+    fn test_parse_start_script_output_reports_script_errors() {
+        RedisCluster::parse_start_script_output(
+            "",
+            "Exception: Timeout exceeded trying to wait for server 127.0.0.1:6379 to know all hosts.",
+        );
     }
 }
