@@ -115,16 +115,17 @@ impl LazyRollingFileAppender {
             .build(&self.directory)
     }
 
-    /// Panics as `RollingFileAppender::new` would, except inside the panic hook: a second
-    /// panic there aborts the process, so the line is dropped instead. It runs after
-    /// `get_or_try_init` has returned, so the hook's own log line can retry the cell rather
-    /// than wait on it.
+    /// Panics as `RollingFileAppender::new` would, except inside the panic hook or during
+    /// unwinding, where a second panic aborts the process, so the line is dropped instead.
     #[cold]
     #[inline(never)]
     fn file_creation_failed<'a>(err: InitError) -> OptionalWriter<RollingWriter<'a>> {
-        if IN_PANIC_HOOK.get() {
+        if std::thread::panicking() {
             return OptionalWriter::none();
         }
+        // This thread holds the subscriber's locks, so the hook skips this panic: its log call
+        // would wait forever behind an `init` that waits for them.
+        LOG_FILE_PANIC.set(true);
         panic!("initializing rolling file appender failed: {err:?}");
     }
 }
@@ -304,16 +305,21 @@ fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         previous(info);
-        // No unwinding to clean up after: a panic inside the hook aborts the process.
-        IN_PANIC_HOOK.set(true);
-        log_error("panic", info.to_string());
-        IN_PANIC_HOOK.set(false);
+        // Straight to the subscriber, which is already set: `log_error` would start a fallback
+        // `init` while the first one is still running. One line, so `grep ERROR` finds it whole.
+        if !LOG_FILE_PANIC.replace(false) {
+            event!(
+                tracing::Level::ERROR,
+                "panic - {}",
+                info.to_string().replace('\n', " ")
+            );
+        }
     }));
 }
 
 thread_local! {
-    /// Set while the panic hook logs a panic on this thread.
-    static IN_PANIC_HOOK: Cell<bool> = const { Cell::new(false) };
+    /// Set by a panic over a log file that can't be created, until the panic hook sees it.
+    static LOG_FILE_PANIC: Cell<bool> = const { Cell::new(false) };
 }
 
 macro_rules! create_log {

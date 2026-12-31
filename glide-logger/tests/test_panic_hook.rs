@@ -32,23 +32,41 @@ fn panic_hook_logs_the_panic_and_its_location() {
         .unwrap()
         .map(|entry| fs::read_to_string(entry.unwrap().path()).unwrap())
         .collect();
-    assert!(logged.contains("ERROR"), "{logged}");
-    assert!(logged.contains("boom from the panic hook test"), "{logged}");
+    assert!(
+        logged
+            .lines()
+            .any(|l| l.contains("ERROR") && l.contains("boom from the panic hook test")),
+        "{logged}"
+    );
     assert!(logged.contains(&format!("{}:{line}:", file!())), "{logged}");
 
     // With a log file that can't be created (its parent is a regular file), a panic raised by
     // the logger itself, here for an event sent straight through `tracing` as redis-rs does,
-    // must not block the hook, and an unrelated panic must still unwind instead of aborting.
+    // must not block the hook, also while another thread runs `init`, and an unrelated panic
+    // must still unwind instead of aborting.
+    static STOP_INIT: AtomicBool = AtomicBool::new(false);
     let not_a_dir = dir.join("not-a-dir");
     fs::write(&not_a_dir, "").unwrap();
-    init(Some(Level::Error), not_a_dir.join("x.log").to_str());
+    let file = not_a_dir.join("x.log");
+    init(Some(Level::Error), file.to_str());
+    let reinit = thread::spawn(move || {
+        while !STOP_INIT.load(Ordering::SeqCst) {
+            init(Some(Level::Error), file.to_str());
+        }
+    });
     let (done, finished) = mpsc::channel();
     thread::spawn(move || {
-        let _ = panic::catch_unwind(|| tracing::error!(target: "redis", "first line"));
+        for _ in 0..1000 {
+            let _ = panic::catch_unwind(|| tracing::error!(target: "redis", "first line"));
+        }
         let _ = panic::catch_unwind(|| panic!("unrelated panic"));
         done.send(()).unwrap();
     });
     let result = finished.recv_timeout(Duration::from_secs(10));
+    STOP_INIT.store(true, Ordering::SeqCst);
+    if result.is_ok() {
+        reinit.join().unwrap();
+    }
     let _ = fs::remove_dir_all(&dir);
     if result.is_err() {
         // A failing assert would panic into the same stuck hook, so exit instead.
