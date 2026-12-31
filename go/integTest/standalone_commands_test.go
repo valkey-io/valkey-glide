@@ -519,16 +519,19 @@ func (suite *GlideTestSuite) TestPingWithOptions_ClosedClient() {
 
 func (suite *GlideTestSuite) TestTime_Success() {
 	client := suite.defaultClient()
+	// The server reads the clock it shares with the test while it runs TIME, so its seconds fall
+	// between the seconds the test reads just before sending the command and just after the reply.
+	before := time.Now().Unix()
 	results, err := client.Time(context.Background())
+	after := time.Now().Unix()
 
 	suite.NoError(err)
 	assert.Len(suite.T(), results, 2)
 
-	now := time.Now().Unix() - 1
-
 	timestamp, err := strconv.ParseInt(results[0], 10, 64)
 	suite.NoError(err)
-	assert.Greater(suite.T(), timestamp, now)
+	assert.GreaterOrEqual(suite.T(), timestamp, before)
+	assert.LessOrEqual(suite.T(), timestamp, after)
 
 	microseconds, err := strconv.ParseInt(results[1], 10, 64)
 	suite.NoError(err)
