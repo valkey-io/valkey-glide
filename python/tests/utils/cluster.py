@@ -1,15 +1,47 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+import signal
 import subprocess
 import sys
 from pathlib import Path
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 from glide_shared.config import NodeAddress
 
 SCRIPT_FILE = (
     Path(__file__).parent.parent.parent.parent / "utils" / "cluster_manager.py"
 )
+
+# `cluster_manager.py start` bounds each of its steps (10s per node startup
+# check, 40s for `--cluster create`, about 81s per node for the topology wait
+# while the nodes answer) and, when one fails, reports which and stops its
+# servers. 180s lets those bounds fire first. With the cleanup below it still
+# fits in the 300s pytest-timeout (`pytest.ini`), which the session fixture's
+# cluster starts share.
+CLUSTER_START_TIMEOUT_SECONDS = 180
+# How long cluster_manager.py gets after SIGINT to stop the servers it started.
+CLUSTER_START_CLEANUP_TIMEOUT_SECONDS = 30
+
+
+def _communicate_or_cleanup(p: subprocess.Popen) -> Tuple[str, str]:
+    """The output of `cluster_manager.py start`. If it runs out of time, stop it
+    so that it stops its servers too, and raise with what it printed."""
+    try:
+        return p.communicate(timeout=CLUSTER_START_TIMEOUT_SECONDS)
+    except subprocess.TimeoutExpired as timeout_error:
+        # On SIGINT, cluster_manager.py stops the servers it started and keeps
+        # the cluster folder with its logs. SIGKILL would leave the servers running.
+        p.send_signal(signal.SIGINT)
+        try:
+            output, err = p.communicate(timeout=CLUSTER_START_CLEANUP_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            output, err = p.communicate()
+        # TimeoutExpired's message leaves out the output, which has LOG_FILE=<path>.
+        raise Exception(
+            f"Timed out after {CLUSTER_START_TIMEOUT_SECONDS}s creating a cluster. "
+            f"Executed: {p}:\nstdout:\n{output}\nstderr:\n{err}"
+        ) from timeout_error
 
 
 class ValkeyCluster:
@@ -28,6 +60,8 @@ class ValkeyCluster:
             self.init_from_existing_cluster(addresses)
         else:
             self.tls = tls
+            # Set before the start can fail, since `__del__` still runs then.
+            self.cluster_folder = ""
             args_list = [sys.executable, str(SCRIPT_FILE)]
             if tls:
                 args_list.append("--tls")
@@ -53,7 +87,7 @@ class ValkeyCluster:
                 stderr=subprocess.PIPE,
                 text=True,
             )
-            output, err = p.communicate(timeout=80)
+            output, err = _communicate_or_cleanup(p)
             if p.returncode != 0:
                 raise Exception(
                     f"Failed to create a cluster. Executed: {p}" + ":" + f"\n{err}"
