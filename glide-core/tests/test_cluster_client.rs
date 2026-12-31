@@ -874,6 +874,50 @@ mod cluster_client_tests {
         });
     }
 
+    /// Insecure TLS skips server certificate verification in cluster mode even with certificate
+    /// bytes set. Covers a CA that didn't sign the servers' certificates, and a client certificate
+    /// and key with no CA (where a secure client checks the platform roots).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cluster_insecure_tls_skips_verification_with_certificates(
+        #[values(true, false)] unrelated_root_cert: bool,
+    ) {
+        block_on_all(async move {
+            let server_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
+            let server_tls_paths = build_tls_file_paths(&server_tempdir);
+            let client_cert = server_tls_paths.read_redis_cert_as_bytes();
+            let client_key = server_tls_paths.read_redis_key_as_bytes();
+            let cluster = RedisCluster::new_with_tls(3, 0, Some(server_tls_paths));
+
+            let mut connection_request = create_connection_request(
+                &cluster.get_server_addresses(),
+                &TestConfiguration {
+                    use_tls: true,
+                    shared_server: false,
+                    cluster_mode: ClusterMode::Enabled,
+                    ..Default::default()
+                },
+            );
+            connection_request.tls_mode =
+                glide_core::connection_request::TlsMode::InsecureTls.into();
+            if unrelated_root_cert {
+                let other_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
+                let other_ca = build_tls_file_paths(&other_tempdir).read_ca_cert_as_bytes();
+                connection_request.root_certs = vec![other_ca.into()];
+            } else {
+                connection_request.client_cert = client_cert.into();
+                connection_request.client_key = client_key.into();
+            }
+
+            let mut client = Client::new(connection_request.into(), None)
+                .await
+                .expect("Insecure TLS should connect without verifying the server certificate");
+
+            assert_connected(&mut client).await;
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
