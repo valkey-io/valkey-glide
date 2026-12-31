@@ -230,7 +230,7 @@ pub(crate) fn parse_and_count_slots(
                                                 "Node metadata array has odd length, some entries may be skipped"
                                             );
                                     }
-                                    for chunk in metadata.chunks_exact(2) {
+                                    for chunk in metadata.as_chunks::<2>().0 {
                                         if let (Value::BulkString(key), Value::BulkString(value)) =
                                             (&chunk[0], &chunk[1])
                                         {

@@ -874,7 +874,7 @@ impl<C> Connections<C> {
     fn management_dial_allowed(&self, address: &str, now: tokio::time::Instant) -> bool {
         self.management_dial_backoff
             .get(address)
-            .map_or(true, |backoff| now >= backoff.retry_at)
+            .is_none_or(|backoff| now >= backoff.retry_at)
     }
 
     /// Records how a management-connection dial to `address` ended at `now`: success clears the
@@ -4338,7 +4338,7 @@ where
                     && connections
                         .background_refresh
                         .as_ref()
-                        .map_or(true, JoinHandle::is_finished)
+                        .is_none_or(JoinHandle::is_finished)
                 {
                     connections.background_refresh = Some(Self::spawn_refresh_slots_task(
                         core.clone(),

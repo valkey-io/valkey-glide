@@ -1023,7 +1023,7 @@ pub fn calculate_value_size(value: &Value) -> usize {
 
         Value::BigNumber(big_int) => {
             // BigInt allocates memory based on the number size
-            ((big_int.bits() + 7) / 8) as usize // Convert bits to bytes
+            big_int.bits().div_ceil(8) as usize // Convert bits to bytes
         }
 
         Value::Array(arr) => {
