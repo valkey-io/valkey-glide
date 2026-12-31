@@ -1088,13 +1088,23 @@ impl StandaloneClient {
         cmd: &redis::Cmd,
         reconnecting_connection: &ReconnectingConnection,
     ) -> RedisResult<Value> {
-        // Mark command as sent for watchdog diagnostics
+        Self::send_request_with_cache_flush_count(cmd, reconnecting_connection, None).await
+    }
+
+    async fn send_request_with_cache_flush_count(
+        cmd: &redis::Cmd,
+        reconnecting_connection: &ReconnectingConnection,
+        expected_flush_count: Option<u64>,
+    ) -> RedisResult<Value> {
+// Mark command as sent for watchdog diagnostics
         cmd.watchdog_phase
             .store(redis::PHASE_SENT, std::sync::atomic::Ordering::Release);
         // Shared (`Arc`) handle: no per-command `GlideConnection` clone, `state`
         // mutex or connection-available wait while connected.
         let live = reconnecting_connection.get_shared_connection().await?;
-        let result = live.send_packed_command(cmd).await;
+        let result = live
+            .send_packed_command_with_cache_flush_count(cmd, expected_flush_count)
+            .await;
         match result {
             Err(err) if err.is_unrecoverable_error() => {
                 log_warn("send request", format!("received disconnect error `{err}`"));

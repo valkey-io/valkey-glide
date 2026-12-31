@@ -1253,6 +1253,16 @@ impl MultiplexedConnection {
     /// shared by every clone), so a caller can send through a shared
     /// `Arc<MultiplexedConnection>` without cloning it.
     pub async fn send_packed_command(&self, cmd: &Cmd) -> RedisResult<Value> {
+        self.send_packed_command_with_cache_flush_count(cmd, None).await
+    }
+
+    /// Sends a packed command, skipping cache fill storage if the cache was flushed
+    /// after expected_flush_count was observed.
+    pub async fn send_packed_command_with_cache_flush_count(
+        &self,
+        cmd: &Cmd,
+        expected_flush_count: Option<u64>,
+    ) -> RedisResult<Value> {
         let cache = self.cache.clone();
 
         if let Some(cache) = &cache {
@@ -1274,6 +1284,11 @@ impl MultiplexedConnection {
                 misses_cmd.set_response_timeout(cmd.response_timeout());
 
                 let response = self.send_packed_command_inner(&misses_cmd).await?;
+                let flush_changed = expected_flush_count
+                    .is_some_and(|expected| cache.flush_count() != expected);
+                if flush_changed {
+                    return Ok(response);
+                }
                 return cache.complete_cached_mget(lookup, response);
             }
         }
@@ -1296,7 +1311,9 @@ impl MultiplexedConnection {
         // Store in cache if applicable
         if let (Some(cache), Some(fill)) = (&cache, cache_fill) {
             if let Ok(value) = &result {
-                if *value != Value::Nil {
+                let flush_changed = expected_flush_count
+                    .is_some_and(|expected| cache.flush_count() != expected);
+                if *value != Value::Nil && !flush_changed {
                     cache.complete_cached_cmd(cmd, value.clone(), fill);
                 }
             }

@@ -298,6 +298,11 @@ impl CacheCore {
         self.active_fills.invalidate_all();
     }
 
+    /// Returns the number of full cache flushes performed so far.
+    pub fn flush_count(&self) -> u64 {
+        self.active_fills.flush_count()
+    }
+
     fn lock_fill_barrier(&self) -> std::sync::MutexGuard<'_, ()> {
         self.fill_barrier.lock().unwrap()
     }
@@ -353,6 +358,7 @@ impl Drop for CacheFillToken {
 struct CacheFillRegistry {
     next_id: AtomicU64,
     fills: Mutex<HashMap<Vec<u8>, HashSet<u64>>>,
+    flush_count: AtomicU64,
 }
 
 impl CacheFillRegistry {
@@ -390,7 +396,13 @@ impl CacheFillRegistry {
     }
 
     fn invalidate_all(&self) {
-        self.fills.lock().unwrap().clear();
+        let mut fills = self.fills.lock().unwrap();
+        fills.clear();
+        self.flush_count.fetch_add(1, Ordering::Release);
+    }
+
+    fn flush_count(&self) -> u64 {
+        self.flush_count.load(Ordering::Acquire)
     }
 }
 
@@ -557,6 +569,10 @@ impl<S: EvictionStrategy> GlideCacheImpl<S> {
 
 /// Core caching interface for Glide
 pub trait GlideCache: Send + Sync + Debug {
+    /// Returns the number of full cache flushes performed so far.
+    fn flush_count(&self) -> u64 {
+        0
+    }
     // ==================== Core Access ====================
     /// Access the shared cache core
     fn core(&self) -> &CacheCore;
@@ -871,6 +887,9 @@ impl MGetCacheLookup {
 // ==================== GlideCache for GlideCacheImpl ====================
 
 impl<S: EvictionStrategy + 'static> GlideCache for GlideCacheImpl<S> {
+    fn flush_count(&self) -> u64 {
+        self.core().flush_count()
+    }
     fn core(&self) -> &CacheCore {
         &self.core
     }
@@ -1128,6 +1147,9 @@ mod tests {
     }
 
     impl GlideCache for ExternalCache {
+    fn flush_count(&self) -> u64 {
+        self.core.flush_count()
+    }
         fn core(&self) -> &CacheCore {
             &self.core
         }
