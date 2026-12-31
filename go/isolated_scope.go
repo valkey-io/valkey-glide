@@ -231,6 +231,9 @@ func parseScopeResponse(resp *C.struct_CommandResponse) string {
 // The scope provides a dedicated connection for WATCH/MULTI/EXEC, CLIENT TRACKING,
 // and other operations that require per-connection state.
 //
+// It returns a *ClosingError if the client is closed, or closes while waiting, and a
+// *TimeoutError if no scope becomes available within timeout.
+//
 // Usage:
 //
 //	scope, err := client.ScopedConnection(ctx, 5*time.Second)
@@ -360,6 +363,9 @@ func (client *Client) getConnectionRequest() (*protobuf.ConnectionRequest, error
 //
 // The scope provides a dedicated connection for WATCH/MULTI/EXEC, CLIENT TRACKING,
 // and other operations that require per-connection state.
+//
+// It returns a *ClosingError if the client is closed, or closes while waiting, and a
+// *TimeoutError if no scope becomes available within timeout.
 //
 // Usage:
 //
