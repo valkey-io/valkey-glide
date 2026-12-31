@@ -1622,6 +1622,11 @@ impl Client {
                 return Ok(guard.clone());
             }
         };
+        // Bounded like an eager creation, which waits for the subscriptions inside its
+        // timeout: a subscription that can't sync would otherwise hold every command, and a
+        // close() waiting for them, forever.
+        let sync_timeout_ms =
+            u64::try_from(creation_timeout(&config).as_millis()).unwrap_or(u64::MAX);
 
         let mut guard = self.internal_client.write().await;
         // A discard while the config was copied leaves the placeholder here.
@@ -1684,7 +1689,7 @@ impl Client {
         drop(guard);
         if let Err(e) = self
             .pubsub_synchronizer
-            .wait_for_sync(0, None, None, None)
+            .wait_for_sync(sync_timeout_ms, None, None, None)
             .await
         {
             log_warn(
@@ -1715,7 +1720,9 @@ impl Client {
         if self.is_pool_managed.load(Ordering::Acquire) {
             return;
         }
-        // Each tracked request ends within its request timeout.
+        // Each tracked request ends within its request timeout, after the lazy first connect
+        // and its subscriptions when it waits for them (each bounded by the connection
+        // timeout plus 500 ms).
         loop {
             // Registered before the count is read, so a request that ends between the two
             // still wakes it.
@@ -9398,6 +9405,43 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(1), kill)
             .await
             .expect("the kill ends once the SET has");
+    }
+
+    /// A lazy client's first command waits for its config subscriptions only as long as an
+    /// eager creation would, so a subscription the server never confirms holds neither the
+    /// command nor a `kill()` waiting for it forever.
+    #[tokio::test]
+    async fn kill_waits_for_lazy_subscriptions_only_until_the_creation_timeout() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // Answers SUBSCRIBE with OK, never with a subscription confirmation.
+        tokio::spawn(serve_as_a_primary(listener));
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            protocol: Some(redis::ProtocolVersion::RESP3),
+            pubsub_subscriptions: Some(std::collections::HashMap::from([(
+                redis::PubSubSubscriptionKind::Exact,
+                std::collections::HashSet::from([b"never-confirmed".to_vec()]),
+            )])),
+            ..Default::default()
+        };
+        let bound = super::creation_timeout(&request);
+        let client = Client::new(request, None).await.expect("a lazy client");
+        let mut sender = client.clone();
+        let tracked = client.track_request();
+        tokio::spawn(async move {
+            let _tracked = tracked;
+            sender.send_command(&mut redis::cmd("PING"), None).await
+        });
+
+        tokio::time::timeout(bound * 3, client.kill())
+            .await
+            .expect("the kill ends once the subscription wait gives up");
     }
 
     /// A command waiting on a lazy client's first connect fails as closed once `kill()` has
