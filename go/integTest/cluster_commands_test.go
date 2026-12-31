@@ -2974,11 +2974,10 @@ func (suite *GlideTestSuite) TestScriptKillWithoutRoute() {
 }
 
 func (suite *GlideTestSuite) TestScriptKillWithRoute() {
-	killClient := suite.defaultClusterClient()
-
-	// Use a longer request timeout so InvokeScript blocks until killed
-	invokeConfig := suite.defaultClusterClientConfig().WithRequestTimeout(12 * time.Second)
-	invokeClient, err := suite.clusterClient(invokeConfig)
+	longTimeoutConfig := suite.defaultClusterClientConfig().WithRequestTimeout(scriptKillRequestTimeout)
+	killClient, err := suite.clusterClient(longTimeoutConfig)
+	require.NoError(suite.T(), err)
+	invokeClient, err := suite.clusterClient(longTimeoutConfig)
 	require.NoError(suite.T(), err)
 
 	// key for routing to a primary node
@@ -3010,7 +3009,7 @@ func (suite *GlideTestSuite) TestScriptKillWithRoute() {
 	require.Eventually(suite.T(), func() bool {
 		result, killErr = killClient.ScriptKillWithRoute(context.Background(), route)
 		return killErr == nil
-	}, 10*time.Second, 500*time.Millisecond, "Timed out waiting for script kill to succeed")
+	}, 2*scriptKillRequestTimeout, 500*time.Millisecond, "Timed out waiting for script kill to succeed")
 
 	// Wait for invoke to complete after kill
 	<-invokeDone
@@ -3028,73 +3027,69 @@ func (suite *GlideTestSuite) TestScriptKillWithRoute() {
 }
 
 func (suite *GlideTestSuite) TestScriptKillUnkillableWithoutRoute() {
-	key := uuid.NewString()
-	invokeClient, err := suite.clusterClient(suite.defaultClusterClientConfig())
-	require.NoError(suite.T(), err)
-	killClient := suite.defaultClusterClient()
-
-	// Ensure no script is running at the beginning
-	_, err = killClient.ScriptKill(context.Background())
-	assert.Error(suite.T(), err)
-	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "notbusy"))
-
-	code := CreateLongRunningLuaScript(7, false)
-	script := options.NewScript(code)
-
-	go invokeClient.InvokeScriptWithOptions(context.Background(), *script, *options.NewScriptOptions().WithKeys([]string{key}))
-
-	time.Sleep(3 * time.Second)
-
-	_, err = killClient.ScriptKill(context.Background())
-	assert.Error(suite.T(), err)
-	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "unkillable"))
-	script.Close()
-
-	// Wait until script finishes
-	time.Sleep(4 * time.Second)
-
-	// Ensure no script is running at the end
-	_, err = killClient.ScriptKill(context.Background())
-	assert.Error(suite.T(), err)
-	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "notbusy"))
+	suite.testScriptKillUnkillable(false)
 }
 
 func (suite *GlideTestSuite) TestScriptKillUnkillableWithRoute() {
+	suite.testScriptKillUnkillable(true)
+}
+
+func (suite *GlideTestSuite) testScriptKillUnkillable(withRoute bool) {
 	key := uuid.NewString()
-	invokeClient, err := suite.clusterClient(suite.defaultClusterClientConfig())
+	longTimeoutConfig := suite.defaultClusterClientConfig().WithRequestTimeout(scriptKillRequestTimeout)
+	invokeClient, err := suite.clusterClient(longTimeoutConfig)
 	require.NoError(suite.T(), err)
-	killClient := suite.defaultClusterClient()
+	killClient, err := suite.clusterClient(longTimeoutConfig)
+	require.NoError(suite.T(), err)
 
 	// key for routing to a primary node
 	route := options.RouteOption{
 		Route: config.NewSlotKeyRoute(config.SlotTypePrimary, key),
 	}
+	scriptKill := func() error {
+		var killErr error
+		if withRoute {
+			_, killErr = killClient.ScriptKillWithRoute(context.Background(), route)
+		} else {
+			_, killErr = killClient.ScriptKill(context.Background())
+		}
+		return killErr
+	}
 
 	// Ensure no script is running at the beginning
-	_, err = killClient.ScriptKillWithRoute(context.Background(), route)
-	assert.Error(suite.T(), err)
-	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "notbusy"))
+	err = scriptKill()
+	require.Error(suite.T(), err)
+	assert.Contains(suite.T(), strings.ToLower(err.Error()), "notbusy")
 
-	// Kill Running Code
 	code := CreateLongRunningLuaScript(7, false)
 	script := options.NewScript(code)
+	defer script.Close()
 
-	go invokeClient.InvokeScriptWithOptions(context.Background(), *script, *options.NewScriptOptions().WithKeys([]string{key}))
+	var invokeErr error
+	invokeDone := make(chan struct{})
+	go func() {
+		defer close(invokeDone)
+		_, invokeErr = invokeClient.InvokeScriptWithOptions(
+			context.Background(),
+			*script,
+			*options.NewScriptOptions().WithKeys([]string{key}),
+		)
+	}()
 
-	time.Sleep(1 * time.Second)
+	// SCRIPT KILL answers NOTBUSY until the script starts, then UNKILLABLE because the script has written
+	require.Eventually(suite.T(), func() bool {
+		killErr := scriptKill()
+		return killErr != nil && strings.Contains(strings.ToLower(killErr.Error()), "unkillable")
+	}, 2*scriptKillRequestTimeout, 100*time.Millisecond, "SCRIPT KILL never reported the running script as unkillable")
 
-	_, err = killClient.ScriptKillWithRoute(context.Background(), route)
-	assert.Error(suite.T(), err)
-	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "unkillable"))
-	script.Close()
-
-	// Wait until script finishes
-	time.Sleep(6 * time.Second)
+	// The script cannot be killed, so it runs to the end
+	<-invokeDone
+	require.NoError(suite.T(), invokeErr)
 
 	// Ensure no script is running at the end
-	_, err = killClient.ScriptKillWithRoute(context.Background(), route)
-	assert.Error(suite.T(), err)
-	assert.True(suite.T(), strings.Contains(strings.ToLower(err.Error()), "notbusy"))
+	err = scriptKill()
+	require.Error(suite.T(), err)
+	assert.Contains(suite.T(), strings.ToLower(err.Error()), "notbusy")
 }
 
 func (suite *GlideTestSuite) TestRetryStrategyIsNotSupportedForTransactions() {

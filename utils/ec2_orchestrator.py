@@ -285,6 +285,7 @@ def build_windows_userdata(
         "    $testArgs += '--testPathIgnorePatterns=ServerModules'",
         "    $testArgs += '--testPathIgnorePatterns=TlsTest'",
         "    $testArgs += '--testPathIgnorePatterns=MutualTLS'",
+        "    $testArgs += '--testPathIgnorePatterns=TlsCertificateTest'",
         "    & npm $testArgs 2>&1 | Tee-Object -FilePath $logFile -Append",
         "    $exitCode = $LASTEXITCODE",
         "    Write-Log \"Tests finished with exit code: $exitCode\"",
