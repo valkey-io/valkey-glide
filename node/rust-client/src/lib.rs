@@ -2656,7 +2656,7 @@ fn push_item_to_js<'a>(
     val: Value,
     js_env: &'a Env,
     string_decoder: bool,
-    error_factory: &NestedErrorFactory<'a>,
+    set_error_class: &SetErrorClass<'a>,
 ) -> Result<Unknown<'a>> {
     match val {
         Value::BulkString(data) if string_decoder => match std::str::from_utf8(data.as_ref()) {
@@ -2667,19 +2667,19 @@ fn push_item_to_js<'a>(
                 BufferSlice::from_data(js_env, redis::bytes_into_vec(data))?.into_unknown(js_env)
             }
         },
-        other => resp_value_to_js(other, js_env, string_decoder, error_factory),
+        other => resp_value_to_js(other, js_env, string_decoder, set_error_class),
     }
 }
 
-/// The JS function that builds an error nested in a reply from its `RequestErrorType` code and
-/// message, with the class a top-level error with that code gets.
-type NestedErrorFactory<'a> = Function<'a, FnArgs<(i32, String)>, Unknown<'a>>;
+/// The JS function (`setErrorClass` in `BaseClient.ts`) that gives an error nested in a reply the
+/// class a top-level error with its `RequestErrorType` code gets, and returns it.
+type SetErrorClass<'a> = Function<'a, FnArgs<(Object<'a>, i32)>, Unknown<'a>>;
 
 fn resp_value_to_js<'a>(
     val: Value,
     js_env: &'a Env,
     string_decoder: bool,
-    error_factory: &NestedErrorFactory<'a>,
+    set_error_class: &SetErrorClass<'a>,
 ) -> Result<Unknown<'a>> {
     match val {
         Value::Nil => Null.into_unknown(js_env),
@@ -2716,7 +2716,7 @@ fn resp_value_to_js<'a>(
             for (index, item) in array.into_iter().enumerate() {
                 js_array_view.set_element(
                     index as u32,
-                    resp_value_to_js(item, js_env, string_decoder, error_factory)?,
+                    resp_value_to_js(item, js_env, string_decoder, set_error_class)?,
                 )?;
             }
             js_array_view.into_unknown(js_env)
@@ -2730,11 +2730,11 @@ fn resp_value_to_js<'a>(
                 let mut obj = Object::new(js_env)?;
                 obj.set_named_property(
                     "key",
-                    resp_value_to_js(key, js_env, string_decoder, error_factory)?,
+                    resp_value_to_js(key, js_env, string_decoder, set_error_class)?,
                 )?;
                 obj.set_named_property(
                     "value",
-                    resp_value_to_js(value, js_env, string_decoder, error_factory)?,
+                    resp_value_to_js(value, js_env, string_decoder, set_error_class)?,
                 )?;
                 js_array.set_element(idx, obj)?;
             }
@@ -2772,21 +2772,21 @@ fn resp_value_to_js<'a>(
             for (index, item) in array.into_iter().enumerate() {
                 js_array_view.set_element(
                     index as u32,
-                    resp_value_to_js(item, js_env, string_decoder, error_factory)?,
+                    resp_value_to_js(item, js_env, string_decoder, set_error_class)?,
                 )?;
             }
             js_array_view.into_unknown(js_env)
         }
         Value::Attribute { data, attributes } => {
             let mut obj = Object::new(js_env)?;
-            let value = resp_value_to_js(*data, js_env, string_decoder, error_factory)?;
+            let value = resp_value_to_js(*data, js_env, string_decoder, set_error_class)?;
             obj.set_named_property("value", value)?;
 
             let value = resp_value_to_js(
                 Value::Map(attributes),
                 js_env,
                 string_decoder,
-                error_factory,
+                set_error_class,
             )?;
             obj.set_named_property("attributes", value)?;
 
@@ -2797,17 +2797,15 @@ fn resp_value_to_js<'a>(
             obj.set_named_property("kind", format!("{kind:?}"))?;
             let js_array_view = data
                 .into_iter()
-                .map(|item| push_item_to_js(item, js_env, string_decoder, error_factory))
+                .map(|item| push_item_to_js(item, js_env, string_decoder, set_error_class))
                 .collect::<Result<Vec<_>, _>>()?;
             obj.set_named_property("values", js_array_view)?;
             obj.into_unknown(js_env)
         }
         Value::ServerError(error) => {
             let error = error.into();
-            error_factory.call(FnArgs::from((
-                error_type(&error) as i32,
-                error_message(&error),
-            )))
+            let js_error = js_env.create_error(Error::new(Status::Ok, error_message(&error)))?;
+            set_error_class.call(FnArgs::from((js_error, error_type(&error) as i32)))
         }
     }
 }
@@ -2827,8 +2825,8 @@ pub fn value_from_pointer<'a>(
     js_env: &'a Env,
     pointer_number: i64,
     string_decoder: bool,
-    #[napi(ts_arg_type = "(errorType: number, message: string) => Error")]
-    error_factory: NestedErrorFactory<'a>,
+    #[napi(ts_arg_type = "(error: Error, errorType: number) => Error")]
+    set_error_class: SetErrorClass<'a>,
 ) -> Result<Unknown<'a>> {
     if pointer_number == 0 {
         return Err(napi::Error::new(
@@ -2837,7 +2835,7 @@ pub fn value_from_pointer<'a>(
         ));
     }
     let value = unsafe { Box::from_raw(pointer_number as *mut Value) };
-    resp_value_to_js(*value, js_env, string_decoder, &error_factory)
+    resp_value_to_js(*value, js_env, string_decoder, &set_error_class)
 }
 
 #[napi(
@@ -2848,8 +2846,8 @@ pub fn value_from_split_pointer<'a>(
     high_bits: u32,
     low_bits: u32,
     string_decoder: bool,
-    #[napi(ts_arg_type = "(errorType: number, message: string) => Error")]
-    error_factory: NestedErrorFactory<'a>,
+    #[napi(ts_arg_type = "(error: Error, errorType: number) => Error")]
+    set_error_class: SetErrorClass<'a>,
 ) -> Result<Unknown<'a>> {
     let mut bytes = [0_u8; 8];
     (&mut bytes[..4])
@@ -2866,7 +2864,7 @@ pub fn value_from_split_pointer<'a>(
         ));
     }
     let value = unsafe { Box::from_raw(pointer as *mut Value) };
-    resp_value_to_js(*value, js_env, string_decoder, &error_factory)
+    resp_value_to_js(*value, js_env, string_decoder, &set_error_class)
 }
 
 // Split a pointer into [low, high] u32 pair for testing utilities.

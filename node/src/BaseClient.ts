@@ -1615,14 +1615,16 @@ type WritePromiseOptions =
 
 /**
  * @internal
- * Builds an error found inside a reply, such as a failed batch entry or a node's
- * entry in partial results. The native layer calls it with the core's
- * `RequestErrorType` code and message, and it gets the class
- * {@link getRequestErrorClass} picks for that code, as a top-level error does.
+ * Gives an error found inside a reply, such as a failed batch entry or a node's
+ * entry in partial results, the class {@link getRequestErrorClass} picks for the
+ * core's `RequestErrorType` code, as a top-level error gets. The native layer
+ * calls it for each such error, at any depth, and returns what it returns.
  */
-export function createNestedError(errorType: number, message: string): Error {
-    const ErrorClass = getRequestErrorClass(errorType);
-    return new ErrorClass(message);
+export function setErrorClass(error: Error, errorType: number): Error {
+    return Object.setPrototypeOf(
+        error,
+        getRequestErrorClass(errorType).prototype,
+    ) as Error;
 }
 
 /**
@@ -1896,7 +1898,7 @@ export class BaseClient {
                         response.respPointerHigh,
                         response.respPointerLow,
                         decoder === Decoder.String,
-                        createNestedError,
+                        setErrorClass,
                     ),
                 );
             } catch (err: unknown) {
@@ -2528,13 +2530,13 @@ export class BaseClient {
                     ? (valueFromPointer(
                           responsePointer,
                           isStringDecoder,
-                          createNestedError,
+                          setErrorClass,
                       ) as Record<string, unknown>)
                     : (valueFromSplitPointer(
                           responsePointer.high,
                           responsePointer.low,
                           isStringDecoder,
-                          createNestedError,
+                          setErrorClass,
                       ) as Record<string, unknown>);
 
             const messageKind = nextPushNotificationValue["kind"];
