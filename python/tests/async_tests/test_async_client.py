@@ -170,6 +170,25 @@ from tests.utils.utils import (
 )
 
 
+def _pipe_flush_thread_wakes() -> int:
+    """Wakes of this process's pipe flush threads, counted as voluntary context switches."""
+    wakes = None
+    for tid in os.listdir("/proc/self/task"):
+        try:
+            with open(f"/proc/self/task/{tid}/comm") as comm:
+                # "glide-async-pipe-flush", cut to the kernel's 15-byte thread name
+                if comm.read().strip() != "glide-async-pip":
+                    continue
+            with open(f"/proc/self/task/{tid}/status") as status:
+                for line in status:
+                    if line.startswith("voluntary_ctxt_switches:"):
+                        wakes = (wakes or 0) + int(line.split()[1])
+        except FileNotFoundError:
+            continue
+    assert wakes is not None, "no pipe flush thread in this process"
+    return wakes
+
+
 @pytest.mark.anyio
 class TestGlideClients:
     @pytest.mark.skip_if_version_below("7.2.0")
@@ -272,6 +291,22 @@ class TestGlideClients:
         # check set and get in bytes
         await glide_client.set(key.encode(), value.encode())
         assert await glide_client.get(key.encode()) == value.encode()
+
+    @pytest.mark.skipif(
+        not sys.platform.startswith("linux"),
+        reason="only Linux writes a reply directly",
+    )
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_sequential_replies_skip_the_flush_thread(
+        self, glide_client: TGlideClient
+    ):
+        await glide_client.set("pipe-direct-write", "x")
+        before = _pipe_flush_thread_wakes()
+        for _ in range(100):
+            assert await glide_client.get("pipe-direct-write") == b"x"
+        # Each reply woke the flush thread before the fix: about 100 wakes here.
+        assert _pipe_flush_thread_wakes() - before < 10
 
     @pytest.mark.parametrize("value_size", [100, 2**16])
     @pytest.mark.parametrize("cluster_mode", [True, False])

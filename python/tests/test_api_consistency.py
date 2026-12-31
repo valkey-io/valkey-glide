@@ -59,6 +59,8 @@ EXCLUDED_TESTS = {
         "test_async_context_manager",
         "test_client_recreation_after_close",
         "test_mixed_async_sync_client_lib_names",
+        # Async-only: only the async client delivers replies through the pipe flush thread
+        "test_sequential_replies_skip_the_flush_thread",
         # Free-threading tests — async-only (tests async thread pool dispatch)
         "test_concurrent_commands_single_client",
         "test_high_concurrency_pipeline",
