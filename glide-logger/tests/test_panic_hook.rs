@@ -70,7 +70,10 @@ fn panic_hook_logs_the_panic_and_its_location() {
     let _ = fs::remove_dir_all(&dir);
     if result.is_err() {
         // A failing assert would panic into the same stuck hook, so exit instead.
-        eprintln!("a panic raised by the logger blocked the panic hook");
+        let _ = std::io::Write::write_all(
+            &mut std::io::stderr(),
+            b"a panic raised by the logger blocked the panic hook\n",
+        );
         std::process::exit(1);
     }
 }
