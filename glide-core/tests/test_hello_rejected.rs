@@ -144,6 +144,14 @@ mod hello_rejected_tests {
         }
     }
 
+    /// Every log file in `dir`, concatenated.
+    fn read_logs(dir: &std::path::Path) -> String {
+        std::fs::read_dir(dir)
+            .expect("log dir")
+            .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default())
+            .collect()
+    }
+
     // Serial: the log test below redirects the process-wide glide logger.
     #[rstest]
     #[serial_test::serial]
@@ -203,10 +211,7 @@ mod hello_rejected_tests {
             let (server, _dir) = start_hello_less_server(false).await;
             create_client_error(&server, false).await;
         });
-        let mut logs = String::new();
-        for entry in std::fs::read_dir(log_dir.path()).expect("log dir") {
-            logs += &std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default();
-        }
+        let logs = read_logs(log_dir.path());
         assert!(
             logs.contains("Failed connecting to"),
             "the connection-failure path did not log; the test proves nothing"
@@ -215,5 +220,40 @@ mod hello_rejected_tests {
             !logs.contains(PASSWORD),
             "password leaked into the log:\n{logs}"
         );
+    }
+
+    /// The same WARN carries the node address and the error kind as typed
+    /// fields, which `GLIDE_LOG_FORMAT=json` writes as their own JSON values.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(LONG_CLUSTER_TEST_TIMEOUT)]
+    fn test_hello_rejected_log_has_address_and_error_kind_fields() {
+        let log_dir = tempfile::tempdir().expect("tempdir");
+        // SAFETY: as in the test above; `init` reads both variables before the
+        // format one is removed.
+        unsafe {
+            std::env::set_var("GLIDE_LOG_DIR", log_dir.path());
+            std::env::set_var("GLIDE_LOG_FORMAT", "json");
+        }
+        glide_logger::init(Some(glide_logger::Level::Warn), Some("hello_rejected.log"));
+        unsafe { std::env::remove_var("GLIDE_LOG_FORMAT") };
+        let address = block_on_all(async move {
+            let (server, _dir) = start_hello_less_server(false).await;
+            create_client_error(&server, false).await;
+            server.get_client_addr().to_string()
+        });
+        let logs = read_logs(log_dir.path());
+        let fields = logs
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .map(|line| line["fields"].clone())
+            .find(|fields| {
+                fields["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("Failed connecting to"))
+            })
+            .unwrap_or_else(|| panic!("no connection creation WARN in:\n{logs}"));
+        assert_eq!(fields["address"], address);
+        assert_eq!(fields["error_kind"], "RESP3NotSupported");
     }
 }

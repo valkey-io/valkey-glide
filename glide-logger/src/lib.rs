@@ -3,20 +3,26 @@
  */
 use once_cell::sync::OnceCell;
 use std::{
+    fmt,
     path::{Path, PathBuf},
     sync::RwLock,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
 };
-use tracing::{self, event};
+// Lets `log_with_fields!` callers use tracing without depending on it.
+#[doc(hidden)]
+pub use tracing;
+use tracing::{Event, Subscriber, event};
 use tracing_appender::rolling::{RollingFileAppender, RollingWriter, Rotation};
+use tracing_log::AsLog;
 use tracing_subscriber::{
     Registry,
     filter::Filtered,
     fmt::{
-        Layer,
-        format::{DefaultFields, Format},
+        FmtContext, FormatEvent, FormatFields, Layer,
+        format::{DefaultFields, Format, Json, Writer},
     },
     layer::Layered,
+    registry::LookupSpan,
 };
 
 use tracing_subscriber::{
@@ -29,13 +35,14 @@ use tracing_subscriber::{
 use std::str::FromStr;
 
 // Layer-Filter pair determines whether a log will be collected
-type InnerFiltered = Filtered<Layer<Registry>, LevelFilter, Registry>;
+type InnerFiltered =
+    Filtered<Layer<Registry, DefaultFields, GlideLogFormat>, LevelFilter, Registry>;
 // A Reloadable pair of layer-filter
 type InnerLayered = Layered<reload::Layer<InnerFiltered, Registry>, Registry>;
 // A reloadable layer of subscriber to a rolling file
 type FileReload = Handle<
     Filtered<
-        Layer<InnerLayered, DefaultFields, Format, LazyRollingFileAppender>,
+        Layer<InnerLayered, DefaultFields, GlideLogFormat, LazyRollingFileAppender>,
         LevelFilter,
         InnerLayered,
     >,
@@ -45,6 +52,8 @@ type FileReload = Handle<
 pub struct Reloads {
     console_reload: RwLock<reload::Handle<InnerFiltered, Registry>>,
     file_reload: RwLock<FileReload>,
+    /// False when the application had already set its own global subscriber.
+    owns_subscriber: bool,
 }
 
 pub struct InitiateOnce {
@@ -60,7 +69,8 @@ pub static INITIATE_ONCE: InitiateOnce = InitiateOnce {
 /// reload-subscriber `enabled` check when the level is disabled — the common hot-path case
 /// (e.g. per-command trace/debug logs while running at the default Warn level). Updated by
 /// `init` whenever the effective level changes; set as an UPPER BOUND on the true effective
-/// level so it can never suppress a log that should be emitted.
+/// level so it can never suppress a log that should be emitted. When the application owns the
+/// subscriber, GLIDE's level doesn't filter anything, so the cache holds the most verbose level.
 pub static CURRENT_MAX_VERBOSITY: AtomicUsize = AtomicUsize::new(0);
 
 /// Maps `tracing::Level` to the verbosity ordering used by `CURRENT_MAX_VERBOSITY`.
@@ -78,6 +88,50 @@ pub fn level_may_be_enabled(level: tracing::Level) -> bool {
 
 const FILE_DIRECTORY: &str = "glide-logs";
 const ENV_GLIDE_LOG_DIR: &str = "GLIDE_LOG_DIR";
+/// Set to `json` to write every log line as one JSON object; read by every [init] call.
+const ENV_GLIDE_LOG_FORMAT: &str = "GLIDE_LOG_FORMAT";
+
+/// Whether log lines are JSON, as the last [init] call read it from `GLIDE_LOG_FORMAT`.
+static JSON_FORMAT: AtomicBool = AtomicBool::new(false);
+
+/// Writes each log line as text, or as one JSON object while [JSON_FORMAT] is set.
+struct GlideLogFormat {
+    text_format: Format,
+    json_format: Format<Json>,
+}
+
+impl Default for GlideLogFormat {
+    fn default() -> Self {
+        GlideLogFormat {
+            text_format: Format::default(),
+            // GLIDE opens no spans. Leaving them out also keeps the JSON formatter from parsing
+            // span fields that `DefaultFields` wrote as text, which panics in debug builds.
+            json_format: Format::default()
+                .json()
+                .with_current_span(false)
+                .with_span_list(false),
+        }
+    }
+}
+
+impl<S, N> FormatEvent<S, N> for GlideLogFormat
+where
+    S: Subscriber + for<'span> LookupSpan<'span>,
+    N: for<'writer> FormatFields<'writer> + 'static,
+{
+    fn format_event(
+        &self,
+        ctx: &FmtContext<'_, S, N>,
+        writer: Writer<'_>,
+        event: &Event<'_>,
+    ) -> fmt::Result {
+        if JSON_FORMAT.load(Ordering::Relaxed) {
+            self.json_format.format_event(ctx, writer, event)
+        } else {
+            self.text_format.format_event(ctx, writer, event)
+        }
+    }
+}
 
 /// Wraps [RollingFileAppender] to defer initialization until logging is required,
 /// allowing [init] to disable file logging on read-only filesystems.
@@ -159,11 +213,17 @@ pub fn create_directory_from_env(envname: &str) -> Option<String> {
 // In any of the calls to the function, including the first - resetting the existence loggers to the new setting
 // provided by using the global reloadable handle
 // The logger will save only logs of the given level or above.
+// Every call also reads `GLIDE_LOG_FORMAT`: `json` writes each line as one JSON object, anything else as text.
 pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
     let level = minimal_level.unwrap_or(Level::Warn);
     let level_filter = level.to_filter();
+    JSON_FORMAT.store(
+        std::env::var(ENV_GLIDE_LOG_FORMAT).is_ok_and(|format| format.eq_ignore_ascii_case("json")),
+        Ordering::Relaxed,
+    );
     let reloads = INITIATE_ONCE.init_once.get_or_init(|| {
         let stdout_fmt = tracing_subscriber::fmt::layer()
+            .event_format(GlideLogFormat::default())
             .with_ansi(true)
             .with_filter(LevelFilter::OFF);
 
@@ -179,6 +239,7 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
         );
 
         let file_fmt = tracing_subscriber::fmt::layer()
+            .event_format(GlideLogFormat::default())
             .with_writer(file_appender)
             .with_filter(LevelFilter::OFF);
         let (file_layer, file_reload) = reload::Layer::new(file_fmt);
@@ -198,19 +259,28 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
             .with_target("glide_logger", log_level)
             .with_target(std::env!("CARGO_PKG_NAME"), log_level);
 
-        // Use try_init() instead of init() to gracefully handle the case where
-        // a tracing subscriber has already been set by the application.
-        // This allows applications to control their own logging configuration.
-        tracing_subscriber::registry()
-            .with(stdout_layer)
-            .with(file_layer)
-            .with(targets_filter)
-            .try_init()
-            .ok(); // Ignore the error if subscriber already set
+        // If the application already set its own global subscriber, GLIDE's isn't installed and
+        // the application's own configuration decides what gets logged.
+        let owns_subscriber = tracing::subscriber::set_global_default(
+            tracing_subscriber::registry()
+                .with(stdout_layer)
+                .with(file_layer)
+                .with(targets_filter),
+        )
+        .is_ok();
+        if owns_subscriber {
+            // Forwards `log` records to GLIDE's subscriber, as `try_init` does. This fails when the
+            // application already set a `log` logger, and GLIDE still owns the subscriber then.
+            tracing_log::LogTracer::builder()
+                .with_max_level(LevelFilter::current().as_log())
+                .init()
+                .ok();
+        }
 
         let reloads: Reloads = Reloads {
             console_reload: RwLock::new(stdout_reload),
             file_reload: RwLock::new(file_reload),
+            owns_subscriber,
         };
         reloads
     });
@@ -253,6 +323,7 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
     // Publish the effective max verbosity for the cheap lazy-macro gate.
     CURRENT_MAX_VERBOSITY.store(
         match level {
+            _ if !reloads.owns_subscriber => 5,
             Level::Off => 0,
             Level::Error => 1,
             Level::Warn => 2,
@@ -265,15 +336,22 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
     level
 }
 
+/// Initializes the logger at the default level if nothing has initialized it yet.
+#[doc(hidden)]
+#[inline]
+pub fn init_if_needed() {
+    if INITIATE_ONCE.init_once.get().is_none() {
+        init(Some(Level::Warn), None);
+    }
+}
+
 macro_rules! create_log {
     ($name:ident, $uppercase_level:tt) => {
         pub fn $name<Message: AsRef<str>, Identifier: AsRef<str>>(
             log_identifier: Identifier,
             message: Message,
         ) {
-            if INITIATE_ONCE.init_once.get().is_none() {
-                init(Some(Level::Warn), None);
-            };
+            init_if_needed();
             let message_ref = message.as_ref();
             let identifier_ref = log_identifier.as_ref();
             event!(
@@ -289,6 +367,35 @@ create_log!(log_debug, DEBUG);
 create_log!(log_info, INFO);
 create_log!(log_warn, WARN);
 create_log!(log_error, ERROR);
+
+/// Logs `identifier - message` with typed fields, in tracing's field syntax
+/// (`key = value`, `key = %display`, `key = ?debug`). The level is `TRACE`, `DEBUG`, `INFO`, `WARN`
+/// or `ERROR`. JSON log lines (`GLIDE_LOG_FORMAT=json`) and an application's own tracing subscriber
+/// get each field as its own value. Nothing is evaluated while GLIDE's level is below `level`. When
+/// the application owns the tracing subscriber, its filter decides instead.
+///
+/// Usage:
+/// ```ignore
+/// log_with_fields!(WARN, "connection creation", "Failed connecting", address = %address, retries = 3);
+/// ```
+#[macro_export]
+macro_rules! log_with_fields {
+    ($level:ident, $identifier:expr, $message:expr, $($fields:tt)+) => {{
+        $crate::init_if_needed();
+        // `event!` asks the subscriber with the event's own fields.
+        if $crate::level_may_be_enabled($crate::tracing::Level::$level) {
+            // The target of the `log_*` functions' events, so the same filter applies from any crate.
+            $crate::tracing::event!(
+                target: "glide_logger",
+                $crate::tracing::Level::$level,
+                { $($fields)+ },
+                "{} - {}",
+                $identifier,
+                $message
+            );
+        }
+    }};
+}
 
 /// Lazy logging macros that only evaluate the message expression if the log level is enabled.
 /// This avoids the cost of `format!(...)` when the level is disabled.

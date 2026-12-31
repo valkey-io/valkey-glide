@@ -7,8 +7,9 @@ use test_env_helpers::*;
 #[after_all]
 #[before_all]
 mod tests {
-    use glide_logger::{init, log_debug, log_trace};
+    use glide_logger::{init, log_debug, log_trace, log_with_fields};
     use rand::{RngExt, distr::Alphanumeric};
+    use serde_json::Value;
     use std::{
         fs::{read_dir, read_to_string, remove_dir_all},
         path::Path,
@@ -84,6 +85,40 @@ mod tests {
     }
 
     #[test]
+    fn log_with_fields_writes_typed_json_fields() {
+        let identifier = generate_random_string(10);
+        // SAFETY: the suite runs on one thread (`--test-threads=1`), and only `init` reads the variable.
+        unsafe { std::env::set_var("GLIDE_LOG_FORMAT", "json") };
+        init(Some(glide_logger::Level::Debug), Some(identifier.as_str()));
+        unsafe { std::env::remove_var("GLIDE_LOG_FORMAT") };
+
+        log_debug(identifier.as_str(), "plain line");
+        log_with_fields!(
+            DEBUG,
+            identifier.as_str(),
+            "decode failed",
+            buffer_len = 512_u64,
+            recoverable = false
+        );
+
+        let contents = get_file_contents(identifier.as_str());
+        // Every line is JSON, the plain one included.
+        let lines: Vec<Value> = contents
+            .lines()
+            .map(|line| serde_json::from_str(line).expect(&contents))
+            .collect();
+        let line = &lines[1];
+        assert!(line["timestamp"].is_string(), "Contents: {contents}");
+        assert_eq!(line["level"], "DEBUG");
+        assert_eq!(
+            line["fields"]["message"],
+            format!("{identifier} - decode failed")
+        );
+        assert_eq!(line["fields"]["buffer_len"], 512);
+        assert_eq!(line["fields"]["recoverable"], false);
+    }
+
+    #[test]
     fn log_to_file_works_after_console_init() {
         let identifier = generate_random_string(10);
         init(Some(glide_logger::Level::Trace), None);
@@ -115,6 +150,18 @@ mod tests {
         );
         assert!(contents.contains("foo"), "Contents: {contents}");
         assert!(!contents.contains("boo"), "Contents: {contents}");
+    }
+
+    #[test]
+    fn log_to_file_gets_log_crate_records() {
+        let identifier = generate_random_string(10);
+        init(Some(glide_logger::Level::Debug), Some(identifier.as_str()));
+        tracing_log::log::warn!(target: "glide_logger", "{identifier} - from the log crate");
+        let contents = get_file_contents(identifier.as_str());
+        assert!(
+            contents.contains("from the log crate"),
+            "Contents: {contents}"
+        );
     }
 
     fn clean() -> Result<(), std::io::Error> {
