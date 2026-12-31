@@ -27,7 +27,7 @@ use std::collections::VecDeque;
 use std::fmt;
 use std::fmt::Debug;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::task::{self, Poll};
 use std::time::Duration;
@@ -241,6 +241,23 @@ where
     }
 }
 
+/// How long the read loop keeps decoding replies while a request waits in the
+/// channel to be written (see [`PipelineSink::poll_read_inner`]). It is checked
+/// after each reply, so a reply that takes longer than this to decode is always
+/// followed by the waiting writes.
+///
+/// It trades batched writes against keeping the server busy. With a smaller
+/// budget the task writes sooner but in smaller pieces, one write per few small
+/// replies. With a larger one it decodes a whole burst of small replies before
+/// it writes, and the server idles meanwhile. In a sweep on an 8-vCPU Xeon
+/// 8488C host, run with faster reply parsing, faster conversion and fewer
+/// timeout watchdog wakeups applied as well, 20 µs was the best of 0 to 50 µs
+/// for small replies at 32 to 128 tasks: at 5 µs GET at 64 tasks was slower
+/// than not yielding at all, and at 50 µs most of the gain was gone. A faster
+/// CPU decodes a burst sooner and behaves like a larger budget; a slower one
+/// like a smaller budget.
+const READ_BUDGET: Duration = Duration::from_micros(20);
+
 // Senders which the result of a single request are sent through
 type PipelineOutput = oneshot::Sender<RedisResult<Value>>;
 
@@ -309,6 +326,8 @@ pub(crate) struct Pipeline<SinkItem> {
     /// response reading, so a response-only signal would freeze. See
     /// [`Self::send_recv`].
     progress: Arc<AtomicU64>,
+    /// Requests sent into the channel and not yet taken by the sink.
+    queued: Arc<AtomicUsize>,
     /// Aborts the driver task that owns the socket. See [`Pipeline::kill`].
     abort_handle: AbortHandle,
     /// Set once the server tracks keys for the client-side cache on this connection
@@ -359,6 +378,7 @@ pin_project! {
         cache: Option<Arc<dyn GlideCache>>,
         tracking_on: Arc<AtomicBool>,
         progress: Arc<AtomicU64>,
+        queued: Arc<AtomicUsize>,
     }
 
         impl<T> PinnedDrop for PipelineSink<T> {
@@ -390,6 +410,7 @@ impl<T> PipelineSink<T>
 where
     T: Stream<Item = ReadItem> + 'static,
 {
+    #[allow(clippy::too_many_arguments)]
     fn new<SinkItem>(
         sink_stream: T,
         push_manager: Arc<ArcSwap<PushManager>>,
@@ -398,6 +419,7 @@ where
         cache: Option<Arc<dyn GlideCache>>,
         tracking_on: Arc<AtomicBool>,
         progress: Arc<AtomicU64>,
+        queued: Arc<AtomicUsize>,
     ) -> Self
     where
         T: Sink<SinkItem, Error = RedisError> + Stream<Item = ReadItem> + 'static,
@@ -413,11 +435,28 @@ where
             cache,
             tracking_on,
             progress,
+            queued,
         }
     }
 
     // Read messages from the stream and send them back to the caller
-    fn poll_read(mut self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Result<(), ()>> {
+    fn poll_read(self: Pin<&mut Self>, cx: &mut task::Context) -> Poll<Result<(), ()>> {
+        self.poll_read_inner(cx, false)
+    }
+
+    /// `poll_read`, but with `yield_to_writes` it stops after a reply once it has
+    /// spent [`READ_BUDGET`] reading while a request waits in the channel, so the
+    /// writer sends that request before more replies are decoded. Only a sender
+    /// on another thread can queue a request while this loop runs, so it never
+    /// stops early when the callers are tasks on the same one-worker runtime,
+    /// the default in most bindings. A sync FFI client sends from the caller's
+    /// thread, so there it can stop early with one worker too.
+    fn poll_read_inner(
+        mut self: Pin<&mut Self>,
+        cx: &mut task::Context,
+        yield_to_writes: bool,
+    ) -> Poll<Result<(), ()>> {
+        let started = yield_to_writes.then(std::time::Instant::now);
         loop {
             let item = match ready!(self.as_mut().project().sink_stream.poll_next(cx)) {
                 Some(result) => result,
@@ -457,6 +496,17 @@ where
             // producers blocked on a full channel can tell "slow" from "dead".
             self.progress.fetch_add(1, Ordering::Relaxed);
             self.as_mut().send_result(item);
+            if let Some(started) = started {
+                // After a read error the stream is closed and ends on the next
+                // read, so the requests still in the channel are never written.
+                if self.queued.load(Ordering::Relaxed) > 0
+                    && started.elapsed() >= READ_BUDGET
+                    && !self.is_stream_closed.load(Ordering::Relaxed)
+                {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+            }
         }
     }
 
@@ -730,6 +780,7 @@ where
             .project()
             .progress
             .fetch_add(1, Ordering::Relaxed);
+        self.queued.fetch_sub(1, Ordering::Relaxed);
 
         // If there is nothing to receive our output we do not need to send the message as it is
         // ambiguous whether the message will be sent anyway. Helps shed some load on the
@@ -800,7 +851,7 @@ where
                 self.as_mut().send_result(Err(err));
             })?;
         if flush_result.is_ready() {
-            self.poll_read(cx)
+            self.poll_read_inner(cx, true)
         } else {
             // Flush is blocked (TCP send buffer full). Drain incoming responses
             // so the server can free its send buffer and unblock our writes.
@@ -901,6 +952,7 @@ where
             Arc::new(ArcSwap::new(Arc::new(PushManager::default())));
         let is_stream_closed = Arc::new(AtomicBool::new(false));
         let progress = Arc::new(AtomicU64::new(0));
+        let queued = Arc::new(AtomicUsize::new(0));
         let tracking_on = Arc::new(AtomicBool::new(false));
         let sink = PipelineSink::new::<SinkItem>(
             sink_stream,
@@ -910,6 +962,7 @@ where
             cache,
             tracking_on.clone(),
             progress.clone(),
+            queued.clone(),
         );
         let (abort_handle, abort_registration) = AbortHandle::new_pair();
         let f = stream::poll_fn(move |cx| receiver.poll_recv(cx))
@@ -922,6 +975,7 @@ where
                 push_manager,
                 is_stream_closed,
                 progress,
+                queued,
                 abort_handle,
                 tracking_on,
             },
@@ -1033,6 +1087,7 @@ where
                 }
             },
         };
+        self.queued.fetch_add(1, Ordering::Relaxed);
         permit.send(PipelineMessage {
             input,
             pipeline_response_count,
@@ -2084,6 +2139,7 @@ mod tests {
                 None,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicU64::new(0)),
+                Arc::new(AtomicUsize::new(0)),
             ));
             assert!(matches!(
                 sink.as_mut().poll_ready(&mut noop_context()),
@@ -3589,6 +3645,192 @@ mod tests {
             .await
             .expect("the driver must stop once the last owed reply arrives")
             .unwrap();
+    }
+
+    /// What a [`BurstStream`] saw, in order.
+    #[derive(Debug, PartialEq, Eq)]
+    enum Io {
+        Write(usize),
+        Read(usize),
+    }
+
+    type PendingSend = Pin<Box<dyn Future<Output = RedisResult<Value>> + Send>>;
+
+    #[derive(Default)]
+    struct BurstState {
+        log: Vec<Io>,
+        writes: usize,
+        reads: usize,
+        /// Replies the server has sent that the stream has not returned yet.
+        unread: usize,
+        reader: Option<task::Waker>,
+        /// Polled once while the first reply is read, so a request is queued
+        /// in the channel while the read loop runs.
+        on_first_read: Option<PendingSend>,
+        /// The first read fails with a read error, and the stream ends after it,
+        /// as `FramedRead` does.
+        fail_first_read: bool,
+    }
+
+    /// A server that answers the first `burst` requests together, once all of
+    /// them are written, and every later one on its own. Each reply takes
+    /// twice [`READ_BUDGET`] to read, as if it took that long to decode.
+    struct BurstStream {
+        state: Arc<std::sync::Mutex<BurstState>>,
+        burst: usize,
+    }
+
+    impl Stream for BurstStream {
+        type Item = ReadItem;
+        fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            let mut state = self.state.lock().unwrap();
+            if state.fail_first_read && state.reads == 1 {
+                return Poll::Ready(None);
+            }
+            if state.unread == 0 {
+                state.reader = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            state.unread -= 1;
+            state.reads += 1;
+            let read = state.reads;
+            state.log.push(Io::Read(read));
+            std::thread::sleep(READ_BUDGET * 2);
+            if read == 1 {
+                if let Some(send) = state.on_first_read.as_mut() {
+                    assert!(send.as_mut().poll(&mut noop_context()).is_pending());
+                }
+                if state.fail_first_read {
+                    let error = std::io::Error::from(std::io::ErrorKind::ConnectionReset);
+                    return Poll::Ready(Some(Err(error.into())));
+                }
+            }
+            Poll::Ready(Some(Ok(Ok(Value::Okay))))
+        }
+    }
+
+    impl Sink<Vec<u8>> for BurstStream {
+        type Error = RedisError;
+
+        fn poll_ready(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RedisResult<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn start_send(self: Pin<&mut Self>, _item: Vec<u8>) -> RedisResult<()> {
+            let mut state = self.state.lock().unwrap();
+            state.writes += 1;
+            let write = state.writes;
+            state.log.push(Io::Write(write));
+            if write >= self.burst {
+                state.unread += if write == self.burst { self.burst } else { 1 };
+                if let Some(reader) = state.reader.take() {
+                    reader.wake();
+                }
+            }
+            Ok(())
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RedisResult<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_close(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<RedisResult<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    /// Sends four requests that a [`BurstStream`] answers in one burst, and
+    /// queues a fifth through `send_recv` while the first reply is read.
+    /// Returns the five results in the order the requests were sent, the
+    /// pipeline, and what the stream saw.
+    async fn queue_a_request_during_the_first_read(
+        state: BurstState,
+    ) -> (Vec<RedisResult<Value>>, Pipeline<Vec<u8>>, Vec<Io>) {
+        let state = Arc::new(std::sync::Mutex::new(state));
+        let sink = BurstStream {
+            state: state.clone(),
+            burst: 4,
+        };
+        let (pipeline, driver) = Pipeline::new(sink, None, None);
+        let send = |pipeline: &Pipeline<Vec<u8>>| {
+            let pipeline = pipeline.clone();
+            async move {
+                pipeline
+                    .send_single(
+                        crate::cmd("PING").get_packed_command(),
+                        Duration::from_secs(5),
+                        false,
+                        false,
+                    )
+                    .await
+            }
+        };
+        let fifth: PendingSend = Box::pin(send(&pipeline));
+        state.lock().unwrap().on_first_read = Some(fifth);
+        let first_four: Vec<_> = (0..4).map(|_| tokio::spawn(send(&pipeline))).collect();
+        tokio::spawn(driver);
+
+        let mut results = Vec::new();
+        for request in first_four {
+            results.push(request.await.unwrap());
+        }
+        let fifth = state.lock().unwrap().on_first_read.take().unwrap();
+        results.push(fifth.await);
+        let log = std::mem::take(&mut state.lock().unwrap().log);
+        (results, pipeline, log)
+    }
+
+    /// A request queued while replies are being read is written once the read
+    /// loop has spent its budget, before the rest of the replies the socket
+    /// already holds are read.
+    #[tokio::test]
+    async fn test_request_queued_during_reads_is_written_before_the_reads_finish() {
+        let (results, pipeline, log) =
+            queue_a_request_during_the_first_read(BurstState::default()).await;
+        for result in results {
+            assert_eq!(result.unwrap(), Value::Okay);
+        }
+        assert_eq!(
+            log,
+            [
+                Io::Write(1),
+                Io::Write(2),
+                Io::Write(3),
+                Io::Write(4),
+                Io::Read(1),
+                Io::Write(5),
+                Io::Read(2),
+                Io::Read(3),
+                Io::Read(4),
+                Io::Read(5),
+            ]
+        );
+        assert_eq!(
+            pipeline.queued.load(Ordering::Relaxed),
+            0,
+            "every request the sink took from the channel is counted out"
+        );
+    }
+
+    /// A request queued while replies are being read is never written once a
+    /// read error has ended the connection.
+    #[tokio::test]
+    async fn test_request_queued_during_reads_is_not_written_after_a_read_error() {
+        let (_, _, log) = queue_a_request_during_the_first_read(BurstState {
+            fail_first_read: true,
+            ..BurstState::default()
+        })
+        .await;
+        assert_eq!(
+            log,
+            [
+                Io::Write(1),
+                Io::Write(2),
+                Io::Write(3),
+                Io::Write(4),
+                Io::Read(1),
+            ]
+        );
     }
 
     /// Runs `total` concurrent commands of `payload` bytes through a pipeline with
