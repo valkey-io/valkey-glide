@@ -1,6 +1,6 @@
 use std::{io, pin::Pin};
 
-use redis::Value;
+use redis::{PushKind, Value};
 use {
     futures::{
         ready,
@@ -34,40 +34,37 @@ impl ::quickcheck::Arbitrary for ArbitraryValue {
                     .map(ArbitraryValue),
             ),
             Value::Array(ref xs) | Value::Set(ref xs) => {
+                let set = matches!(self.0, Value::Set(_));
                 let ys = xs
                     .iter()
                     .map(|x| ArbitraryValue(x.clone()))
                     .collect::<Vec<_>>();
-                Box::new(
-                    ys.shrink()
-                        .map(|xs| xs.into_iter().map(|x| x.0).collect())
-                        .map(Value::Array)
-                        .map(ArbitraryValue),
-                )
+                Box::new(ys.shrink().map(move |xs| {
+                    let xs = xs.into_iter().map(|x| x.0).collect();
+                    ArbitraryValue(if set {
+                        Value::Set(xs)
+                    } else {
+                        Value::Array(xs)
+                    })
+                }))
             }
-            Value::Map(ref _xs) => Box::new(vec![ArbitraryValue(Value::Map(vec![]))].into_iter()),
-            Value::Attribute {
-                ref data,
-                ref attributes,
-            } => Box::new(
-                vec![ArbitraryValue(Value::Attribute {
-                    data: data.clone(),
-                    attributes: attributes.clone(),
-                })]
-                .into_iter(),
-            ),
+            Value::Map(ref xs) if xs.is_empty() => Box::new(None.into_iter()),
+            Value::Map(_) => Box::new(vec![ArbitraryValue(Value::Map(vec![]))].into_iter()),
+            Value::Attribute { ref data, .. } => {
+                Box::new(vec![ArbitraryValue((**data).clone())].into_iter())
+            }
             Value::Push { ref kind, ref data } => {
-                let mut ys = data
+                let kind = kind.clone();
+                let ys = data
                     .iter()
                     .map(|x| ArbitraryValue(x.clone()))
                     .collect::<Vec<_>>();
-                ys.insert(0, ArbitraryValue(Value::SimpleString(kind.to_string())));
-                Box::new(
-                    ys.shrink()
-                        .map(|xs| xs.into_iter().map(|x| x.0).collect())
-                        .map(Value::Array)
-                        .map(ArbitraryValue),
-                )
+                Box::new(ys.shrink().map(move |xs| {
+                    ArbitraryValue(Value::Push {
+                        kind: kind.clone(),
+                        data: xs.into_iter().map(|x| x.0).collect(),
+                    })
+                }))
             }
             Value::SimpleString(ref status) => {
                 Box::new(status.shrink().map(Value::SimpleString).map(ArbitraryValue))
@@ -99,21 +96,11 @@ fn arbitrary_value(g: &mut Gen, recursive_size: usize) -> Value {
     if recursive_size == 0 {
         Value::Nil
     } else {
-        match u8::arbitrary(g) % 6 {
+        match u8::arbitrary(g) % 10 {
             0 => Value::Nil,
             1 => Value::Int(Arbitrary::arbitrary(g)),
             2 => Value::BulkString(Vec::<u8>::arbitrary(g).into()),
-            3 => {
-                let size = {
-                    let s = g.size();
-                    usize::arbitrary(g) % s
-                };
-                Value::Array(
-                    (0..size)
-                        .map(|_| arbitrary_value(g, recursive_size / size))
-                        .collect(),
-                )
-            }
+            3 => Value::Array(arbitrary_values(g, recursive_size)),
             4 => {
                 let size = {
                     let s = g.size();
@@ -135,9 +122,45 @@ fn arbitrary_value(g: &mut Gen, recursive_size: usize) -> Value {
                 }
             }
             5 => Value::Okay,
+            6 => Value::Set(arbitrary_values(g, recursive_size)),
+            7 => Value::Map(arbitrary_pairs(g, recursive_size)),
+            8 => Value::Attribute {
+                attributes: arbitrary_pairs(g, recursive_size),
+                data: Box::new(arbitrary_value(g, recursive_size / 2)),
+            },
+            // Kinds whose name parses back to the same kind.
+            9 => Value::Push {
+                kind: g
+                    .choose(&[
+                        PushKind::Message,
+                        PushKind::Invalidate,
+                        PushKind::Other("custom".to_string()),
+                    ])
+                    .unwrap()
+                    .clone(),
+                data: arbitrary_values(g, recursive_size),
+            },
             _ => unreachable!(),
         }
     }
+}
+
+/// Fewer than `g.size()` values, sharing `recursive_size` between them.
+fn arbitrary_values(g: &mut Gen, recursive_size: usize) -> Vec<Value> {
+    use quickcheck::Arbitrary;
+    let size = {
+        let s = g.size();
+        usize::arbitrary(g) % s
+    };
+    (0..size)
+        .map(|_| arbitrary_value(g, recursive_size / size))
+        .collect()
+}
+
+/// [`arbitrary_values`], taken two at a time as key and value.
+fn arbitrary_pairs(g: &mut Gen, recursive_size: usize) -> Vec<(Value, Value)> {
+    let mut values = arbitrary_values(g, recursive_size).into_iter();
+    std::iter::from_fn(|| Some((values.next()?, values.next()?))).collect()
 }
 
 struct PartialAsyncRead<R> {

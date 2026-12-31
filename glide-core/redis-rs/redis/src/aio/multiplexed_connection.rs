@@ -1869,7 +1869,7 @@ mod tests {
     #[tokio::test]
     async fn test_too_deep_reply_fails_only_its_own_request() {
         use tokio::io::AsyncWriteExt;
-        let limit = crate::parser::MAX_RECURSE_DEPTH;
+        let limit = crate::parser::MAX_CODEC_DEPTH;
         for agg in *b"*%~" {
             let (connection, mut server, driver) = connection_over_bytes().await;
             let deep = send_get(&connection, &mut server, "deep", false).await;
@@ -1913,8 +1913,7 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let (connection, mut server, driver) = connection_over_bytes().await;
         let fenced = send_get(&connection, &mut server, "deep", true).await;
-        let mut replies =
-            crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        let mut replies = crate::parser::complete_nested(b'*', crate::parser::MAX_CODEC_DEPTH + 1);
         replies.extend_from_slice(b"+PONG\r\n");
         server.write_all(&replies).await.unwrap();
         let err = fenced.await.unwrap().unwrap_err();
@@ -1940,7 +1939,7 @@ mod tests {
     #[tokio::test]
     async fn test_too_deep_reply_in_a_batch_fails_the_batch_and_keeps_the_connection_in_sync() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let deep = crate::parser::complete_nested(b'*', crate::parser::MAX_RECURSE_DEPTH + 1);
+        let deep = crate::parser::complete_nested(b'*', crate::parser::MAX_CODEC_DEPTH + 1);
         let ok = b"+OK\r\n".to_vec();
         let queued = b"+QUEUED\r\n".to_vec();
         let mut pipeline = crate::pipe();

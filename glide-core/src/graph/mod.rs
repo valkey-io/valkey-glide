@@ -22,8 +22,9 @@
 //! - Typed calls can't be batched or sent on a scoped connection yet; raw
 //!   `GRAPH.*` commands can. While a raw `MULTI` is open a typed call is
 //!   refused: close the transaction with `EXEC` or `DISCARD` first.
-//! - The reply parser caps a reply at 100 nested RESP levels. A compact list
-//!   or map takes two, so a value nested about 49 levels deep exceeds it.
+//! - The reply parser caps a reply at 256 nested RESP levels. A cell is the
+//!   fourth level and each compact list or map adds two, so a value can nest
+//!   126 lists or maps deep; one more exceeds the cap.
 //! - The bindings path decodes the reply into [`GraphValue`]s and then builds
 //!   the tagged form from them: one extra allocation per cell. An in-place
 //!   conversion could replace it later without changing the tagged form.

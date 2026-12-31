@@ -152,13 +152,16 @@ the pages stay resident. Design points:
   values. `Value::detach_buffers()` deep-copies, and is applied at the
   client-side cache insert so cached values never pin network buffers. The FFI
   arena pins only until the binding frees the response.
-- **Recursion guard:** the new iterative scanner applies the same
-  `MAX_RECURSE_DEPTH` as the recursive parser (depth = scan stack length),
-  covered by codec-path tests for every RESP3 aggregate type. Past it, the
-  codec drops the frame and fails only that reply with a `ResponseError`; the
-  scan, which doesn't recurse, finds where the frame ends. A too-deep push or
-  attribute, or nesting past `MAX_SKIPPED_DEPTH` (64K levels), still fails the
-  connection.
+- **Recursion guard:** neither the scanner nor the builder recurses: each
+  keeps its open aggregates in a vector, so the thread stack they use does not
+  grow with the nesting. Both apply `MAX_CODEC_DEPTH` (256 levels), covered by
+  codec-path tests for every RESP3 aggregate type. The limit bounds what still
+  recurses after the codec (dropping and cloning the `Value`, the graph
+  decoder, the bindings' conversions). Past it, the codec drops the frame and
+  fails only that reply with a `ResponseError`; the scan finds where the frame
+  ends. A too-deep push or attribute, or nesting past `MAX_SKIPPED_DEPTH` (64K
+  levels), still fails the connection. The combine-based parser still recurses
+  and keeps a limit of 100.
 - **Partial writes:** all vectored writers advance the `IoSlice` cursor until
   fully drained and treat a 0-byte write as `WriteZero`.
 - **Wire-format equivalence:** `get_packed_segments` is asserted byte-identical

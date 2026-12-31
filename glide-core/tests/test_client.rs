@@ -216,6 +216,9 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// The deepest a reply may nest (redis-rs's `MAX_CODEC_DEPTH`).
+    const REPLY_DEPTH_LIMIT: usize = 256;
+
     /// `EVAL` of a script that runs `INCR KEYS[1]` and then returns a table
     /// nested `depth` levels deep. The key routes it in a cluster, so the
     /// other commands on the same key share its connection.
@@ -242,7 +245,7 @@ pub(crate) mod shared_client_tests {
         }
     }
 
-    /// A reply nested deeper than the parser's limit (100 levels) fails only
+    /// A reply nested deeper than the parser's limit (256 levels) fails only
     /// its own request, with an error that is not retried: the script ran
     /// once. A request sent on the same connection at the same time gets its
     /// own reply, and the client keeps working. Before, the parse error closed
@@ -272,14 +275,14 @@ pub(crate) mod shared_client_tests {
             for round in 1..=10 {
                 let mut deep_client = test_basics.client.clone();
                 let mut get_client = test_basics.client.clone();
-                let mut deep = incr_and_return_nested(&key, 101);
+                let mut deep = incr_and_return_nested(&key, REPLY_DEPTH_LIMIT + 1);
                 let mut get = cmd("GET");
                 get.arg(&key);
                 let (deep, get) = futures::join!(
                     deep_client.send_command(&mut deep, None),
                     get_client.send_command(&mut get, None)
                 );
-                let err = deep.expect_err("a reply 101 levels deep must fail");
+                let err = deep.expect_err("a reply past the limit must fail");
                 assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
                 assert!(
                     err.to_string()
@@ -291,9 +294,9 @@ pub(crate) mod shared_client_tests {
                 assert_eq!(counter(&mut client, &key).await, round, "sent once");
             }
 
-            let mut within = incr_and_return_nested(&key, 100);
+            let mut within = incr_and_return_nested(&key, REPLY_DEPTH_LIMIT);
             let mut value = client.send_command(&mut within, None).await.unwrap();
-            for _ in 0..100 {
+            for _ in 0..REPLY_DEPTH_LIMIT {
                 let Value::Array(mut items) = value else {
                     panic!("expected an array, got {value:?}");
                 };
@@ -308,7 +311,7 @@ pub(crate) mod shared_client_tests {
     /// command of the batch sent to that node gets the error. A batch with
     /// `retry_connection_error` isn't sent again, nor with `retry_server_error`:
     /// the error is not retried. A transaction's `EXEC` reply
-    /// adds one level, so a script reply 100 deep fails inside one, after the
+    /// adds one level, so a script reply at the limit fails inside one, after the
     /// transaction committed.
     #[rstest]
     #[serial_test::serial]
@@ -330,7 +333,7 @@ pub(crate) mod shared_client_tests {
             let mut client = test_basics.client.clone();
 
             let mut pipeline = redis::Pipeline::new();
-            pipeline.add_command(incr_and_return_nested(&key, 101));
+            pipeline.add_command(incr_and_return_nested(&key, REPLY_DEPTH_LIMIT + 1));
             pipeline.add_command(incr_and_return_nested(&key, 1));
             let retry = redis::PipelineRetryStrategy {
                 retry_server_error,
@@ -360,7 +363,7 @@ pub(crate) mod shared_client_tests {
 
             let mut transaction = redis::Pipeline::new();
             transaction.atomic();
-            transaction.add_command(incr_and_return_nested(&key, 100));
+            transaction.add_command(incr_and_return_nested(&key, REPLY_DEPTH_LIMIT));
             let err = client
                 .send_transaction(&transaction, None, None, false)
                 .await
@@ -433,7 +436,7 @@ pub(crate) mod shared_client_tests {
             }
             let mut pipeline = redis::Pipeline::new();
             pipeline.add_command(db_change);
-            pipeline.add_command(incr_and_return_nested(&key, 101));
+            pipeline.add_command(incr_and_return_nested(&key, REPLY_DEPTH_LIMIT + 1));
             let err = client
                 .send_pipeline(
                     &pipeline,
@@ -502,7 +505,7 @@ pub(crate) mod shared_client_tests {
 
             for _ in 0..10 {
                 let mut deep_client = client.clone();
-                let mut deep = incr_and_return_nested(&key, 101);
+                let mut deep = incr_and_return_nested(&key, REPLY_DEPTH_LIMIT + 1);
                 let gets = (0..10).map(|_| {
                     let mut get_client = client.clone();
                     let key = key.clone();
@@ -512,7 +515,7 @@ pub(crate) mod shared_client_tests {
                     deep_client.send_command(&mut deep, None),
                     futures::future::join_all(gets)
                 );
-                let err = deep.expect_err("a reply 101 levels deep must fail");
+                let err = deep.expect_err("a reply past the limit must fail");
                 assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
                 for get in gets {
                     assert!(matches!(get, Ok(Value::BulkString(_))), "{get:?}");
@@ -560,11 +563,11 @@ pub(crate) mod shared_client_tests {
                 .send_command(cmd("WATCH").arg(&watched), None)
                 .await
                 .expect("WATCH");
-            let mut deep = incr_and_return_nested(&deep_key, 101);
+            let mut deep = incr_and_return_nested(&deep_key, REPLY_DEPTH_LIMIT + 1);
             let err = client
                 .send_command(&mut deep, None)
                 .await
-                .expect_err("a reply 101 levels deep must fail");
+                .expect_err("a reply past the limit must fail");
             assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
             wait_until_ready(&client).await;
             admin
@@ -590,7 +593,7 @@ pub(crate) mod shared_client_tests {
                 set_name.arg("SETNAME").arg("r0b-kept");
                 set_name
             });
-            pipeline.add_command(incr_and_return_nested(&deep_key, 101));
+            pipeline.add_command(incr_and_return_nested(&deep_key, REPLY_DEPTH_LIMIT + 1));
             let err = client
                 .send_pipeline(
                     &pipeline,
@@ -676,11 +679,12 @@ pub(crate) mod shared_client_tests {
             let id_before = connection_id(&mut client).await;
             while push_rx.try_recv().is_ok() {}
 
-            let mut deep = incr_and_return_nested(&generate_random_string(6), 101);
+            let mut deep =
+                incr_and_return_nested(&generate_random_string(6), REPLY_DEPTH_LIMIT + 1);
             let err = client
                 .send_command(&mut deep, None)
                 .await
-                .expect_err("a reply 101 levels deep must fail");
+                .expect_err("a reply past the limit must fail");
             assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
             let receivers = publisher
                 .send_command(cmd("PUBLISH").arg(&channel).arg("after"), None)
@@ -763,11 +767,12 @@ pub(crate) mod shared_client_tests {
             );
             assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
 
-            let mut deep = incr_and_return_nested(&generate_random_string(6), 101);
+            let mut deep =
+                incr_and_return_nested(&generate_random_string(6), REPLY_DEPTH_LIMIT + 1);
             let err = client
                 .send_command(&mut deep, None)
                 .await
-                .expect_err("a reply 101 levels deep must fail");
+                .expect_err("a reply past the limit must fail");
             assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
             wait_until_ready(&client).await;
             assert_eq!(
