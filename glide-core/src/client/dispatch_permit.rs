@@ -46,10 +46,10 @@ impl Admission {
     }
 
     /// Reserve an in-flight slot. `dispatch` decides who holds it: the request
-    /// future itself for a standalone client, or the `Cmd` (as a shared
-    /// `InflightRequestTracker`) for a cluster client, whose sub-commands outlive
-    /// the future in the cluster event loop. This decouples user-facing timeout
-    /// from internal pipeline cleanup.
+    /// future itself, and for a cluster client also the copy of the command that
+    /// the cluster event loop routes (as a shared `InflightRequestTracker`),
+    /// whose sub-commands can outlive the future. This decouples user-facing
+    /// timeout from internal pipeline cleanup.
     pub(super) fn reserve(self, client: &Client) -> RedisResult<DispatchPermit> {
         let slot = client
             .reserve_inflight_slot()

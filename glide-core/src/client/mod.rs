@@ -1724,6 +1724,8 @@ impl Client {
     /// commands. `shared_cmd` receives the copy of a cluster `cmd` that redis-rs
     /// routes, if it makes one, so the caller can read that copy's watchdog fields.
     /// `fan_out_deadline` is set only for a partial-results fan-out.
+    /// `cluster_slot` is a cluster command's in-flight slot: held while the
+    /// request runs, and moved onto the copy the event loop routes, if any.
     #[allow(clippy::too_many_arguments)]
     async fn execute_command_owned(
         self_clone: Option<Client>,
@@ -1735,6 +1737,7 @@ impl Client {
         fan_out_deadline: Option<Instant>,
         client: ClientWrapper,
         compression_manager: Option<Arc<CompressionManager>>,
+        cluster_slot: Option<redis::cluster_async::InflightSlot>,
     ) -> RedisResult<Value> {
         let raw_value = match client {
             ClientWrapper::Standalone(mut client) => {
@@ -1772,15 +1775,30 @@ impl Client {
                     // The fast path sends `cmd` itself; only the event loop gets a copy.
                     None => {
                         client
-                            .route_command_with_event_loop_copy(cmd, final_routing, shared_cmd)
+                            .route_command_holding_slot(
+                                cmd,
+                                final_routing,
+                                shared_cmd,
+                                cluster_slot,
+                            )
                             .await
                     }
                     // redis-rs takes a fan-out's command as a shared `Arc`, whose
-                    // watchdog fields its per-node requests update.
+                    // watchdog fields its per-node requests update, and whose
+                    // tracker holds the slot until every node's request is done.
                     Some(deadline) => {
+                        let shared = shared_cmd.get_or_init(|| {
+                            let mut copy = cmd.clone();
+                            if let Some(slot) = cluster_slot {
+                                copy.set_inflight_tracker(
+                                    redis::cluster_async::InflightRequestTracker::from_slot(slot),
+                                );
+                            }
+                            Arc::new(copy)
+                        });
                         client
                             .route_command_with_fan_out_deadline(
-                                shared_cmd.get_or_init(|| Arc::new(cmd.clone())).clone(),
+                                shared.clone(),
                                 final_routing,
                                 Some(deadline),
                             )
@@ -2110,26 +2128,21 @@ impl Client {
         // Nothing in the standalone connection holds the `Cmd` past the reply (the
         // multiplexer is sent packed bytes), so no shared guard is allocated; that
         // `Arc` was one allocation per command, made here and freed after the
-        // await, usually on another worker thread. Cluster attaches the shared
-        // tracker to the `Cmd` as before, because there sub-command clones outlive
-        // this future in the cluster event loop.
+        // await, usually on another worker thread. Cluster: the request holds the
+        // slot the same way, and only a copy of the command that the cluster event
+        // loop routes gets it as a shared tracker, because that copy and its
+        // sub-command clones can outlive this future. Either way the caller's
+        // `Cmd` holds no slot after the send returns.
         // A permit whose slot was already moved onto `cmd` (`attach_slot_to`, the
         // RDMA transfer path) arrives with `slot == None` and keeps it there.
-        let _standalone_slot = match slot {
-            Some(slot) if matches!(client, ClientWrapper::Standalone(_)) => {
-                // Drop any tracker a reused `Cmd` still carries from an earlier
-                // send (upstream replaced it on every send), so it holds no
-                // stale slot.
-                cmd.clear_inflight_tracker();
-                Some(slot)
-            }
-            Some(slot) => {
-                cmd.set_inflight_tracker(redis::cluster_async::InflightRequestTracker::from_slot(
-                    slot,
-                ));
-                None
-            }
-            None => None,
+        if slot.is_some() {
+            // Drop any tracker a reused `Cmd` still carries from an earlier send
+            // (upstream replaced it on every send), so it holds no stale slot.
+            cmd.clear_inflight_tracker();
+        }
+        let (_standalone_slot, cluster_slot) = match client {
+            ClientWrapper::Standalone(_) => (slot, None),
+            _ => (None, slot),
         };
         cmd.set_response_timeout(request_timeout);
 
@@ -2217,6 +2230,7 @@ impl Client {
                     fan_out_deadline,
                     client,
                     compression_manager,
+                    cluster_slot,
                 );
 
                 tokio::pin!(execute);
@@ -2323,6 +2337,7 @@ impl Client {
                     None,
                     client,
                     compression_manager,
+                    cluster_slot,
                 )
                 .await
             }
