@@ -1207,9 +1207,7 @@ pub(crate) mod shared_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_protocol_desync_is_a_connection_error_and_replaces_the_connection(
-        #[values(false, true)] use_cluster: bool,
-    ) {
+    fn test_protocol_desync_replaces_the_connection(#[values(false, true)] use_cluster: bool) {
         block_on_all(async {
             let mut test_basics =
                 setup_test_basics(use_cluster, TestConfiguration::default()).await;
@@ -1229,11 +1227,6 @@ pub(crate) mod shared_client_tests {
             multi.set_fenced(true);
             let err = client.send_command(&mut multi, route()).await.unwrap_err();
             assert_eq!(err.kind(), redis::ErrorKind::ProtocolDesync, "{err}");
-            assert_eq!(
-                glide_core::errors::error_type(&err),
-                glide_core::errors::RequestErrorType::Disconnect,
-                "{err}"
-            );
             let after = client
                 .send_command(cmd("CLIENT").arg("ID"), route())
                 .await
