@@ -2,6 +2,13 @@
 
 import socket
 import sys
+
+# pytest's unraisable-exception hook imports tracemalloc lazily. The first
+# finalizer warning can run that import on a plain `del`; a garbage collection
+# that starts while the import is still executing can finalize another unclosed
+# client, and that nested hook call gets the half-imported module, so pytest
+# fails the test with "Failed to process unraisable exception".
+import tracemalloc  # noqa: F401
 import uuid
 from typing import Iterator, List
 
