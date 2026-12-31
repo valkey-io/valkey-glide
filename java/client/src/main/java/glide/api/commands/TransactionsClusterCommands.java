@@ -6,6 +6,7 @@ import glide.api.models.ClusterTransaction;
 import glide.api.models.commands.batch.ClusterBatchOptions;
 import glide.api.models.configuration.RequestRoutingConfiguration;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
+import glide.api.models.exceptions.ExecAbortException;
 import glide.api.models.exceptions.RequestException;
 import java.util.concurrent.CompletableFuture;
 
@@ -115,6 +116,8 @@ public interface TransactionsClusterCommands {
      *     <p>When set to {@code false}, errors will be included as part of the batch response,
      *     allowing the caller to process both successful and failed commands together. In this case,
      *     error details will be provided as instances of {@link RequestException}.
+     *     <p>An atomic batch that the server aborts while queueing a command fails with {@link
+     *     ExecAbortException} whatever {@code raiseOnError} is.
      * @return A {@link CompletableFuture} resolving to an array of results, where each entry
      *     corresponds to a command’s execution result.
      * @see <a href="https://valkey.io/docs/topics/transactions/">Valkey Transactions (Atomic
@@ -194,6 +197,8 @@ public interface TransactionsClusterCommands {
      *     <p>When set to {@code false}, errors will be included as part of the batch response,
      *     allowing the caller to process both successful and failed commands together. In this case,
      *     error details will be provided as instances of {@link RequestException}.
+     *     <p>An atomic batch that the server aborts while queueing a command fails with {@link
+     *     ExecAbortException} whatever {@code raiseOnError} is.
      * @param options A {@link ClusterBatchOptions} object containing execution options.
      * @return A {@link CompletableFuture} resolving to an array of results, where each entry
      *     corresponds to a command’s execution result.
