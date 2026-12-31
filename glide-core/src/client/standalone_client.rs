@@ -1225,6 +1225,27 @@ impl StandaloneClient {
         }
     }
 
+    /// Replaces the primary's connection, or every node's (`every_node`), with a
+    /// new one, set up with the stored database, credentials, protocol and
+    /// client name, unless it is already reconnecting. Requests already sent on
+    /// the old connection still get their replies; later ones wait for the new
+    /// connection.
+    pub(super) fn reconnect(&self, every_node: bool) {
+        if every_node {
+            for node in self.inner.nodes.iter() {
+                node.reconnect(ReconnectReason::ConnectionDropped);
+            }
+        } else {
+            self.get_primary_connection()
+                .reconnect(ReconnectReason::ConnectionDropped);
+        }
+    }
+
+    /// The number of nodes a command sent to all nodes goes to.
+    pub(super) fn node_count(&self) -> usize {
+        self.inner.nodes.len()
+    }
+
     pub async fn send_command(&mut self, cmd: &redis::Cmd) -> RedisResult<Value> {
         let name = Routable::command(cmd);
         self.send_command_with_name(cmd, name.as_deref()).await

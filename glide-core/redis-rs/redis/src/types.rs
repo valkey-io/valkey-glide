@@ -514,6 +514,10 @@ impl From<tokio::time::error::Elapsed> for RedisError {
 /// [`RedisError::command_not_sent`] rather than this description.
 pub const SERVER_ERROR_DESCRIPTION: &str = "An error was signalled by the server:";
 
+/// The description of the error that replaces a reply nested deeper than the
+/// parser's limit (see [`RedisError::is_too_deep_reply`]).
+pub(crate) const TOO_DEEP_REPLY_DESCRIPTION: &str = "Response nested too deeply";
+
 /// A client-side timeout or connection error held by
 /// [`ServerError::from_error_keeping_kind`] gets its kind back. Any other
 /// client-side error held in a [`ServerError`] comes back as a server reply
@@ -1326,6 +1330,28 @@ impl RedisError {
                     io::ErrorKind::NotFound => cfg!(unix),
                     _ => false,
                 }
+            }
+            _ => false,
+        }
+    }
+
+    /// Returns true if this is the error that replaces a reply nested deeper
+    /// than the parser's limit: the command ran on the server, but its reply
+    /// was dropped. Also true for that error carried as a [`ServerError`] in a
+    /// reply and converted back, as a cluster batch reports it for each command
+    /// sent to the node whose reply was too deep. That copy's message starts
+    /// with the description, after the server-error description that a
+    /// fan-out command's combined reply adds. No error reply to a
+    /// connection-state command starts that way, though some quote the
+    /// command's arguments later on.
+    pub fn is_too_deep_reply(&self) -> bool {
+        match &self.repr {
+            ErrorRepr::WithDescriptionAndDetail(ErrorKind::ResponseError, desc, detail) => {
+                let message = detail
+                    .strip_prefix(SERVER_ERROR_DESCRIPTION)
+                    .map_or(detail.as_str(), str::trim_start);
+                *desc == TOO_DEEP_REPLY_DESCRIPTION
+                    || message.starts_with(TOO_DEEP_REPLY_DESCRIPTION)
             }
             _ => false,
         }

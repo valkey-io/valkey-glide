@@ -969,15 +969,14 @@ mod aio_support {
     /// The command whose reply this replaces ran on the server; sending it
     /// again runs it twice. The detail says so, since a caller sees only the
     /// message. Because the batch fails as a whole, the replies of
-    /// its other commands are dropped, so glide-core can't record a `SELECT`
-    /// or `RESET` that ran earlier in it: the connection stays on that database
-    /// while glide-core keeps the old one. glide-core records a failed batch's
-    /// changes from its replies (valkey-io/valkey-glide#7731), which this case
-    /// doesn't have.
+    /// its other commands are dropped, so glide-core can't record a `SELECT`,
+    /// `RESET`, `AUTH`, `HELLO` or `CLIENT SETNAME` that ran in it. glide-core
+    /// replaces the batch's connections instead, so they go back to the state
+    /// it recorded (valkey-io/valkey-glide#8380).
     fn too_deep_reply_error() -> RedisError {
         RedisError::from((
             ErrorKind::ResponseError,
-            "Response nested too deeply",
+            crate::types::TOO_DEEP_REPLY_DESCRIPTION,
             format!(
                 "the command ran on the server, but its reply nests aggregates more than \
                  {MAX_RECURSE_DEPTH} levels deep and was dropped (in a batch, the other \
@@ -2032,6 +2031,30 @@ mod tests {
             );
             assert!(bytes.is_empty(), "aggregate {:?}", agg as char);
         }
+    }
+
+    /// `is_too_deep_reply` holds for the too-deep error and for the copies a
+    /// cluster batch carries in a reply, one node's and a fan-out command's
+    /// combined one, but not for a server's error reply that quotes the
+    /// description, as `HELLO 3 <option>` does.
+    #[cfg(feature = "aio")]
+    #[test]
+    fn test_is_too_deep_reply_tells_the_parser_error_from_a_server_reply() {
+        use crate::types::{ServerError, ServerErrorKind};
+        use tokio_util::codec::Decoder;
+        let mut bytes = bytes::BytesMut::from(&too_deep_reply(b'*')[..]);
+        let Ok(Some(Err(err))) = ValueCodec::default().decode(&mut bytes) else {
+            panic!("expected a frame error");
+        };
+        assert!(err.is_too_deep_reply());
+        let carried = RedisError::from(ServerError::from(err));
+        assert!(carried.is_too_deep_reply());
+        assert!(RedisError::from(ServerError::from(carried)).is_too_deep_reply());
+        let quoted = RedisError::from(ServerError::KnownError {
+            kind: ServerErrorKind::ResponseError,
+            detail: Some("Syntax error in HELLO option 'Response nested too deeply'".into()),
+        });
+        assert!(!quoted.is_too_deep_reply());
     }
 
     /// The scan resumes across reads, so a too-deep frame that arrives in

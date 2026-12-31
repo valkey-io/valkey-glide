@@ -679,6 +679,23 @@ where
             .await
     }
 
+    /// Replaces every node's connections with new ones, set up with the stored
+    /// database, credentials, protocol and client name. A node in the
+    /// connection map keeps serving on its old connections until its new ones
+    /// are up, so requests routed to it meanwhile, or to a random node, don't
+    /// fail. A node that can't be dialed now, that a refresh already took
+    /// out of the map (even if it puts the node back meanwhile), or whose old
+    /// connections a slot refresh moved to another address, gets a
+    /// refresh that replaces its connections instead of reusing them, and
+    /// stays out of the map until that refresh connects. Returns after one
+    /// connection attempt per node in the map, each bounded by `dial_timeout`
+    /// or the connection timeout, whichever is shorter, and after a slot
+    /// refresh that is rebuilding the connection map at that moment. Requests
+    /// already sent on the old connections still get their replies.
+    pub async fn replace_all_connections(&self, dial_timeout: Duration) {
+        ClusterConnInner::replace_all_connections(&self.inner_core, dial_timeout).await
+    }
+
     /// Get the username used to authenticate with all cluster servers
     pub async fn get_username(&mut self) -> RedisResult<Value> {
         self.route_operation_request(Operation::GetUsername).await
@@ -2941,6 +2958,116 @@ where
         }
     }
 
+    /// [`ClusterConnection::replace_all_connections`].
+    async fn replace_all_connections(inner: &Arc<InnerCore<C>>, dial_timeout: Duration) {
+        Self::refresh_iam_token_in_cluster_params(inner).await;
+        Self::refresh_cert_params_in_cluster_params(inner).await;
+        let params = inner.get_cluster_param(|params| params.clone());
+        let (nodes, held): (Vec<_>, Vec<_>) = {
+            let connections = inner.conn_lock.read();
+            (
+                connections.all_node_connections().collect(),
+                connections
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .iter()
+                    .map(|(address, state)| {
+                        let old = state
+                            .held_user_conn
+                            .as_ref()
+                            .and_then(|conn| conn.downcast_ref::<ConnectionFuture<C>>())
+                            .cloned();
+                        (address.clone(), old)
+                    })
+                    .collect(),
+            )
+        };
+        let deadline = refresh_deadline(
+            tokio::time::Instant::now(),
+            params.connection_timeout.min(dial_timeout),
+        );
+        let dialed = future::join_all(nodes.into_iter().map(|(address, old)| {
+            let params = &params;
+            async move {
+                let dial_address = ClusterAddress::ReadyToDial(address.clone())
+                    .prepare(params.address_resolver.as_deref());
+                let node = get_or_create_conn(
+                    &dial_address,
+                    None,
+                    params,
+                    RefreshConnectionType::AllConnections,
+                    inner.glide_connection_options.clone(),
+                );
+                // The connection setup after the handshake has no timeout of its own.
+                let node = tokio::time::timeout_at(deadline, node)
+                    .await
+                    .unwrap_or_else(|elapsed| Err(elapsed.into()));
+                (address, old, node)
+            }
+        }))
+        .await;
+        // A slot refresh builds the new connection map from the nodes it read,
+        // so a swap between that read and the new map would be undone.
+        let rebuild_guard = inner.slot_refresh_state.connections_rebuild.lock().await;
+        let to_refresh: HashSet<ClusterAddress> = {
+            let connections = inner.conn_lock.read();
+            // A refresh in progress may keep a node's old connections.
+            let refreshing = &connections.refresh_conn_state.refresh_address_in_progress;
+            let mut to_refresh: Vec<String> = refreshing.keys().cloned().collect();
+            // The nodes still on the old user connection `old`, at any address.
+            let holders = |old: &ConnectionFuture<C>| -> Vec<String> {
+                connections
+                    .all_node_connections()
+                    .filter(|(_, conn)| conn.ptr_eq(old))
+                    .map(|(address, _)| address)
+                    .collect()
+            };
+            for (address, old) in held {
+                // A refresh may have put a node it held back in the map on its old connections,
+                // and a slot refresh may have moved them to the node's hostname.
+                if connections.node_for_address(&address).is_some() {
+                    to_refresh.push(address);
+                } else if let Some(old) = old {
+                    to_refresh.extend(holders(&old));
+                }
+            }
+            for (address, old, node) in dialed {
+                // A killed client gets no new connections.
+                if connections.closed || refreshing.contains_key(&address) {
+                    continue;
+                }
+                if connections.node_for_address(&address).is_none() {
+                    // A slot refresh may have kept the old connections under the node's
+                    // hostname; a node that left the topology stays out.
+                    to_refresh.extend(holders(&old));
+                    continue;
+                }
+                match node {
+                    Ok(node) => {
+                        connections.replace_or_add_connection_for_address(&address, node);
+                    }
+                    Err(_) => to_refresh.push(address),
+                }
+            }
+            to_refresh
+                .into_iter()
+                .map(ClusterAddress::ReadyToDial)
+                .collect()
+        };
+        if !to_refresh.is_empty() {
+            // These nodes stay out of the map until their refresh connects, so
+            // no request reaches their old connections meanwhile.
+            Self::trigger_refresh_connection_tasks(
+                inner.clone(),
+                to_refresh,
+                RefreshConnectionType::AllConnections,
+                ExistingConnection::Replace,
+            )
+            .await;
+        }
+        drop(rebuild_guard);
+    }
+
     // Creates refresh tasks and await on the tasks' notifier.
     // Awaiting on the notifier guaranties at least one reconnect attempt on each address.
     async fn refresh_and_update_connections(
@@ -3191,6 +3318,8 @@ where
             let mut refresh_task_state =
                 RefreshTaskState::new(handle, notifier, task_identity, may_keep_existing_conn);
             if let Some(node) = held_node {
+                refresh_task_state.held_user_conn =
+                    Some(Box::new(node.user_connection.conn.clone()));
                 refresh_task_state.held_conn_kill = Some(Box::new(move || kill_node(&node)));
             }
 
@@ -3663,6 +3792,7 @@ where
             in_progress,
             last_run,
             rate_limiter,
+            ..
         } = &inner.slot_refresh_state;
         // Ensure only a single slot refresh operation occurs at a time
         // Time the acquisition attempt for diagnostic visibility
@@ -3978,6 +4108,8 @@ where
         let cluster_params = inner.get_cluster_param(|params| params.clone());
         let glide_connection_options = &inner.glide_connection_options;
 
+        // Until the new map is installed, see `SlotRefreshState::connections_rebuild`.
+        let _rebuild_guard = inner.slot_refresh_state.connections_rebuild.lock().await;
         // Find existing connections (by address or DNS resolution) or create new ones
         let connection_futures = nodes.into_iter().map(|addr| {
             Self::refresh_node_connections(
@@ -8047,6 +8179,253 @@ pub(super) mod refresh_task_resolution_tests {
         assert_eq!(task_ids(), first);
     }
 
+    /// The port the user connection of the node at `addr` reports, if the node is in the map.
+    async fn user_connection_port(
+        core: &Arc<InnerCore<RecordingConnection>>,
+        addr: &str,
+    ) -> Option<u16> {
+        let node = core.conn_lock.read().node_for_address(addr)?;
+        Some(node.user_connection.conn.await.port)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_waits_for_a_slot_refresh_and_skips_a_node_it_dropped() {
+        // A new connection to `FAILING_COMMANDS_PORT` fails its setup.
+        for port in [6379, FAILING_COMMANDS_PORT] {
+            let addr = format!("127.0.0.1:{port}");
+            let core = core_with_single_node(port, user_only_node(1234));
+            let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
+            let replace = ClusterConnInner::replace_all_connections(&core, Duration::MAX);
+            tokio::pin!(replace);
+            // A slot refresh builds its map from the nodes it read.
+            assert!(
+                tokio::time::timeout(Duration::from_secs(1), &mut replace)
+                    .await
+                    .is_err(),
+                "{port}"
+            );
+            assert_eq!(user_connection_port(&core, &addr).await, Some(1234));
+
+            // The slot refresh drops the node from the topology.
+            core.conn_lock.read().remove_node(&addr);
+            drop(slot_refresh);
+            replace.await;
+            let connections = core.conn_lock.read();
+            assert!(connections.node_for_address(&addr).is_none(), "{port}");
+            assert!(
+                connections
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .is_empty(),
+                "{port}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_skips_a_held_node_a_slot_refresh_dropped() {
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        core.conn_lock.read().remove_node(&addr.to_owned());
+        insert_in_progress_refresh(&core, addr, true);
+        let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
+        let replace = ClusterConnInner::replace_all_connections(&core, Duration::MAX);
+        tokio::pin!(replace);
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut replace)
+            .await
+            .is_err());
+        // The slot refresh drops the node from the topology, and its refresh with it.
+        core.conn_lock
+            .write()
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .remove(addr);
+        drop(slot_refresh);
+        replace.await;
+        let connections = core.conn_lock.read();
+        assert!(connections.node_for_address(addr).is_none());
+        assert!(connections
+            .refresh_conn_state
+            .refresh_address_in_progress
+            .is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_does_not_wait_for_a_topology_query() {
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        // A topology check holds it while its `CLUSTER SLOTS` waits for a reply.
+        let _topology_check = core.topology_refresh_lock.lock().await;
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            ClusterConnInner::replace_all_connections(&core, Duration::MAX),
+        )
+        .await
+        .expect("the swap doesn't wait for the topology check");
+        assert_eq!(user_connection_port(&core, addr).await, Some(6379));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_installs_nothing_in_a_killed_client() {
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        core.conn_lock.write().kill();
+        ClusterConnInner::replace_all_connections(&core, Duration::MAX).await;
+        assert_eq!(user_connection_port(&core, addr).await, Some(1234));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_supersedes_a_refresh_that_may_keep_the_old_ones() {
+        // A health-check refresh holds the node outside the map.
+        let addr = "127.0.0.1:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        core.conn_lock.read().remove_node(&addr.to_owned());
+        insert_in_progress_refresh(&core, addr, true);
+
+        ClusterConnInner::replace_all_connections(&core, Duration::MAX).await;
+        // It returns without waiting for the refresh, which keeps the node out of the map.
+        assert_eq!(user_connection_port(&core, addr).await, None);
+        let refreshed = core
+            .conn_lock
+            .read()
+            .notifier_for_address(addr)
+            .expect("a refresh that replaces the connections")
+            .notified_owned();
+        tokio::time::timeout(Duration::from_secs(1), refreshed)
+            .await
+            .expect("the refresh connects");
+        assert_eq!(user_connection_port(&core, addr).await, Some(6379));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_does_not_dial_a_node_a_refresh_holds() {
+        // A refresh holds a node that doesn't answer outside the map.
+        let core = core_with_single_node(6379, user_only_node(1234));
+        insert_in_progress_refresh(&core, &format!("127.0.0.1:{HANGING_CONNECT_PORT}"), true);
+        // A dial of it would end only at the connection timeout (1 s).
+        tokio::time::timeout(
+            Duration::from_millis(500),
+            ClusterConnInner::replace_all_connections(&core, Duration::MAX),
+        )
+        .await
+        .expect("the swap doesn't wait for the held node");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_refreshes_a_node_it_cannot_dial() {
+        // A new connection to these ports fails its setup, or never finishes.
+        // An attempt ends at the connection timeout (1 s), or at a shorter dial timeout.
+        for (port, dial_timeout, returns_within) in [
+            (FAILING_COMMANDS_PORT, Duration::MAX, Duration::from_secs(2)),
+            (HANGING_CONNECT_PORT, Duration::MAX, Duration::from_secs(2)),
+            (
+                HANGING_CONNECT_PORT,
+                Duration::from_millis(300),
+                Duration::from_millis(500),
+            ),
+        ] {
+            let addr = format!("127.0.0.1:{port}");
+            let core = core_with_single_node(port, user_only_node(1234));
+
+            tokio::time::timeout(
+                returns_within,
+                ClusterConnInner::replace_all_connections(&core, dial_timeout),
+            )
+            .await
+            .expect("the swap returns");
+            // The refresh takes the node, and its old connections, out of the map until it connects.
+            let connections = core.conn_lock.read();
+            assert!(connections.node_for_address(&addr).is_none(), "{port}");
+            assert!(
+                connections
+                    .refresh_conn_state
+                    .refresh_address_in_progress
+                    .contains_key(&addr),
+                "{port}"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_replaces_a_node_a_refresh_put_back_meanwhile() {
+        let addr = "127.0.0.1:6379";
+        // A slot refresh may then keep the node's connections under its hostname.
+        for put_back in [addr, "localhost:6379"] {
+            let core = core_with_single_node(6379, user_only_node(1234));
+            // A health-check refresh holds the node outside the map. The single-threaded runtime
+            // runs it only once the swap below waits for the slot refresh.
+            ClusterConnInner::trigger_refresh_connection_tasks(
+                core.clone(),
+                HashSet::from([ClusterAddress::ReadyToDial(addr.to_owned())]),
+                RefreshConnectionType::AllConnections,
+                ExistingConnection::HealthCheck,
+            )
+            .await;
+            let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
+            let replace = ClusterConnInner::replace_all_connections(&core, Duration::MAX);
+            tokio::pin!(replace);
+            assert!(tokio::time::timeout(Duration::from_secs(1), &mut replace)
+                .await
+                .is_err());
+
+            // The refresh keeps the old connections and finishes before the swap.
+            let held = core.conn_lock.read().remove_node(&addr.to_owned()).unwrap();
+            assert_eq!(held.user_connection.conn.clone().await.port, 1234);
+            core.conn_lock
+                .read()
+                .replace_or_add_connection_for_address(put_back, held);
+            drop(slot_refresh);
+            replace.await;
+            let refreshed = core
+                .conn_lock
+                .read()
+                .notifier_for_address(put_back)
+                .expect("a refresh that replaces the old connections")
+                .notified_owned();
+            tokio::time::timeout(Duration::from_secs(1), refreshed)
+                .await
+                .expect("the refresh connects");
+            assert_eq!(user_connection_port(&core, put_back).await, Some(6379));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replacing_connections_replaces_a_node_a_slot_refresh_moved_to_its_hostname() {
+        let addr = "127.0.0.1:6379";
+        let hostname = "localhost:6379";
+        let core = core_with_single_node(6379, user_only_node(1234));
+        let slot_refresh = core.slot_refresh_state.connections_rebuild.lock().await;
+        let replace = ClusterConnInner::replace_all_connections(&core, Duration::MAX);
+        tokio::pin!(replace);
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut replace)
+            .await
+            .is_err());
+
+        // The slot refresh finds the node by its IP and keeps it under its hostname.
+        let node = core.conn_lock.read().remove_node(&addr.to_owned()).unwrap();
+        core.conn_lock
+            .read()
+            .replace_or_add_connection_for_address(hostname, node);
+        // A node the slot refresh added keeps its connections.
+        let other = "127.0.0.1:6380";
+        core.conn_lock
+            .read()
+            .replace_or_add_connection_for_address(other, user_only_node(1235));
+        drop(slot_refresh);
+        replace.await;
+        assert_eq!(user_connection_port(&core, other).await, Some(1235));
+        let refreshed = core
+            .conn_lock
+            .read()
+            .notifier_for_address(hostname)
+            .expect("a refresh that replaces the old connections")
+            .notified_owned();
+        tokio::time::timeout(Duration::from_secs(1), refreshed)
+            .await
+            .expect("the refresh connects");
+        assert_eq!(user_connection_port(&core, hostname).await, Some(6379));
+    }
+
     /// Runs one connection validation and waits for the management dial it starts for `addr`,
     /// if any. Returns whether it started one.
     async fn validate_and_finish_management_dial(
@@ -10256,6 +10635,7 @@ pub(super) mod refresh_task_resolution_tests {
     /// the topology without `refresh_slots`' entry check; the second installs the
     /// new topology without the check under the write guard.
     #[tokio::test]
+    #[serial_test::serial(topology_queries)]
     async fn closed_cluster_refresh_installs_nothing() {
         let address = "127.0.0.1:7000";
         let core = core_with_node(address, TopologyConnection, Vec::new());
@@ -10303,6 +10683,43 @@ pub(super) mod refresh_task_resolution_tests {
                 .is_none(),
             "the container is unchanged"
         );
+    }
+
+    /// A slot refresh queries the topology first, then holds `connections_rebuild`
+    /// from reading the nodes' connections until it installs the new map, so a
+    /// connection that `replace_all_connections` swaps in meanwhile isn't dropped.
+    #[tokio::test(start_paused = true)]
+    #[serial_test::serial(topology_queries)]
+    async fn slot_refresh_installs_its_map_under_connections_rebuild() {
+        // The topology names this node.
+        let address = "127.0.0.1:7001";
+        let core = core_with_node(address, TopologyConnection, Vec::new());
+        let queries = TOPOLOGY_QUERIES.load(Ordering::SeqCst);
+        let swap = core.slot_refresh_state.connections_rebuild.lock().await;
+        let refresh = ClusterConnInner::refresh_slots_inner(
+            core.clone(),
+            0,
+            SlotRefreshTrigger::RuntimeRefresh,
+        );
+        tokio::pin!(refresh);
+        assert!(tokio::time::timeout(Duration::from_secs(1), &mut refresh)
+            .await
+            .is_err());
+        assert!(TOPOLOGY_QUERIES.load(Ordering::SeqCst) > queries);
+        // The swap's connection, told apart by its IP.
+        let swapped_ip = Some(IpAddr::from([10, 0, 0, 1]));
+        let details = ConnectionDetails {
+            conn: async { TopologyConnection }.boxed().shared(),
+            ip: swapped_ip,
+            az: None,
+        };
+        core.conn_lock
+            .read()
+            .replace_or_add_connection_for_address(address, ClusterNode::new(details, None));
+        drop(swap);
+        refresh.await.expect("the refresh succeeds");
+        let node = core.conn_lock.read().node_for_address(address).unwrap();
+        assert_eq!(node.user_connection.ip, swapped_ip);
     }
 
     /// The kill reaches a node a health-check refresh took out of the map. A-B:

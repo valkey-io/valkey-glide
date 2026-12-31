@@ -1072,6 +1072,12 @@ fn partial_results_failure(entries: &[(Value, Value)]) -> (bool, Option<RedisErr
     (timed_out, failure)
 }
 
+/// Whether a request that failed with `error` may still have run on the
+/// server: it timed out, or its reply nested too deeply to parse.
+fn outcome_unknown(error: &RedisError) -> bool {
+    error.is_timeout() || error.is_too_deep_reply()
+}
+
 /// Whether a command with this uppercased name (`Routable::command()` bytes) runs
 /// one of the connection-state post-hooks in `execute_command_owned`, which need a
 /// `Client` clone. Exactly the commands matched by `is_client_set_name_command`,
@@ -1082,6 +1088,31 @@ fn needs_post_hook(upper_name: &[u8]) -> bool {
         upper_name,
         b"CLIENT SETNAME" | b"SELECT" | b"AUTH" | b"HELLO" | b"RESET"
     )
+}
+
+/// Whether one of `pipeline`'s `needs_post_hook` commands ran on the server,
+/// rather than only being queued by a raw `MULTI`: one opened before the batch
+/// (`multi_open`) or by it. `EXEC` runs what was queued, and `RESET` runs at
+/// once even inside a `MULTI`. A `MULTI` with arguments is rejected, so it
+/// opens nothing.
+fn batch_state_change_ran(pipeline: &redis::Pipeline, multi_open: bool) -> bool {
+    let (mut in_multi, mut queued) = (multi_open, false);
+    for cmd in pipeline.cmd_iter() {
+        match name_bytes(&CmdName::of(cmd)) {
+            b"MULTI" if cmd.arg_idx(1).is_none() => in_multi = true,
+            b"EXEC" if queued => return true,
+            b"EXEC" | b"DISCARD" => (in_multi, queued) = (false, false),
+            b"RESET" => return true,
+            name if needs_post_hook(name) => {
+                if !in_multi {
+                    return true;
+                }
+                queued = true;
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn get_request_timeout(cmd: &Cmd, default_timeout: Duration) -> RedisResult<Option<Duration>> {
@@ -2055,6 +2086,17 @@ impl Client {
         let multi_was_active = (name_bytes(&cmd_name) == b"MULTI"
             && !(self.is_cluster && matches!(routing, Some(RoutingInfo::MultiNode(_)))))
         .then(|| self.multi_active.load(Ordering::Acquire));
+        // Whether a raw `MULTI` only queues this connection-state command: a
+        // standalone client's, except `RESET`, which runs at once. Read before
+        // the tracking, which closes the transaction on `RESET`.
+        let state_change_queued = needs_post_hook(name_bytes(&cmd_name)).then(|| {
+            !self.is_cluster
+                && name_bytes(&cmd_name) != b"RESET"
+                && self.multi_active.load(Ordering::Acquire)
+        });
+        // Cluster routing is resolved again in `execute_command_owned`; only a
+        // `SELECT` sent to several nodes needs it here.
+        let single_node = matches!(routing, Some(RoutingInfo::SingleNode(_)));
         // The request-timeout lookup in `dispatch` refuses only blocking and WAIT
         // commands, none of which are tracked.
         self.track_command(cmd, name_bytes(&cmd_name), routing.as_ref());
@@ -2064,7 +2106,82 @@ impl Client {
         {
             self.multi_active.store(was_active, Ordering::Release);
         }
+        if let (Some(false), Err(error)) = (state_change_queued, &result) {
+            self.restore_state_after_failed_change(cmd, error, single_node)
+                .await;
+        }
         result
+    }
+
+    /// A `SELECT`, `RESET`, `AUTH`, `HELLO` or `CLIENT SETNAME` that failed may
+    /// still have run on a connection it was sent to, which is then on a state
+    /// the client didn't record (#8419). The connections go back to the recorded
+    /// state:
+    /// - After a timeout or a reply nested too deeply, the outcome is unknown on
+    ///   every node the command went to, so their connections are replaced, as
+    ///   for a batch that failed as a whole.
+    /// - A `SELECT` sent to several nodes (a cluster, or a standalone client with
+    ///   replicas) that one node rejected or failed on may have run on the
+    ///   others, so every node selects the recorded database again. That costs
+    ///   one round trip, also when every node rejected it (`SELECT 99`), where a
+    ///   reconnect would replace every connection. Not while a raw `MULTI` is
+    ///   open: the node holding it would queue the resync in the caller's
+    ///   transaction, so the nodes stay where the failed `SELECT` left them.
+    ///
+    /// Any other error left the state as recorded: the one node it went to
+    /// rejected it, or its connection dropped, and a reconnect restores the
+    /// recorded state. The caller skips a command a raw `MULTI` only queued on a
+    /// standalone client.
+    async fn restore_state_after_failed_change(
+        &mut self,
+        cmd: &Cmd,
+        error: &RedisError,
+        single_node: bool,
+    ) {
+        if outcome_unknown(error) {
+            self.reconnect_to_recorded_state(true).await;
+            return;
+        }
+        // A raw `MULTI` would queue the resync in its transaction.
+        if !self.is_select_command(cmd)
+            || single_node
+            || self.multi_active.load(Ordering::Acquire)
+            || !self.sends_to_several_nodes().await
+        {
+            return;
+        }
+        let mut select = redis::cmd("SELECT");
+        select.arg(self.current_database());
+        match self.send_reset_command(&mut select, None).await {
+            Ok(_) => self.flush_client_side_cache(),
+            // The resync's own outcome is unknown.
+            Err(resync_error) if outcome_unknown(&resync_error) => {
+                self.reconnect_to_recorded_state(true).await
+            }
+            // A node whose connection dropped reconnects on the recorded database.
+            Err(resync_error) => log_warn(
+                "restore_state_after_failed_change",
+                format!("failed to select the recorded database again: {resync_error}"),
+            ),
+        }
+    }
+
+    /// Whether a command sent to every node reaches more than one connection.
+    async fn sends_to_several_nodes(&self) -> bool {
+        match &*self.internal_client.read().await {
+            ClientWrapper::Standalone(client) => client.node_count() > 1,
+            ClientWrapper::Cluster { .. } => true,
+            ClientWrapper::Lazy(_) => false,
+        }
+    }
+
+    /// Reads that ran on a connection the client didn't know the state of may
+    /// have cached another database's values. The cache is keyed by key name
+    /// only; `flush_all_server_assisted` also cancels fills still in flight.
+    fn flush_client_side_cache(&self) {
+        if let Some(cache) = &self.client_side_cache {
+            cache.flush_all_server_assisted();
+        }
     }
 
     /// Send `cmd` with the client and in-flight slot in `permit`.
@@ -2965,19 +3082,24 @@ impl Client {
             .await;
             let unpacked =
                 raw_values.and_then(|values| Client::unpack_transaction_values(values, offset));
-            if let Ok(Some(values)) = &unpacked {
-                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
-                    .await;
-            }
             let result = match unpacked {
-                Ok(Some(values)) => Client::convert_pipeline_values_to_expected_types(
-                    pipeline,
-                    values,
-                    command_count,
-                    raise_on_error,
-                ),
+                Ok(Some(values)) => {
+                    self.apply_batch_connection_state_changes(pipeline, &values, &db_changes)
+                        .await;
+                    Client::convert_pipeline_values_to_expected_types(
+                        pipeline,
+                        values,
+                        command_count,
+                        raise_on_error,
+                    )
+                }
                 Ok(None) => Ok(Value::Nil),
-                Err(error) => Err(error),
+                Err(error) => {
+                    // Packing wraps the batch in its own MULTI and EXEC.
+                    self.reconnect_after_failed_batch(pipeline, &error, false)
+                        .await;
+                    Err(error)
+                }
             };
             self.track_blocking_failure(
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
@@ -3116,18 +3238,23 @@ impl Client {
                 },
             )
             .await;
-            if let Ok(values) = &raw_values {
-                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
-                    .await;
-            }
-            let result = raw_values.and_then(|values| {
-                Client::convert_pipeline_values_to_expected_types(
-                    pipeline,
-                    values,
-                    command_count,
-                    raise_on_error,
-                )
-            });
+            let result = match raw_values {
+                Ok(values) => {
+                    self.apply_batch_connection_state_changes(pipeline, &values, &db_changes)
+                        .await;
+                    Client::convert_pipeline_values_to_expected_types(
+                        pipeline,
+                        values,
+                        command_count,
+                        raise_on_error,
+                    )
+                }
+                Err(error) => {
+                    self.reconnect_after_failed_batch(pipeline, &error, multi_open)
+                        .await;
+                    Err(error)
+                }
+            };
             self.track_blocking_failure(
                 || pipeline.cmd_iter().any(|c| is_blocking_command(c)),
                 &result,
@@ -4977,20 +5104,71 @@ impl Client {
             .collect()
     }
 
+    /// A batch that failed as a whole after the server may have run it (a
+    /// timeout, a reply nested deeper than the parser's limit) has no replies to
+    /// record a `SELECT`, `RESET`, `AUTH`, `HELLO` or `CLIENT SETNAME` from
+    /// (#8380), so the connections it ran on go back to the recorded state. Any
+    /// other error means the batch didn't run (`EXECABORT`) or dropped the
+    /// connection, which reconnects with the recorded state anyway. Commands
+    /// a raw `MULTI` only queued didn't run, so the connections and the open
+    /// transaction stay (`multi_open`: a raw `MULTI` was open before the batch).
+    /// On a cluster client a raw `MULTI` holds back only the node it is open
+    /// on, while these commands also go to the other nodes, so they count as
+    /// run.
+    async fn reconnect_after_failed_batch(
+        &self,
+        pipeline: &redis::Pipeline,
+        error: &RedisError,
+        multi_open: bool,
+    ) {
+        let ran = if self.is_cluster {
+            pipeline
+                .cmd_iter()
+                .any(|cmd| needs_post_hook(name_bytes(&CmdName::of(cmd))))
+        } else {
+            batch_state_change_ran(pipeline, multi_open)
+        };
+        if outcome_unknown(error) && ran {
+            self.reconnect_to_recorded_state(false).await;
+        }
+    }
+
+    /// Replaces the connections a connection-state command may have run on with
+    /// new ones, set up with the recorded database, credentials, protocol and
+    /// client name: every node of a cluster, and a standalone client's primary,
+    /// or every node for a command sent to all of them (`every_node`; a batch
+    /// runs on the primary only). State glide-core doesn't restore on reconnect,
+    /// such as a `WATCH` or an open raw `MULTI`, is lost with the old connection.
+    /// Requests already sent on the old connections still get their replies. A
+    /// cluster waits for each new connection for at most the request timeout; a
+    /// node not connected by then reconnects in the background, out of the
+    /// connection map meanwhile.
+    async fn reconnect_to_recorded_state(&self, every_node: bool) {
+        match self.get_or_initialize_client().await {
+            Ok(ClientWrapper::Standalone(client)) => client.reconnect(every_node),
+            Ok(ClientWrapper::Cluster { client, .. }) => {
+                client.replace_all_connections(self.request_timeout).await
+            }
+            // The command initialized the client, so only a client its pool
+            // discarded since then gets here, and it is never used again.
+            Ok(ClientWrapper::Lazy(_)) | Err(_) => return,
+        }
+        // The new connections have no open transaction.
+        self.multi_active.store(false, Ordering::Release);
+        self.flush_client_side_cache();
+    }
+
     /// Apply each successful connection-state command from a batch in execution
     /// order. `values` are the raw replies, one per command (a transaction's are
     /// the unpacked `EXEC` array), read before `raise_on_error` conversion, so a
     /// later command error does not hide state changes the server already applied.
     ///
-    /// A batch that fails as a whole (a timeout, or a reply nested deeper than the
-    /// parser's limit) has no replies to read, so a `SELECT`, `RESET`, `AUTH`,
-    /// `HELLO` or `CLIENT SETNAME` the server applied is not recorded (#8380). The
-    /// connection then keeps the new state while replica reads, scoped connections
-    /// and reconnects use the recorded one. A pooled client's release repairs only
-    /// the database (`db_maybe_dirty`) and discards a client that sent `RESET`
-    /// (`unresettable`); an unrecorded `AUTH`, `HELLO` or `CLIENT SETNAME` stays
-    /// on it too. For a too-deep reply, redis-rs has already dropped the batch's
-    /// other replies.
+    /// In a non-atomic cluster batch, `SELECT`, `AUTH`, `CLIENT SETNAME` and
+    /// `RESET` go to every node, and a node whose part of the batch failed as a
+    /// whole (a reply nested too deeply, a timeout) turns their reply into that
+    /// error, though the nodes ran them. The connections then go back to the
+    /// recorded state, as for a batch that failed as a whole
+    /// (`reconnect_after_failed_batch`).
     async fn apply_batch_connection_state_changes(
         &mut self,
         pipeline: &redis::Pipeline,
@@ -4998,6 +5176,7 @@ impl Client {
         db_changes: &[(usize, u32)],
     ) {
         let mut last_database = None;
+        let mut state_unknown = false;
         for (idx, cmd) in pipeline.cmd_iter().enumerate() {
             if !needs_post_hook(name_bytes(&CmdName::of(cmd))) {
                 continue;
@@ -5005,6 +5184,13 @@ impl Client {
             let Some(reply) = values.get(idx) else {
                 continue;
             };
+            if self.is_cluster
+                && !pipeline.is_atomic()
+                && matches!(reply, Value::ServerError(error) if outcome_unknown(&error.clone().into()))
+            {
+                state_unknown = true;
+                continue;
+            }
             if self.is_reset_command(cmd) && Self::batch_reset_reply_applied(reply) {
                 if let Err(error) = self.handle_reset_command().await {
                     log_warn(
@@ -5046,6 +5232,9 @@ impl Client {
         // final database, even when it includes several successful changes.
         if let Some(db) = last_database {
             self.apply_batch_db_change(db).await;
+        }
+        if state_unknown {
+            self.reconnect_to_recorded_state(false).await;
         }
     }
 
@@ -7593,6 +7782,39 @@ mod tests {
         assert!(!Client::batch_hello_reply_applied(
             &redis::parse_redis_value(b"-ERR invalid protocol\r\n").unwrap()
         ));
+    }
+
+    /// A connection-state command ran unless a raw `MULTI` only queued it.
+    #[test]
+    fn batch_state_change_ran_skips_commands_a_raw_multi_queued() {
+        let pipe = |cmds: &[&str]| {
+            let mut pipeline = redis::pipe();
+            for words in cmds {
+                let mut words = words.split(' ');
+                let mut cmd = redis::cmd(words.next().unwrap());
+                cmd.arg(words.collect::<Vec<_>>());
+                pipeline.add_command(cmd);
+            }
+            pipeline
+        };
+        let cases: [(&[&str], bool, bool); 9] = [
+            (&["SET"], false, false),
+            (&["SELECT"], false, true),
+            (&["SELECT"], true, false),
+            (&["SELECT", "MULTI"], false, true),
+            (&["MULTI", "SELECT", "EXEC"], false, true),
+            (&["MULTI extra", "SELECT"], false, true),
+            (&["SELECT", "DISCARD", "EXEC"], true, false),
+            (&["DISCARD", "SELECT"], true, true),
+            (&["RESET"], true, true),
+        ];
+        for (cmds, multi_open, ran) in cases {
+            assert_eq!(
+                super::batch_state_change_ran(&pipe(cmds), multi_open),
+                ran,
+                "{cmds:?} with multi_open={multi_open}"
+            );
+        }
     }
 
     /// A batch SELECT that fails to dispatch must NOT move `current_database` --

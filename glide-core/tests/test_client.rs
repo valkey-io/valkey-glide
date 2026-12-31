@@ -377,8 +377,7 @@ pub(crate) mod shared_client_tests {
     }
 
     /// Waits until `client` answers a `PING`, so a test reads the connection
-    /// the client uses from now on, even where a too-deep reply used to close
-    /// it and the client had to reconnect.
+    /// the client uses from now on, even where the client replaced it.
     async fn wait_until_ready(client: &Client) {
         retry(|| async {
             let mut c = client.clone();
@@ -387,35 +386,512 @@ pub(crate) mod shared_client_tests {
         .await;
     }
 
-    /// The `db=` field of the `CLIENT INFO` line of `client`'s connection.
-    async fn connection_db(client: &mut Client) -> String {
-        let info = reset_test_get_client_info(client).await;
-        info.split_whitespace()
-            .find(|field| field.starts_with("db="))
-            .unwrap_or_else(|| panic!("no db= field in {info}"))
-            .to_string()
+    /// Pauses every client on every node for `millis`, so a command sent next
+    /// outlasts the default request timeout and runs once the pause ends.
+    async fn pause_all_clients(server: &BackingServer, millis: u32) {
+        let mut admin = create_client(
+            server,
+            TestConfiguration {
+                shared_server: true,
+                ..Default::default()
+            },
+        )
+        .await;
+        let mut pause = cmd("CLIENT");
+        pause.arg("PAUSE").arg(millis).arg("ALL");
+        let all_nodes = RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
+        admin
+            .send_command(&mut pause, Some(all_nodes))
+            .await
+            .unwrap();
     }
 
-    /// A batch whose database change (`SELECT` or `RESET`) runs before a
-    /// too-deep reply: the batch fails, so GLIDE doesn't record the change,
-    /// but the server applied it and the connection now stays open on that
-    /// database. Commands on this connection use the new database; after a
-    /// reconnect the client is back on the recorded one. Before, the
-    /// connection reset put it back on the recorded database at once.
+    /// How a batch fails as a whole, though the server ran its commands.
+    #[derive(Clone, Copy, Debug)]
+    enum WholeBatchFailure {
+        /// A reply nested deeper than the parser's limit.
+        TooDeepReply,
+        /// The batch timeout, while a `CLIENT PAUSE` holds the batch.
+        Timeout,
+    }
+
+    /// The values of `fields` in a `CLIENT INFO` line.
+    fn client_info_fields<'a, const N: usize>(info: &'a str, fields: [&str; N]) -> [&'a str; N] {
+        fields.map(|field| {
+            info.split_whitespace()
+                .find_map(|pair| pair.strip_prefix(field)?.strip_prefix('='))
+                .unwrap_or_else(|| panic!("no {field}= field in {info}"))
+        })
+    }
+
+    /// A batch that fails as a whole (a reply nested too deeply, a timeout) has
+    /// no replies to record its connection-state changes from, though the
+    /// server ran them. In a cluster a too-deep reply fails only that node's
+    /// part of the batch, so the `SELECT` sent to every node gets an error
+    /// reply instead. Either way the connections go back to the state the
+    /// client recorded, which reconnects also use: database 3 and the
+    /// configured name. A `SELECT` sent before the batch opens a raw `MULTI`
+    /// ran too, so the connection is replaced although the `MULTI` is open. A
+    /// cluster's raw `MULTI` holds back a `CLIENT SETNAME` only on the node it
+    /// is open on, so every node's connections are replaced too.
+    #[rstest]
+    #[case::reset_too_deep(&["RESET"], WholeBatchFailure::TooDeepReply, false, false)]
+    #[case::client_setname_timeout(&["CLIENT SETNAME changed"], WholeBatchFailure::Timeout, false, false)]
+    #[case::select_then_raw_multi_timeout(&["SELECT 5", "MULTI"], WholeBatchFailure::Timeout, false, false)]
+    #[case::select_too_deep_transaction(&["SELECT 5"], WholeBatchFailure::TooDeepReply, true, false)]
+    #[case::cluster_select_too_deep(&["SELECT 5"], WholeBatchFailure::TooDeepReply, false, true)]
+    #[case::cluster_select_timeout(&["SELECT 5"], WholeBatchFailure::Timeout, false, true)]
+    #[case::cluster_raw_multi_then_setname_timeout(&["MULTI", "CLIENT SETNAME changed"], WholeBatchFailure::Timeout, false, true)]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_batch_that_fails_as_a_whole_keeps_the_recorded_state(
+        #[case] change: &'static [&'static str],
+        #[case] failure: WholeBatchFailure,
+        #[case] atomic: bool,
+        #[case] use_cluster: bool,
+    ) {
+        block_on_all(async move {
+            if use_cluster {
+                // Cluster multi-DB requires Valkey 9.0+. Check version with a db=0 client
+                // before attempting to create a db=3 client.
+                let mut version_check = setup_test_basics(
+                    true,
+                    TestConfiguration {
+                        shared_server: true,
+                        ..Default::default()
+                    },
+                )
+                .await;
+                if !version_greater_or_equal(&mut version_check.client, "9.0.0").await {
+                    return;
+                }
+            }
+            let test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    database_id: 3,
+                    client_name: Some("r8380".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut client = test_basics.client.clone();
+            let nodes = client_infos(&mut client).await.len();
+
+            let key = format!("{{{}}}", generate_random_string(6));
+            let mut pipeline = redis::Pipeline::new();
+            if atomic {
+                pipeline.atomic();
+            }
+            for command in change {
+                let args: Vec<&str> = command.split(' ').collect();
+                pipeline.add_command(cmd(args[0]).arg(&args[1..]).clone());
+            }
+            let timeout = match failure {
+                WholeBatchFailure::TooDeepReply => {
+                    // EXEC adds a level.
+                    pipeline.add_command(incr_and_return_nested(&key, 101 - atomic as usize));
+                    None
+                }
+                WholeBatchFailure::Timeout => {
+                    pause_all_clients(&test_basics.server, 500).await;
+                    pipeline.add_command(cmd("PING"));
+                    // The default request timeout, which the pause outlasts. The
+                    // cluster test client has a longer one.
+                    Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32)
+                }
+            };
+            let result = if atomic {
+                client
+                    .send_transaction(&pipeline, None, timeout, false)
+                    .await
+            } else {
+                client
+                    .send_pipeline(
+                        &pipeline,
+                        None,
+                        false,
+                        timeout,
+                        PipelineRetryStrategy::default(),
+                    )
+                    .await
+            };
+            match (failure, use_cluster) {
+                (WholeBatchFailure::TooDeepReply, true) => {
+                    let Ok(Value::Array(replies)) = &result else {
+                        panic!("expected an error reply per command, got {result:?}");
+                    };
+                    assert!(
+                        matches!(&replies[0], Value::ServerError(error)
+                            if redis::RedisError::from(error.clone()).is_too_deep_reply()),
+                        "{replies:?}"
+                    );
+                }
+                (WholeBatchFailure::TooDeepReply, false) => {
+                    assert!(
+                        result.as_ref().is_err_and(|e| e.is_too_deep_reply()),
+                        "{result:?}"
+                    )
+                }
+                (WholeBatchFailure::Timeout, _) => {
+                    assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}")
+                }
+            }
+            wait_until_ready(&client).await;
+            let infos = client_infos(&mut client).await;
+            assert_eq!(infos.len(), nodes, "{infos:?}");
+            for info in &infos {
+                assert_eq!(
+                    client_info_fields(info, ["db", "name"]),
+                    ["3", "r8380"],
+                    "{info}"
+                );
+            }
+            // The new connections have no MULTI, so the client doesn't refuse a
+            // typed graph call as if one were open.
+            let query = glide_core::graph::GraphQuery::new(
+                glide_core::graph::GraphQueryKind::Query,
+                "g",
+                "RETURN 1",
+            )
+            .unwrap();
+            let graph = client.send_graph_command(&query, None).await;
+            assert!(
+                !graph
+                    .as_ref()
+                    .is_err_and(|e| e.to_string().contains("while a raw MULTI is open")),
+                "{graph:?}"
+            );
+        });
+    }
+
+    /// Why a failed batch's connection-state change is known not to have run.
+    #[derive(Clone, Copy, Debug)]
+    enum NotRun {
+        /// `EXEC` aborted the transaction: it queued an unknown command.
+        AbortedTransaction,
+        /// Every cluster node rejected the batch's `SELECT 99`.
+        RejectedSelect,
+        /// The batch timed out inside a raw `MULTI`, which only queued it.
+        QueuedInRawMulti,
+    }
+
+    /// A batch whose connection-state change didn't run leaves nothing
+    /// unknown, so the client keeps its connections, and with them a raw
+    /// `MULTI` that queued the batch.
+    #[rstest]
+    #[case::aborted_transaction(NotRun::AbortedTransaction, false)]
+    #[case::cluster_select_rejected(NotRun::RejectedSelect, true)]
+    #[case::queued_in_raw_multi(NotRun::QueuedInRawMulti, false)]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_batch_whose_state_change_did_not_run_keeps_its_connections(
+        #[case] not_run: NotRun,
+        #[case] use_cluster: bool,
+    ) {
+        block_on_all(async move {
+            let test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut client = test_basics.client.clone();
+            let connection_ids = |infos: Vec<String>| {
+                let mut ids: Vec<String> = infos
+                    .iter()
+                    .map(|info| client_info_fields(info, ["id"])[0].to_string())
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let before = connection_ids(client_infos(&mut client).await);
+
+            let mut pipeline = redis::Pipeline::new();
+            match not_run {
+                NotRun::AbortedTransaction => {
+                    pipeline.atomic();
+                    pipeline.add_command(cmd("SELECT").arg(5).clone());
+                    pipeline.add_command(cmd("R8380-NO-SUCH-COMMAND"));
+                    let err = client
+                        .send_transaction(&pipeline, None, None, false)
+                        .await
+                        .expect_err("EXEC aborts the transaction");
+                    assert!(err.to_string().contains("unknown command"), "{err:?}");
+                }
+                NotRun::RejectedSelect => {
+                    pipeline.add_command(cmd("SELECT").arg(99).clone());
+                    let result = client
+                        .send_pipeline(
+                            &pipeline,
+                            None,
+                            false,
+                            None,
+                            PipelineRetryStrategy::default(),
+                        )
+                        .await;
+                    assert!(
+                        matches!(&result, Ok(Value::Array(replies))
+                            if matches!(replies[0], Value::ServerError(_))),
+                        "{result:?}"
+                    );
+                }
+                NotRun::QueuedInRawMulti => {
+                    client.send_command(&mut cmd("MULTI"), None).await.unwrap();
+                    pause_all_clients(&test_basics.server, 500).await;
+                    pipeline.add_command(cmd("CLIENT").arg("SETNAME").arg("changed").clone());
+                    pipeline.add_command(cmd("PING"));
+                    let result = client
+                        .send_pipeline(
+                            &pipeline,
+                            None,
+                            false,
+                            Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32),
+                            PipelineRetryStrategy::default(),
+                        )
+                        .await;
+                    assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
+                    wait_until_ready(&client).await;
+                    // "DISCARD without MULTI" on a new connection.
+                    client
+                        .send_command(&mut cmd("DISCARD"), None)
+                        .await
+                        .expect("the raw MULTI is still open");
+                }
+            }
+            assert_eq!(connection_ids(client_infos(&mut client).await), before);
+        });
+    }
+
+    /// How a single connection-state command fails after it may have run.
+    #[derive(Clone, Copy, Debug)]
+    enum FailedChange {
+        /// The request timeout, while a `CLIENT PAUSE` holds the command.
+        Timeout,
+        /// The same inside a raw `MULTI`, for `RESET`, which runs at once.
+        TimeoutInRawMulti,
+        /// One cluster node's ACL denies `SELECT 5`, which the other nodes run.
+        RejectedByOneNode,
+    }
+
+    /// The ACL rules for the default user on one node: `SELECT` only to the
+    /// recorded database 3, or to database 0, which the test client set-up uses.
+    const SELECT_3_ONLY: &[&str] = &["SETUSER", "default", "-select", "+select|0", "+select|3"];
+
+    /// A client on database 3 with the default request timeout, which the
+    /// pause in `fail_state_change` outlasts; the cluster test client has a
+    /// longer one. `None` below Valkey 9.0 for a cluster, which has only
+    /// database 0 there.
+    async fn setup_db3_client(
+        use_cluster: bool,
+        client_side_cache: Option<glide_core::connection_request::ClientSideCache>,
+    ) -> Option<TestBasics> {
+        if use_cluster {
+            // Check the version with a db=0 client before creating a db=3 client.
+            let mut version_check = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if !version_greater_or_equal(&mut version_check.client, "9.0.0").await {
+                return None;
+            }
+        }
+        Some(
+            setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    database_id: 3,
+                    client_name: Some("r8419".to_string()),
+                    request_timeout: Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32),
+                    client_side_cache,
+                    ..Default::default()
+                },
+            )
+            .await,
+        )
+    }
+
+    /// Sends `command` from `test_basics.client` so that it fails as `failure`
+    /// says, after it may have run.
+    async fn fail_state_change(test_basics: &TestBasics, command: &str, failure: FailedChange) {
+        let mut client = test_basics.client.clone();
+        let args: Vec<&str> = command.split(' ').collect();
+        let mut change = cmd(args[0]);
+        change.arg(&args[1..]);
+        match failure {
+            FailedChange::Timeout | FailedChange::TimeoutInRawMulti => {
+                if matches!(failure, FailedChange::TimeoutInRawMulti) {
+                    client.send_command(&mut cmd("MULTI"), None).await.unwrap();
+                }
+                pause_all_clients(&test_basics.server, 500).await;
+                let result = client.send_command(&mut change, None).await;
+                assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
+            }
+            FailedChange::RejectedByOneNode => {
+                let one_node = || {
+                    Some(RoutingInfo::SingleNode(
+                        SingleNodeRoutingInfo::SpecificNode(Route::new(16000, SlotAddr::Master)),
+                    ))
+                };
+                let mut acl = cmd("ACL");
+                acl.arg(SELECT_3_ONLY);
+                client.send_command(&mut acl, one_node()).await.unwrap();
+                let result = client.send_command(&mut change, None).await;
+                // Before any assertion, so the shared cluster gets its ACL back.
+                let mut restore = cmd("ACL");
+                restore.arg(&["SETUSER", "default", "+select"]);
+                client.send_command(&mut restore, one_node()).await.unwrap();
+                assert!(
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == redis::ErrorKind::PermissionDenied),
+                    "{result:?}"
+                );
+            }
+        }
+        wait_until_ready(&client).await;
+    }
+
+    /// A `SELECT` or `RESET` that fails may still have run on a connection it
+    /// was sent to (#8419): a timeout leaves the outcome unknown on every node,
+    /// and one cluster node rejecting a `SELECT` doesn't stop the others from
+    /// running it. The connections then go back to the state the client
+    /// recorded, which reconnects also use: database 3, the configured name
+    /// and RESP3 (which `RESET` changes to RESP2).
+    #[rstest]
+    #[case::select_timeout("SELECT 5", FailedChange::Timeout, false)]
+    #[case::reset_timeout("RESET", FailedChange::Timeout, false)]
+    #[case::reset_timeout_in_raw_multi("RESET", FailedChange::TimeoutInRawMulti, false)]
+    #[case::cluster_select_timeout("SELECT 5", FailedChange::Timeout, true)]
+    #[case::cluster_select_rejected_by_one_node("SELECT 5", FailedChange::RejectedByOneNode, true)]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_connection_state_command_that_fails_keeps_the_recorded_state(
+        #[case] command: &'static str,
+        #[case] failure: FailedChange,
+        #[case] use_cluster: bool,
+    ) {
+        block_on_all(async move {
+            let Some(test_basics) = setup_db3_client(use_cluster, None).await else {
+                return;
+            };
+            let mut client = test_basics.client.clone();
+            let nodes = client_infos(&mut client).await.len();
+            fail_state_change(&test_basics, command, failure).await;
+            // `CLIENT INFO` has no `resp` field before Redis 7.0. There a
+            // `RESET` still shows in the database and the name.
+            let has_resp = version_greater_or_equal(&mut client, "7.0.0").await;
+            let infos = client_infos(&mut client).await;
+            assert_eq!(infos.len(), nodes, "{infos:?}");
+            for info in &infos {
+                assert_eq!(
+                    client_info_fields(info, ["db", "name"]),
+                    ["3", "r8419"],
+                    "{info}"
+                );
+                if has_resp {
+                    assert_eq!(client_info_fields(info, ["resp"]), ["3"], "{info}");
+                }
+            }
+        });
+    }
+
+    /// When every node stalls, a cluster command that times out returns after
+    /// about twice the request timeout rather than after the connection
+    /// timeout (2 s): the client waits for each node's new connection for at
+    /// most the request timeout.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_too_deep_reply_leaves_a_batch_db_change_unrecorded(
-        #[values(("SELECT", Some("5"), "db=5"), ("RESET", None, "db=0"))] change: (
-            &str,
-            Option<&str>,
-            &str,
-        ),
-    ) {
-        let (command, arg, applied) = change;
+    fn test_cluster_state_command_that_times_out_returns_before_the_connection_timeout() {
         block_on_all(async move {
+            let Some(test_basics) = setup_db3_client(true, None).await else {
+                return;
+            };
+            let mut client = test_basics.client.clone();
+            pause_all_clients(&test_basics.server, 3000).await;
+            let started = std::time::Instant::now();
+            let result = client.send_command(cmd("SELECT").arg(5), None).await;
+            let elapsed = started.elapsed();
+            assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
+            assert!(
+                elapsed < std::time::Duration::from_millis(1500),
+                "{elapsed:?}"
+            );
+            wait_until_ready(&client).await;
+        });
+    }
+
+    /// Reads in the window after a failed `SELECT` that may have run can cache
+    /// another database's values, so the client-side cache is flushed, after a
+    /// timeout and after a cluster node rejects the `SELECT`. A TTL-only cache
+    /// has no tracking connection whose close would flush it.
+    #[rstest]
+    #[case::select_timeout(FailedChange::Timeout, false)]
+    #[case::cluster_select_rejected_by_one_node(FailedChange::RejectedByOneNode, true)]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_connection_state_command_that_fails_flushes_the_client_side_cache(
+        #[case] failure: FailedChange,
+        #[case] use_cluster: bool,
+    ) {
+        use glide_core::connection_request::ClientSideCache;
+        block_on_all(async move {
+            let cache = ClientSideCache {
+                cache_id: format!("r8419-{}", generate_random_string(6)).into(),
+                max_cache_kb: 1024,
+                server_assisted: false,
+                ..Default::default()
+            };
+            let Some(test_basics) = setup_db3_client(use_cluster, Some(cache)).await else {
+                return;
+            };
+            let mut client = test_basics.client.clone();
+            let key = generate_random_string(6);
+            client
+                .send_command(cmd("SET").arg(&key).arg("db3"), None)
+                .await
+                .unwrap();
+            client
+                .send_command(cmd("GET").arg(&key), None)
+                .await
+                .unwrap();
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
+            fail_state_change(&test_basics, "SELECT 5", failure).await;
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(0));
+        });
+    }
+
+    /// A raw `MULTI` on a cluster client is open on one node, which only queues
+    /// a `SELECT` sent to every node. When another node rejects that `SELECT`,
+    /// the client adds nothing to the transaction: `EXEC` returns the one reply
+    /// of the one `SELECT` queued.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cluster_select_rejected_in_a_raw_multi_adds_nothing_to_it() {
+        block_on_all(async move {
+            let mut version_check = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if !version_greater_or_equal(&mut version_check.client, "9.0.0").await {
+                return;
+            }
             let test_basics = setup_test_basics(
-                false,
+                true,
                 TestConfiguration {
                     shared_server: true,
                     database_id: 3,
@@ -424,39 +900,104 @@ pub(crate) mod shared_client_tests {
             )
             .await;
             let mut client = test_basics.client.clone();
-            assert_eq!(connection_db(&mut client).await, "db=3");
-
-            let key = format!("{{{}}}", generate_random_string(6));
-            let mut db_change = cmd(command);
-            if let Some(arg) = arg {
-                db_change.arg(arg);
-            }
-            let mut pipeline = redis::Pipeline::new();
-            pipeline.add_command(db_change);
-            pipeline.add_command(incr_and_return_nested(&key, 101));
-            let err = client
-                .send_pipeline(
-                    &pipeline,
-                    None,
-                    false,
-                    None,
-                    PipelineRetryStrategy::default(),
-                )
+            let on_slot = |slot| {
+                Some(RoutingInfo::SingleNode(
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master)),
+                ))
+            };
+            client
+                .send_command(&mut cmd("MULTI"), on_slot(0))
                 .await
-                .expect_err("a batch holding a too-deep reply fails");
-            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
-
-            wait_until_ready(&client).await;
-            assert_eq!(
-                connection_db(&mut client).await,
-                applied,
-                "{command}: the connection stays on the database the batch chose"
-            );
-            let info = reset_test_get_info_after_reconnect(&mut client).await;
+                .unwrap();
+            let mut acl = cmd("ACL");
+            acl.arg(SELECT_3_ONLY);
+            client.send_command(&mut acl, on_slot(16000)).await.unwrap();
+            let result = client.send_command(cmd("SELECT").arg(5), None).await;
+            // Before any assertion, so the shared cluster gets its ACL back.
+            let mut restore = cmd("ACL");
+            restore.arg(&["SETUSER", "default", "+select"]);
+            client
+                .send_command(&mut restore, on_slot(16000))
+                .await
+                .unwrap();
             assert!(
-                info.contains("db=3"),
-                "{command}: a reconnect restores the recorded database 3, got: {info}"
+                result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == redis::ErrorKind::PermissionDenied),
+                "{result:?}"
             );
+            let exec = client.send_command(&mut cmd("EXEC"), on_slot(0)).await;
+            assert_eq!(exec, Ok(Value::Array(vec![Value::Okay])));
+        });
+    }
+
+    /// Why a failed connection-state command is known not to have run.
+    #[derive(Clone, Copy, Debug)]
+    enum ChangeNotRun {
+        /// Every node it went to rejected `SELECT 99`.
+        Rejected,
+        /// It timed out inside a raw `MULTI`, which only queued it.
+        QueuedInRawMulti,
+    }
+
+    /// A connection-state command that failed without running changed nothing,
+    /// so the client keeps its connections, and with them a raw `MULTI` that
+    /// queued it. On a cluster, every node rejecting `SELECT 99` costs one
+    /// `SELECT` of the recorded database, not new connections.
+    #[rstest]
+    #[case::rejected(ChangeNotRun::Rejected, false)]
+    #[case::cluster_rejected(ChangeNotRun::Rejected, true)]
+    #[case::queued_in_raw_multi(ChangeNotRun::QueuedInRawMulti, false)]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_connection_state_command_that_did_not_run_keeps_its_connections(
+        #[case] not_run: ChangeNotRun,
+        #[case] use_cluster: bool,
+    ) {
+        block_on_all(async move {
+            let test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    request_timeout: Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32),
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut client = test_basics.client.clone();
+            let ids = |infos: Vec<String>| {
+                let mut ids: Vec<String> = infos
+                    .iter()
+                    .map(|info| client_info_fields(info, ["id", "db"]).join(" "))
+                    .collect();
+                ids.sort();
+                ids
+            };
+            let before = ids(client_infos(&mut client).await);
+            match not_run {
+                ChangeNotRun::Rejected => {
+                    let result = client.send_command(cmd("SELECT").arg(99), None).await;
+                    assert!(
+                        result
+                            .as_ref()
+                            .is_err_and(|e| e.kind() == redis::ErrorKind::ResponseError),
+                        "{result:?}"
+                    );
+                }
+                ChangeNotRun::QueuedInRawMulti => {
+                    client.send_command(&mut cmd("MULTI"), None).await.unwrap();
+                    pause_all_clients(&test_basics.server, 500).await;
+                    let result = client.send_command(cmd("SELECT").arg(5), None).await;
+                    assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
+                    wait_until_ready(&client).await;
+                    // "DISCARD without MULTI" on a new connection.
+                    client
+                        .send_command(&mut cmd("DISCARD"), None)
+                        .await
+                        .expect("the raw MULTI is still open");
+                }
+            }
+            assert_eq!(ids(client_infos(&mut client).await), before);
         });
     }
 
@@ -527,9 +1068,9 @@ pub(crate) mod shared_client_tests {
     }
 
     /// Connection state that GLIDE doesn't restore on reconnect survives a
-    /// too-deep reply: a `WATCH` still guards the next transaction, and a
-    /// client name set in the failed batch stays. Before, the reset dropped
-    /// both: the transaction ran unguarded and the name was gone.
+    /// too-deep reply to a command that doesn't change connection state: a
+    /// `WATCH` still guards the next transaction. Before, the reset dropped it,
+    /// and the transaction ran unguarded.
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
@@ -583,33 +1124,6 @@ pub(crate) mod shared_client_tests {
                 .await
                 .expect("EXEC");
             assert_eq!(exec, Value::Nil, "the WATCH still aborts the transaction");
-
-            let mut pipeline = redis::Pipeline::new();
-            pipeline.add_command({
-                let mut set_name = cmd("CLIENT");
-                set_name.arg("SETNAME").arg("r0b-kept");
-                set_name
-            });
-            pipeline.add_command(incr_and_return_nested(&deep_key, 101));
-            let err = client
-                .send_pipeline(
-                    &pipeline,
-                    None,
-                    false,
-                    None,
-                    PipelineRetryStrategy::default(),
-                )
-                .await
-                .expect_err("a batch holding a too-deep reply fails");
-            assert_eq!(err.kind(), redis::ErrorKind::ResponseError, "{err:?}");
-            wait_until_ready(&client).await;
-            let mut get_name = cmd("CLIENT");
-            get_name.arg("GETNAME");
-            assert_eq!(
-                client.send_command(&mut get_name, None).await.unwrap(),
-                Value::BulkString(b"r0b-kept".to_vec().into()),
-                "the name set in the failed batch stays"
-            );
         });
     }
 
@@ -621,7 +1135,8 @@ pub(crate) mod shared_client_tests {
             .expect("CLIENT ID")
     }
 
-    /// A RESP3 subscription on the same connection survives a too-deep reply:
+    /// A RESP3 subscription on the same connection survives a too-deep reply to
+    /// a single command:
     /// the connection isn't replaced, and a message published right after the
     /// failed request arrives. Before, the reset dropped the subscription until
     /// the client reconnected and subscribed again, so a message published in
@@ -707,8 +1222,8 @@ pub(crate) mod shared_client_tests {
         });
     }
 
-    /// A server-assisted client-side cache survives a too-deep reply on its
-    /// tracking connection: the entry stays and is served without a `GET` to
+    /// A server-assisted client-side cache survives a too-deep reply to a single
+    /// command on its tracking connection: the entry stays and is served without a `GET` to
     /// the server, and invalidations still arrive. Before, the connection
     /// closed and the cache was flushed, since invalidations stop with it.
     #[rstest]
@@ -6193,20 +6708,20 @@ pub(crate) mod shared_client_tests {
     // so reconnections restore the post-RESET state, not the pre-RESET state.
     // =========================================================================
 
-    /// Parse a CLIENT INFO response Value into a String.
-    fn parse_client_info_value(val: Value) -> String {
+    /// Parse a CLIENT INFO response Value into one line per node.
+    fn parse_client_info_values(val: Value) -> Vec<String> {
         match val {
-            Value::BulkString(bytes) => String::from_utf8_lossy(&bytes).to_string(),
-            Value::VerbatimString { text, .. } => text,
+            Value::BulkString(bytes) => vec![String::from_utf8_lossy(&bytes).to_string()],
+            Value::VerbatimString { text, .. } => vec![text],
             other => {
                 let map: HashMap<String, String> = redis::from_owned_redis_value(other).unwrap();
-                map.into_values().next().unwrap_or_default()
+                map.into_values().collect()
             }
         }
     }
 
-    /// Send CLIENT INFO and return as String (handles both standalone and cluster responses).
-    async fn reset_test_get_client_info(client: &mut Client) -> String {
+    /// Send CLIENT INFO to every node and return each node's line.
+    async fn client_infos(client: &mut Client) -> Vec<String> {
         let mut cmd = redis::Cmd::new();
         cmd.arg("CLIENT").arg("INFO");
         let val = client
@@ -6219,7 +6734,16 @@ pub(crate) mod shared_client_tests {
             )
             .await
             .unwrap();
-        parse_client_info_value(val)
+        parse_client_info_values(val)
+    }
+
+    /// Send CLIENT INFO and return as String (handles both standalone and cluster responses).
+    async fn reset_test_get_client_info(client: &mut Client) -> String {
+        client_infos(client)
+            .await
+            .into_iter()
+            .next()
+            .unwrap_or_default()
     }
 
     /// Kill connection and retry CLIENT INFO until reconnect succeeds.
@@ -6239,7 +6763,7 @@ pub(crate) mod shared_client_tests {
                 )
                 .await
                 .ok()?;
-            Some(parse_client_info_value(val))
+            parse_client_info_values(val).into_iter().next()
         })
         .await
     }
