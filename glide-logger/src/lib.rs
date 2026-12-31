@@ -3,18 +3,20 @@
  */
 use once_cell::sync::OnceCell;
 use std::{
+    cell::Cell,
     path::{Path, PathBuf},
     sync::RwLock,
     sync::atomic::{AtomicUsize, Ordering},
 };
 use tracing::{self, event};
-use tracing_appender::rolling::{RollingFileAppender, RollingWriter, Rotation};
+use tracing_appender::rolling::{InitError, RollingFileAppender, RollingWriter, Rotation};
 use tracing_subscriber::{
     Registry,
     filter::Filtered,
     fmt::{
         Layer,
         format::{DefaultFields, Format},
+        writer::OptionalWriter,
     },
     layer::Layered,
 };
@@ -102,19 +104,42 @@ impl LazyRollingFileAppender {
             filename_prefix: filename_prefix.as_ref().to_path_buf(),
         }
     }
+
+    // Cold and out of line: every log line runs `make_writer`, so keep file creation out of it.
+    #[cold]
+    #[inline(never)]
+    fn create_file_appender(&self) -> Result<RollingFileAppender, InitError> {
+        RollingFileAppender::builder()
+            .rotation(self.rotation.clone())
+            .filename_prefix(self.filename_prefix.to_string_lossy())
+            .build(&self.directory)
+    }
+
+    /// Panics as `RollingFileAppender::new` would, except inside the panic hook or during
+    /// unwinding, where a second panic aborts the process, so the line is dropped instead.
+    #[cold]
+    #[inline(never)]
+    fn file_creation_failed<'a>(err: InitError) -> OptionalWriter<RollingWriter<'a>> {
+        if std::thread::panicking() {
+            return OptionalWriter::none();
+        }
+        // This thread holds the subscriber's locks, so the hook skips this panic: its log call
+        // would wait forever behind an `init` that waits for them.
+        LOG_FILE_PANIC.set(true);
+        panic!("initializing rolling file appender failed: {err:?}");
+    }
 }
 
 impl<'a> tracing_subscriber::fmt::writer::MakeWriter<'a> for LazyRollingFileAppender {
-    type Writer = RollingWriter<'a>;
+    type Writer = OptionalWriter<RollingWriter<'a>>;
     fn make_writer(&'a self) -> Self::Writer {
-        let file_appender = self.file_appender.get_or_init(|| {
-            RollingFileAppender::new(
-                self.rotation.clone(),
-                self.directory.clone(),
-                self.filename_prefix.clone(),
-            )
-        });
-        file_appender.make_writer()
+        match self
+            .file_appender
+            .get_or_try_init(|| self.create_file_appender())
+        {
+            Ok(file_appender) => OptionalWriter::some(file_appender.make_writer()),
+            Err(err) => Self::file_creation_failed(err),
+        }
     }
 }
 
@@ -208,6 +233,8 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
             .try_init()
             .ok(); // Ignore the error if subscriber already set
 
+        install_panic_hook();
+
         let reloads: Reloads = Reloads {
             console_reload: RwLock::new(stdout_reload),
             file_reload: RwLock::new(file_reload),
@@ -263,6 +290,36 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
         Ordering::Relaxed,
     );
     level
+}
+
+/// Logs every Rust panic, with its message and location, as an error through this logger.
+/// The hook that was set before (by default the one that prints to stderr) runs first, so its
+/// output survives a failing log write. Release builds of the bindings use `panic = "abort"`,
+/// so the process still ends after the hook returns.
+fn install_panic_hook() {
+    // `set_hook` panics on a thread that is already panicking, for example when a `Drop` impl
+    // logs the first line during unwinding.
+    if std::thread::panicking() {
+        return;
+    }
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        previous(info);
+        // Straight to the subscriber, which is already set: `log_error` would start a fallback
+        // `init` while the first one is still running. One line, so `grep ERROR` finds it whole.
+        if !LOG_FILE_PANIC.replace(false) {
+            event!(
+                tracing::Level::ERROR,
+                "panic - {}",
+                info.to_string().replace('\n', " ")
+            );
+        }
+    }));
+}
+
+thread_local! {
+    /// Set by a panic over a log file that can't be created, until the panic hook sees it.
+    static LOG_FILE_PANIC: Cell<bool> = const { Cell::new(false) };
 }
 
 macro_rules! create_log {
