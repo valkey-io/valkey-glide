@@ -145,7 +145,7 @@ func NewMonitorClient(cfg *config.ClientConfiguration, callback func(MonitorLine
 		return nil, errMonitorIamUnsupported
 	}
 
-	request, err := cfg.ToProtobuf()
+	request, err := connectionRequest(cfg)
 	if err != nil {
 		return nil, err
 	}
