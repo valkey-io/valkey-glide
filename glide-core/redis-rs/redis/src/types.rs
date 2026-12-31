@@ -235,8 +235,7 @@ pub enum ErrorKind {
     ProtocolDesync,
 }
 
-/// The class of failure an error reports to its caller. Each category is one
-/// error class in every client.
+/// The class of failure an error reports to its caller.
 #[derive(PartialEq, Eq, Copy, Clone, Debug)]
 pub enum ErrorCategory {
     /// The request failed, such as an error reply from the server.
