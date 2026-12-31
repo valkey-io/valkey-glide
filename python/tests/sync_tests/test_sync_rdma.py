@@ -546,6 +546,7 @@ def test_a_window_of_a_wide_buffer_is_still_measured_in_bytes():
         (0, RdmaError),
         (2, TimeoutError),
         (3, ConnectionError),
+        (6, RdmaError),
     ],
 )
 def test_a_failed_transfer_raises_the_class_its_type_names(error_type, expected):

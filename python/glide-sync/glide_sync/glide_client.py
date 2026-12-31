@@ -2487,7 +2487,7 @@ class BaseClient(CoreCommands):
                 if message.startswith(_RDMA_CANCELLED):
                     raise ClosingError(message)
                 error_class = get_request_error_class(result.error_type)
-                if error_class is RequestError:
+                if error_class in (RequestError, ConfigurationError):
                     error_class = RdmaError
                 raise error_class(message)
             if not result.found:
