@@ -40,6 +40,7 @@ import redis.clients.jedis.args.FlushMode;
 import redis.clients.jedis.args.GeoUnit;
 import redis.clients.jedis.args.ListDirection;
 import redis.clients.jedis.args.ListPosition;
+import redis.clients.jedis.exceptions.JedisDataException;
 import redis.clients.jedis.exceptions.JedisException;
 import redis.clients.jedis.params.BitPosParams;
 import redis.clients.jedis.params.GetExParams;
@@ -3084,6 +3085,20 @@ public class JedisTest {
     }
 
     // ========== LIST COMMANDS TESTS ==========
+
+    @Test
+    void list_push_on_string_reports_a_data_error() {
+        String key = UUID.randomUUID().toString();
+        try {
+            jedis.set(key, "string");
+            JedisDataException failure =
+                    assertThrows(JedisDataException.class, () -> jedis.lpush(key, "item"));
+            assertTrue(failure.getMessage().contains("WRONGTYPE"));
+            assertEquals("string", jedis.get(key));
+        } finally {
+            jedis.del(key);
+        }
+    }
 
     @Test
     void list_basic_operations() {
