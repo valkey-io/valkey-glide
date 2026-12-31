@@ -1237,6 +1237,97 @@ mod test_cluster_scan_async {
     }
 
     #[tokio::test]
+    /// Killing the node that owns the last unscanned slots while the scan is on it ends the
+    /// scan, instead of starting it over from slot 0 and returning every earlier key again.
+    async fn test_async_cluster_scan_finishes_when_last_node_is_killed_mid_scan() {
+        // Use the glide client's 3 retries. With the builder's default of 16,
+        // `wait_for_fail_to_finish` backs off on the killed node for minutes.
+        let cluster = TestClusterContext::new_with_cluster_client_builder(
+            3,
+            0,
+            |builder| builder.retries(3),
+            false,
+        );
+        let mut connection = cluster.async_connection(None).await;
+        let mut config_cmd = cmd("CONFIG");
+        config_cmd
+            .arg("SET")
+            .arg("cluster-require-full-coverage")
+            .arg("no");
+        let _: Value = connection
+            .route_command(
+                &config_cmd,
+                RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None)),
+            )
+            .await
+            .unwrap();
+        for i in 0..1000 {
+            let _: () = cmd("SET")
+                .arg(format!("key{i}"))
+                .arg("value")
+                .query_async(&mut connection)
+                .await
+                .unwrap();
+        }
+        let slot_distribution =
+            cluster.get_slots_ranges_distribution(&cluster.get_cluster_nodes().await);
+        let last_node_slots = slot_distribution
+            .iter()
+            .find(|(_, _, _, ranges)| ranges.iter().any(|range| range[1] == 16383))
+            .map(|(_, _, _, ranges)| ranges.clone())
+            .unwrap();
+        let on_last_node = |key: &str| {
+            let slot = redis::cluster_topology::get_slot(key.as_bytes());
+            last_node_slots
+                .iter()
+                .any(|range| range[0] <= slot && slot <= range[1])
+        };
+
+        let args = ClusterScanArgs::builder()
+            .with_count(10)
+            .allow_non_covered_slots(true)
+            .build();
+        let mut scan_state_rc = ScanStateRC::new();
+        let mut keys: Vec<String> = Vec::new();
+        let mut killed = false;
+        loop {
+            let (next_cursor, page) = connection
+                .cluster_scan(scan_state_rc, args.clone())
+                .await
+                .unwrap();
+            scan_state_rc = next_cursor;
+            let page: Vec<String> = page
+                .into_iter()
+                .map(|v| from_redis_value(&v).unwrap())
+                .collect();
+            // The page came from the last node and the cursor is not finished, so the scan is on it.
+            if !killed && !scan_state_rc.is_finished() && page.iter().any(|k| on_last_node(k)) {
+                let killed_node_routing = cluster
+                    .kill_one_node(slot_distribution.clone(), Some(16383))
+                    .await;
+                cluster
+                    .wait_for_fail_to_finish(&killed_node_routing)
+                    .await
+                    .unwrap();
+                killed = true;
+            }
+            keys.extend(page);
+            if scan_state_rc.is_finished() {
+                break;
+            }
+        }
+        assert!(killed);
+        let returned = keys.len();
+        keys.sort();
+        keys.dedup();
+        assert_eq!(
+            returned,
+            keys.len(),
+            "the scan returned keys more than once"
+        );
+    }
+
+    #[tokio::test]
     /// Test scanning with allow_non_covered_slots as false after killing a node
     async fn test_async_cluster_scan_uncovered_slots_fail() {
         // Create a cluster with 3 nodes

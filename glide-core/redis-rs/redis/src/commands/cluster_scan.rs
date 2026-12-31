@@ -652,8 +652,9 @@ where
     let ((new_cursor, new_keys), mut scan_state) =
         try_scan(&scan_state, &cluster_scan_args, core.clone()).await?;
 
-    // Check if the cursor indicates the end of the current scan segment
-    if new_cursor == 0 {
+    // Check if the cursor indicates the end of the current scan segment. A finished state from
+    // `try_scan` means no covered slot is left, so there is no next node to move to.
+    if new_cursor == 0 && scan_state.scan_status != ScanStateStage::Finished {
         // Update the scan state to move to the next address/node in the cluster
         scan_state = scan_state
             .create_updated_scan_state_for_completed_address(core, allow_non_covered_slots)
