@@ -10397,6 +10397,25 @@ class TestCommands:
                 assert isinstance(result, bytes)
                 assert b"ver" in result and server_version_bytes in result
 
+    @pytest.mark.parametrize("cluster_mode", [True, False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    def test_sync_keys(self, glide_sync_client: TGlideClient):
+        prefix = get_random_string(10)
+        # No hash tag, so in cluster mode the keys spread over several shards.
+        matching = [f"{prefix}:{i}".encode() for i in range(20)]
+        assert glide_sync_client.mset({key: "v" for key in matching}) == OK
+        assert glide_sync_client.set(f"{prefix}-other", "v") == OK
+
+        assert sorted(glide_sync_client.keys(f"{prefix}:*")) == sorted(matching)
+        assert glide_sync_client.keys(f"{prefix}:missing*".encode()) == []
+
+        if isinstance(glide_sync_client, GlideClusterClient):
+            one_node = glide_sync_client.keys(
+                f"{prefix}:*", SlotKeyRoute(SlotType.PRIMARY, matching[0].decode())
+            )
+            assert matching[0] in one_node
+            assert set(one_node) < set(matching)
+
     @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_cluster_client_random_key(
