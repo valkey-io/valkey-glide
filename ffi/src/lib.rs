@@ -5745,8 +5745,7 @@ unsafe fn convert_double_pointer_to_vec<'a, T: Copy>(
 /// # Safety
 ///
 /// `data` and `len` must meet the safety requirements of [`from_raw_parts`], except that `data`
-/// may be null or dangling when `len` is 0: a binding may pass null for an empty list or string
-/// (#7849).
+/// may be null or dangling when `len` is 0: a binding may pass null for an empty list or string.
 unsafe fn ffi_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
     if len == 0 {
         &[]
@@ -5756,7 +5755,7 @@ unsafe fn ffi_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
 }
 
 #[cfg(test)]
-mod tests_convert_double_pointer_to_vec {
+mod tests_ffi_slice {
     use super::*;
 
     /// The Go client sends a batch command with no arguments as null arrays.
