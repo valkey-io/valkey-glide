@@ -215,7 +215,7 @@ class AsyncClientPool:
 
         Each borrow gets a new lease id, even of the same connection.
 
-        Uses glide_pool_try_acquire (non-blocking) instead of
+        Uses glide_pool_poll_acquire (non-blocking) instead of
         glide_pool_acquire_blocking to avoid blocking thread pool threads.
         Blocking threads prevents the event loop from draining the async pipe,
         which deadlocks the pool's release state reset.
@@ -232,22 +232,28 @@ class AsyncClientPool:
         deadline = time.monotonic() + timeout
         backoff = 0.005  # Start at 5ms
 
-        while True:
-            client_id = self._lib.glide_pool_try_acquire(self._pool_id)
-            if client_id >= 0:
-                return client_id
-            if client_id == -2:
-                raise RuntimeError("Invalid pool_id — pool was destroyed")
+        waiting = False
+        try:
+            while True:
+                client_id = self._lib.glide_pool_poll_acquire(self._pool_id, waiting)
+                waiting = client_id == -3
+                if client_id >= 0:
+                    return client_id
+                if client_id == -2:
+                    raise RuntimeError("Invalid pool_id — pool was destroyed")
 
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(
-                    f"Pool exhausted: could not acquire client within {timeout}s"
-                )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        f"Pool exhausted: could not acquire client within {timeout}s"
+                    )
 
-            # Yield to event loop — allows pipe reader to process release responses
-            await anyio.sleep(min(backoff, remaining))
-            backoff = min(backoff * 2, 0.05)  # Cap at 50ms
+                # Yield to event loop — allows pipe reader to process release responses
+                await anyio.sleep(min(backoff, remaining))
+                backoff = min(backoff * 2, 0.05)  # Cap at 50ms
+        finally:
+            if waiting:
+                self._lib.glide_pool_cancel_wait(self._pool_id)
 
     def _release_borrow(self, client_id: int) -> None:
         if self._create_pid == os.getpid():

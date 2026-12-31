@@ -294,11 +294,8 @@ pub fn create_pool<'a>(
         // the extra client is removed from the idle list before success is signalled.
         let probe_count = if min_idle == 0 { 1 } else { min_idle };
 
-        // Reserve the warmup slots up front so should_create() reads the pool as
-        // full while these connections are still in flight — the pool becomes
-        // acquirable once the probe lands (which resolves the deferred) while the
-        // remaining connections are still being made. See
-        // ClientPool::reserve_warmup_slots.
+        // Once the probe lands, pending warmup dials already cover that many
+        // waiting callers. Only demand beyond them needs another connection.
         // Each seated connection consumes its reservation via add_client_reserved;
         // the min_idle=0 probe is seated then removed via discard_client, which
         // decrements the counted slot exactly once.
@@ -502,15 +499,12 @@ async fn create_raw_pool_client(conn_bytes: &[u8]) -> std::result::Result<Client
         .map_err(|e| format!("On-demand pool client creation failed: {e}"))
 }
 
-/// Spawn a background task to create a new pool client if `pool_guard.should_create()`.
-/// Pre-increments `total_count` under the caller's lock, then decrements on failure.
+/// Reserve and spawn a client only for demand not covered by pending creates.
 /// Notifies waiters via `release_notify` on success so `pool_acquire_blocking` wakes up.
 fn maybe_spawn_on_demand_creation(pool_entry: Arc<pool::PoolMutex>, pool_guard: &mut ClientPool) {
-    if !pool_guard.should_create() {
+    if !pool_guard.reserve_create() {
         return;
     }
-    // Pre-reserve the slot so concurrent callers don't over-create.
-    pool_guard.total_count += 1;
     let bytes = pool_guard.config.connection_request.clone();
     get_pool_runtime().spawn(async move {
         match create_raw_pool_client(&bytes).await {
@@ -581,6 +575,7 @@ pub fn pool_acquire_blocking<'a>(
         let deadline = tokio::time::Instant::now() + timeout;
         let poll_interval = Duration::from_millis(5);
         let result_value: i64;
+        let mut waiter = pool::PoolWaiter::new(pool_id_u64);
 
         loop {
             let pool_entry = match pool::get_pool(pool_id_u64) {
@@ -599,6 +594,7 @@ pub fn pool_acquire_blocking<'a>(
                     scope::unregister_client(cid);
                 }
                 let r = pool_guard.try_acquire();
+                waiter.record(&mut pool_guard, r);
                 // Trigger on-demand creation when pool has capacity but no idle clients.
                 if r < 0 {
                     maybe_spawn_on_demand_creation(pool_entry.clone(), &mut pool_guard);

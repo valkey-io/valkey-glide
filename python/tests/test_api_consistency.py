@@ -195,6 +195,8 @@ EXCLUDED_TESTS_FILENAMES = {
         "test_fork_safety.py",
         "test_async_scope_backends.py",
         "test_async_pool_backends.py",
+        # Both clients share the same parametrized tests and async TCP proxy.
+        "test_pool_creation.py",
         "test_pipe_reader.py",
         "test_create_does_not_block_loop.py",
     ],

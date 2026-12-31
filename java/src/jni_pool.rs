@@ -10,7 +10,7 @@ use crate::jni_client::{get_handle_table, get_runtime};
 use glide_core::pool::{self, ClientPool, PoolConfig, PoolState};
 use jni::JNIEnv;
 use jni::objects::{JByteArray, JClass};
-use jni::sys::{jint, jlong};
+use jni::sys::{jboolean, jint, jlong};
 use std::time::Duration;
 
 /// Maps handle_id (== client_id for pool clients) → pool_id.
@@ -79,8 +79,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolCreat
     let runtime = get_runtime();
     pool::start_abandon_monitor(pool_id, runtime.handle());
 
-    // Reserve the warmup slots up front so should_create() reads the pool as full
-    // while these connections are still in flight; see ClientPool::reserve_warmup_slots.
+    // Count warmup dials toward the number of clients waiting callers need.
     if min_idle > 0 {
         let pool_arc = pool::get_pool(pool_id).unwrap();
         let reserved = pool_arc.lock().reserve_warmup_slots(min_idle as u32);
@@ -126,6 +125,29 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolTryAc
     _class: JClass,
     pool_id: jlong,
 ) -> jlong {
+    try_acquire(pool_id, None)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolPollAcquire(
+    _env: JNIEnv,
+    _class: JClass,
+    pool_id: jlong,
+    waiting: jboolean,
+) -> jlong {
+    try_acquire(pool_id, Some(waiting != 0))
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolCancelWait(
+    _env: JNIEnv,
+    _class: JClass,
+    pool_id: jlong,
+) {
+    pool::cancel_wait(pool_id as u64);
+}
+
+fn try_acquire(pool_id: jlong, waiting: Option<bool>) -> jlong {
     let pool_arc = match pool::get_pool(pool_id as u64) {
         Some(arc) => arc,
         None => return -2,
@@ -141,6 +163,9 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolTryAc
     }
 
     let result = pool.try_acquire_lease();
+    if let Some(waiting) = waiting {
+        pool.update_waiter(waiting, result);
+    }
     if let Some(client_id) = u64::try_from(result)
         .ok()
         .and_then(|lease| pool.client_for_lease(lease))
@@ -150,8 +175,7 @@ pub extern "system" fn Java_glide_ffi_resolvers_GlidePoolResolver_glidePoolTryAc
         glide_core::pool::register_pool_client(pool_id as u64, client_id);
         get_pool_client_map().insert(client_id, pool_id as u64);
     }
-    if result < 0 && pool.should_create() {
-        pool.total_count += 1;
+    if result < 0 && pool.reserve_create() {
         let pool_clone = pool_arc.clone();
         let bytes = pool.config.connection_request.clone();
         drop(pool);

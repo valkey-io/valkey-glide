@@ -18,6 +18,12 @@ public class GlidePoolResolver {
 
     public static native long glidePoolTryAcquire(long poolId);
 
+    /** Pass true only when the previous poll returned -3 (still waiting). */
+    public static native long glidePoolPollAcquire(long poolId, boolean waiting);
+
+    /** Withdraw the registration left by a -3 when the caller stops polling. */
+    public static native void glidePoolCancelWait(long poolId);
+
     /** The pooled client id a current lease borrows, or -1 once that borrow has ended. */
     public static native long glidePoolLeaseClient(long poolId, long leaseId);
 
