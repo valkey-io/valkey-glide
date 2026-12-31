@@ -66,7 +66,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{self, AtomicBool, AtomicIsize, AtomicUsize, Ordering},
-        Arc,
+        Arc, OnceLock,
     },
     task::{self, Poll},
     time::SystemTime,
@@ -395,6 +395,22 @@ where
         cmd: &Cmd,
         routing: cluster_routing::RoutingInfo,
     ) -> RedisResult<Value> {
+        self.route_command_with_event_loop_copy(cmd, routing, &OnceLock::new())
+            .await
+    }
+
+    /// Same as [`Self::route_command`]. If the event loop routes `cmd` (the fast path doesn't
+    /// apply, or its attempt fails), the copy of it that the event loop routes is stored in
+    /// `event_loop_cmd` before the event loop gets it, so the caller can read that copy's watchdog
+    /// fields while the request runs. A copy that carries a failed fast-path attempt reads as
+    /// sent until the event loop keeps it for a retry. A lock that already holds a copy keeps it,
+    /// and the event loop still routes `cmd`.
+    pub async fn route_command_with_event_loop_copy(
+        &mut self,
+        cmd: &Cmd,
+        routing: cluster_routing::RoutingInfo,
+        event_loop_cmd: &OnceLock<Arc<Cmd>>,
+    ) -> RedisResult<Value> {
         if let cluster_routing::RoutingInfo::SingleNode(route) = &routing {
             reject_out_of_range_slot(route)?;
         }
@@ -405,7 +421,18 @@ where
             Ok(value) => return Ok(value),
             Err(first_attempt_error) => first_attempt_error,
         };
-        self.route_on_event_loop(Arc::new(cmd.clone()), routing, None, first_attempt_error)
+        let copy = Arc::new(cmd.clone());
+        if first_attempt_error.is_some() {
+            // The copy starts Queued but carries the fast path's attempt, so mark it Sent, as
+            // `try_cmd_request` marks an attempt it sends. The caller's command goes back to
+            // Queued, as for any request the event loop routes on a copy.
+            copy.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, Ordering::Release);
+            cmd.watchdog_phase
+                .store(crate::cmd::PHASE_QUEUED, Ordering::Release);
+        }
+        let _ = event_loop_cmd.set(copy.clone());
+        self.route_on_event_loop(copy, routing, None, first_attempt_error)
             .await
     }
 
@@ -479,8 +506,10 @@ where
                     set_routed_node_on_span(&span, &address);
                 }
                 // Mark command as sent for watchdog diagnostics, as `try_cmd_request` does. That
-                // marks the event loop's clone of the command, which the caller never reads; this
-                // marks the caller's command, so a timeout after this point is reported as Sent.
+                // marks the command the event loop routes: its copy from
+                // `route_command_with_event_loop_copy`, or the caller's own `Arc` from
+                // `route_command_with_fan_out_deadline`. This marks the command sent from the
+                // caller's task, so a timeout after this point is reported as Sent.
                 // "Sent" means handed to the connection: `req_packed_command` may still wait for
                 // room in the connection's pipeline channel. glide-core's standalone
                 // `send_request` marks it at the same point (before even getting the connection).
@@ -488,15 +517,7 @@ where
                     .store(crate::cmd::PHASE_SENT, Ordering::Release);
                 match conn.req_packed_command(cmd).await {
                     Ok(value) => return Ok(value),
-                    Err(err) => {
-                        // The request now waits for the event loop, which may hold it until a
-                        // recovery ends and then retry it on its own clone of the command: mark
-                        // the caller's command Queued again, as it is for every event-loop
-                        // request, so a timeout while it waits is not reported as Sent.
-                        cmd.watchdog_phase
-                            .store(crate::cmd::PHASE_QUEUED, Ordering::Release);
-                        first_attempt_error = Some((address.into(), err));
-                    }
+                    Err(err) => first_attempt_error = Some((address.into(), err)),
                 }
             }
         }
@@ -1188,15 +1209,8 @@ pub(crate) struct ClusterConnInner<C> {
 
 impl<C> Dispose for ClusterConnInner<C> {
     fn dispose(mut self) {
-        if let Some(conn_lock) = self.inner.conn_lock.try_read() {
-            // Each node may contain user and *maybe* a management connection
-            let mut count = 0usize;
-            for node in conn_lock.connection_map() {
-                count = node.connections_count();
-            }
-            Telemetry::decr_total_connections(count);
-        }
-
+        // The connections leave total_connections when the ConnectionsContainer holding them
+        // drops, so they are not counted out here.
         if let Some(handle) = self.periodic_checks_handler {
             #[cfg(feature = "tokio-comp")]
             handle.abort()
@@ -1385,6 +1399,17 @@ impl<C> CmdArg<C> {
                 .cmd_iter()
                 .any(|cmd| is_resend_unsafe(cmd.as_ref())),
             CmdArg::ClusterScan { .. } | CmdArg::OperationRequest(_) => false,
+        }
+    }
+
+    /// Mark the command as queued for watchdog diagnostics while it waits for
+    /// its retry to send it.
+    fn mark_waiting_to_retry(&self) {
+        if let CmdArg::Cmd { cmd, .. } = self {
+            cmd.watchdog_phase.store(
+                crate::cmd::PHASE_QUEUED,
+                std::sync::atomic::Ordering::Release,
+            );
         }
     }
 }
@@ -2032,6 +2057,19 @@ enum Next<C> {
     Done,
 }
 
+impl<C> Next<C> {
+    /// The request this outcome keeps to send again, if any.
+    fn retried_request(&self) -> Option<&PendingRequest<C>> {
+        match self {
+            Next::Retry { request } | Next::RetryBusyLoadingError { request, .. } => Some(request),
+            Next::Reconnect { request, .. }
+            | Next::RefreshSlots { request, .. }
+            | Next::ReconnectToInitialNodes { request } => request.as_ref(),
+            Next::Done => None,
+        }
+    }
+}
+
 impl<C> Future for Request<C>
 where
     C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
@@ -2296,6 +2334,7 @@ where
                     }
                     RetryMethod::WaitAndRetry => {
                         let sleep_duration = this.retry_params.wait_time_for_retry(request.retry);
+                        request.info.cmd.mark_waiting_to_retry();
                         // Sleep and retry.
                         this.future.set(RequestState::Sleep {
                             sleep: boxed_sleep(sleep_duration),
@@ -3213,7 +3252,12 @@ where
 
         // Converts a Result<RedisResult<Response>, _> into RedisResult<Value>
         let convert_result = |res: Result<RedisResult<Response>, _>| {
-            res.map_err(|_| RedisError::from((ErrorKind::ResponseError, "Internal failure: receiver was dropped before delivering a response"))) // this happens only if the result sender is dropped before usage.
+            res.map_err(|_| {
+                RedisError::from((
+                    ErrorKind::ResponseError,
+                    "Internal failure: receiver was dropped before delivering a response",
+                ))
+            }) // this happens only if the result sender is dropped before usage.
             .and_then(|res| res.map(extract_result))
         };
 
@@ -4029,6 +4073,16 @@ where
         slot: u16,
         new_primary: Arc<String>,
     ) -> RedisResult<()> {
+        // No slot exists past SLOT_SIZE - 1, and the slot map and cluster SCAN assume none
+        // does, so leave the map unchanged.
+        if slot >= crate::cluster_topology::SLOT_SIZE {
+            log_warn_rate_limited!(
+                "moved_error",
+                10,
+                format!("Ignoring MOVED for slot {slot} to {new_primary}: no such slot")
+            );
+            return Ok(());
+        }
         let curr_shard_addrs = inner.conn_lock.read().slot_map.shard_addrs_for_slot(slot);
         // let curr_shard_addrs = connections_container.slot_map.shard_addrs_for_slot(slot);
         // Check if the new primary is part of the current shard and update if required
@@ -4262,8 +4316,16 @@ where
         } else {
             OperationTarget::FanOut
         };
+        let mut sent = false;
         for request in requests.into_iter().flatten() {
+            sent = true;
             let _ = core.pending_requests_tx.send(request);
+        }
+        if sent {
+            // Mark the command as sent for watchdog diagnostics. A multi-slot
+            // command's parts are commands of their own, so only this marks it.
+            cmd.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, std::sync::atomic::Ordering::Release);
         }
 
         let result = if partial_results {
@@ -5234,6 +5296,9 @@ where
                 Poll::Ready(Some(result)) => result,
                 Poll::Ready(None) | Poll::Pending => break,
             };
+            if let Some(request) = result.retried_request() {
+                request.info.cmd.mark_waiting_to_retry();
+            }
             match result {
                 Next::Done => {}
                 // A closed client retries nothing and starts no recovery. Checked only off the
@@ -5697,28 +5762,20 @@ where
 
     fn poll_close(
         mut self: Pin<&mut Self>,
-        cx: &mut task::Context,
+        _cx: &mut task::Context,
     ) -> Poll<Result<(), Self::Error>> {
-        // Try to drive any in flight requests to completion
-        match self.poll_complete(cx) {
-            Poll::Ready(PollFlushAction::None) => (),
-            Poll::Ready(_) => Err(())?,
-            Poll::Pending => (),
-        };
-        // If we no longer have any requests in flight we are done (skips any reconnection
-        // attempts)
-        if self.in_flight_requests.is_empty() {
-            // Fail any requests buffered during recovery — we are closing, they won't be retried.
-            for request in self.recovery_queue.drain(..) {
-                let _ = request.sender.send(Err(RedisError::from((
-                    ErrorKind::ClientError,
-                    "Connection closed",
-                ))));
-            }
-            return Poll::Ready(Ok(()));
+        // A caller holds a handle while it waits, so once the last handle is gone a request in
+        // flight is awaited by nobody, or only by another request nobody awaits (a batch waits for
+        // its sub-requests). Close at once, skipping any reconnection attempts, as waiting for one
+        // would keep every node's connection open until the server answers it.
+        // Fail any requests buffered during recovery — we are closing, they won't be retried.
+        for request in self.recovery_queue.drain(..) {
+            let _ = request.sender.send(Err(RedisError::from((
+                ErrorKind::ClientError,
+                "Connection closed",
+            ))));
         }
-
-        self.poll_flush(cx)
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -6752,8 +6809,10 @@ mod pipeline_routing_tests {
         pipeline
             .get("foo") // route to replica of slot 12182
             .add_command(cmd("FLUSHALL")) // route to all masters
-            .add_command(cmd("EVAL"))// route randomly
-            .cmd("CONFIG").arg("GET").arg("timeout") // unkeyed command
+            .add_command(cmd("EVAL")) // route randomly
+            .cmd("CONFIG")
+            .arg("GET")
+            .arg("timeout") // unkeyed command
             .set("foo", "bar"); // route to primary of slot 12182
 
         assert_eq!(
@@ -6783,10 +6842,15 @@ mod pipeline_routing_tests {
         pipeline.atomic();
         pipeline
             .set("{foo}bar", "baz") // route to primary of slot 12182
-            .cmd("CONFIG").arg("GET").arg("timeout") // unkeyed command
+            .cmd("CONFIG")
+            .arg("GET")
+            .arg("timeout") // unkeyed command
             .set("foo", "bar") // route to primary of slot 12182
-            .cmd("DEBUG").arg("PAUSE").arg("100") // unkeyed command
-            .cmd("ECHO").arg("hello world"); // unkeyed command
+            .cmd("DEBUG")
+            .arg("PAUSE")
+            .arg("100") // unkeyed command
+            .cmd("ECHO")
+            .arg("hello world"); // unkeyed command
 
         assert_eq!(
             route_for_pipeline(&pipeline),
@@ -10018,6 +10082,86 @@ pub(super) mod refresh_task_resolution_tests {
             "nothing is re-sent"
         );
         assert!(matches!(connection.state, ConnectionState::PollComplete));
+    }
+
+    /// Closing waits for no request in flight, so a reply the server never sends can't keep the
+    /// client's connections open.
+    #[tokio::test]
+    async fn close_does_not_wait_for_a_request_in_flight() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        let mut connection = Box::pin(Disposable::new(connection_inner(
+            core.clone(),
+            ConnectionState::PollComplete,
+        )));
+        // Its receiver is kept, as a batch's own request keeps those of its sub-requests.
+        let (request, _receiver) = pending_request(get_cmd());
+        connection.in_flight_requests.push(Request {
+            retry_params: RetryParams::default(),
+            request: Some(request),
+            core: core.clone(),
+            future: RequestState::Future {
+                future: futures::future::pending().boxed(),
+            },
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        assert!(matches!(
+            connection.as_mut().poll_close(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+    }
+
+    /// A request kept for a reconnect or a busy-loading retry reads queued for the
+    /// timeout watchdog until its next attempt is sent, as one kept for a retry
+    /// sleep or a slot refresh does.
+    #[tokio::test]
+    async fn kept_request_reads_queued_until_resent() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        let mut connection = connection_inner(core.clone(), ConnectionState::PollComplete);
+
+        let mut kept = Vec::new();
+        for (case, kind) in [
+            (
+                "LOADING -> RetryBusyLoadingError",
+                ErrorKind::BusyLoadingError,
+            ),
+            ("FatalSendError -> Reconnect", ErrorKind::FatalSendError),
+            (
+                "AllConnectionsUnavailable -> ReconnectToInitialNodes",
+                ErrorKind::AllConnectionsUnavailable,
+            ),
+        ] {
+            let cmd = get_cmd();
+            let CmdArg::Cmd { cmd: sent, .. } = &cmd else {
+                unreachable!()
+            };
+            // The attempt that failed was sent.
+            sent.watchdog_phase
+                .store(crate::cmd::PHASE_SENT, Ordering::Release);
+            let sent = sent.clone();
+            // The receiver is kept, so the caller is still waiting.
+            let (request, receiver) = pending_request(cmd);
+            connection.in_flight_requests.push(in_flight(
+                &core,
+                Some(request),
+                address,
+                Err(RedisError::from((kind, "test error"))),
+            ));
+            kept.push((case, sent, receiver));
+        }
+
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        let _ = connection.poll_complete(&mut cx);
+        for (case, cmd, _receiver) in &kept {
+            assert_eq!(
+                cmd.watchdog_phase.load(Ordering::Acquire),
+                crate::cmd::PHASE_QUEUED,
+                "{case}"
+            );
+        }
     }
 
     /// A recovery a `Next` asked for just before the client was closed is not

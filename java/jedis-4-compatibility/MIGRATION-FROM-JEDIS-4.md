@@ -355,7 +355,7 @@ JedisClientConfig insecure = DefaultJedisClientConfig.builder()
     .build();
 ```
 
-**Not supported** (throws `JedisConfigurationException` at client creation):
+**Not supported** (throws `JedisConfigurationException` when the client is created; `Jedis` and `JedisPool` connect lazily, so they throw on the first command or `getResource()`):
 
 - Custom `SSLSocketFactory` or `HostnameVerifier`
 - Keystore / truststore resources on `SslOptions`

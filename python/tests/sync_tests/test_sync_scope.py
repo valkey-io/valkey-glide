@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 from glide_sync import (
     AdvancedGlideClientConfiguration,
-    ConnectionError,
+    ClosingError,
     GlideClient,
     GlideClientConfiguration,
     NodeAddress,
@@ -254,7 +254,7 @@ class TestIsolatedScopeAcquireFailsFast:
         closer = threading.Timer(0.2, client.close)
         closer.start()
         started = time.monotonic()
-        with pytest.raises(ConnectionError):
+        with pytest.raises(ClosingError):
             client.scoped_connection(timeout=5.0)
         elapsed = time.monotonic() - started
         assert elapsed < 2.0, f"waited {elapsed:.2f}s past the close for a 5s deadline"
