@@ -258,6 +258,7 @@ async fn write_result(
                         response::RequestErrorType::CircuitBreakerOpen
                     }
                     RequestErrorType::Closing => response::RequestErrorType::Closing,
+                    RequestErrorType::Configuration => response::RequestErrorType::Configuration,
                 }
                 .into(),
                 message: error_message.into(),

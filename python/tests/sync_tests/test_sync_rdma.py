@@ -546,12 +546,14 @@ def test_a_window_of_a_wide_buffer_is_still_measured_in_bytes():
         (0, RdmaError),
         (2, TimeoutError),
         (3, ConnectionError),
+        (6, RdmaError),
     ],
 )
 def test_a_failed_transfer_raises_the_class_its_type_names(error_type, expected):
     # A transfer fails the same ways any other command does, so it has to be
     # catchable the same ways. An unclassified failure stays RdmaError, which
-    # the others are also a kind of.
+    # the others are also a kind of. A configuration refusal, such as an open
+    # MULTI, stays RdmaError too, because rdma_get and rdma_set document it so.
     client = _offline_client()
     result = _FakeResult(b"transfer failed", error_type)
 

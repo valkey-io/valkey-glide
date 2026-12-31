@@ -11,6 +11,7 @@ pub enum RequestErrorType {
     Disconnect = 3,
     CircuitBreakerOpen = 4,
     Closing = 5,
+    Configuration = 6,
 }
 
 /// The wire code of `error`, one per [`ErrorCategory`].
@@ -22,6 +23,7 @@ pub fn error_type(error: &RedisError) -> RequestErrorType {
         ErrorCategory::Connection => RequestErrorType::Disconnect,
         ErrorCategory::CircuitBreaker => RequestErrorType::CircuitBreakerOpen,
         ErrorCategory::Closing => RequestErrorType::Closing,
+        ErrorCategory::Configuration => RequestErrorType::Configuration,
     }
 }
 
@@ -65,7 +67,7 @@ mod tests {
             (ErrorKind::ExecAbortError, ExecAbort),
             (ErrorKind::BusyLoadingError, Unspecified),
             (ErrorKind::NoScriptError, Unspecified),
-            (ErrorKind::InvalidClientConfig, Unspecified),
+            (ErrorKind::InvalidClientConfig, Configuration),
             (ErrorKind::Moved, Unspecified),
             (ErrorKind::Ask, Unspecified),
             (ErrorKind::TryAgain, Unspecified),

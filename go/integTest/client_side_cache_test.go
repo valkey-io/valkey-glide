@@ -4,6 +4,7 @@ package integTest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -387,6 +388,14 @@ func (suite *GlideTestSuite) TestClientSideCache_NoCacheMetrics() {
 			assert.Contains(suite.T(), strings.ToLower(err.Error()), "not enabled")
 		}
 	})
+}
+
+// A cache metric on a client without a cache is a configuration error.
+func (suite *GlideTestSuite) TestClientSideCache_MetricWithoutCacheIsConfigurationError() {
+	_, err := suite.defaultClient().GetCacheHitRate(context.Background())
+
+	var configErr *glide.ConfigurationError
+	assert.True(suite.T(), errors.As(err, &configErr), "got %T %v", err, err)
 }
 
 func (suite *GlideTestSuite) TestClientSideCache_EvictionPolicyLRU() {

@@ -1,6 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
-from typing import Optional, Type
+from typing import Dict, Optional, Type
 
 from glide_shared.protobuf.response_pb2 import RequestErrorType
 
@@ -90,22 +90,22 @@ class LoggerError(GlideError):
     pass
 
 
+# Built once: each `RequestErrorType.X` access goes through protobuf's Python-level
+# `__getattr__`, so comparing against the members one by one costs that per check.
+_REQUEST_ERROR_CLASSES: Dict[Optional[RequestErrorType.ValueType], Type[GlideError]] = {
+    RequestErrorType.Disconnect: ConnectionError,
+    RequestErrorType.ExecAbort: ExecAbortError,
+    RequestErrorType.Timeout: TimeoutError,
+    RequestErrorType.CircuitBreakerOpen: CircuitBreakerError,
+    RequestErrorType.Closing: ClosingError,
+    RequestErrorType.Configuration: ConfigurationError,
+}
+
+
 def get_request_error_class(
     error_type: Optional[RequestErrorType.ValueType],
 ) -> Type[GlideError]:
-    if error_type == RequestErrorType.Disconnect:
-        return ConnectionError
-    if error_type == RequestErrorType.ExecAbort:
-        return ExecAbortError
-    if error_type == RequestErrorType.Timeout:
-        return TimeoutError
-    if error_type == RequestErrorType.CircuitBreakerOpen:
-        return CircuitBreakerError
-    if error_type == RequestErrorType.Closing:
-        return ClosingError
-    if error_type == RequestErrorType.Unspecified:
-        return RequestError
-    return RequestError
+    return _REQUEST_ERROR_CLASSES.get(error_type, RequestError)
 
 
 # Mirrors `ConnectionErrorType::Configuration` in ffi/src/lib.rs.

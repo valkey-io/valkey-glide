@@ -6118,6 +6118,38 @@ mod tests {
         assert!(error.to_string().contains("library version"));
     }
 
+    /// A lazy cluster client checks its TLS settings on its first command, so a
+    /// setting it cannot use fails that command with the configuration code.
+    #[tokio::test]
+    async fn test_lazy_cluster_first_command_reports_unusable_settings_as_configuration() {
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            cluster_mode_enabled: true,
+            lazy_connect: true,
+            tls_mode: Some(TlsMode::NoTls),
+            root_certs: vec![b"cert".to_vec()],
+            ..Default::default()
+        };
+        let mut client = Client::new(request, None)
+            .await
+            .expect("lazy client construction does not touch the network");
+
+        let error = client
+            .send_command(&mut redis::cmd("PING"), None)
+            .await
+            .expect_err("TLS certificates without TLS should fail the first command");
+
+        assert_eq!(
+            error_type(&error),
+            RequestErrorType::Configuration,
+            "{error}"
+        );
+    }
+
     #[tokio::test]
     async fn test_new_rejects_jitter_above_max_before_client_creation() {
         for cluster_mode_enabled in [false, true] {

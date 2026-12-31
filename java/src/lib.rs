@@ -3102,12 +3102,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_getCacheMetrics(
                         ))),
                     };
 
+                    // Keep the error's kind, so its class follows its code.
                     let final_result = result.map_err(|e| {
-                        redis::RedisError::from((
-                            redis::ErrorKind::ClientError,
-                            "Cache metrics error",
-                            e.to_string(),
-                        ))
+                        redis::RedisError::from((e.kind(), "Cache metrics error", e.to_string()))
                     });
 
                     complete_callback(jvm, callback_id, final_result, false);

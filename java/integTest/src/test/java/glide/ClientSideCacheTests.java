@@ -23,6 +23,7 @@ import glide.api.models.GlideString;
 import glide.api.models.configuration.ClientSideCache;
 import glide.api.models.configuration.CompressionConfiguration;
 import glide.api.models.configuration.EvictionPolicy;
+import glide.api.models.exceptions.ConfigurationError;
 import glide.api.models.exceptions.RequestException;
 import java.util.HashMap;
 import java.util.Map;
@@ -33,6 +34,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.stream.Stream;
 import lombok.SneakyThrows;
+import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -175,6 +177,17 @@ public class ClientSideCacheTests {
         // Verify total lookups: 1 miss + 2 hits = 3
         Long totalLookups = client.getCacheTotalLookups().get();
         assertEquals(3L, totalLookups, "Expected 3 total lookups (1 miss + 2 hits)");
+    }
+
+    /** A cache metric on a client without a cache is a configuration error. */
+    @Test
+    @SneakyThrows
+    public void cacheMetricWithoutCacheIsConfigurationError() {
+        try (GlideClient client = GlideClient.createClient(commonClientConfig().build()).get()) {
+            ExecutionException exception =
+                    assertThrows(ExecutionException.class, () -> client.getCacheHitRate().get());
+            assertInstanceOf(ConfigurationError.class, exception.getCause());
+        }
     }
 
     /** Test that cache works but metrics are disabled when configured. */

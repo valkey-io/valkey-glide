@@ -13,6 +13,7 @@ import {
 import { ValkeyCluster } from "../../utils/TestUtils.js";
 import {
     ClientSideCache,
+    ConfigurationError,
     EvictionPolicy,
     GlideClient,
     GlideClusterClient,
@@ -327,6 +328,21 @@ describe("ClientSideCache", () => {
                         const totalLookups =
                             await client.getCacheTotalLookups();
                         expect(totalLookups).toBe(6);
+                    },
+                    TIMEOUT,
+                );
+
+                it(
+                    "a cache metric without a cache rejects with ConfigurationError",
+                    async () => {
+                        client = await createStandaloneClientWithCache(
+                            protocol,
+                            null,
+                        );
+
+                        await expect(client.getCacheHitRate()).rejects.toThrow(
+                            ConfigurationError,
+                        );
                     },
                     TIMEOUT,
                 );

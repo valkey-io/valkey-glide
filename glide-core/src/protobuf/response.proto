@@ -8,6 +8,7 @@ enum RequestErrorType {
     Disconnect = 3;
     CircuitBreakerOpen = 4;
     Closing = 5;
+    Configuration = 6;
 }
 
 message RequestError {

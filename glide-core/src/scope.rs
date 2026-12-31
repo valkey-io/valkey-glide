@@ -1280,9 +1280,10 @@ pub enum ScopeAcquireError {
 impl ScopeAcquireError {
     /// `Timeout` for the deadline. Terminal causes are `Closing` when the
     /// parent or pool is gone (it will never serve again, so the caller gets
-    /// the same closed-client error as a command on a closed client) and
-    /// `Unspecified` for a configuration problem (the generic request error,
-    /// whose message carries the specifics).
+    /// the same closed-client error as a command on a closed client),
+    /// `Configuration` when the client's settings cannot produce a scoped
+    /// connection, and `Unspecified` when the parent has no certificate
+    /// material to hand over yet.
     pub fn request_error_type(self) -> RequestErrorType {
         match self {
             Self::DeadlineExceeded { .. } | Self::RuntimeStalled => RequestErrorType::Timeout,
@@ -1290,10 +1291,11 @@ impl ScopeAcquireError {
                 RequestErrorType::Closing
             }
             Self::Terminal(
-                ScopeFailCause::ParentCertMaterialUnavailable
-                | ScopeFailCause::InvalidConfiguration
-                | ScopeFailCause::IamRequiresTls,
-            ) => RequestErrorType::Unspecified,
+                ScopeFailCause::InvalidConfiguration | ScopeFailCause::IamRequiresTls,
+            ) => RequestErrorType::Configuration,
+            Self::Terminal(ScopeFailCause::ParentCertMaterialUnavailable) => {
+                RequestErrorType::Unspecified
+            }
         }
     }
 }
@@ -1313,6 +1315,11 @@ impl From<ScopeAcquireError> for RedisError {
             RequestErrorType::Closing => {
                 RedisError::from((redis::ErrorKind::ClientClosed, "scope acquire", message))
             }
+            RequestErrorType::Configuration => RedisError::from((
+                redis::ErrorKind::InvalidClientConfig,
+                "scope acquire",
+                message,
+            )),
             _ => RedisError::from((redis::ErrorKind::ClientError, "scope acquire", message)),
         }
     }
@@ -2143,6 +2150,30 @@ mod tests {
                 crate::errors::RequestErrorType::Closing,
                 "{err}"
             );
+        }
+    }
+
+    /// Settings that cannot produce a scoped connection report a configuration
+    /// error, and missing certificate material stays the generic request error.
+    #[test]
+    fn scope_acquire_on_settings_it_cannot_use_reports_configuration() {
+        use crate::errors::RequestErrorType;
+        for (cause, expected) in [
+            (
+                ScopeFailCause::InvalidConfiguration,
+                RequestErrorType::Configuration,
+            ),
+            (
+                ScopeFailCause::IamRequiresTls,
+                RequestErrorType::Configuration,
+            ),
+            (
+                ScopeFailCause::ParentCertMaterialUnavailable,
+                RequestErrorType::Unspecified,
+            ),
+        ] {
+            let err = super::ScopeAcquireError::Terminal(cause);
+            assert_eq!(err.request_error_type(), expected, "{err}");
         }
     }
 

@@ -1950,7 +1950,7 @@ class BaseClient(CoreCommands):
             The requested cache metric.
 
         Raises:
-            RequestError: If client-side caching is not enabled or metrics tracking is disabled.
+            ConfigurationError: If client-side caching is not enabled or metrics tracking is disabled.
         """
         if self._is_closed:
             raise ClosingError("Client is closed.")
@@ -2487,7 +2487,7 @@ class BaseClient(CoreCommands):
                 if message.startswith(_RDMA_CANCELLED):
                     raise ClosingError(message)
                 error_class = get_request_error_class(result.error_type)
-                if error_class is RequestError:
+                if error_class is RequestError or error_class is ConfigurationError:
                     error_class = RdmaError
                 raise error_class(message)
             if not result.found:
