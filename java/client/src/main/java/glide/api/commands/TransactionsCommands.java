@@ -4,7 +4,9 @@ package glide.api.commands;
 import glide.api.models.Batch;
 import glide.api.models.Transaction;
 import glide.api.models.commands.batch.BatchOptions;
+import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.RequestException;
+import glide.api.models.exceptions.TimeoutException;
 import java.util.concurrent.CompletableFuture;
 
 /**
@@ -53,12 +55,12 @@ public interface TransactionsCommands {
      *
      * @param batch A {@link Batch} containing the commands to execute.
      * @param raiseOnError Determines how errors are handled within the batch response.
-     *     <p>When set to {@code true}, the first encountered error in the batch will be raised as an
-     *     exception of type {@link RequestException} after all retries and reconnections have been
-     *     executed.
-     *     <p>When set to {@code false}, errors will be included as part of the batch response,
-     *     allowing the caller to process both successful and failed commands together. In this case,
-     *     error details will be provided as instances of {@link RequestException}.
+     *     <p>When set to {@code true}, the first error in the batch is raised as a {@link
+     *     RequestException} once all retries and reconnections are done.
+     *     <p>When set to {@code false}, errors are included in the batch response as {@link
+     *     RequestException}s, so the caller can process successful and failed commands together.
+     *     <p>Either way, a batch that times out fails with a {@link TimeoutException}, and one that
+     *     loses its connection fails with a {@link ClosingException}.
      * @return A {@link CompletableFuture} resolving to an array of results, where each entry
      *     corresponds to a command’s execution result.
      * @see <a href="https://valkey.io/docs/topics/transactions/">Valkey Transactions (Atomic
@@ -101,12 +103,12 @@ public interface TransactionsCommands {
      *
      * @param batch A {@link Batch} containing the commands to execute.
      * @param raiseOnError Determines how errors are handled within the batch response.
-     *     <p>When set to {@code true}, the first encountered error in the batch will be raised as an
-     *     exception of type {@link RequestException} after all retries and reconnections have been
-     *     executed.
-     *     <p>When set to {@code false}, errors will be included as part of the batch response,
-     *     allowing the caller to process both successful and failed commands together. In this case,
-     *     error details will be provided as instances of {@link RequestException}.
+     *     <p>When set to {@code true}, the first error in the batch is raised as a {@link
+     *     RequestException} once all retries and reconnections are done.
+     *     <p>When set to {@code false}, errors are included in the batch response as {@link
+     *     RequestException}s, so the caller can process successful and failed commands together.
+     *     <p>Either way, a batch that times out fails with a {@link TimeoutException}, and one that
+     *     loses its connection fails with a {@link ClosingException}.
      * @param options A {@link BatchOptions} object containing execution options.
      * @return A {@link CompletableFuture} resolving to an array of results, where each entry
      *     corresponds to a command’s execution result.
