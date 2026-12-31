@@ -16,6 +16,8 @@ import glide.api.models.commands.FT.FTCreateOptions.VectorType;
 import java.util.Arrays;
 import java.util.List;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 /**
  * Argv-serialization tests for the valkey-search 1.3 stable surface added to the FT.* option
@@ -347,5 +349,48 @@ public class FTSearchAggregateOptionsSerializationTest {
                     gs("REDUCE"), gs("RANDOM_SAMPLE"), gs("2"), gs("@price"), gs("2"), gs("AS"), gs("sample")
                 },
                 Arrays.copyOfRange(args, i, i + 7));
+    }
+
+    @Test
+    public void testReducer_countDistinctish() {
+        FTAggregateOptions.GroupBy.Reducer reducer =
+                FTAggregateOptions.GroupBy.Reducer.countDistinctish("@price", "approx");
+        GlideString[] args =
+                new FTAggregateOptions.GroupBy(
+                                new String[] {"@category"}, new FTAggregateOptions.GroupBy.Reducer[] {reducer})
+                        .toArgs();
+        assertArrayEquals(
+                new GlideString[] {
+                    gs("GROUPBY"),
+                    gs("1"),
+                    gs("@category"),
+                    gs("REDUCE"),
+                    gs("COUNT_DISTINCTISH"),
+                    gs("1"),
+                    gs("@price"),
+                    gs("AS"),
+                    gs("approx")
+                },
+                args);
+    }
+
+    @ParameterizedTest
+    @CsvSource({"0, 0", "0.5, 0.5", "1, 1", "1e-7, 0.0000001"})
+    public void testReducer_quantile(double quantile, String expected) {
+        assertArrayEquals(
+                new GlideString[] {
+                    gs("REDUCE"), gs("QUANTILE"), gs("2"), gs("@p"), gs(expected), gs("AS"), gs("q")
+                },
+                FTAggregateOptions.GroupBy.Reducer.quantile("@p", quantile, "q").toArgs());
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-0.1", "1.1", "NaN"})
+    public void testReducer_quantileOutOfRangeThrows(double quantile) {
+        IllegalArgumentException e =
+                assertThrows(
+                        IllegalArgumentException.class,
+                        () -> FTAggregateOptions.GroupBy.Reducer.quantile("@price", quantile, "q"));
+        assertEquals("quantile: value must be between 0 and 1.", e.getMessage());
     }
 }

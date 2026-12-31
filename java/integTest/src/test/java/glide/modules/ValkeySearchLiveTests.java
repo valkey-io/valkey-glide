@@ -3,6 +3,7 @@ package glide.modules;
 
 import static glide.TestUtilities.commonClientConfig;
 import static glide.TestUtilities.commonClusterClientConfig;
+import static glide.TestUtilities.waitFor;
 import static glide.api.BaseClient.OK;
 import static glide.api.models.GlideString.gs;
 import static glide.utils.ArrayTransformUtils.castArray;
@@ -20,6 +21,7 @@ import glide.api.commands.servermodules.FT;
 import glide.api.models.ClusterValue;
 import glide.api.models.GlideString;
 import glide.api.models.commands.FT.FTAggregateOptions;
+import glide.api.models.commands.FT.FTAggregateOptions.GroupBy.Reducer;
 import glide.api.models.commands.FT.FTCreateOptions;
 import glide.api.models.commands.FT.FTCreateOptions.DataType;
 import glide.api.models.commands.FT.FTCreateOptions.DistanceMetric;
@@ -1077,6 +1079,79 @@ public class ValkeySearchLiveTests {
             assertEquals(3, unboundedSample.length);
         } finally {
             FT.dropindex(client, indexName).get();
+        }
+    }
+
+    static Stream<Arguments> getClientsWithDistinctishAndQuantileReducers() {
+        return clients.stream()
+                .flatMap(
+                        clientArgs -> {
+                            Object client = clientArgs.get()[0];
+                            String f = "@price";
+                            Reducer distinctish = Reducer.countDistinctish(f, "r");
+                            return Stream.of(
+                                    Arguments.of(client, named("count_distinctish", distinctish), 5.0),
+                                    Arguments.of(client, named("quantile_0", Reducer.quantile(f, 0.0, "r")), 10.0),
+                                    Arguments.of(client, named("quantile_0.5", Reducer.quantile(f, 0.5, "r")), 30.0),
+                                    Arguments.of(client, named("quantile_1", Reducer.quantile(f, 1.0, "r")), 50.0));
+                        });
+    }
+
+    @SneakyThrows
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClientsWithDistinctishAndQuantileReducers")
+    public void ft_aggregate_count_distinctish_and_quantile_reducers(
+            BaseClient client, Reducer reducer, double expected) {
+        assumeInkeysSupported(client);
+
+        String tag = "{" + UUID.randomUUID() + "}";
+        String prefix = tag + ":";
+        String indexName = prefix + "distinctish_quantile_idx";
+        FieldInfo categoryField = new FieldInfo("category", new TextField());
+        FieldInfo priceField = new FieldInfo("price", new NumericField());
+
+        assertEquals(
+                OK,
+                FT.create(
+                                client,
+                                indexName,
+                                new FieldInfo[] {categoryField, priceField},
+                                FTCreateOptions.builder()
+                                        .dataType(DataType.HASH)
+                                        .prefixes(new String[] {prefix})
+                                        .build())
+                        .get());
+
+        String[] prices = {"10", "20", "30", "40", "50", "50"};
+        String[] keys = new String[prices.length];
+        for (int i = 0; i < keys.length; i++) {
+            keys[i] = prefix + i;
+        }
+        try {
+            for (int i = 0; i < prices.length; i++) {
+                Map<String, String> row = new HashMap<>();
+                row.put("category", "a");
+                row.put("price", prices[i]);
+                client.hset(keys[i], row).get();
+            }
+            FTSearchOptions all = FTSearchOptions.builder().build();
+            waitFor(
+                    () -> (Long) FT.search(client, indexName, "*", all).get()[0] == prices.length,
+                    "documents were not indexed");
+
+            FTAggregateOptions options =
+                    FTAggregateOptions.builder()
+                            .addClause(
+                                    new FTAggregateOptions.GroupBy(
+                                            new String[] {"@category"}, new Reducer[] {reducer}))
+                            .build();
+
+            Map<GlideString, Object>[] result = FT.aggregate(client, indexName, "*", options).get();
+            assertEquals(1, result.length);
+            assertEquals(expected, Double.parseDouble(result[0].get(gs("r")).toString()));
+        } finally {
+            FT.dropindex(client, indexName).get();
+            client.del(keys).get();
         }
     }
 
