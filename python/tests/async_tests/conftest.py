@@ -96,15 +96,9 @@ def pytest_sessionfinish(session, exitstatus):
         _client_pool.clear()
     for client in clients:
         if _client_is_usable(client):
-            try:
-                loop = asyncio.get_event_loop()
-                if not loop.is_closed():
-                    if loop.is_running():
-                        loop.create_task(client.close())
-                    else:
-                        loop.run_until_complete(client.close())
-            except Exception:
-                pass
+            # No event loop is running here, and close() never awaits, so a fresh
+            # loop closes the client whichever backend the tests ran on.
+            asyncio.run(client.close())
 
 
 @pytest.fixture(scope="function")
