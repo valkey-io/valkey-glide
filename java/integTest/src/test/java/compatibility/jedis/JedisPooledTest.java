@@ -7,8 +7,10 @@ import static org.junit.jupiter.api.Assertions.*;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
+import org.apache.commons.pool2.impl.GenericObjectPoolConfig;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import redis.clients.jedis.Connection;
 import redis.clients.jedis.JedisPooled;
 
 /**
@@ -79,6 +81,16 @@ public class JedisPooledTest {
 
         String getResult = jedisPooled.get(testKey);
         assertEquals(testValue, getResult, "GET should return the set value");
+    }
+
+    @Test
+    void upstream_connection_pool_config_constructor() {
+        GenericObjectPoolConfig<Connection> poolConfig = new GenericObjectPoolConfig<>();
+        poolConfig.setMaxTotal(8);
+
+        try (JedisPooled pooled = new JedisPooled(poolConfig, valkeyHost, valkeyPort)) {
+            assertEquals("PONG", pooled.ping());
+        }
     }
 
     @Test

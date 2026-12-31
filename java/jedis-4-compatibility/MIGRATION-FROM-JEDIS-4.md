@@ -366,15 +366,6 @@ If your Jedis 4.x app sets any of the unsupported options above, migrate those c
 
 ## Troubleshooting
 
-### Issue: Compilation errors about `GenericObjectPoolConfig<Connection>`
-
-**Symptom:**
-```
-error: cannot find symbol GenericObjectPoolConfig<Connection>
-```
-
-**Solution:** Make sure you're using `jedis-4-compatibility`, not `jedis-compatibility` (5.x).
-
 ### Issue: Tests fail with connection errors
 
 **Symptom:** Tests that worked with Jedis 4.x fail with connection errors.
