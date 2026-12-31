@@ -1370,7 +1370,7 @@ pub(crate) mod shared_client_tests {
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_reports_the_last_attempt_error(
-        // Static discovery creates a client even when every node failed AUTH.
+        // Static discovery skips role detection, so only the connect errors fail its creation.
         #[values(false, true)] static_discovery: bool,
     ) {
         block_on_all(async {

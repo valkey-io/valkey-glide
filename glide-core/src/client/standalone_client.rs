@@ -171,8 +171,6 @@ struct DropWrapper {
     /// The TLS certificate material this client connected with, so scoped
     /// connections can inherit it (see [`super::InheritedCertMaterial`]).
     cert_material: super::InheritedCertMaterial,
-    /// The nodes' errors from creation, if any failed to connect.
-    connect_errors: Option<String>,
 }
 
 impl Drop for DropWrapper {
@@ -735,14 +733,15 @@ impl StandaloneClient {
             }
         }
 
-        // Validate we have required connections
+        // Validate we have required connections. Fail when every address failed: read-only and
+        // Static modes would otherwise return a client with no connected node, since they set
+        // `primary_index` up front and `nodes` holds the failed connections too.
+        if addresses_and_errors.len() == node_count {
+            return Err(StandaloneClientConnectionError::FailedConnection(
+                addresses_and_errors,
+            ));
+        }
         let primary_index = if read_only {
-            // In read-only mode, we need at least one successful connection
-            if nodes.is_empty() && !addresses_and_errors.is_empty() {
-                return Err(StandaloneClientConnectionError::FailedConnection(
-                    addresses_and_errors,
-                ));
-            }
             // There is no primary, so use the first node that connected. Cursor commands,
             // which must stay on one node, go to it.
             nodes
@@ -798,12 +797,6 @@ impl StandaloneClient {
                 ),
             );
         }
-        let connect_errors = (!addresses_and_errors.is_empty()).then(|| {
-            format!(
-                "{:?}",
-                StandaloneClientConnectionError::FailedConnection(addresses_and_errors)
-            )
-        });
         let read_from = if read_only && read_from_option.is_none() {
             // Default to PreferReplica when read_only=true and no ReadFrom specified
             ReadFrom::PreferReplica {
@@ -835,24 +828,8 @@ impl StandaloneClient {
                 read_only,
                 _cert_material_manager: cert_material_manager,
                 cert_material,
-                connect_errors,
             }),
         })
-    }
-
-    /// Fails with the nodes' connect errors unless a node has a live connection.
-    pub(super) fn ensure_connected_node(&self) -> RedisResult<()> {
-        if self.inner.nodes.iter().any(|n| n.try_get_live().is_some()) {
-            return Ok(());
-        }
-        Err(RedisError::from((
-            redis::ErrorKind::IoError,
-            "No node connected",
-            self.inner
-                .connect_errors
-                .clone()
-                .unwrap_or_else(|| "every node failed to connect".to_string()),
-        )))
     }
 
     /// The TLS certificate material this client connected with. Read when a
