@@ -3470,6 +3470,77 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
+    /// With `refresh_topology_from_initial_nodes`, one seed's view is enough to refresh the
+    /// topology, however many nodes the cluster has. Six nodes is the smallest cluster in which
+    /// a single view is less than 20% of the nodes a refresh asks for.
+    fn test_async_cluster_refresh_topology_from_one_initial_node_of_six() {
+        let name = "refresh_topology_from_one_initial_node_of_six";
+        let shard = |primary_port, replica_port, slot_range| MockSlotRange {
+            primary_port,
+            replica_ports: vec![replica_port],
+            slot_range,
+        };
+        let before = vec![
+            shard(6379, 6380, 0..5460),
+            shard(6381, 6382, 5461..10922),
+            shard(6383, 6384, 10923..16383),
+        ];
+        // The third shard fails over.
+        let mut after = before.clone();
+        after[2] = shard(6384, 6383, 10923..16383);
+        let failed_over = Arc::new(AtomicBool::new(false));
+        let get_port = Arc::new(AtomicU16::new(0));
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")])
+                .refresh_topology_from_initial_nodes(true)
+                .periodic_topology_checks(Duration::from_millis(10))
+                .slots_refresh_rate_limit(Duration::from_secs(0), 0),
+            name,
+            {
+                let (failed_over, get_port) = (failed_over.clone(), get_port.clone());
+                move |cmd: &[u8], port| {
+                    if contains_slice(cmd, b"CLUSTER") && contains_slice(cmd, b"SLOTS") {
+                        let view = if failed_over.load(Ordering::SeqCst) {
+                            &after
+                        } else {
+                            &before
+                        };
+                        return Err(Ok(create_topology_from_config(name, view.clone())));
+                    }
+                    if contains_slice(cmd, b"GET") {
+                        get_port.store(port, Ordering::SeqCst);
+                        return Err(Ok(Value::Nil));
+                    }
+                    Err(Ok(Value::SimpleString("OK".into())))
+                }
+            },
+        );
+        let key = "foo";
+        assert!((10923..16383).contains(&get_slot(key.as_bytes())));
+
+        runtime.block_on(async move {
+            failed_over.store(true, Ordering::SeqCst);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            loop {
+                let _: Option<String> = connection.get(key).await.unwrap();
+                if get_port.load(Ordering::SeqCst) == 6384 {
+                    break;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the client never moved the shard to the new primary"
+                );
+                sleep(Duration::from_millis(10).into()).await;
+            }
+        });
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
     fn test_async_cluster_refresh_topology_in_client_init_all_nodes_agree_get_succeed() {
         let ports = get_ports(3);
         test_async_cluster_refresh_topology_in_client_init_get_succeed(
