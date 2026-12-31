@@ -486,7 +486,7 @@ where
 {
     if let InternalSingleNodeRouting::SpecificNode(route) = routing {
         // The healthy path adds the command before the fallback's await: sharing one add after
-        // both made mapping a healthy batch about 9% slower.
+        // both made mapping a healthy batch slower.
         if let Some((addr, conn)) = batch_routing.connected_owner(core, &route) {
             add_command_to_node_pipeline_map(
                 pipeline_map,
@@ -556,7 +556,7 @@ where
         // create the sub-command for the slot
         let new_cmd = Arc::new(command_for_multi_slot_indices(cmd.as_ref(), indices.iter()));
         // The healthy path adds the part before the fallback's await: sharing one add after both
-        // made mapping a healthy multi-key batch about 5% slower.
+        // made mapping a healthy multi-key batch slower.
         if let Some((address, conn)) = batch_routing.connected_owner(&core, route) {
             add_command_to_node_pipeline_map(
                 pipelines_by_connection,
