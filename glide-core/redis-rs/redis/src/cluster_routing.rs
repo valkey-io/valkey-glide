@@ -1195,9 +1195,11 @@ pub fn is_readonly(routable: &impl Routable) -> bool {
 
 /// Returns `true` if resending `routable` after an error that doesn't say whether
 /// the server got it could do harm, so the cluster client must not resend it
-/// immediately. Two kinds of command qualify:
+/// immediately, or resend to every node after some nodes already ran it. Three
+/// kinds of command qualify:
 /// - an RDMA transfer, which may still be using the client's memory;
-/// - a graph write, which may already have been applied.
+/// - a graph write, which may already have been applied;
+/// - a function library change, which fails on a node that already applied it.
 ///
 /// Read-only graph commands such as `GRAPH.RO_QUERY` stay resendable. The name
 /// is read through [`Routable::command`], so its case doesn't matter.
@@ -1211,7 +1213,12 @@ pub fn is_resend_unsafe(routable: &impl Routable) -> bool {
 /// with a container command's subcommand, e.g. `GRAPH.UDF LOAD`. Any other
 /// form returns `false`, which is why this function is private.
 fn is_resend_unsafe_cmd(cmd: &[u8]) -> bool {
-    lends_memory(cmd) || is_graph_write(cmd)
+    lends_memory(cmd)
+        || is_graph_write(cmd)
+        || matches!(
+            cmd,
+            b"FUNCTION LOAD" | b"FUNCTION DELETE" | b"FUNCTION RESTORE"
+        )
 }
 
 /// Returns `true` if the given `cmd` is an RDMA transfer, which lends the
