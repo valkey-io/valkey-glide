@@ -750,6 +750,63 @@ impl ObjectType {
     }
 }
 
+/// Options for [`GlideClusterClient::cluster_scan_options`](crate::GlideClusterClient::cluster_scan_options).
+///
+/// Python's `GlideClusterClient.scan` and Go's `ClusterScanOptions` take the same options.
+#[derive(Debug, Clone, Default)]
+pub struct ClusterScanOptions {
+    match_pattern: Option<Vec<u8>>,
+    count: Option<u32>,
+    object_type: Option<ObjectType>,
+    allow_non_covered_slots: bool,
+}
+
+impl ClusterScanOptions {
+    /// Return only the keys that match `pattern` (`MATCH`).
+    pub fn match_pattern(mut self, pattern: impl Into<Vec<u8>>) -> Self {
+        self.match_pattern = Some(pattern.into());
+        self
+    }
+
+    /// Hint how many keys each node returns per iteration (`COUNT`).
+    pub fn count(mut self, count: u32) -> Self {
+        self.count = Some(count);
+        self
+    }
+
+    /// Return only the keys of the given type (`TYPE`).
+    pub fn object_type(mut self, object_type: ObjectType) -> Self {
+        self.object_type = Some(object_type);
+        self
+    }
+
+    /// Keep scanning, skipping the slots that no node covers, instead of
+    /// failing. Off by default.
+    ///
+    /// With this on, the scan returns only the keys on the nodes it can reach,
+    /// so it can miss keys and loses the guarantees of a full scan.
+    pub fn allow_non_covered_slots(mut self, allow: bool) -> Self {
+        self.allow_non_covered_slots = allow;
+        self
+    }
+
+    /// Map to the vendored `redis` crate's `ClusterScanArgs`.
+    pub(crate) fn to_redis(&self) -> redis::ClusterScanArgs {
+        let mut builder =
+            redis::ClusterScanArgs::builder().allow_non_covered_slots(self.allow_non_covered_slots);
+        if let Some(pattern) = &self.match_pattern {
+            builder = builder.with_match_pattern(pattern.as_slice());
+        }
+        if let Some(count) = self.count {
+            builder = builder.with_count(count);
+        }
+        if let Some(object_type) = self.object_type {
+            builder = builder.with_object_type(object_type.to_redis());
+        }
+        builder.build()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -912,6 +969,26 @@ mod tests {
             },
             &["LIMIT", "0", "10"],
         );
+    }
+
+    #[test]
+    fn cluster_scan_options_to_redis() {
+        let args = ClusterScanOptions::default().to_redis();
+        assert_eq!(args.match_pattern, None);
+        assert_eq!(args.count, None);
+        assert_eq!(args.object_type, None);
+        assert!(!args.allow_non_covered_slots);
+
+        let args = ClusterScanOptions::default()
+            .match_pattern("user:*")
+            .count(100)
+            .object_type(ObjectType::Hash)
+            .allow_non_covered_slots(true)
+            .to_redis();
+        assert_eq!(args.match_pattern.as_deref(), Some(b"user:*".as_slice()));
+        assert_eq!(args.count, Some(100));
+        assert_eq!(args.object_type, Some(redis::ObjectType::Hash));
+        assert!(args.allow_non_covered_slots);
     }
 
     // TODO #7082: Uncomment with the `ObjectType` `ToValkeyArgs` impl.
