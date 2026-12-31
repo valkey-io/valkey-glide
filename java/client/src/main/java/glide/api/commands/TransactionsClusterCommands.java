@@ -117,7 +117,9 @@ public interface TransactionsClusterCommands {
      *     allowing the caller to process both successful and failed commands together. In this case,
      *     error details will be provided as instances of {@link RequestException}.
      *     <p>An atomic batch that the server aborts while queueing a command fails with {@link
-     *     ExecAbortException} whatever {@code raiseOnError} is.
+     *     ExecAbortException} whatever {@code raiseOnError} is, unless the server rejected the
+     *     command with an error the client redirects or retries on, such as {@code READONLY} or
+     *     {@code LOADING}. That error is thrown as a {@link RequestException} instead.
      * @return A {@link CompletableFuture} resolving to an array of results, where each entry
      *     corresponds to a command’s execution result.
      * @see <a href="https://valkey.io/docs/topics/transactions/">Valkey Transactions (Atomic
@@ -198,7 +200,9 @@ public interface TransactionsClusterCommands {
      *     allowing the caller to process both successful and failed commands together. In this case,
      *     error details will be provided as instances of {@link RequestException}.
      *     <p>An atomic batch that the server aborts while queueing a command fails with {@link
-     *     ExecAbortException} whatever {@code raiseOnError} is.
+     *     ExecAbortException} whatever {@code raiseOnError} is, unless the server rejected the
+     *     command with an error the client redirects or retries on, such as {@code READONLY} or
+     *     {@code LOADING}. That error is thrown as a {@link RequestException} instead.
      * @param options A {@link ClusterBatchOptions} object containing execution options.
      * @return A {@link CompletableFuture} resolving to an array of results, where each entry
      *     corresponds to a command’s execution result.
