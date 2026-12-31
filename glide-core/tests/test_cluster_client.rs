@@ -79,6 +79,94 @@ mod cluster_client_tests {
         });
     }
 
+    /// An owned cluster command is routed as the shared `Arc` it moves into: a
+    /// single-slot command through the caller-task fast path, and a multi-slot
+    /// one through the event loop, which splits it per slot.
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_send_command_owned_single_and_multi_slot() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics_internal(TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                shared_server: true,
+                ..Default::default()
+            })
+            .await;
+            let keys: Vec<String> = (0..16)
+                .map(|i| format!("owned-{}-{i}", generate_random_string(8)))
+                .collect();
+
+            let mut mset = redis::cmd("MSET");
+            for key in &keys {
+                mset.arg(key).arg(format!("value-{key}"));
+            }
+            let reply = test_basics.client.send_command_owned(mset, None).await;
+            assert_eq!(reply, Ok(Value::Okay));
+
+            let mut get = redis::cmd("GET");
+            get.arg(&keys[0]);
+            let reply = test_basics.client.send_command_owned(get, None).await;
+            assert_eq!(
+                reply,
+                Ok(Value::BulkString(
+                    format!("value-{}", keys[0]).into_bytes().into()
+                ))
+            );
+
+            let mut mget = redis::cmd("MGET");
+            mget.arg(&keys);
+            let reply = test_basics.client.send_command_owned(mget, None).await;
+            let expected = keys
+                .iter()
+                .map(|key| Value::BulkString(format!("value-{key}").into_bytes().into()))
+                .collect();
+            assert_eq!(reply, Ok(Value::Array(expected)));
+        });
+    }
+
+    /// A command the caller keeps after `send_command` returns must not hold the
+    /// request's in-flight slot.
+    #[rstest]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_kept_command_releases_its_inflight_slot() {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics_internal(TestConfiguration {
+                cluster_mode: ClusterMode::Enabled,
+                shared_server: true,
+                ..Default::default()
+            })
+            .await;
+            let available = test_basics.client.available_inflight_count();
+
+            let mut kept = Vec::new();
+            for routing in [
+                None,
+                Some(RoutingInfo::MultiNode((
+                    MultipleNodeRoutingInfo::AllMasters,
+                    None,
+                ))),
+            ] {
+                let mut cmd = redis::cmd("PING");
+                test_basics
+                    .client
+                    .send_command(&mut cmd, routing)
+                    .await
+                    .unwrap();
+                kept.push(cmd);
+            }
+
+            // The event loop may drop its copy of a request just after the reply.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+            while test_basics.client.available_inflight_count() != available
+                && std::time::Instant::now() < deadline
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(test_basics.client.available_inflight_count(), available);
+            drop(kept);
+        });
+    }
+
     /// A pooled IAM client's re-AUTH goes to every node, but a transaction is
     /// open on one: that node's QUEUED must fail the borrow instead of hiding
     /// behind the other nodes' OK. The transaction is opened on each node in
