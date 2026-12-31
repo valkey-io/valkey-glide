@@ -759,6 +759,26 @@ class TestPoolErrorHandling:
         with pytest.raises(Exception):
             ClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
 
+    def test_pool_create_interrupted_mid_probe_closes_pool(self, monkeypatch):
+        """A KeyboardInterrupt while the probe connects still closes the pool."""
+        pools = []
+        init = ClientPool.__init__
+
+        def _record(self, *args, **kwargs):
+            pools.append(self)
+            init(self, *args, **kwargs)
+
+        def _interrupted_probe(_config):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(ClientPool, "__init__", _record)
+        monkeypatch.setattr(GlideClient, "create", _interrupted_probe)
+        with pytest.raises(KeyboardInterrupt):
+            ClientPool.create(
+                _get_pool_client_config(False), PoolConfig(max_size=1, min_idle=1)
+            )
+        assert pools[0].is_closed
+
 
 # ─── Fork safety ──────────────────────────────────────────────────────────────
 
