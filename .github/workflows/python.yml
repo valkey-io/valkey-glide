@@ -206,6 +206,7 @@ jobs:
                   python -m pip install --upgrade pip
 
             - name: Prepare Python test wrapper
+              id: prepare_wrapper
               uses: ./.github/actions/prepare-python-test-wrapper
               with:
                   python: ${{ matrix.python }}
@@ -300,9 +301,12 @@ jobs:
                   fi
 
             - name: Test with pytest (Unix socket)
+              # !cancelled() keeps this run after a failed TCP test step; the wrapper
+              # check stops it from failing a second time when the wrapper never built.
               if: >-
                   ${{
                       !cancelled()
+                      && steps.prepare_wrapper.outcome == 'success'
                       && env.RUN_FULL_MATRIX == 'true'
                       && matrix.host.OS == 'ubuntu'
                       && matrix.python == env.BASE_PYTHON_VERSION
@@ -414,9 +418,11 @@ jobs:
                   python3 dev.py test --args -k 'pubsub' tests/sync_tests --html=pytest_report.html --self-contained-html
 
             - name: Test pubsub with pytest (Unix socket)
+              # Same gate as "Test with pytest (Unix socket)".
               if: >-
                   ${{
                       !cancelled()
+                      && steps.prepare_wrapper.outcome == 'success'
                       && env.RUN_FULL_MATRIX == 'true'
                       && matrix.host.OS == 'ubuntu'
                       && matrix.python == env.BASE_PYTHON_VERSION
