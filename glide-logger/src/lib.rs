@@ -137,7 +137,9 @@ pub fn create_directory_from_env(envname: &str) -> Option<String> {
 // In any of the calls to the function, including the first - resetting the existence loggers to the new setting
 // provided by using the global reloadable handle
 // The logger will save only logs of the given level or above.
-pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Level, String> {
+// Returns an error when the log file cannot be created. A failed reconfiguration keeps the active logger,
+// and a failed first call falls back to the console at WARN.
+pub fn try_init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Level, String> {
     let _init_guard = INIT_LOCK
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -244,6 +246,23 @@ pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Result<Lev
     Ok(level)
 }
 
+/// Configures the logger like [`try_init`], but when the log file cannot be created it logs the
+/// error and returns the level that stays in effect.
+#[deprecated(note = "use try_init")]
+pub fn init(minimal_level: Option<Level>, file_name: Option<&str>) -> Level {
+    try_init(minimal_level, file_name).unwrap_or_else(|err| {
+        log_error("logger", &err);
+        match CURRENT_MAX_VERBOSITY.load(Ordering::Relaxed) {
+            0 => Level::Off,
+            1 => Level::Error,
+            2 => Level::Warn,
+            3 => Level::Info,
+            4 => Level::Debug,
+            _ => Level::Trace,
+        }
+    })
+}
+
 fn set_current_max_verbosity(level: &Level) {
     CURRENT_MAX_VERBOSITY.store(
         match level {
@@ -275,7 +294,7 @@ macro_rules! create_log {
             message: Message,
         ) {
             if INITIATE_ONCE.init_once.get().is_none() {
-                let _ = init(Some(Level::Warn), None);
+                let _ = try_init(Some(Level::Warn), None);
             };
             let message_ref = message.as_ref();
             let identifier_ref = log_identifier.as_ref();

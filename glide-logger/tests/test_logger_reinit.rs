@@ -1,7 +1,7 @@
 /**
  * Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
  */
-use glide_logger::{CURRENT_MAX_VERBOSITY, Level, init, log_error};
+use glide_logger::{CURRENT_MAX_VERBOSITY, Level, log_error, try_init};
 use std::{fs, sync::atomic::Ordering};
 
 mod common;
@@ -15,14 +15,14 @@ fn failed_file_reconfiguration_keeps_the_active_logger() {
     let before_marker = "log before failed reconfiguration";
     let marker = "log after failed reconfiguration";
 
-    init(Some(Level::Debug), active_log.to_str()).unwrap();
+    try_init(Some(Level::Debug), active_log.to_str()).unwrap();
     let verbosity = CURRENT_MAX_VERBOSITY.load(Ordering::Relaxed);
     log_error("test", before_marker);
 
     let blocker = test_dir.path().join("regular_file");
     fs::write(&blocker, b"not a directory").unwrap();
     let invalid_log = blocker.join("cannot-create");
-    assert!(init(Some(Level::Error), invalid_log.to_str()).is_err());
+    assert!(try_init(Some(Level::Error), invalid_log.to_str()).is_err());
 
     assert_eq!(CURRENT_MAX_VERBOSITY.load(Ordering::Relaxed), verbosity);
     log_error("test", marker);

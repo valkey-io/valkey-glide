@@ -74,7 +74,7 @@ enum ChosenAction {
 
 fn main() {
     let args = Args::parse();
-    if let Err(err) = glide_logger::init(
+    if let Err(err) = glide_logger::try_init(
         Some(glide_logger::Level::Warn),
         Path::new(&args.results_file)
             .file_stem()

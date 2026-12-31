@@ -1,7 +1,7 @@
 /**
  * Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
  */
-use glide_logger::{CURRENT_MAX_VERBOSITY, Level, init};
+use glide_logger::{CURRENT_MAX_VERBOSITY, Level, try_init};
 use std::{fs, sync::atomic::Ordering};
 
 mod common;
@@ -15,6 +15,6 @@ fn failed_first_file_init_restores_warn_verbosity() {
     fs::write(&blocker, b"not a directory").unwrap();
     let invalid_log = blocker.join("cannot-create");
 
-    assert!(init(Some(Level::Trace), invalid_log.to_str()).is_err());
+    assert!(try_init(Some(Level::Trace), invalid_log.to_str()).is_err());
     assert_eq!(CURRENT_MAX_VERBOSITY.load(Ordering::Relaxed), 2);
 }
