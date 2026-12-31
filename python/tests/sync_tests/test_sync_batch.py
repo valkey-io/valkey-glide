@@ -359,6 +359,7 @@ class TestSyncBatch:
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     @pytest.mark.parametrize("is_atomic", [True, False])
+    @pytest.mark.serial_only
     def test_sync_batch_large_values(self, request, cluster_mode, protocol, is_atomic):
         glide_sync_client = create_sync_client(
             request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
@@ -373,6 +374,7 @@ class TestSyncBatch:
         assert isinstance(result, list)
         assert result[0] == OK
         assert result[1] == value.encode()
+        glide_sync_client.close()
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("is_atomic", [True, False])
