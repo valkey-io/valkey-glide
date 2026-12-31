@@ -2568,7 +2568,7 @@ func (b *BaseBatch[T]) Exists(keys []string) *T {
 // Parameters:
 //
 //	key - The key to expire.
-//	expireTime - Duration for the key to expire
+//	expireTime - Duration for the key to expire. Must be whole seconds; use PExpire for sub-second precision.
 //
 // Command Response:
 //
@@ -2591,7 +2591,7 @@ func (b *BaseBatch[T]) Expire(key string, expireTime time.Duration) *T {
 // Parameters:
 //
 //	key - The key to expire.
-//	expireTime - Duration for the key to expire.
+//	expireTime - Duration for the key to expire. Must be whole seconds; use PExpireWithOptions for sub-second precision.
 //	expireCondition - The option to set expiry, see [constants.ExpireCondition].
 //
 // Command Response:
