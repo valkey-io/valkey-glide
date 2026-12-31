@@ -24,6 +24,8 @@ class ValkeyCluster:
         tls_auth_clients: bool = False,
         unix_socket: bool = False,
     ) -> None:
+        # Set to keep the cluster folder, server logs included, after the servers stop.
+        self.keep_folder = False
         if addresses:
             self.init_from_existing_cluster(addresses)
         else:
@@ -100,6 +102,8 @@ class ValkeyCluster:
             if self.tls:
                 args_list.append("--tls")
             args_list.extend(["stop", "--cluster-folder", self.cluster_folder])
+            if self.keep_folder:
+                args_list.append("--keep-folder")
             p = subprocess.Popen(
                 args_list,
                 stdout=subprocess.PIPE,
