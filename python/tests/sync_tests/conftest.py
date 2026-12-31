@@ -46,7 +46,7 @@ Logger.set_logger_config(DEFAULT_SYNC_TEST_LOG_LEVEL)
 
 
 # Client pool keyed by (worker_id, cluster_mode, protocol) to avoid per-test
-# connection overhead. xdist-safe via worker_id prefix.
+# connection overhead. xdist-safe because each worker starts its own servers.
 _sync_client_pool: dict = {}
 _sync_client_pool_lock = threading.Lock()
 
