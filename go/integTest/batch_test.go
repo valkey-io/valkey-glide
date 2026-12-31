@@ -2838,6 +2838,23 @@ func (suite *GlideTestSuite) TestBatchCommandGroups() {
 	}
 }
 
+func (suite *GlideTestSuite) TestInfoInUnroutedClusterPipeline() {
+	client := suite.defaultClusterClient()
+	ctx := context.Background()
+
+	// Without a route, a non-atomic cluster batch sends INFO to every primary, as a direct Info call does
+	res, err := client.Exec(ctx, *pipeline.NewClusterBatch(false).Info(), false)
+	suite.Require().NoError(err)
+	suite.Require().IsType(map[string]string{}, res[0])
+	direct, err := client.Info(ctx)
+	suite.Require().NoError(err)
+	suite.Len(res[0], len(direct))
+	for address, info := range res[0].(map[string]string) {
+		suite.Contains(direct, address)
+		suite.Contains(info, "# Server")
+	}
+}
+
 func (suite *GlideTestSuite) verifyBatchTestResult(result []any, testData []CommandTestData) {
 	suite.Equal(len(testData), len(result))
 	for i := range result {

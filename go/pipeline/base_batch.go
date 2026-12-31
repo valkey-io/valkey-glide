@@ -7099,6 +7099,8 @@ func (b *BaseBatch[T]) ConfigGet(args []string) *T {
 // Command Response:
 //
 //	A string with the information for the default sections.
+//	In a non-atomic cluster batch without a route, the command goes to all primaries and the response is
+//	a map[string]string of node addresses to their information.
 //
 // [valkey.io]: https://valkey.io/commands/info/
 func (b *BaseBatch[T]) Info() *T {
@@ -7120,6 +7122,8 @@ func (b *BaseBatch[T]) Info() *T {
 // Command Response:
 //
 //	A string containing the information for the sections requested.
+//	In a non-atomic cluster batch without a route, the command goes to all primaries and the response is
+//	a map[string]string of node addresses to their information.
 //
 // [valkey.io]: https://valkey.io/commands/info/
 func (b *BaseBatch[T]) InfoWithOptions(options options.InfoOptions) *T {
@@ -7127,7 +7131,7 @@ func (b *BaseBatch[T]) InfoWithOptions(options options.InfoOptions) *T {
 	if err != nil {
 		return b.addError("InfoWithOptions", err)
 	}
-	return b.addCmdAndTypeChecker(C.Info, optionArgs, reflect.String, false)
+	return b.addCmdWithOwnChecker(C.Info, optionArgs, internal.ConvertInfoResponse)
 }
 
 // Returns the number of keys in the currently selected database.
