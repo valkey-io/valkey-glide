@@ -906,7 +906,7 @@ fn parse_timeout_to_f64(cmd: &Cmd, timeout_idx: usize) -> RedisResult<f64> {
     };
     let timeout_bytes = cmd
         .arg_idx(timeout_idx)
-        .ok_or(create_err("Couldn't find timeout index"))?;
+        .ok_or_else(|| create_err("Couldn't find timeout index"))?;
     let timeout_str = std::str::from_utf8(timeout_bytes)
         .map_err(|_| create_err("Failed to parse the timeout argument to string"))?;
     timeout_str
@@ -968,9 +968,8 @@ pub fn is_blocking_command(cmd: &Cmd) -> bool {
 /// bytes) already computed, so the `send_command` path does not allocate it again.
 fn is_blocking_cmd_named(cmd: &Cmd, upper_name: &[u8]) -> bool {
     match upper_name {
-        b"XREAD" | b"XREADGROUP" => cmd.position(b"BLOCK").is_some(),
-        // The only arg-dependent case, XREAD/XREADGROUP, is handled above via
-        // `cmd.position`.
+        // The only arg-dependent case.
+        b"XREAD" | b"XREADGROUP" => xread_block_timeout_idx(cmd).is_some(),
         name => is_blocking_upper_name(name),
     }
 }
@@ -978,17 +977,78 @@ fn is_blocking_cmd_named(cmd: &Cmd, upper_name: &[u8]) -> bool {
 /// Blocking-command check that avoids building a `redis::Cmd`.
 ///
 /// `name` is the command name (matched case-insensitively); `args` are the
-/// remaining arguments, scanned only for the `BLOCK` token of XREAD/XREADGROUP.
+/// remaining arguments, read only for the BLOCK option of XREAD/XREADGROUP.
 /// This lets FFI hot paths detect blocking commands without allocating a `Cmd`
 /// and copying every argument byte (e.g. a large SET payload). It recognizes the
 /// exact same set as [`is_blocking_command`].
 pub fn is_blocking_command_name(name: &[u8], args: &[Vec<u8>]) -> bool {
     let upper = name.to_ascii_uppercase();
     match upper.as_slice() {
-        // BLOCK is matched case-insensitively, mirroring `Cmd::position`.
-        b"XREAD" | b"XREADGROUP" => args.iter().any(|a| a.eq_ignore_ascii_case(b"BLOCK")),
+        b"XREAD" | b"XREADGROUP" => {
+            xread_block_value_offset(args.iter().map(Vec::as_slice)).is_some()
+        }
         name => is_blocking_upper_name(name),
     }
+}
+
+/// Where the BLOCK timeout sits in `args` (the arguments of an XREAD or
+/// XREADGROUP after its name), if the command has one. The options are read the
+/// way the server reads them: only the options before `STREAMS` count, the
+/// values of COUNT and GROUP are skipped, and the last BLOCK wins. A stream,
+/// group or consumer named `block` is therefore not the option.
+fn xread_block_value_offset<'a>(
+    mut args: impl ExactSizeIterator<Item = &'a [u8]>,
+) -> Option<usize> {
+    // Every option name is five letters long. Setting bit 0x20 in a byte
+    // lowercases an ASCII letter, so packing the five bytes into a u64 with that
+    // bit set in each gives a case-insensitive match.
+    const fn word(name: &[u8; 5]) -> u64 {
+        u64::from_le_bytes([name[0], name[1], name[2], name[3], name[4], 0, 0, 0]) | 0x20_2020_2020
+    }
+    const BLOCK: u64 = word(b"block");
+    const COUNT: u64 = word(b"count");
+    const GROUP: u64 = word(b"group");
+    const NOACK: u64 = word(b"noack");
+    let mut block_value = None;
+    let mut offset = 0;
+    while let Some(option) = args.next() {
+        // STREAMS ends the options, and the server rejects any other token.
+        let Ok(option) = <&[u8; 5]>::try_from(option) else {
+            break;
+        };
+        let option = word(option);
+        let values = match option {
+            BLOCK | COUNT => 1,
+            GROUP => 2,
+            NOACK => 0,
+            _ => break,
+        };
+        // The server also rejects an option without all its values.
+        if args.len() < values {
+            break;
+        }
+        if option == BLOCK {
+            block_value = Some(offset + 1);
+        }
+        if values > 0 {
+            args.nth(values - 1);
+        }
+        offset += 1 + values;
+    }
+    block_value
+}
+
+/// The index in `cmd` (an XREAD or XREADGROUP) of its BLOCK timeout; see
+/// [`xread_block_value_offset`].
+fn xread_block_timeout_idx(cmd: &Cmd) -> Option<usize> {
+    // Most reads have no BLOCK argument at all, and `position` rules that out
+    // for less than the walk costs.
+    cmd.position(b"BLOCK")?;
+    let args = cmd.args_iter().skip(1).map(|arg| match arg {
+        redis::Arg::Simple(data) => data,
+        redis::Arg::Cursor => &[],
+    });
+    xread_block_value_offset(args).map(|offset| offset + 1)
 }
 
 /// The argument-independent blocking commands, by uppercased name. Shared by
@@ -1101,9 +1161,8 @@ fn get_request_timeout_named(
             get_timeout_from_cmd_arg(cmd, cmd.args_iter().len() - 1, TimeUnit::Seconds)
         }
         b"BLMPOP" | b"BZMPOP" => get_timeout_from_cmd_arg(cmd, 1, TimeUnit::Seconds),
-        b"XREAD" | b"XREADGROUP" => cmd
-            .position(b"BLOCK")
-            .map(|idx| get_timeout_from_cmd_arg(cmd, idx + 1, TimeUnit::Milliseconds))
+        b"XREAD" | b"XREADGROUP" => xread_block_timeout_idx(cmd)
+            .map(|idx| get_timeout_from_cmd_arg(cmd, idx, TimeUnit::Milliseconds))
             .unwrap_or(Ok(RequestTimeoutOption::ClientConfig)),
         b"WAIT" | b"WAITAOF" => {
             let idx = if command == b"WAITAOF" { 3 } else { 2 };
@@ -8349,6 +8408,90 @@ mod tests {
                 "is_blocking_command_name mismatch for {name} {args:?}: got {via_name}, expected {expected}"
             );
         }
+    }
+
+    #[test]
+    fn test_xread_name_equal_to_block_is_not_the_block_option() {
+        let default = Duration::from_millis(250);
+        let block_1000 = Some(Duration::from_secs_f64(
+            1.0 + BLOCKING_CMD_TIMEOUT_EXTENSION,
+        ));
+        // (name, args, blocking, request timeout)
+        let table: &[(&str, &[&str], bool, Option<Duration>)] = &[
+            ("XREAD", &["STREAMS", "block", "0-0"], false, Some(default)),
+            // An ID that parses as a timeout.
+            (
+                "xread",
+                &["COUNT", "1", "STREAMS", "BLOCK", "0"],
+                false,
+                Some(default),
+            ),
+            (
+                "XREADGROUP",
+                &["GROUP", "block", "c1", "STREAMS", "s", ">"],
+                false,
+                Some(default),
+            ),
+            (
+                "XREADGROUP",
+                &["GROUP", "g", "block", "STREAMS", "s", ">"],
+                false,
+                Some(default),
+            ),
+            (
+                "XREADGROUP",
+                &[
+                    "COUNT", "1", "GROUP", "g", "BLOCK", "BLOCK", "1000", "STREAMS", "s", ">",
+                ],
+                true,
+                block_1000,
+            ),
+            (
+                "XREADGROUP",
+                &[
+                    "GROUP", "g", "c", "NOACK", "BLOCK", "0", "STREAMS", "block", ">",
+                ],
+                true,
+                None,
+            ),
+        ];
+        for (name, args, blocking, timeout) in table {
+            let mut cmd = Cmd::new();
+            cmd.arg(*name);
+            for a in *args {
+                cmd.arg(*a);
+            }
+            let arg_vecs: Vec<Vec<u8>> = args.iter().map(|a| a.as_bytes().to_vec()).collect();
+            assert_eq!(is_blocking_command(&cmd), *blocking, "{name} {args:?}");
+            assert_eq!(
+                is_blocking_command_name(name.as_bytes(), &arg_vecs),
+                *blocking,
+                "{name} {args:?} by name"
+            );
+            assert_eq!(
+                get_request_timeout(&cmd, default).unwrap(),
+                *timeout,
+                "{name} {args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_xread_last_block_option_sets_the_timeout() {
+        // As on the server, a later BLOCK replaces an earlier one.
+        let mut cmd = Cmd::new();
+        cmd.arg("XREAD")
+            .arg("BLOCK")
+            .arg("100")
+            .arg("BLOCK")
+            .arg("0")
+            .arg("STREAMS")
+            .arg("s")
+            .arg("$");
+        assert_eq!(
+            get_request_timeout(&cmd, Duration::from_millis(250)).unwrap(),
+            None
+        );
     }
 
     /// Sets fake AWS credentials so `IAMTokenManager::new` can locally sign a SigV4
