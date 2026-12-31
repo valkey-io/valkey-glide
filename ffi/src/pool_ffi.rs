@@ -51,7 +51,7 @@ fn scope_watchdog_timeout(
 /// The watchdog arms at the flat client request timeout and aborts the command
 /// when it fires. That is meaningless for a blocking command, which is expected
 /// to wait far longer than the request timeout (the authoritative deadline for
-/// blocking commands is derived per-command in `send_command_on_connection`).
+/// blocking commands is derived per-command in `Client::request_timeout_on_connection`).
 /// Arming it would wrongly abort a blocking scoped command, so skip it for those
 /// and let the command block for as long as its own semantics allow (see #6780).
 ///
