@@ -1480,7 +1480,8 @@ impl RedisError {
             | ErrorKind::AllConnectionsUnavailable
             | ErrorKind::ConnectionNotFoundForRoute
             | ErrorKind::FatalSendError
-            | ErrorKind::FatalReceiveError => ErrorCategory::Connection,
+            | ErrorKind::FatalReceiveError
+            | ErrorKind::ProtocolDesync => ErrorCategory::Connection,
 
             ErrorKind::IoError if self.is_timeout() => ErrorCategory::Timeout,
             ErrorKind::IoError => match self.as_io_error().map(io::Error::kind) {
@@ -1517,8 +1518,7 @@ impl RedisError {
             | ErrorKind::NotBusy
             | ErrorKind::RESP3NotSupported
             | ErrorKind::NotAllSlotsCovered
-            | ErrorKind::UserOperationError
-            | ErrorKind::ProtocolDesync => ErrorCategory::Request,
+            | ErrorKind::UserOperationError => ErrorCategory::Request,
         }
     }
 
@@ -1578,7 +1578,8 @@ impl RedisError {
             ErrorKind::FatalReceiveError => RetryMethod::Reconnect,
             ErrorKind::FatalSendError => RetryMethod::ReconnectAndRetry,
             ErrorKind::UserOperationError => RetryMethod::NoRetry,
-            ErrorKind::ProtocolDesync => RetryMethod::NoRetry,
+            // Replies no longer match their requests, so the connection is unusable.
+            ErrorKind::ProtocolDesync => RetryMethod::Reconnect,
         }
     }
 }

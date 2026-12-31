@@ -90,7 +90,7 @@ mod tests {
             (ErrorKind::RESP3NotSupported, Unspecified),
             (ErrorKind::NotAllSlotsCovered, Unspecified),
             (ErrorKind::UserOperationError, Unspecified),
-            (ErrorKind::ProtocolDesync, Unspecified),
+            (ErrorKind::ProtocolDesync, Disconnect),
         ] {
             let error = RedisError::from((kind, "an error"));
             assert_eq!(error_type(&error), code, "{kind:?}");
