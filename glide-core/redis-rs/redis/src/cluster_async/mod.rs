@@ -10021,17 +10021,34 @@ pub(super) mod refresh_task_resolution_tests {
         }
     }
 
+    /// Counts the times a task is woken.
+    struct CountingWaker(AtomicUsize);
+
+    impl std::task::Wake for CountingWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A request whose attempt is the real `try_request` future.
+    fn attempting<C>(core: &Arc<InnerCore<C>>, request: PendingRequest<C>) -> Request<C>
+    where
+        C: ConnectionLike + Connect + Clone + Send + Sync + 'static,
+    {
+        let future = ClusterConnInner::try_request(request.info.clone(), core.clone()).boxed();
+        Request {
+            retry_params: RetryParams::default(),
+            request: Some(request),
+            core: core.clone(),
+            future: RequestState::Future { future },
+        }
+    }
+
     /// A cluster scan or a batch waiting on a node that stopped answering ends when its
     /// caller gives up. A-B: without `poll_closed` in `Request::poll` nothing wakes it, so
     /// it stays in flight until the node answers.
     #[tokio::test]
     async fn request_ends_when_its_caller_gives_up() {
-        struct CountingWaker(AtomicUsize);
-        impl std::task::Wake for CountingWaker {
-            fn wake(self: Arc<Self>) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
         let address = format!("127.0.0.1:{HANGING_COMMANDS_PORT}");
         let connection = RecordingConnection {
             port: HANGING_COMMANDS_PORT,
@@ -10047,13 +10064,7 @@ pub(super) mod refresh_task_resolution_tests {
             ("batch sub-request", batch_cmd(route(), false)),
         ] {
             let (pending, receiver) = pending_request(cmd);
-            let future = ClusterConnInner::try_request(pending.info.clone(), core.clone()).boxed();
-            let mut request = std::pin::pin!(Request {
-                retry_params: RetryParams::default(),
-                request: Some(pending),
-                core: core.clone(),
-                future: RequestState::Future { future },
-            });
+            let mut request = std::pin::pin!(attempting(&core, pending));
             let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
             let waker = task::Waker::from(wakes.clone());
             let mut cx = task::Context::from_waker(&waker);
@@ -10070,6 +10081,54 @@ pub(super) mod refresh_task_resolution_tests {
                 "{case}"
             );
         }
+    }
+
+    /// A non-atomic batch whose caller gives up ends its sub-requests too, so a sub-batch
+    /// that hasn't been written yet is never sent. A-B: if the batch isn't woken when its
+    /// caller gives up, it keeps its sub-requests in flight until the node answers.
+    #[tokio::test]
+    async fn batch_ends_its_sub_requests_when_its_caller_gives_up() {
+        let address = format!("127.0.0.1:{HANGING_COMMANDS_PORT}");
+        let connection = RecordingConnection {
+            port: HANGING_COMMANDS_PORT,
+        };
+        let core = core_with_node(&address, connection, Vec::new());
+        let mut batch = batch_cmd(None, false);
+        if let CmdArg::Pipeline { sub_pipeline, .. } = &mut batch {
+            // The caller's batch, which splits itself into sub-requests.
+            *sub_pipeline = false;
+        }
+        let (pending, receiver) = pending_request(batch);
+        let wakes = Arc::new(CountingWaker(AtomicUsize::new(0)));
+        let waker = task::Waker::from(wakes.clone());
+        let mut cx = task::Context::from_waker(&waker);
+        let sub_request = {
+            let mut request = std::pin::pin!(attempting(&core, pending));
+            assert!(request.as_mut().poll(&mut cx).is_pending());
+            let sub_request = core
+                .pending_requests_rx
+                .lock()
+                .unwrap()
+                .try_recv()
+                .expect("the batch sends a sub-request");
+            let wakes_before = wakes.0.load(Ordering::SeqCst);
+
+            drop(receiver);
+            assert!(
+                wakes.0.load(Ordering::SeqCst) > wakes_before,
+                "batch not woken"
+            );
+            assert!(matches!(
+                request.as_mut().poll(&mut cx),
+                Poll::Ready(Next::Done)
+            ));
+            // The event loop drops a request once it is done.
+            sub_request
+        };
+        assert!(
+            sub_request.sender.is_closed(),
+            "sub-request still waited on"
+        );
     }
 
     fn assert_client_closed(receiver: &mut oneshot::Receiver<RedisResult<Response>>, case: &str) {
