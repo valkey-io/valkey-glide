@@ -891,14 +891,14 @@ def pool_exhausted_error(
     """The error a pool raises when no client came free within ``timeout``
     and its credential provider raised ``cause`` on its last call.
 
-    The message says so and ``cause`` is the cause, unless the pool already
-    has all its clients and no provider call is running.
+    The message says so and ``cause`` is the cause, unless every client is
+    borrowed, or the pool already has all its clients and no provider call
+    is running.
     """
     message = f"Pool exhausted: could not acquire client within {timeout}s"
-    if (
-        not credential_owner.calls_in_flight
-        and pool.total_count >= pool._pool_config.max_size
-    ):
+    # With every client borrowed, a running call is a token refresh, not a create.
+    count = pool.active_count if credential_owner.calls_in_flight else pool.total_count
+    if count >= pool._pool_config.max_size:
         return TimeoutError(message)
     error = TimeoutError(f"{message}; the credential provider failed on its last call")
     error.__cause__ = cause

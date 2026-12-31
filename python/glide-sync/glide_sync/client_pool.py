@@ -271,8 +271,8 @@ class ClientPool:
         Raises:
             TimeoutError: If no client available within timeout. When the
                 credential provider raised on its last call, that exception
-                is the cause, unless the pool already has all its clients and
-                no provider call is running.
+                is the cause, unless every client is borrowed, or the pool
+                already has all its clients and no provider call is running.
             RuntimeError: If pool is closed or invalid.
             ClosingError: If the pool was created before a fork().
         """

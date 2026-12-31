@@ -940,6 +940,57 @@ class TestPoolCredentialProvider:
         finally:
             pool.close()
 
+    def test_a_timeout_on_a_fully_borrowed_pool_does_not_name_a_running_refresh(
+        self, request
+    ):
+        """A provider call while every client is borrowed is a token refresh,
+        which holds no create slot, so the timeout keeps the plain message."""
+        failing = threading.Event()
+        holding = threading.Event()
+        running = threading.Event()
+        finish = threading.Event()
+
+        def provider():
+            if holding.is_set():
+                running.set()
+                finish.wait(10)
+            if failing.is_set():
+                raise RuntimeError("no credentials")
+            return AwsCredentials("test_access_key", "test_secret_key")
+
+        pool = ClientPool(
+            _iam_pool_config(request, False, provider),
+            PoolConfig(max_size=1, min_idle=0),
+        )
+        try:
+            with pool.borrow() as client:
+                failing.set()
+                with pytest.raises(RequestError):
+                    client.refresh_iam_token()
+                holding.set()
+                errors = []
+
+                def _refresh():
+                    try:
+                        client.refresh_iam_token()
+                    except RequestError as error:
+                        errors.append(error)
+
+                refresher = threading.Thread(target=_refresh)
+                refresher.start()
+                try:
+                    assert running.wait(10), "the refresh never reached the provider"
+                    with pytest.raises(TimeoutError) as info:
+                        pool.acquire(timeout=0)
+                finally:
+                    finish.set()
+                    refresher.join(10)
+            assert info.value.__cause__ is None
+            assert "credential provider" not in str(info.value)
+            assert len(errors) == 1
+        finally:
+            pool.close()
+
     def test_a_timeout_while_the_provider_runs_names_its_last_error(self):
         """A provider call that holds the pool's last slot does not hide the
         error of the call before it."""

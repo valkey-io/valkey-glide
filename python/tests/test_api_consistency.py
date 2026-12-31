@@ -160,6 +160,7 @@ EXCLUDED_TESTS = {
         # tests cover it.
         "test_a_timeout_on_a_pool_with_all_its_clients_does_not_name_the_provider",
         "test_a_timeout_while_the_provider_runs_names_its_last_error",
+        "test_a_timeout_on_a_fully_borrowed_pool_does_not_name_a_running_refresh",
         # `closed` exists so RDMA callers can tell whether a region can be
         # registered again; RDMA is sync-only, so the async client has no twin.
         "test_sync_closed_reports_whether_the_client_was_closed",
