@@ -124,6 +124,8 @@ class FtAggregateReducerKeywords:
     TOLIST = "TOLIST"
     FIRST_VALUE = "FIRST_VALUE"
     RANDOM_SAMPLE = "RANDOM_SAMPLE"
+    COUNT_DISTINCTISH = "COUNT_DISTINCTISH"
+    QUANTILE = "QUANTILE"
 
 
 class FtHybridKeywords:
