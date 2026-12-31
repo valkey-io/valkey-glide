@@ -3654,12 +3654,22 @@ export class BaseBatch<T extends BaseBatch<T>> {
     /**
      * Blocks the current client until all the previous write commands are successfully transferred and
      * acknowledged by at least `numreplicas` of replicas. If `timeout` is reached, the command returns
-     * the number of replicas that were not yet reached.
+     * the number of replicas reached so far, which can be lower than `numreplicas`.
+     *
+     * In an atomic batch (transaction) the command does not block. It returns at once with the number of
+     * replicas that have acknowledged so far, which can be lower than `numreplicas` even when the replicas
+     * are healthy, and it does not wait for the writes queued in the same transaction. To wait for those
+     * writes, call {@link BaseClient.wait|wait} on the client after the transaction runs.
+     *
+     * In a non-atomic batch (pipeline) the command blocks as usual, but `timeout` does not extend the batch
+     * timeout (the client's request timeout unless `timeout` is set in the batch options). Set the batch
+     * timeout above `timeout`, or the batch can fail with a timeout error first.
      *
      * @see {@link https://valkey.io/commands/wait/|valkey.io} for more details.
      *
      * @param numreplicas - The number of replicas to reach.
-     * @param timeout - The timeout value specified in milliseconds. A value of 0 will block indefinitely.
+     * @param timeout - The timeout value specified in milliseconds. A value of 0 sets no limit of its own, so in
+     *     a non-atomic batch the batch timeout still applies.
      *
      * Command Response - The number of replicas reached by all the writes performed in the context of the
      *     current connection.

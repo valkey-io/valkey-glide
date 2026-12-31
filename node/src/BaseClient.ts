@@ -9705,7 +9705,7 @@ export class BaseClient {
     /**
      * Blocks the current client until all the previous write commands are successfully transferred and
      * acknowledged by at least `numreplicas` of replicas. If `timeout` is reached, the command returns
-     * the number of replicas that were not yet reached.
+     * the number of replicas reached so far, which can be lower than `numreplicas`.
      *
      * @see {@link https://valkey.io/commands/wait/|valkey.io} for more details.
      *
