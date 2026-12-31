@@ -1349,7 +1349,8 @@ fn redirected_elsewhere(pipeline: &crate::Pipeline) -> bool {
 pub(crate) enum InternalSingleNodeRouting<C> {
     #[default]
     Random,
-    /// Any connected primary.
+    /// The owner of a random slot when it is connected, otherwise any connected primary, and with
+    /// no primary connected, that slot routed as `SpecificNode`.
     RandomPrimary,
     SpecificNode(Route),
     ByAddress(String),

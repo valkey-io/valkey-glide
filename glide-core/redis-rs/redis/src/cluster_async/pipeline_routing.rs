@@ -221,7 +221,7 @@ where
                         &mut pipelines_per_node,
                         cmd.clone(),
                         route.into(),
-                        core.clone(),
+                        &core,
                         index,
                         &mut batch_routing,
                     )
@@ -346,7 +346,10 @@ impl BatchRouting<'_> {
     /// order, or all bounce with MOVED and are retried in order, and a read from the primary never
     /// misses an earlier write (#7950), unless, under a replica read strategy, that node is a
     /// replica, because no primary is connected or the node was demoted before the batch reached
-    /// it.
+    /// it. A command that may not go to the recorded node, such as an RDMA transfer, a command
+    /// routed by a slot argument, a script called with no keys or, when that node is a READONLY
+    /// replica, a key scan, looks its owner up on its own, so it can run before the slot's earlier
+    /// commands that bounce off the recorded node.
     async fn fallback_node<C>(
         &mut self,
         pipeline_map: &NodePipelineMap<C>,
@@ -471,7 +474,7 @@ async fn handle_pipeline_single_node_routing<C>(
     pipeline_map: &mut NodePipelineMap<C>,
     cmd: Arc<Cmd>,
     routing: InternalSingleNodeRouting<C>,
-    core: Core<C>,
+    core: &Core<C>,
     index: usize,
     batch_routing: &mut BatchRouting<'_>,
 ) -> Result<(), (OperationTarget, RedisError)>
@@ -479,14 +482,24 @@ where
     C: Clone + ConnectionLike + Connect + Send + Sync + 'static,
 {
     if let InternalSingleNodeRouting::SpecificNode(route) = routing {
-        let (addr, conn) = match batch_routing.connected_owner(&core, &route) {
-            Some((addr, conn)) => (addr, conn.await),
-            None => {
-                batch_routing
-                    .fallback_node(pipeline_map, route, core, &cmd)
-                    .await?
-            }
-        };
+        // The healthy path adds the command before the fallback's await: sharing one add after
+        // both made mapping a healthy batch slower.
+        if let Some((addr, conn)) = batch_routing.connected_owner(core, &route) {
+            add_command_to_node_pipeline_map(
+                pipeline_map,
+                addr,
+                conn.await,
+                cmd,
+                index,
+                None,
+                false,
+                false,
+            );
+            return Ok(());
+        }
+        let (addr, conn) = batch_routing
+            .fallback_node(pipeline_map, route, core.clone(), &cmd)
+            .await?;
         add_command_to_node_pipeline_map(pipeline_map, addr, conn, cmd, index, None, false, false);
         return Ok(());
     }
@@ -500,6 +513,7 @@ where
         }
     }
 
+    let core = core.clone();
     let (address, conn) =
         ClusterConnInner::get_connection(routing, core, ConnectionFor::Cmd(Some(&*cmd)))
             .await
@@ -539,14 +553,24 @@ where
     for (inner_index, (route, indices)) in slots.iter().enumerate() {
         // create the sub-command for the slot
         let new_cmd = Arc::new(command_for_multi_slot_indices(cmd.as_ref(), indices.iter()));
-        let (address, conn) = match batch_routing.connected_owner(&core, route) {
-            Some((address, conn)) => (address, conn.await),
-            None => {
-                batch_routing
-                    .fallback_node(pipelines_by_connection, *route, core.clone(), &new_cmd)
-                    .await?
-            }
-        };
+        // The healthy path adds the part before the fallback's await: sharing one add after both
+        // made mapping a healthy multi-key batch slower.
+        if let Some((address, conn)) = batch_routing.connected_owner(&core, route) {
+            add_command_to_node_pipeline_map(
+                pipelines_by_connection,
+                address,
+                conn.await,
+                new_cmd,
+                index,
+                Some(inner_index),
+                false,
+                false,
+            );
+            continue;
+        }
+        let (address, conn) = batch_routing
+            .fallback_node(pipelines_by_connection, *route, core.clone(), &new_cmd)
+            .await?;
         add_command_to_node_pipeline_map(
             pipelines_by_connection,
             address,
