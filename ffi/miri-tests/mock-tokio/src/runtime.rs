@@ -96,6 +96,13 @@ impl Builder {
         self
     }
 
+    pub fn on_thread_start<F>(&mut self, _f: F) -> &mut Self
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        self
+    }
+
     pub fn build(&mut self) -> Result<Runtime, std::io::Error> {
         Ok(Runtime)
     }
