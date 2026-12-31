@@ -12,6 +12,7 @@ use crate::compression::CompressionBackendType;
 use crate::compression::lz4_backend::Lz4Backend;
 use crate::compression::zstd_backend::ZstdBackend;
 use crate::compression::{CompressionConfig, CompressionManager};
+use crate::errors::is_script_cache_miss;
 use crate::scripts_container::get_script;
 use futures::FutureExt;
 use glide_logger::{log_debug, log_error, log_info, log_warn, log_warn_rate_limited};
@@ -3162,7 +3163,9 @@ impl Client {
         let Err(err) = result else {
             return result;
         };
-        if err.kind() == ErrorKind::NoScriptError {
+        // Only the server's own cache-miss reply says the script did not run. A script
+        // can return a NOSCRIPT error itself after it ran, and a retry would run it again.
+        if is_script_cache_miss(&err) {
             let Some(code) = get_script(hash) else {
                 return Err(err);
             };

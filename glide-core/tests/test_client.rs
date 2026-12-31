@@ -1178,6 +1178,53 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A NOSCRIPT error the script itself returns, after it ran, is not retried: each call
+    /// runs the script once. The body is unique, so the first call also loads it.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_invoke_script_runs_once_when_the_script_returns_noscript(
+        #[values(false, true)] use_cluster: bool,
+        #[values("{err='NOSCRIPT'}", "redis.error_reply('NOSCRIPT from the script')")]
+        noscript: &str,
+    ) {
+        block_on_all(async {
+            let mut test_basics = setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let key = generate_random_string(10);
+            let script = format!(
+                "-- {}\nredis.call('INCR', KEYS[1]) return {noscript}",
+                generate_random_string(10)
+            );
+            let hash = glide_core::scripts_container::add_script(script.as_bytes());
+            for runs in 1..=2 {
+                let err = test_basics
+                    .client
+                    .invoke_script(&hash, &vec![key.as_bytes()], &vec![], None)
+                    .await
+                    .unwrap_err();
+                assert_eq!(err.kind(), redis::ErrorKind::NoScriptError);
+                let mut get = cmd("GET");
+                get.arg(&key);
+                let count = test_basics
+                    .client
+                    .send_command(&mut get, None)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    count,
+                    Value::BulkString(runs.to_string().into_bytes().into())
+                );
+            }
+        });
+    }
+
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]

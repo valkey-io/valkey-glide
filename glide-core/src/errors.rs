@@ -42,6 +42,16 @@ pub fn error_text(error: &RedisError) -> String {
     }
 }
 
+/// Whether `error` is the server's reply to an EVALSHA of a script it does not have:
+/// `NOSCRIPT No matching script.`, or `... Please use EVAL.` from Redis and from Valkey
+/// before 8.0.
+pub(crate) fn is_script_cache_miss(error: &RedisError) -> bool {
+    error.kind() == ErrorKind::NoScriptError
+        && error
+            .detail()
+            .is_some_and(|detail| detail.starts_with("No matching script"))
+}
+
 /// The message bindings report for `error`: [`error_text`], with disconnect errors
 /// wrapped in a reconnect notice.
 pub fn error_message(error: &RedisError) -> String {
@@ -100,6 +110,22 @@ mod tests {
         for wire in [&b"-NOSCRIPT\r\n"[..], b"!8\r\nNOSCRIPT\r\n"] {
             let error = server_reply(wire);
             assert_eq!(error_message(&error), "NOSCRIPT");
+        }
+    }
+
+    /// Both texts the servers send for a script they do not have count as a cache miss,
+    /// so the older one is covered without a server that sends it. The same text under
+    /// another error code does not.
+    #[test]
+    fn script_cache_miss_is_the_server_text() {
+        for (wire, miss) in [
+            (&b"-NOSCRIPT No matching script.\r\n"[..], true),
+            (b"-NOSCRIPT No matching script. Please use EVAL.\r\n", true),
+            (b"-NOSCRIPT from the script\r\n", false),
+            (b"-ERR No matching script.\r\n", false),
+        ] {
+            let error = server_reply(wire);
+            assert_eq!(is_script_cache_miss(&error), miss, "{error}");
         }
     }
 
