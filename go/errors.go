@@ -6,7 +6,6 @@ package glide
 import "C"
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 )
