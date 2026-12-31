@@ -49,6 +49,16 @@ func ConvertMapOf[T any](data any) (any, error) {
 	// actually returns a map[string]T
 }
 
+// Converts an untyped map into a map[string][]string
+func ConvertMapOfStringArray(data any) (any, error) {
+	return mapConverter[[]string]{arrayConverter[string]{}, false}.convert(data)
+}
+
+// Converts an untyped map into a map[string]map[string]string
+func ConvertMapOfStringMap(data any) (any, error) {
+	return mapConverter[map[string]string]{mapConverter[string]{}, false}.convert(data)
+}
+
 // BZPOPMAX BZPOPMIN
 func ConvertKeyWithMemberAndScore(data any) (any, error) {
 	arr := data.([]any)
