@@ -746,7 +746,10 @@ pub(crate) mod shared_client_tests {
                 .send_command(cmd("SET").arg(&key).arg("db3"), None)
                 .await
                 .unwrap();
-            client.send_command(cmd("GET").arg(&key), None).await.unwrap();
+            client
+                .send_command(cmd("GET").arg(&key), None)
+                .await
+                .unwrap();
             assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
             let args: Vec<&str> = command.split(' ').collect();
             let mut change = cmd(args[0]);
@@ -837,9 +840,9 @@ pub(crate) mod shared_client_tests {
             .await;
             let mut client = test_basics.client.clone();
             let on_slot = |slot| {
-                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
-                    Route::new(slot, SlotAddr::Master),
-                )))
+                Some(RoutingInfo::SingleNode(
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(slot, SlotAddr::Master)),
+                ))
             };
             let mut acl = cmd("ACL");
             acl.arg(SELECT_3_ONLY);
