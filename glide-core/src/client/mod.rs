@@ -529,7 +529,8 @@ pub struct ClientShared {
     // Optional Client-wide circuit breaker
     circuit_breaker: Option<Arc<circuit_breaker::ClientCircuitBreaker>>,
     // Tracks the current database selected at runtime (updated on SELECT and RESET).
-    // Used by scope connections to inherit the parent's current database.
+    // Used by scope connections to inherit the parent's current database, by the pool's
+    // release check, and to tag client-side cache reads with their database.
     current_database: Arc<AtomicU32>,
     // Database changes (SELECT, RESET, a batch holding either) sent and not yet recorded
     // in `current_database`. While one is in flight, reads skip the client-side cache
