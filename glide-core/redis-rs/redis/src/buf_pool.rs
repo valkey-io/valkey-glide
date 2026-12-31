@@ -4,8 +4,8 @@
 //! lifetime is tied to a refcounted [`Bytes`]:
 //!
 //! - the RESP decoder copies complete frames out of the read buffer
-//!   (`ValueCodec::decode_stream`; small frames other than pushes are split
-//!   off the read buffer instead), and
+//!   (`ValueCodec::decode_stream`; small frames other than pushes and
+//!   attribute frames are split off the read buffer instead), and
 //! - command building copies large borrowed args into shared payload segments
 //!   (`Cmd`'s `write_arg` auto-share).
 //!
