@@ -6355,6 +6355,7 @@ mod tests_response_arena {
 /// * `arg_count` the number of elements in `args` and `args_len`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `arg_count` must be 0 if `args` and `args_len` are null.
 /// * `args` and `args_len` must either be both null or be both not null.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `route_bytes` is an optional array of bytes that will be parsed into a Protobuf `Routes` object. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `route_bytes_len` is the number of bytes in `route_bytes`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `route_bytes_len` must be 0 if `route_bytes` is null.
@@ -6514,6 +6515,7 @@ impl RouteInput {
 /// * `arg_count` the number of elements in `args` and `args_len`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `arg_count` must be 0 if `args` and `args_len` are null.
 /// * `args` and `args_len` must either be both null or be both not null.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `route_bytes` is an optional array of bytes that will be parsed into a Protobuf `Routes` object. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `route_bytes_len` is the number of bytes in `route_bytes`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `route_bytes_len` must be 0 if `route_bytes` is null.
@@ -7109,6 +7111,7 @@ fn get_slot_addr(slot_type: &protobuf::EnumOrUnknown<SlotTypes>) -> RedisResult<
 /// * `request_id` must be valid until it is passed in a call to [`free_command_response`].
 /// * `cursor` must not be null. It must point to a valid C string ([`CStr`]). See the safety documentation of [`CStr::from_ptr`].
 /// * `cursor` must remain valid until the end of this call. The caller is responsible for freeing the memory allocated for this string.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * Both the `success_callback` and `failure_callback` function pointers need to live while the client is open/active. The caller is responsible for freeing both callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn request_cluster_scan(
@@ -7469,10 +7472,12 @@ pub unsafe extern "C-unwind" fn get_cache_metrics(
 /// * `keys_len` is an optional bytes length array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `keys_count` must be 0 if `keys` and `keys_len` are null.
 /// * `keys` and `keys_len` must either be both null or be both not null.
+/// * Each address in `keys` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `args` is an optional bytes pointers array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `args_len` is an optional bytes length array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `args_count` must be 0 if `args` and `args_len` are null.
 /// * `args` and `args_len` must either be both null or be both not null.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `route_bytes` is an optional array of bytes that will be parsed into a Protobuf `Routes` object. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `route_bytes_len` is the number of bytes in `route_bytes`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `route_bytes_len` must be 0 if `route_bytes` is null.
@@ -9698,6 +9703,7 @@ pub unsafe extern "C-unwind" fn close_monitor_client(client_ptr: *const c_void) 
 /// * `arg_count` the number of elements in `args` and `args_len`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `arg_count` must be 0 if `args` and `args_len` are null.
 /// * `args` and `args_len` must either be both null or be both not null.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `route_info` could be `null`, which means no route (equivalent to an unset `route_bytes`); if not `null`, it must be a valid pointer to a [`RouteInfo`] struct for the duration of this call.
 /// * When non-null, `response_buf` must point to a writable buffer of at least `response_buf_len` bytes.
 /// * `response_buf_len` must be 0 if `response_buf` is null.
