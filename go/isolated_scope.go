@@ -179,11 +179,21 @@ func (s *IsolatedScope) cmd(ctx context.Context, command string, args ...string)
 	}
 
 	if result.error != nil {
-		return "", fmt.Errorf("scope command error: %w", result.error)
+		return "", &scopeCommandError{result.error}
 	}
 
 	return parseScopeResponse(result.value), nil
 }
+
+// scopeCommandError is the error a failed scope command returns. Unwrap gives back the command's own error, so
+// errors.As still finds its type. The message is built only when Error is called.
+type scopeCommandError struct {
+	err error
+}
+
+func (e *scopeCommandError) Error() string { return "scope command error: " + e.err.Error() }
+
+func (e *scopeCommandError) Unwrap() error { return e.err }
 
 // parseScopeResponse converts a CommandResponse to a Go string.
 func parseScopeResponse(resp *C.struct_CommandResponse) string {
