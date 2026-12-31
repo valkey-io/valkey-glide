@@ -5,7 +5,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Mapping
 
 import pytest
-from glide_shared.commands.batch import Batch
+from glide_shared.commands.batch import Batch, ClusterBatch
 from glide_shared.commands.bitmap import BitmapIndexType, OffsetOptions
 from glide_shared.commands.command_args import OrderBy
 from glide_shared.commands.core_options import (
@@ -50,6 +50,7 @@ from glide_shared.commands.stream import (
 )
 from glide_shared.constants import TEncodable
 from glide_shared.exceptions import RequestError
+from glide_shared.request_type import RequestType
 from glide_shared.routes import SlotIdRoute, SlotType
 
 from tests.utils.ft_test_helpers import json_groupby_column
@@ -915,6 +916,26 @@ class TestZeroValuedArgsAreForwarded:
             ["key", "0"],
             ["key"],
             ["key", "2"],
+        ]
+
+
+class TestBatchCopyArgs:
+    @pytest.mark.parametrize("batch_type", [Batch, ClusterBatch])
+    @pytest.mark.parametrize(
+        "options, expected",
+        [
+            ({}, []),
+            ({"replace": None}, []),
+            ({"replace": False}, []),
+            ({"replace": True}, ["REPLACE"]),
+            ({"destinationDB": 0, "replace": False}, ["DB", "0"]),
+            ({"destinationDB": 0, "replace": True}, ["DB", "0", "REPLACE"]),
+        ],
+    )
+    def test_replace_is_sent_only_when_true(self, batch_type, options, expected):
+        batch = batch_type(is_atomic=False).copy("source", "destination", **options)
+        assert batch.commands == [
+            (RequestType.Copy, ["source", "destination"] + expected)
         ]
 
 
