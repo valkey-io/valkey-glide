@@ -152,6 +152,18 @@ mod tests {
         assert!(!contents.contains("boo"), "Contents: {contents}");
     }
 
+    #[test]
+    fn log_to_file_gets_log_crate_records() {
+        let identifier = generate_random_string(10);
+        init(Some(glide_logger::Level::Debug), Some(identifier.as_str()));
+        tracing_log::log::warn!(target: "glide_logger", "{identifier} - from the log crate");
+        let contents = get_file_contents(identifier.as_str());
+        assert!(
+            contents.contains("from the log crate"),
+            "Contents: {contents}"
+        );
+    }
+
     fn clean() -> Result<(), std::io::Error> {
         remove_dir_all(FILE_DIRECTORY)
     }
