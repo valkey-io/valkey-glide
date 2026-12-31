@@ -2561,7 +2561,9 @@ mod standalone_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
-    fn test_tls_connection_with_multiple_root_certs_first_invalid() {
+    fn test_tls_connection_with_multiple_root_certs_first_invalid(
+        #[values(true, false)] first_ends_with_newline: bool,
+    ) {
         block_on_all(async move {
             // Create server with valid certificates
             let server_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
@@ -2571,7 +2573,10 @@ mod standalone_client_tests {
             // Create invalid CA certificate
             let invalid_tempdir = tempfile::tempdir().expect("Failed to create temp dir");
             let invalid_tls_paths = build_tls_file_paths(&invalid_tempdir);
-            let invalid_ca_cert_bytes = invalid_tls_paths.read_ca_cert_as_bytes();
+            let mut invalid_ca_cert_bytes = invalid_tls_paths.read_ca_cert_as_bytes();
+            if !first_ends_with_newline {
+                assert_eq!(invalid_ca_cert_bytes.pop(), Some(b'\n'));
+            }
 
             let server = RedisServer::new_with_tls(true, Some(server_tls_paths));
 
