@@ -850,6 +850,15 @@ pub(crate) fn create_rustls_config(
     CRYPTO_PROVIDER.get_or_init(|| {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
+    // Name the provider explicitly (rustls 0.23.49 deprecates the implicit-provider
+    // builders). This is the process default installed above, or the one the
+    // application installed first, so behaviour matches `ClientConfig::builder()`.
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| tls_config_error("Failed to configure TLS protocol versions", err))?;
 
     use crate::tls::ClientTlsParams;
     use rustls_platform_verifier::BuilderVerifierExt;
@@ -863,7 +872,7 @@ pub(crate) fn create_rustls_config(
             // Custom root certificates explicitly provided - use them instead of platform verifier
             // This is for cases where specific certificate validation is required
             let root_cert_store = tls_params.root_cert_store.unwrap();
-            let config = rustls::ClientConfig::builder().with_root_certificates(root_cert_store);
+            let config = builder.with_root_certificates(root_cert_store);
 
             match tls_params.client_tls_params {
                 Some(ClientTlsParams {
@@ -883,7 +892,7 @@ pub(crate) fn create_rustls_config(
         Some(tls_params) => {
             // TLS params provided but no custom root certificates - use platform verifier (recommended)
             // Platform verifier provides live trust information and matches user expectations
-            let config = rustls::ClientConfig::builder()
+            let config = builder
                 .with_platform_verifier()
                 .map_err(|err| {
                     tls_config_error(
@@ -910,7 +919,7 @@ pub(crate) fn create_rustls_config(
         None => {
             // Default case: use platform verifier with no client authentication
             // This is the recommended default configuration for most applications
-            rustls::ClientConfig::builder()
+            builder
                 .with_platform_verifier()
                 .map_err(|err| {
                     tls_config_error(
