@@ -116,17 +116,43 @@ pub enum ReadFrom {
     /// Prefer replicas, falling back to the primary if none are available.
     PreferReplica,
     /// Read from a replica in the given availability zone when possible.
+    ///
+    /// Connecting with an empty or whitespace-only zone fails with
+    /// [`GlideError::Configuration`](crate::GlideError::Configuration).
     AZAffinity(String),
     /// Read from a replica in the given AZ, else the primary in that AZ, else any.
+    ///
+    /// Connecting with an empty or whitespace-only zone fails with
+    /// [`GlideError::Configuration`](crate::GlideError::Configuration).
     AZAffinityReplicasAndPrimary(String),
     /// Spread reads across all nodes (primaries and replicas) in the
     /// given AZ, falling back to all nodes if none in the AZ are available.
+    ///
+    /// Connecting with an empty or whitespace-only zone fails with
+    /// [`GlideError::Configuration`](crate::GlideError::Configuration).
     AZAffinityAllNodes(String),
     /// Spread reads across all nodes.
     AllNodes,
 }
 
 impl ReadFrom {
+    /// Rejects an AZ-affinity strategy whose zone is empty after trimming, since it
+    /// cannot match any node.
+    pub(crate) fn validate(&self) -> crate::ValkeyResult<()> {
+        let (strategy, az) = match self {
+            ReadFrom::AZAffinity(az) => ("AZAffinity", az),
+            ReadFrom::AZAffinityReplicasAndPrimary(az) => ("AZAffinityReplicasAndPrimary", az),
+            ReadFrom::AZAffinityAllNodes(az) => ("AZAffinityAllNodes", az),
+            _ => return Ok(()),
+        };
+        if az.trim().is_empty() {
+            return Err(crate::error::GlideError::Configuration(format!(
+                "client AZ must be set when read_from is ReadFrom::{strategy}"
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn to_core(&self) -> CoreReadFrom {
         match self {
             ReadFrom::Primary => CoreReadFrom::Primary,
