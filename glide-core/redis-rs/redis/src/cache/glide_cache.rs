@@ -9,8 +9,9 @@ use crate::{
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
+    num::NonZeroU32,
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
         Arc, Mutex, RwLock,
     },
     time::{Duration, Instant},
@@ -166,10 +167,13 @@ pub struct CacheEntry {
 
     /// Size of this entry in bytes
     pub size: u64,
+
+    /// The database the value was read from. A lookup in another database misses.
+    pub db: u32,
 }
 
 impl CacheEntry {
-    /// Creates a new cache entry
+    /// Creates a new cache entry for database 0
     pub fn new(
         value: Value,
         key_type: CachedKeyType,
@@ -181,6 +185,7 @@ impl CacheEntry {
             key_type,
             expires_at,
             size,
+            db: 0,
         }
     }
 
@@ -188,6 +193,38 @@ impl CacheEntry {
     #[inline]
     pub fn is_expired(&self) -> bool {
         self.expires_at.is_some_and(|exp| Instant::now() >= exp)
+    }
+}
+
+/// Where a cacheable read runs, taken before the read is routed and carried on its command
+/// (see [`crate::Cmd::set_cache_scope`]). Clients that share a cache can be on different
+/// databases, so a read only matches entries filled in its own database.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheScope {
+    // `db + 1`, so that `Option<CacheScope>` takes 8 bytes and `Cmd` stays small.
+    db_plus_one: NonZeroU32,
+    fill_generation: u32,
+}
+
+impl CacheScope {
+    /// A read in database `db`, taken at [`CacheCore::fill_generation`] `fill_generation`.
+    /// `None` for database `u32::MAX`, which no server has.
+    pub fn new(db: u32, fill_generation: u32) -> Option<Self> {
+        Some(Self {
+            db_plus_one: NonZeroU32::new(db.wrapping_add(1))?,
+            fill_generation,
+        })
+    }
+
+    /// The database the read runs in.
+    pub fn db(&self) -> u32 {
+        self.db_plus_one.get() - 1
+    }
+
+    /// The fill generation when the scope was taken. A read caches nothing if every
+    /// pending fill was cancelled since, because it may now run after a database change.
+    pub fn fill_generation(&self) -> u32 {
+        self.fill_generation
     }
 }
 
@@ -283,9 +320,15 @@ impl CacheCore {
             });
     }
 
-    /// Registers a pending cache fill for `key`.
-    fn begin_cache_fill(&self, key: &[u8]) -> CacheFillToken {
-        self.active_fills.begin(key)
+    /// Registers a pending cache fill for `key` in `scope`, unless every pending fill was
+    /// cancelled after the scope was taken.
+    fn begin_cache_fill(&self, key: &[u8], scope: CacheScope) -> Option<CacheFillToken> {
+        self.active_fills.begin(key, scope)
+    }
+
+    /// Moves on each time every pending fill is cancelled. See [`CacheScope`].
+    pub fn fill_generation(&self) -> u32 {
+        self.active_fills.generation.load(Ordering::Acquire)
     }
 
     /// Cancels fills for a key while the cache store lock is held.
@@ -327,6 +370,7 @@ pub struct CacheFillToken {
     registry: Arc<CacheFillRegistry>,
     key: Vec<u8>,
     id: u64,
+    db: u32,
     active: bool,
 }
 
@@ -352,25 +396,31 @@ impl Drop for CacheFillToken {
 #[derive(Debug, Default)]
 struct CacheFillRegistry {
     next_id: AtomicU64,
+    /// Incremented (wrapping) under the `fills` lock each time every pending fill is
+    /// cancelled.
+    generation: AtomicU32,
     fills: Mutex<HashMap<Vec<u8>, HashSet<u64>>>,
 }
 
 impl CacheFillRegistry {
-    fn begin(self: &Arc<Self>, key: &[u8]) -> CacheFillToken {
+    fn begin(self: &Arc<Self>, key: &[u8], scope: CacheScope) -> Option<CacheFillToken> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let key = key.to_vec();
-        self.fills
-            .lock()
-            .unwrap()
-            .entry(key.clone())
-            .or_default()
-            .insert(id);
-        CacheFillToken {
+        let mut fills = self.fills.lock().unwrap();
+        // Checked under the lock `invalidate_all` holds, so a fill either registers before a
+        // cancel, which then removes it, or sees the cancel here.
+        if self.generation.load(Ordering::Relaxed) != scope.fill_generation() {
+            return None;
+        }
+        fills.entry(key.clone()).or_default().insert(id);
+        drop(fills);
+        Some(CacheFillToken {
             registry: self.clone(),
             key,
             id,
+            db: scope.db(),
             active: true,
-        }
+        })
     }
 
     fn remove(&self, key: &[u8], id: u64) -> bool {
@@ -390,7 +440,9 @@ impl CacheFillRegistry {
     }
 
     fn invalidate_all(&self) {
-        self.fills.lock().unwrap().clear();
+        let mut fills = self.fills.lock().unwrap();
+        fills.clear();
+        self.generation.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -531,6 +583,7 @@ impl<S: EvictionStrategy> GlideCacheImpl<S> {
         store: &mut S,
         key: Vec<u8>,
         key_type: CachedKeyType,
+        db: u32,
         value: Value,
         entry_size: u64,
     ) {
@@ -541,7 +594,10 @@ impl<S: EvictionStrategy> GlideCacheImpl<S> {
         self.evict_until_space_available(store, entry_size);
 
         let expires_at = self.core.compute_expires_at();
-        let entry = CacheEntry::new(value, key_type, expires_at, entry_size);
+        let entry = CacheEntry {
+            db,
+            ..CacheEntry::new(value, key_type, expires_at, entry_size)
+        };
         store.insert(key, entry);
         self.core.charge(entry_size);
 
@@ -584,6 +640,17 @@ pub trait GlideCache: Send + Sync + Debug {
     /// * `expected_type` - The expected type of the cached key
     fn get(&self, key: &[u8], expected_type: CachedKeyType) -> Option<Value>;
 
+    /// [`GlideCache::get`] for an entry filled in database `db`. The default serves only
+    /// database 0, from `get`, so a cache that doesn't track databases never returns a
+    /// value from another one.
+    fn get_in_db(&self, key: &[u8], expected_type: CachedKeyType, db: u32) -> Option<Value> {
+        if db == 0 {
+            self.get(key, expected_type)
+        } else {
+            None
+        }
+    }
+
     /// Inserts or updates a key-value pair in the cache
     ///
     /// If the key already exists, its value is replaced.
@@ -599,6 +666,14 @@ pub trait GlideCache: Send + Sync + Debug {
     /// * `value` - The value to associate with the key
     fn insert(&self, key: Vec<u8>, key_type: CachedKeyType, value: Value);
 
+    /// [`GlideCache::insert`] for a value read in database `db`, replacing the key's entry
+    /// whatever its database. The default caches only database 0, through `insert`.
+    fn insert_in_db(&self, key: Vec<u8>, key_type: CachedKeyType, db: u32, value: Value) {
+        if db == 0 {
+            self.insert(key, key_type, value);
+        }
+    }
+
     /// Inserts a value only when its pending fill has not been invalidated.
     fn insert_if_active_fill(
         &self,
@@ -611,8 +686,9 @@ pub trait GlideCache: Send + Sync + Debug {
         // for custom cache implementations. GlideCacheImpl uses its store lock
         // instead, which also serializes its override with invalidations.
         let _fill_barrier = self.core().lock_fill_barrier();
+        let db = fill.db;
         if fill.take_if_active() {
-            self.insert(key, key_type, value);
+            self.insert_in_db(key, key_type, db, value);
         }
     }
 
@@ -639,6 +715,13 @@ pub trait GlideCache: Send + Sync + Debug {
         let _fill_barrier = self.core().lock_fill_barrier();
         self.core().invalidate_all_cache_fills();
         self.flush_all();
+    }
+
+    /// Cancels every pending fill and keeps the entries. A client calls it before it changes
+    /// database: a read that took its [`CacheScope`] earlier may be sent after the change.
+    fn cancel_pending_fills(&self) {
+        let _fill_barrier = self.core().lock_fill_barrier();
+        self.core().invalidate_all_cache_fills();
     }
 
     // ==================== Metrics ====================
@@ -672,14 +755,16 @@ pub trait GlideCache: Send + Sync + Debug {
     /// Automatically updates hit/miss statistics.
     ///
     /// # Returns
-    /// - `Some(value)` if the command is cacheable and the value is in cache
-    /// - `None` if the command is not cacheable or the value is not in cache
+    /// - `Some(value)` if the command is cacheable, has a [`CacheScope`] and the value is in
+    ///   cache for its database
+    /// - `None` otherwise
     fn get_cached_cmd(&self, cmd: &Cmd) -> Option<Value> {
+        let scope = cmd.cache_scope()?;
         let cmd_name = cmd.command()?;
         let key_type = cacheable_cmd_type(cmd_name.as_ref())?;
         let cmd_key = RoutingInfo::key_for_command(cmd)?;
 
-        let result = self.get(cmd_key, key_type);
+        let result = self.get_in_db(cmd_key, key_type, scope.db());
 
         if result.is_some() {
             self.increment_hit();
@@ -690,13 +775,16 @@ pub trait GlideCache: Send + Sync + Debug {
         result
     }
 
-    /// Caches the result of a cacheable command.
-    /// Only caches if the command is a supported cacheable command.
+    /// Caches the result of a cacheable command in its [`CacheScope`]'s database.
+    /// Only caches if the command is a supported cacheable command with a scope.
     ///
     /// # Arguments
     /// * `cmd` - The command that was executed
     /// * `value` - The value returned by the server
     fn set_cached_cmd(&self, cmd: &Cmd, value: Value) {
+        let Some(scope) = cmd.cache_scope() else {
+            return;
+        };
         let cmd_name = match cmd.command() {
             Some(name) => name,
             None => return,
@@ -708,12 +796,16 @@ pub trait GlideCache: Send + Sync + Debug {
         };
 
         if let Some(cmd_key) = RoutingInfo::key_for_command(cmd) {
-            self.insert(cmd_key.to_vec(), key_type, value);
+            self.insert_in_db(cmd_key.to_vec(), key_type, scope.db(), value);
         }
     }
 
-    /// Retrieves a cached command result and starts a fill only for a cache miss.
+    /// Retrieves a cached command result and starts a fill only for a cache miss. A command
+    /// without a [`CacheScope`] doesn't use the cache.
     fn get_cached_cmd_with_fill(&self, cmd: &Cmd) -> (Option<Value>, Option<CacheFillToken>) {
+        let Some(scope) = cmd.cache_scope() else {
+            return (None, None);
+        };
         let Some(cmd_name) = cmd.command() else {
             return (None, None);
         };
@@ -724,14 +816,14 @@ pub trait GlideCache: Send + Sync + Debug {
             return (None, None);
         };
 
-        match self.get(cmd_key, key_type) {
+        match self.get_in_db(cmd_key, key_type, scope.db()) {
             Some(value) => {
                 self.increment_hit();
                 (Some(value), None)
             }
             None => {
                 self.increment_miss();
-                (None, Some(self.core().begin_cache_fill(cmd_key)))
+                (None, self.core().begin_cache_fill(cmd_key, scope))
             }
         }
     }
@@ -755,9 +847,10 @@ pub trait GlideCache: Send + Sync + Debug {
 pub(crate) trait MGetCacheExt: GlideCache {
     /// Looks up the individual keys of an MGET command in the cache.
     ///
-    /// Returns `None` when `cmd` is not a valid MGET command, leaving the
-    /// caller to execute it unchanged. Metrics are recorded once per key.
+    /// Returns `None` when `cmd` is not a valid MGET command or has no [`CacheScope`],
+    /// leaving the caller to execute it unchanged. Metrics are recorded once per key.
     fn get_cached_mget(&self, cmd: &Cmd) -> Option<MGetCacheLookup> {
+        let scope = cmd.cache_scope()?;
         let mut args = cmd.args_iter();
         match args.next()? {
             Arg::Simple(command) if command.eq_ignore_ascii_case(b"MGET") => {}
@@ -776,7 +869,7 @@ pub(crate) trait MGetCacheExt: GlideCache {
 
         let mut lookup = MGetCacheLookup::with_capacity(keys.len());
         for key in keys {
-            match self.get(key, CachedKeyType::String) {
+            match self.get_in_db(key, CachedKeyType::String, scope.db()) {
                 Some(value) => {
                     self.increment_hit();
                     // Preserve this hit for the current MGET; a later invalidation affects only subsequent requests.
@@ -784,7 +877,7 @@ pub(crate) trait MGetCacheExt: GlideCache {
                 }
                 None => {
                     self.increment_miss();
-                    lookup.push_miss(key.to_vec(), self.core().begin_cache_fill(key));
+                    lookup.push_miss(key.to_vec(), self.core().begin_cache_fill(key, scope));
                 }
             }
         }
@@ -816,7 +909,7 @@ pub(crate) trait MGetCacheExt: GlideCache {
 
         let missing_keys = std::mem::take(&mut lookup.missing_keys);
         for ((index, key, fill), value) in missing_keys.into_iter().zip(miss_values) {
-            if value != Value::Nil {
+            if let (Some(fill), false) = (fill, value == Value::Nil) {
                 self.insert_if_active_fill(key, CachedKeyType::String, value.clone(), fill);
             }
             lookup.values[index] = Some(value);
@@ -831,7 +924,7 @@ impl<T: GlideCache + ?Sized> MGetCacheExt for T {}
 /// Cached MGET values and the original positions of keys that were not cached.
 pub(crate) struct MGetCacheLookup {
     values: Vec<Option<Value>>,
-    missing_keys: Vec<(usize, Vec<u8>, CacheFillToken)>,
+    missing_keys: Vec<(usize, Vec<u8>, Option<CacheFillToken>)>,
 }
 
 impl MGetCacheLookup {
@@ -846,7 +939,7 @@ impl MGetCacheLookup {
         self.values.push(Some(value));
     }
 
-    fn push_miss(&mut self, key: Vec<u8>, fill: CacheFillToken) {
+    fn push_miss(&mut self, key: Vec<u8>, fill: Option<CacheFillToken>) {
         self.missing_keys.push((self.values.len(), key, fill));
         self.values.push(None);
     }
@@ -882,6 +975,10 @@ impl<S: EvictionStrategy + 'static> GlideCache for GlideCacheImpl<S> {
     }
 
     fn get(&self, key: &[u8], expected_type: CachedKeyType) -> Option<Value> {
+        self.get_in_db(key, expected_type, 0)
+    }
+
+    fn get_in_db(&self, key: &[u8], expected_type: CachedKeyType, db: u32) -> Option<Value> {
         // Fast path: read lock for peek + clone (concurrent readers allowed)
         let value = {
             let store = self.store.read().unwrap();
@@ -908,6 +1005,10 @@ impl<S: EvictionStrategy + 'static> GlideCache for GlideCacheImpl<S> {
                 );
                 return None;
             }
+            // Filled in another database by a client that shares the cache.
+            if entry.db != db {
+                return None;
+            }
             entry.value.clone()
             // Read lock dropped here
         };
@@ -922,6 +1023,10 @@ impl<S: EvictionStrategy + 'static> GlideCache for GlideCacheImpl<S> {
     }
 
     fn insert(&self, key: Vec<u8>, key_type: CachedKeyType, value: Value) {
+        self.insert_in_db(key, key_type, 0, value);
+    }
+
+    fn insert_in_db(&self, key: Vec<u8>, key_type: CachedKeyType, db: u32, value: Value) {
         // Cached values outlive the request; deep-copy so they don't pin the
         // connection read buffers their BulkStrings were zero-copy sliced from.
         let value = value.detach_buffers();
@@ -938,7 +1043,7 @@ impl<S: EvictionStrategy + 'static> GlideCache for GlideCacheImpl<S> {
 
         let mut store = self.store.write().unwrap();
 
-        self.insert_with_lock(&mut store, key, key_type, value, entry_size);
+        self.insert_with_lock(&mut store, key, key_type, db, value, entry_size);
     }
 
     fn insert_if_active_fill(
@@ -963,10 +1068,11 @@ impl<S: EvictionStrategy + 'static> GlideCache for GlideCacheImpl<S> {
         }
 
         let mut store = self.store.write().unwrap();
+        let db = fill.db;
         if !fill.take_if_active() {
             return;
         }
-        self.insert_with_lock(&mut store, key, key_type, value, entry_size);
+        self.insert_with_lock(&mut store, key, key_type, db, value, entry_size);
     }
 
     fn invalidate(&self, key: &[u8]) {
@@ -1102,6 +1208,20 @@ mod tests {
         thread,
     };
 
+    /// A command reading database 0 through `cache`, as glide-core sends it.
+    fn in_db0(args: &[&str], cache: &dyn GlideCache) -> Cmd {
+        let mut cmd = Cmd::new();
+        for arg in args {
+            cmd.arg(*arg);
+        }
+        cmd.set_cache_scope(Some(db0(cache)));
+        cmd
+    }
+
+    fn db0(cache: &dyn GlideCache) -> CacheScope {
+        CacheScope::new(0, cache.core().fill_generation()).unwrap()
+    }
+
     fn test_cache() -> std::sync::Arc<dyn GlideCache> {
         crate::cache::lru_cache::new_lru_cache(CacheConfig {
             max_memory_bytes: 10_000,
@@ -1211,8 +1331,7 @@ mod tests {
             Value::BulkString(b"cached value".to_vec().into()),
         );
 
-        let mut cmd = Cmd::new();
-        cmd.arg("MGET").arg("cached").arg("missing").arg("cached");
+        let cmd = in_db0(&["MGET", "cached", "missing", "cached"], &*cache);
         let lookup = cache.get_cached_mget(&cmd).unwrap();
         assert_eq!(lookup.missing_count(), 1);
 
@@ -1243,8 +1362,7 @@ mod tests {
     #[test]
     fn test_mget_does_not_cache_nil_misses() {
         let cache = test_cache();
-        let mut cmd = Cmd::new();
-        cmd.arg("MGET").arg("missing");
+        let cmd = in_db0(&["MGET", "missing"], &*cache);
 
         let lookup = cache.get_cached_mget(&cmd).unwrap();
         let result = cache
@@ -1261,8 +1379,7 @@ mod tests {
     #[test]
     fn test_mget_invalidation_cancels_only_the_matching_fill() {
         let cache = test_cache();
-        let mut cmd = Cmd::new();
-        cmd.arg("MGET").arg("first").arg("second");
+        let cmd = in_db0(&["MGET", "first", "second"], &*cache);
 
         let lookup = cache.get_cached_mget(&cmd).unwrap();
         cache.invalidate(b"first");
@@ -1286,8 +1403,7 @@ mod tests {
     #[test]
     fn test_server_assisted_invalidation_blocks_default_fill_reinsertion() {
         let cache = std::sync::Arc::new(ExternalCache::new());
-        let mut cmd = Cmd::new();
-        cmd.arg("MGET").arg("key");
+        let cmd = in_db0(&["MGET", "key"], &*cache);
         let lookup = cache.get_cached_mget(&cmd).unwrap();
 
         let fill_cache = cache.clone();
@@ -1316,8 +1432,7 @@ mod tests {
     #[test]
     fn test_server_assisted_flush_blocks_default_fill_reinsertion() {
         let cache = std::sync::Arc::new(ExternalCache::new());
-        let mut cmd = Cmd::new();
-        cmd.arg("MGET").arg("key");
+        let cmd = in_db0(&["MGET", "key"], &*cache);
         let lookup = cache.get_cached_mget(&cmd).unwrap();
 
         let fill_cache = cache.clone();
@@ -1346,7 +1461,7 @@ mod tests {
     #[test]
     fn test_dropped_cache_fill_releases_pending_state() {
         let cache = test_cache();
-        let fill = cache.core().begin_cache_fill(b"key");
+        let fill = cache.core().begin_cache_fill(b"key", db0(&*cache));
         assert_eq!(cache.core().active_fills.fills.lock().unwrap().len(), 1);
 
         drop(fill);
@@ -1357,7 +1472,7 @@ mod tests {
     #[test]
     fn test_flush_all_cancels_pending_cache_fills() {
         let cache = test_cache();
-        let fill = cache.core().begin_cache_fill(b"key");
+        let fill = cache.core().begin_cache_fill(b"key", db0(&*cache)).unwrap();
 
         cache.flush_all();
         cache.insert_if_active_fill(
@@ -1371,10 +1486,28 @@ mod tests {
     }
 
     #[test]
+    fn test_read_scoped_before_pending_fills_are_cancelled_caches_nothing() {
+        let cache = test_cache();
+        let get = in_db0(&["GET", "key"], &*cache);
+        let mget = in_db0(&["MGET", "key"], &*cache);
+
+        cache.cancel_pending_fills();
+
+        assert!(cache.get_cached_cmd_with_fill(&get).1.is_none());
+        let lookup = cache.get_cached_mget(&mget).unwrap();
+        cache
+            .complete_cached_mget(
+                lookup,
+                Value::Array(vec![Value::BulkString(b"value".to_vec().into())]),
+            )
+            .unwrap();
+        assert_eq!(cache.entry_count(), 0);
+    }
+
+    #[test]
     fn test_mget_rejects_response_length_mismatch() {
         let cache = test_cache();
-        let mut cmd = Cmd::new();
-        cmd.arg("MGET").arg("first").arg("second");
+        let cmd = in_db0(&["MGET", "first", "second"], &*cache);
         let lookup = cache.get_cached_mget(&cmd).unwrap();
 
         let error = cache

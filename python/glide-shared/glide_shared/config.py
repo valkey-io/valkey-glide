@@ -1173,7 +1173,6 @@ class BaseClientConfiguration:
 
             - Clients with different ``ClientSideCache`` instances will have separate caches,
               even if the configurations are identical.
-            - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
 
         address_resolver (Optional[AddressResolver]): Optional callback for resolving server addresses
@@ -1567,7 +1566,6 @@ class GlideClientConfiguration(BaseClientConfiguration):
 
             - Clients with different ``ClientSideCache`` instances will have separate caches,
               even if the configurations are identical.
-            - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
         node_discovery_mode (NodeDiscoveryMode): Controls how the client discovers node roles
             and topology in standalone mode. If not set, `STANDARD` will be used.
@@ -1837,7 +1835,6 @@ class GlideClusterClientConfiguration(BaseClientConfiguration):
 
             - Clients with different ``ClientSideCache`` instances will have separate caches,
               even if the configurations are identical.
-            - Clients using different DBs cannot share the same cache.
             - Clients using different ACL users cannot share the same cache.
         search_coordinator (Optional[bool]): Opt-in routing mode for the valkey-search commands `FT.SEARCH`,
             `FT.AGGREGATE` and `FT.PROFILE`. Cluster mode only.

@@ -2097,15 +2097,15 @@ pub(crate) mod test_cache {
         });
     }
 
-    /// The cache is keyed by key name only, so a cached read must not survive a database
-    /// change: after it, `GET` returns the value the key has in the new database.
+    /// A value cached in one database must not answer a read in another: after a database
+    /// change, `GET` returns the value the key has in the new database.
     #[rstest]
     #[case::select("SELECT")]
     #[case::select_in_batch("MULTI SELECT")]
     #[case::reset("RESET")]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_cache_flushed_when_database_changes(#[case] change: &str) {
+    fn test_cached_get_reads_the_new_database_after_a_database_change(#[case] change: &str) {
         block_on_all(async move {
             // The cached client starts on db 1 and every change moves it to db 0
             // (RESET always returns to db 0).
@@ -2117,7 +2117,7 @@ pub(crate) mod test_cache {
                     client_side_cache: Some(ClientSideCache {
                         cache_id: format!("db_change_{change}").into(),
                         max_cache_kb: 1024,
-                        // No TTL: only a flush can remove the entry.
+                        // No TTL, so the entry outlives the change.
                         entry_ttl_ms: 0,
                         ..Default::default()
                     }),
@@ -2174,6 +2174,170 @@ pub(crate) mod test_cache {
                     .unwrap(),
                 Value::BulkString(b"db0".to_vec().into()),
                 "GET after {change} must read db 0, not the entry cached in db 1"
+            );
+        });
+    }
+
+    /// Clients that share a cache, such as the clients of a pool, can be on different
+    /// databases: a read must not return the value another client cached in another one.
+    #[rstest]
+    #[case::get("GET", false, 5, 0)]
+    #[case::get_server_assisted("GET", true, 5, 0)]
+    #[case::mget("MGET", false, 5, 0)]
+    #[case::peek("peek", false, 0, 5)]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_shared_cache_misses_values_cached_in_another_database(
+        #[case] read: &str,
+        #[case] server_assisted: bool,
+        #[case] fill_db: u32,
+        #[case] read_db: u32,
+    ) {
+        block_on_all(async move {
+            let cache_id = format!("shared_db_{read}_{server_assisted}");
+            let configuration = || TestConfiguration {
+                shared_server: true,
+                protocol: ProtocolVersion::RESP3,
+                client_side_cache: Some(ClientSideCache {
+                    server_assisted,
+                    ..peek_cache(&cache_id)
+                }),
+                ..Default::default()
+            };
+            let mut filler = setup_test_basics(false, configuration()).await;
+            let mut reader = create_client(&filler.server, configuration()).await;
+            for (client, db) in [(&mut filler.client, fill_db), (&mut reader, read_db)] {
+                client
+                    .send_command(redis::cmd("SELECT").arg(db), None)
+                    .await
+                    .unwrap();
+            }
+
+            let key = format!("shared-db:{}", generate_random_string(10));
+            reader
+                .send_command(redis::cmd("SET").arg(&key).arg("read db"), None)
+                .await
+                .unwrap();
+            set_and_fill(&mut filler.client, &key, "fill db").await;
+
+            let expected = Value::BulkString(b"read db".to_vec().into());
+            match read {
+                "GET" => assert_eq!(
+                    reader
+                        .send_command(redis::cmd("GET").arg(&key), None)
+                        .await
+                        .unwrap(),
+                    expected
+                ),
+                "MGET" => assert_eq!(
+                    reader
+                        .send_command(redis::cmd("MGET").arg(&key), None)
+                        .await
+                        .unwrap(),
+                    Value::Array(vec![expected])
+                ),
+                "peek" => assert_eq!(reader.peek_cached_string(key.as_bytes()), None),
+                other => unreachable!("unknown read {other}"),
+            }
+        });
+    }
+
+    /// A read sent while its client's `SELECT` or `RESET` waits for the server runs in the
+    /// new database before the client records the change, so it must not fill the cache.
+    #[rstest]
+    #[case::select("SELECT")]
+    #[case::select_in_transaction("MULTI SELECT")]
+    #[case::select_in_batch("batch SELECT")]
+    #[case::reset("RESET")]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_read_sent_during_select_is_not_cached(#[case] change: &str) {
+        block_on_all(async move {
+            // Its own server: CLIENT PAUSE below would stall every client of a shared one.
+            let mut test_basics = setup_test_basics(
+                false,
+                TestConfiguration {
+                    shared_server: false,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let cache = peek_cache(&format!("select_race_cache:{}", generate_random_string(10)));
+            let configuration = || TestConfiguration {
+                // The racing commands wait out the pause, so they need a longer timeout.
+                request_timeout: Some(5_000),
+                client_side_cache: Some(cache.clone()),
+                ..Default::default()
+            };
+            let mut racer = create_client(&test_basics.server, configuration()).await;
+            let mut reader = create_client(&test_basics.server, configuration()).await;
+            // RESET always moves to db 0, so its racer starts on db 5.
+            let (from_db, to_db) = if change == "RESET" { (5, 0) } else { (0, 5) };
+            let value = |db: u32| Value::BulkString(format!("db{db}").into_bytes().into());
+
+            let key = format!("select-race:{}", generate_random_string(10));
+            for (client, db) in [(&mut reader, from_db), (&mut racer, to_db)] {
+                client
+                    .send_command(redis::cmd("SELECT").arg(db), None)
+                    .await
+                    .unwrap();
+                client
+                    .send_command(redis::cmd("SET").arg(&key).arg(format!("db{db}")), None)
+                    .await
+                    .unwrap();
+            }
+            racer
+                .send_command(redis::cmd("SELECT").arg(from_db), None)
+                .await
+                .unwrap();
+
+            // Hold the server so the change is still in flight when the GET is sent.
+            test_basics
+                .client
+                .send_command(redis::cmd("CLIENT").arg("PAUSE").arg(300), None)
+                .await
+                .unwrap();
+            let mut selecting = racer.clone();
+            let mut change_cmd = match change {
+                "RESET" => redis::cmd("RESET"),
+                _ => redis::cmd("SELECT").arg(to_db).clone(),
+            };
+            let mut batch = redis::pipe();
+            if change == "MULTI SELECT" {
+                batch.atomic();
+            }
+            batch.cmd("SELECT").arg(to_db);
+            let mut select: redis::RedisFuture<'_, Value> = match change {
+                "SELECT" | "RESET" => Box::pin(selecting.send_command(&mut change_cmd, None)),
+                "MULTI SELECT" => selecting.send_transaction(&batch, None, None, true),
+                "batch SELECT" => selecting.send_pipeline(
+                    &batch,
+                    None,
+                    true,
+                    None,
+                    redis::PipelineRetryStrategy::default(),
+                ),
+                other => unreachable!("unknown database change {other}"),
+            };
+            // One poll sends the change: nothing before the reply waits.
+            assert!(futures::poll!(select.as_mut()).is_pending());
+            let racing_get = racer
+                .send_command(redis::cmd("GET").arg(&key), None)
+                .await
+                .unwrap();
+            select.await.unwrap();
+            assert_eq!(
+                racing_get,
+                value(to_db),
+                "the GET must run after the change"
+            );
+
+            assert_eq!(
+                reader
+                    .send_command(redis::cmd("GET").arg(&key), None)
+                    .await
+                    .unwrap(),
+                value(from_db)
             );
         });
     }

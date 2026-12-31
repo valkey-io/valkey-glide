@@ -11,7 +11,10 @@ use std::{borrow::Borrow, fmt, io};
 
 use crate::pipeline::Pipeline;
 use crate::types::{from_owned_redis_value, FromRedisValue, RedisResult, RedisWrite, ToRedisArgs};
-use crate::{cache::glide_cache::CachedKeyType, connection::ConnectionLike};
+use crate::{
+    cache::glide_cache::{CacheScope, CachedKeyType},
+    connection::ConnectionLike,
+};
 use glide_telemetry::GlideSpan;
 
 /// An argument to a redis command
@@ -71,9 +74,13 @@ pub struct Cmd {
     /// Per-command response timeout. When set, overrides the connection-level
     /// response_timeout for this specific command. Used to propagate the
     /// caller's request_timeout into the multiplexed connection layer.
-    response_timeout: Option<std::time::Duration>,
+    /// Nanoseconds, `NO_RESPONSE_TIMEOUT` for none: half the size of an
+    /// `Option<Duration>`, which keeps room for `cache_scope`.
+    response_timeout_nanos: u64,
     /// See [`Cmd::set_allow_partial_results`].
     allow_partial_results: bool,
+    /// See [`Cmd::set_cache_scope`].
+    cache_scope: Option<CacheScope>,
     /// Inflight slot tracker. When set, the slot is released when the last
     /// clone of this Cmd (or its Arc) is dropped. Used to decouple user-facing
     /// timeout from internal pipeline cleanup.
@@ -101,8 +108,9 @@ impl Clone for Cmd {
             asking: self.asking,
             is_blocking: self.is_blocking,
             is_typed_graph_call: self.is_typed_graph_call,
-            response_timeout: self.response_timeout,
+            response_timeout_nanos: self.response_timeout_nanos,
             allow_partial_results: self.allow_partial_results,
+            cache_scope: self.cache_scope,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: self.inflight_tracker.clone(),
             // Reset watchdog fields — each clone is a fresh command attempt
@@ -111,6 +119,9 @@ impl Clone for Cmd {
         }
     }
 }
+
+/// `Cmd::response_timeout_nanos` when the command has no response timeout of its own.
+const NO_RESPONSE_TIMEOUT: u64 = u64::MAX;
 
 /// The PING command used to fence other commands for ordering guarantees
 const FENCE_COMMAND: &[u8] = b"*1\r\n$4\r\nPING\r\n";
@@ -568,8 +579,9 @@ impl Cmd {
             asking: false,
             is_blocking: false,
             is_typed_graph_call: false,
-            response_timeout: None,
+            response_timeout_nanos: NO_RESPONSE_TIMEOUT,
             allow_partial_results: false,
+            cache_scope: None,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: None,
             watchdog_phase: AtomicU8::new(PHASE_QUEUED),
@@ -589,8 +601,9 @@ impl Cmd {
             asking: false,
             is_blocking: false,
             is_typed_graph_call: false,
-            response_timeout: None,
+            response_timeout_nanos: NO_RESPONSE_TIMEOUT,
             allow_partial_results: false,
+            cache_scope: None,
             #[cfg(feature = "cluster-async")]
             inflight_tracker: None,
             watchdog_phase: AtomicU8::new(PHASE_QUEUED),
@@ -1042,13 +1055,34 @@ impl Cmd {
     /// Set a per-command response timeout that overrides the connection default.
     #[inline]
     pub fn set_response_timeout(&mut self, timeout: Option<std::time::Duration>) {
-        self.response_timeout = timeout;
+        // A timeout past `u64::MAX - 1` ns (584 years) is kept as that.
+        self.response_timeout_nanos = timeout.map_or(NO_RESPONSE_TIMEOUT, |timeout| {
+            u64::try_from(timeout.as_nanos()).map_or(NO_RESPONSE_TIMEOUT - 1, |nanos| {
+                nanos.min(NO_RESPONSE_TIMEOUT - 1)
+            })
+        });
     }
 
     /// Get the per-command response timeout, if set.
     #[inline]
     pub fn response_timeout(&self) -> Option<std::time::Duration> {
-        self.response_timeout
+        (self.response_timeout_nanos != NO_RESPONSE_TIMEOUT)
+            .then(|| std::time::Duration::from_nanos(self.response_timeout_nanos))
+    }
+
+    /// Sets the database a cacheable read runs in, taken before the command is routed. A
+    /// connection uses its client-side cache only for a command with a scope; `None` sends
+    /// the command to the server and caches nothing.
+    #[inline]
+    pub fn set_cache_scope(&mut self, scope: Option<CacheScope>) -> &mut Cmd {
+        self.cache_scope = scope;
+        self
+    }
+
+    /// The scope set by [`Cmd::set_cache_scope`], if any.
+    #[inline]
+    pub fn cache_scope(&self) -> Option<CacheScope> {
+        self.cache_scope
     }
 
     /// Return one entry per target node instead of failing on the first node

@@ -4301,6 +4301,8 @@ where
                         if let Some(tracker) = cmd.inflight_tracker() {
                             new_cmd.set_inflight_tracker(tracker.clone());
                         }
+                        // A part of an MGET uses the client-side cache as the command would.
+                        new_cmd.set_cache_scope(cmd.cache_scope());
                         Ok((
                             Arc::new(new_cmd),
                             (address, InternalSingleNodeRouting::SpecificNode(*route)),
