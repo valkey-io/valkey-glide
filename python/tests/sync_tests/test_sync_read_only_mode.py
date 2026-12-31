@@ -287,7 +287,7 @@ class TestSyncReadOnlyMode:
     def test_sync_read_only_mode_blocks_write_in_scope(
         self, request, cluster_mode: bool
     ):
-        """Test that a write on a read-only client's scope raises RuntimeError."""
+        """Test that a write on a read-only client's scope raises RequestError."""
         client = create_sync_client(
             request,
             cluster_mode,
@@ -299,7 +299,7 @@ class TestSyncReadOnlyMode:
 
         try:
             with client.scoped_connection() as scope:
-                with pytest.raises(RuntimeError) as exc_info:
+                with pytest.raises(RequestError) as exc_info:
                     scope.set(key, "value")
                 assert (
                     "write commands are not allowed in read-only mode"
