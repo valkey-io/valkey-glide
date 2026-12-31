@@ -38,9 +38,9 @@ DELIVERY_POLL_INTERVAL = 0.01
 # Substring identifying the cluster recovery rejection. While a cluster client
 # reconnects to its initial nodes, or with its recovery queue full, redis-rs
 # fails requests with ErrorKind::ConnectionInRecovery / "Connection in recovery"
-# (cluster_async/mod.rs), which reaches Python as a ConnectionError. Inside a
-# cluster batch the kind is lost and it arrives as a plain RequestError, so it
-# is also matched by message.
+# (cluster_async/mod.rs), which reaches Python as a ConnectionError. When the
+# rejection hits one node's part of a cluster batch, the kind is lost and it
+# arrives as a plain RequestError, so it is also matched by message.
 _RECONNECT_REJECTION_MARKER = "connection in recovery"
 
 
@@ -57,7 +57,8 @@ def is_reconnect_in_progress_error(error: BaseException) -> bool:
       dispatched.
     * "Connection in recovery": the cluster client rejected the command
       outright while reconnecting to its initial nodes or with its recovery
-      queue full (a ``ConnectionError``, or a ``RequestError`` inside a batch).
+      queue full (a ``ConnectionError``, or a ``RequestError`` for one node's
+      part of a batch).
 
     Everything else returns False so the caller re-raises it. That keeps a real
     failure (NOPERM, CROSSSLOT, a closed client) loud instead of letting a retry
