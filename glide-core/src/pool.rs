@@ -6112,19 +6112,13 @@ mod client_pool_tests {
             .build()
             .unwrap();
 
-        // Bind then drop: nothing listens on this port, so the lazy client's
-        // first command (the reset's DISCARD) fails with a connect error.
-        let dead_port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-
         rt.block_on(async {
             let pool_arc = Arc::new(PoolMutex::new(
                 ClientPool::new(test_pool_config(Duration::from_millis(500))).unwrap(),
             ));
-            let client = lazy_client_to(dead_port).await;
+            // Nothing listens on port 1, so the lazy client's first command (the
+            // reset's DISCARD) fails with a connect error.
+            let client = lazy_client_to(1).await;
             // Dirty, so the reset sends DISCARD to the dead port.
             client.set_multi_sent_for_test(true);
             let client_id = {
@@ -6280,14 +6274,10 @@ mod client_pool_tests {
     #[test]
     fn discard_fails_every_clone_without_sending() {
         let rt = tokio::runtime::Runtime::new().unwrap();
-        let dead_port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         rt.block_on(async {
             let mut pool = ClientPool::new(test_pool_config(Duration::from_secs(5))).unwrap();
-            let client = lazy_client_to(dead_port).await;
+            // Nothing listens on port 1.
+            let client = lazy_client_to(1).await;
             let mut borrower = client.clone();
             let client_id = pool.add_client(client);
             let lease = pool.try_acquire_lease() as u64;

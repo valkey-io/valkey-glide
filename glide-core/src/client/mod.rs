@@ -6671,17 +6671,15 @@ mod tests {
         use std::sync::atomic::AtomicU64;
         use tokio::sync::RwLock;
 
-        // A port nothing listens on, so connecting always fails (6379 may be taken).
-        let dead_port = std::net::TcpListener::bind("127.0.0.1:0")
-            .and_then(|listener| listener.local_addr())
-            .map(|addr| addr.port())
-            .expect("bind a free port");
         let config = ConnectionRequest {
             database_id: 0,
             cluster_mode_enabled: false,
             addresses: vec![NodeAddress {
                 host: "127.0.0.1".to_string(),
-                port: dead_port,
+                // Nothing listens on port 1, so connecting always fails. A free port from
+                // bind(0) could be taken by a test server running in parallel; bind(0) and
+                // the test port helpers never hand out port 1.
+                port: 1,
                 unix_socket_path: None,
             }],
             lazy_connect: true,
@@ -8438,13 +8436,13 @@ mod tests {
         );
     }
 
-    /// A background-connecting request to a port nothing listens on.
+    /// A background-connecting request to a port nothing listens on (port 1, see
+    /// `create_test_client`).
     fn refused_background_request() -> ConnectionRequest {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         ConnectionRequest {
             addresses: vec![NodeAddress {
                 host: "127.0.0.1".to_string(),
-                port: listener.local_addr().unwrap().port(),
+                port: 1,
                 unix_socket_path: None,
             }],
             connect_in_background: true,
