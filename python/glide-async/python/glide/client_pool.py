@@ -31,7 +31,6 @@ from .glide_client import (
     BaseClient,
     GlideClient,
     GlideClusterClient,
-    _async_pipe_lock,
     _client_registry,
 )
 
@@ -159,7 +158,8 @@ class AsyncClientPool:
         # write responses to the pipe (not the callback path).
         import glide.glide_client as _gc
 
-        with _async_pipe_lock:
+        # Read through the module: a forked child replaces the lock.
+        with _gc._async_pipe_lock:
             _gc._detect_fork_and_reset()
             current_pid = os.getpid()
 
