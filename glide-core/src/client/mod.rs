@@ -2124,7 +2124,9 @@ impl Client {
     ///   replicas) that one node rejected or failed on may have run on the
     ///   others, so every node selects the recorded database again. That costs
     ///   one round trip, also when every node rejected it (`SELECT 99`), where a
-    ///   reconnect would replace every connection.
+    ///   reconnect would replace every connection. Not while a raw `MULTI` is
+    ///   open: the node holding it would queue the resync in the caller's
+    ///   transaction, so the nodes stay where the failed `SELECT` left them.
     ///
     /// Any other error left the state as recorded: the one node it went to
     /// rejected it, or its connection dropped, and a reconnect restores the
@@ -2140,7 +2142,12 @@ impl Client {
             self.reconnect_to_recorded_state(true).await;
             return;
         }
-        if !self.is_select_command(cmd) || single_node || !self.sends_to_several_nodes().await {
+        // A raw `MULTI` would queue the resync in its transaction.
+        if !self.is_select_command(cmd)
+            || single_node
+            || self.multi_active.load(Ordering::Acquire)
+            || !self.sends_to_several_nodes().await
+        {
             return;
         }
         let mut select = redis::cmd("SELECT");

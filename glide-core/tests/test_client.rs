@@ -788,6 +788,67 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A raw `MULTI` on a cluster client is open on one node, which only queues
+    /// a `SELECT` sent to every node. When another node rejects that `SELECT`,
+    /// the client adds nothing to the transaction: `EXEC` returns the one reply
+    /// of the one `SELECT` queued.
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_cluster_select_rejected_in_a_raw_multi_adds_nothing_to_it() {
+        block_on_all(async move {
+            let mut version_check = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if !version_greater_or_equal(&mut version_check.client, "9.0.0").await {
+                return;
+            }
+            let test_basics = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    database_id: 3,
+                    ..Default::default()
+                },
+            )
+            .await;
+            let mut client = test_basics.client.clone();
+            let on_slot = |slot| {
+                Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                    Route::new(slot, SlotAddr::Master),
+                )))
+            };
+            let mut acl = cmd("ACL");
+            acl.arg(SELECT_3_ONLY);
+            client.send_command(&mut acl, on_slot(16000)).await.unwrap();
+            client
+                .send_command(&mut cmd("MULTI"), on_slot(0))
+                .await
+                .unwrap();
+            let result = client.send_command(cmd("SELECT").arg(5), None).await;
+            // Before any assertion, so the shared cluster gets its ACL back.
+            let mut restore = cmd("ACL");
+            restore.arg(&["SETUSER", "default", "+select"]);
+            client
+                .send_command(&mut restore, on_slot(16000))
+                .await
+                .unwrap();
+            assert!(
+                result
+                    .as_ref()
+                    .is_err_and(|e| e.kind() == redis::ErrorKind::PermissionDenied),
+                "{result:?}"
+            );
+            let exec = client.send_command(&mut cmd("EXEC"), on_slot(0)).await;
+            assert_eq!(exec, Ok(Value::Array(vec![Value::Okay])));
+        });
+    }
+
     /// Why a failed connection-state command is known not to have run.
     #[derive(Clone, Copy, Debug)]
     enum ChangeNotRun {
