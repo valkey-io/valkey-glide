@@ -2258,6 +2258,27 @@ func (suite *GlideTestSuite) TestFunctionStatsWithoutRoute() {
 	}
 }
 
+// A non-atomic cluster batch without a route sends FUNCTION STATS to every node, so it returns the same
+// map of node addresses to stats as the direct call.
+func (suite *GlideTestSuite) TestFunctionStatsInUnroutedBatch() {
+	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
+
+	client := suite.defaultClusterClient()
+
+	stats, err := client.FunctionStats(context.Background())
+	suite.NoError(err)
+
+	batchResult, err := client.Exec(context.Background(), *pipeline.NewClusterBatch(false).FunctionStats(), true)
+	suite.NoError(err)
+	suite.Require().IsType(map[string]models.FunctionStatsResult{}, batchResult[0])
+	batchStats := batchResult[0].(map[string]models.FunctionStatsResult)
+	suite.NotEmpty(batchStats)
+	for _, nodeStats := range batchStats {
+		suite.Contains(nodeStats.Engines, "LUA")
+	}
+	suite.Equal(stats, batchStats)
+}
+
 func (suite *GlideTestSuite) TestFunctionStatsWithRoute() {
 	suite.SkipIfServerVersionLowerThan("7.0.0", suite.T())
 
@@ -2285,11 +2306,10 @@ func (suite *GlideTestSuite) TestFunctionStatsWithRoute() {
 	// Check stats with single node route
 	stats, err := client.FunctionStatsWithRoute(context.Background(), route)
 	suite.NoError(err)
-	for _, nodeStats := range stats.MultiValue() {
-		assert.Empty(t, nodeStats.RunningScript.Name)
-		assert.Equal(t, int64(1), nodeStats.Engines["LUA"].FunctionCount)
-		assert.Equal(t, int64(1), nodeStats.Engines["LUA"].LibraryCount)
-	}
+	suite.True(stats.IsSingleValue())
+	assert.Empty(t, stats.SingleValue().RunningScript.Name)
+	assert.Equal(t, int64(1), stats.SingleValue().Engines["LUA"].FunctionCount)
+	assert.Equal(t, int64(1), stats.SingleValue().Engines["LUA"].LibraryCount)
 
 	// Load second function with multiple functions
 	libName2 := libName + "_2"
@@ -2305,11 +2325,10 @@ func (suite *GlideTestSuite) TestFunctionStatsWithRoute() {
 	// Check stats after loading second function
 	stats, err = client.FunctionStatsWithRoute(context.Background(), route)
 	suite.NoError(err)
-	for _, nodeStats := range stats.MultiValue() {
-		assert.Empty(t, nodeStats.RunningScript.Name)
-		assert.Equal(t, int64(3), nodeStats.Engines["LUA"].FunctionCount)
-		assert.Equal(t, int64(2), nodeStats.Engines["LUA"].LibraryCount)
-	}
+	suite.True(stats.IsSingleValue())
+	assert.Empty(t, stats.SingleValue().RunningScript.Name)
+	assert.Equal(t, int64(3), stats.SingleValue().Engines["LUA"].FunctionCount)
+	assert.Equal(t, int64(2), stats.SingleValue().Engines["LUA"].LibraryCount)
 
 	// Flush all functions
 	result, err = client.FunctionFlushSyncWithRoute(context.Background(), route)
@@ -2318,11 +2337,10 @@ func (suite *GlideTestSuite) TestFunctionStatsWithRoute() {
 	// Check stats after flushing
 	stats, err = client.FunctionStatsWithRoute(context.Background(), route)
 	suite.NoError(err)
-	for _, nodeStats := range stats.MultiValue() {
-		assert.Empty(t, nodeStats.RunningScript.Name)
-		assert.Equal(t, int64(0), nodeStats.Engines["LUA"].FunctionCount)
-		assert.Equal(t, int64(0), nodeStats.Engines["LUA"].LibraryCount)
-	}
+	suite.True(stats.IsSingleValue())
+	assert.Empty(t, stats.SingleValue().RunningScript.Name)
+	assert.Equal(t, int64(0), stats.SingleValue().Engines["LUA"].FunctionCount)
+	assert.Equal(t, int64(0), stats.SingleValue().Engines["LUA"].LibraryCount)
 
 	// Test with all primaries route
 	libName = "functionStats_with_route_all"

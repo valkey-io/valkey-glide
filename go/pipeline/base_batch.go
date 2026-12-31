@@ -7407,9 +7407,11 @@ func (b *BaseBatch[T]) RandomKey() *T {
 //
 // Command Response:
 //
-//	A map of function statistics containing the following information:
+//	A [models.FunctionStatsResult] containing the following information:
 //	running_script - Information about the running script.
 //	engines - Information about available engines and their stats.
+//	In a non-atomic cluster batch without a route, the command goes to all nodes and the response is
+//	a map[string]models.FunctionStatsResult of node addresses to their function statistics.
 //
 // [valkey.io]: https://valkey.io/commands/function-stats/
 func (b *BaseBatch[T]) FunctionStats() *T {

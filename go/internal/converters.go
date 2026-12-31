@@ -450,8 +450,31 @@ func MakeConvertStreamEntryArray(reverse bool) func(data any) (any, error) {
 	}
 }
 
+// ConvertFunctionStatsResponse converts a FUNCTION STATS reply in a batch. A reply sent to one node is
+// that node's stats. A reply sent to several nodes (an unrouted command in a non-atomic cluster batch)
+// is keyed by node address, so it converts to a map of node address to stats.
 func ConvertFunctionStatsResponse(data any) (any, error) {
-	nodeMap := data.(map[string]any)
+	nodes := data.(map[string]any)
+	// Every node's reply has an "engines" entry; a multi-node reply has only node addresses.
+	if _, ok := nodes["engines"]; ok {
+		return ConvertNodeFunctionStats(nodes), nil
+	}
+	return ConvertMultiNodeFunctionStats(nodes), nil
+}
+
+// ConvertMultiNodeFunctionStats converts a FUNCTION STATS reply keyed by node address.
+func ConvertMultiNodeFunctionStats(nodes map[string]any) map[string]models.FunctionStatsResult {
+	result := make(map[string]models.FunctionStatsResult, len(nodes))
+	for nodeAddr, nodeData := range nodes {
+		if nodeMap, ok := nodeData.(map[string]any); ok {
+			result[nodeAddr] = ConvertNodeFunctionStats(nodeMap)
+		}
+	}
+	return result
+}
+
+// ConvertNodeFunctionStats converts the FUNCTION STATS reply of one node.
+func ConvertNodeFunctionStats(nodeMap map[string]any) models.FunctionStatsResult {
 	// Process engines
 	engines := make(map[string]models.Engine)
 	if enginesMap, ok := nodeMap["engines"].(map[string]any); ok {
@@ -483,7 +506,7 @@ func ConvertFunctionStatsResponse(data any) (any, error) {
 	return models.FunctionStatsResult{
 		Engines:       engines,
 		RunningScript: runningScript,
-	}, nil
+	}
 }
 
 func ConvertScanResult(data any) (any, error) {
