@@ -681,15 +681,91 @@ pub(crate) mod shared_client_tests {
     /// recorded database 3, or to database 0, which the test client set-up uses.
     const SELECT_3_ONLY: &[&str] = &["SETUSER", "default", "-select", "+select|0", "+select|3"];
 
+    /// A client on database 3 with the default request timeout, which the
+    /// pause in `fail_state_change` outlasts; the cluster test client has a
+    /// longer one. `None` below Valkey 9.0 for a cluster, which has only
+    /// database 0 there.
+    async fn setup_db3_client(
+        use_cluster: bool,
+        client_side_cache: Option<glide_core::connection_request::ClientSideCache>,
+    ) -> Option<TestBasics> {
+        if use_cluster {
+            // Check the version with a db=0 client before creating a db=3 client.
+            let mut version_check = setup_test_basics(
+                true,
+                TestConfiguration {
+                    shared_server: true,
+                    ..Default::default()
+                },
+            )
+            .await;
+            if !version_greater_or_equal(&mut version_check.client, "9.0.0").await {
+                return None;
+            }
+        }
+        Some(
+            setup_test_basics(
+                use_cluster,
+                TestConfiguration {
+                    shared_server: true,
+                    database_id: 3,
+                    client_name: Some("r8419".to_string()),
+                    request_timeout: Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32),
+                    client_side_cache,
+                    ..Default::default()
+                },
+            )
+            .await,
+        )
+    }
+
+    /// Sends `command` from `test_basics.client` so that it fails as `failure`
+    /// says, after it may have run.
+    async fn fail_state_change(test_basics: &TestBasics, command: &str, failure: FailedChange) {
+        let mut client = test_basics.client.clone();
+        let args: Vec<&str> = command.split(' ').collect();
+        let mut change = cmd(args[0]);
+        change.arg(&args[1..]);
+        match failure {
+            FailedChange::Timeout | FailedChange::TimeoutInRawMulti => {
+                if matches!(failure, FailedChange::TimeoutInRawMulti) {
+                    client.send_command(&mut cmd("MULTI"), None).await.unwrap();
+                }
+                pause_all_clients(&test_basics.server).await;
+                let result = client.send_command(&mut change, None).await;
+                assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
+            }
+            FailedChange::RejectedByOneNode => {
+                let one_node = || {
+                    Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(
+                        Route::new(16000, SlotAddr::Master),
+                    )))
+                };
+                let mut acl = cmd("ACL");
+                acl.arg(SELECT_3_ONLY);
+                client.send_command(&mut acl, one_node()).await.unwrap();
+                let result = client.send_command(&mut change, None).await;
+                // Before any assertion, so the shared cluster gets its ACL back.
+                let mut restore = cmd("ACL");
+                restore.arg(&["SETUSER", "default", "+select"]);
+                client.send_command(&mut restore, one_node()).await.unwrap();
+                assert!(
+                    result
+                        .as_ref()
+                        .is_err_and(|e| e.kind() == redis::ErrorKind::PermissionDenied),
+                    "{result:?}"
+                );
+            }
+        }
+        wait_until_ready(&client).await;
+    }
+
     /// A `SELECT` or `RESET` that fails may still have run on a connection it
     /// was sent to (#8419): a timeout leaves the outcome unknown on every node,
     /// and one cluster node rejecting a `SELECT` doesn't stop the others from
     /// running it. The connections then go back to the state the client
     /// recorded, which reconnects also use: database 3, the configured name
-    /// and RESP3 (which `RESET` changes to RESP2). The client-side cache is
-    /// flushed, since reads in between may have cached another database's
-    /// values; a TTL-only cache has no tracking connection whose close would
-    /// flush it.
+    /// and RESP3 (which `RESET` changes to RESP2).
     #[rstest]
     #[case::select_timeout("SELECT 5", FailedChange::Timeout, false)]
     #[case::reset_timeout("RESET", FailedChange::Timeout, false)]
@@ -703,96 +779,15 @@ pub(crate) mod shared_client_tests {
         #[case] failure: FailedChange,
         #[case] use_cluster: bool,
     ) {
-        use glide_core::connection_request::ClientSideCache;
         block_on_all(async move {
-            if use_cluster {
-                // Cluster multi-DB requires Valkey 9.0+. Check version with a db=0 client
-                // before attempting to create a db=3 client.
-                let mut version_check = setup_test_basics(
-                    true,
-                    TestConfiguration {
-                        shared_server: true,
-                        ..Default::default()
-                    },
-                )
-                .await;
-                if !version_greater_or_equal(&mut version_check.client, "9.0.0").await {
-                    return;
-                }
-            }
-            let test_basics = setup_test_basics(
-                use_cluster,
-                TestConfiguration {
-                    shared_server: true,
-                    database_id: 3,
-                    client_name: Some("r8419".to_string()),
-                    // The default request timeout, which the pause outlasts. The
-                    // cluster test client has a longer one.
-                    request_timeout: Some(DEFAULT_RESPONSE_TIMEOUT.as_millis() as u32),
-                    client_side_cache: Some(ClientSideCache {
-                        cache_id: format!("r8419-{}", generate_random_string(6)).into(),
-                        max_cache_kb: 1024,
-                        server_assisted: false,
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                },
-            )
-            .await;
+            let Some(test_basics) = setup_db3_client(use_cluster, None).await else {
+                return;
+            };
             let mut client = test_basics.client.clone();
             let nodes = client_infos(&mut client).await.len();
-            let key = generate_random_string(6);
-            client
-                .send_command(cmd("SET").arg(&key).arg("db3"), None)
-                .await
-                .unwrap();
-            client
-                .send_command(cmd("GET").arg(&key), None)
-                .await
-                .unwrap();
-            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
-            let args: Vec<&str> = command.split(' ').collect();
-            let mut change = cmd(args[0]);
-            change.arg(&args[1..]);
-
-            match failure {
-                FailedChange::Timeout | FailedChange::TimeoutInRawMulti => {
-                    if matches!(failure, FailedChange::TimeoutInRawMulti) {
-                        client.send_command(&mut cmd("MULTI"), None).await.unwrap();
-                    }
-                    pause_all_clients(&test_basics.server).await;
-                    let result = client.send_command(&mut change, None).await;
-                    assert!(result.as_ref().is_err_and(|e| e.is_timeout()), "{result:?}");
-                }
-                FailedChange::RejectedByOneNode => {
-                    let one_node = || {
-                        Some(RoutingInfo::SingleNode(
-                            SingleNodeRoutingInfo::SpecificNode(Route::new(
-                                16000,
-                                SlotAddr::Master,
-                            )),
-                        ))
-                    };
-                    let mut acl = cmd("ACL");
-                    acl.arg(SELECT_3_ONLY);
-                    client.send_command(&mut acl, one_node()).await.unwrap();
-                    let result = client.send_command(&mut change, None).await;
-                    // Before any assertion, so the shared cluster gets its ACL back.
-                    let mut restore = cmd("ACL");
-                    restore.arg(&["SETUSER", "default", "+select"]);
-                    client.send_command(&mut restore, one_node()).await.unwrap();
-                    assert!(
-                        result
-                            .as_ref()
-                            .is_err_and(|e| e.kind() == redis::ErrorKind::PermissionDenied),
-                        "{result:?}"
-                    );
-                }
-            }
-            wait_until_ready(&client).await;
+            fail_state_change(&test_basics, command, failure).await;
             // `CLIENT INFO` has no `resp` field before Redis 7.0. There a
             // `RESET` still shows in the database and the name.
-            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(0));
             let has_resp = version_greater_or_equal(&mut client, "7.0.0").await;
             let infos = client_infos(&mut client).await;
             assert_eq!(infos.len(), nodes, "{infos:?}");
@@ -806,6 +801,46 @@ pub(crate) mod shared_client_tests {
                     assert_eq!(client_info_fields(info, ["resp"]), ["3"], "{info}");
                 }
             }
+        });
+    }
+
+    /// Reads in the window after a failed `SELECT` that may have run can cache
+    /// another database's values, so the client-side cache is flushed, after a
+    /// timeout and after a cluster node rejects the `SELECT`. A TTL-only cache
+    /// has no tracking connection whose close would flush it.
+    #[rstest]
+    #[case::select_timeout(FailedChange::Timeout, false)]
+    #[case::cluster_select_rejected_by_one_node(FailedChange::RejectedByOneNode, true)]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_connection_state_command_that_fails_flushes_the_client_side_cache(
+        #[case] failure: FailedChange,
+        #[case] use_cluster: bool,
+    ) {
+        use glide_core::connection_request::ClientSideCache;
+        block_on_all(async move {
+            let cache = ClientSideCache {
+                cache_id: format!("r8419-{}", generate_random_string(6)).into(),
+                max_cache_kb: 1024,
+                server_assisted: false,
+                ..Default::default()
+            };
+            let Some(test_basics) = setup_db3_client(use_cluster, Some(cache)).await else {
+                return;
+            };
+            let mut client = test_basics.client.clone();
+            let key = generate_random_string(6);
+            client
+                .send_command(cmd("SET").arg(&key).arg("db3"), None)
+                .await
+                .unwrap();
+            client
+                .send_command(cmd("GET").arg(&key), None)
+                .await
+                .unwrap();
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(1));
+            fail_state_change(&test_basics, "SELECT 5", failure).await;
+            assert_eq!(client.cache_entry_count().unwrap(), Value::Int(0));
         });
     }
 
