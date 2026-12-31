@@ -2325,6 +2325,7 @@ export class BaseClient {
     protected createScriptInvocationPromise<T = GlideString>(
         command: command_request.ScriptInvocation,
         options: DecoderOption & RouteOption = {},
+        readOnly = false,
     ): Promise<T> {
         this.ensureClientIsOpen();
 
@@ -2387,6 +2388,7 @@ export class BaseClient {
                 argsPointerHigh,
                 argsPointerLow,
                 routeBytes,
+                readOnly,
             );
 
             if (!success) {
@@ -6061,6 +6063,53 @@ export class BaseClient {
             args?: GlideString[];
         } & DecoderOption,
     ): Promise<GlideReturnType> {
+        return this.invokeScriptAs(script, options, false);
+    }
+
+    /**
+     * Invokes a read-only Lua script with its keys and arguments.
+     * Works like {@link invokeScript}, but sends `EVALSHA_RO`, so the client's `readFrom` strategy can route
+     * a call with keys to a replica, and the server rejects any write the script attempts.
+     * If the node does not have the script cached yet, it is loaded with `SCRIPT LOAD` and invoked again.
+     *
+     * @see {@link https://valkey.io/commands/script-load/|SCRIPT LOAD} and {@link https://valkey.io/commands/evalsha_ro/|EVALSHA_RO} on valkey.io for details.
+     * @remarks When in cluster mode, all `keys` must map to the same hash slot, and a call without keys goes to a random node.
+     * @since Valkey 7.0.0.
+     *
+     * @param script - The Lua script to execute.
+     * @param options - (Optional) Additional parameters:
+     * - (Optional) `keys` : the keys that are used in the script.
+     * - (Optional) `args`: the arguments for the script.
+     * - (Optional) `decoder`: see {@link DecoderOption}.
+     * @returns A value that depends on the script that was executed.
+     *
+     * @example
+     * ```typescript
+     * const luaScript = new Script("return redis.call('GET', KEYS[1])");
+     * const result = await client.invokeScriptReadonly(luaScript, { keys: ["foo"] });
+     * console.log(result); // Output: 'bar'
+     * ```
+     */
+    public async invokeScriptReadonly(
+        script: Script,
+        options?: {
+            keys?: GlideString[];
+            args?: GlideString[];
+        } & DecoderOption,
+    ): Promise<GlideReturnType> {
+        return this.invokeScriptAs(script, options, true);
+    }
+
+    private async invokeScriptAs(
+        script: Script,
+        options:
+            | ({
+                  keys?: GlideString[];
+                  args?: GlideString[];
+              } & DecoderOption)
+            | undefined,
+        readOnly: boolean,
+    ): Promise<GlideReturnType> {
         const scriptInvocation = command_request.ScriptInvocation.create({
             hash: script.getHash(),
             keys: options?.keys?.map((key) =>
@@ -6070,7 +6119,11 @@ export class BaseClient {
                 typeof arg === "string" ? Buffer.from(arg) : arg,
             ),
         });
-        return this.createScriptInvocationPromise(scriptInvocation, options);
+        return this.createScriptInvocationPromise(
+            scriptInvocation,
+            options,
+            readOnly,
+        );
     }
 
     /**

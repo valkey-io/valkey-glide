@@ -100,6 +100,18 @@ type ScriptingAndFunctionClusterCommands interface {
 		clusterScriptOptions options.ClusterScriptOptions,
 	) (models.ClusterValue[any], error)
 
+	InvokeScriptReadOnlyWithRoute(
+		ctx context.Context,
+		script options.Script,
+		route options.RouteOption,
+	) (models.ClusterValue[any], error)
+
+	InvokeScriptReadOnlyWithClusterOptions(
+		ctx context.Context,
+		script options.Script,
+		clusterScriptOptions options.ClusterScriptOptions,
+	) (models.ClusterValue[any], error)
+
 	ScriptExists(ctx context.Context, sha1s []string) ([]bool, error)
 
 	ScriptExistsWithRoute(ctx context.Context, sha1s []string, route options.RouteOption) ([]bool, error)

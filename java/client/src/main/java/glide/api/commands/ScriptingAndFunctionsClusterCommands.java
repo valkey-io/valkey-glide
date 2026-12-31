@@ -1111,6 +1111,81 @@ public interface ScriptingAndFunctionsClusterCommands {
             Script script, ScriptArgOptionsGlideString options, Route route);
 
     /**
+     * Invokes a read-only Lua script.<br>
+     * Works like {@link #invokeScript(Script, Route)}, but sends <code>EVALSHA_RO</code>, so the
+     * server rejects any write the script attempts. If the node does not have the script cached yet,
+     * it is loaded with <code>SCRIPT LOAD</code> and invoked again.
+     *
+     * @since Valkey 7.0.0.
+     * @see <a href="https://valkey.io/commands/script-load/">SCRIPT LOAD</a> and <a
+     *     href="https://valkey.io/commands/evalsha_ro/">EVALSHA_RO</a> for details.
+     * @param script The Lua script to execute.
+     * @param route Specifies the routing configuration for the command. The client will route the
+     *     command to the nodes defined by <code>route</code>.
+     * @return A value that depends on the script that was executed.
+     * @example
+     *     <pre>{@code
+     * try(Script luaScript = new Script("return 'Hello'", false)) {
+     *     String result = (String) client.invokeScriptReadOnly(luaScript, RANDOM).get();
+     *     assert result.equals("Hello");
+     * }
+     * }</pre>
+     */
+    CompletableFuture<Object> invokeScriptReadOnly(Script script, Route route);
+
+    /**
+     * Invokes a read-only Lua script with its arguments.<br>
+     * Works like {@link #invokeScript(Script, ScriptArgOptions, Route)}, but sends <code>EVALSHA_RO
+     * </code>, so the server rejects any write the script attempts. If the node does not have the
+     * script cached yet, it is loaded with <code>SCRIPT LOAD</code> and invoked again.
+     *
+     * @since Valkey 7.0.0.
+     * @see <a href="https://valkey.io/commands/script-load/">SCRIPT LOAD</a> and <a
+     *     href="https://valkey.io/commands/evalsha_ro/">EVALSHA_RO</a> for details.
+     * @param script The Lua script to execute.
+     * @param options The script option that contains the non-key arguments for the script.
+     * @param route Specifies the routing configuration for the command. The client will route the
+     *     command to the nodes defined by <code>route</code>.
+     * @return A value that depends on the script that was executed.
+     * @example
+     *     <pre>{@code
+     * try(Script luaScript = new Script("return { ARGV[1] }", false)) {
+     *     ScriptArgOptions scriptArgOptions = ScriptArgOptions.builder().arg("abc").build();
+     *     Object[] result = (Object[]) client.invokeScriptReadOnly(luaScript, scriptArgOptions, RANDOM).get();
+     *     assert result[0].equals("abc");
+     * }
+     * }</pre>
+     */
+    CompletableFuture<Object> invokeScriptReadOnly(
+            Script script, ScriptArgOptions options, Route route);
+
+    /**
+     * Invokes a read-only Lua script with its arguments.<br>
+     * Works like {@link #invokeScript(Script, ScriptArgOptionsGlideString, Route)}, but sends <code>
+     * EVALSHA_RO</code>, so the server rejects any write the script attempts. If the node does not
+     * have the script cached yet, it is loaded with <code>SCRIPT LOAD</code> and invoked again.
+     *
+     * @since Valkey 7.0.0.
+     * @see <a href="https://valkey.io/commands/script-load/">SCRIPT LOAD</a> and <a
+     *     href="https://valkey.io/commands/evalsha_ro/">EVALSHA_RO</a> for details.
+     * @param script The Lua script to execute.
+     * @param options The script option that contains the non-key arguments for the script.
+     * @param route Specifies the routing configuration for the command. The client will route the
+     *     command to the nodes defined by <code>route</code>.
+     * @return A value that depends on the script that was executed.
+     * @example
+     *     <pre>{@code
+     * try(Script luaScript = new Script(gs("return { ARGV[1] }"), true)) {
+     *     ScriptArgOptionsGlideString options = ScriptArgOptionsGlideString.builder().arg(gs("abc")).build();
+     *     Object[] result = (Object[]) client.invokeScriptReadOnly(luaScript, options, RANDOM).get();
+     *     assert result[0].equals(gs("abc"));
+     * }
+     * }</pre>
+     */
+    CompletableFuture<Object> invokeScriptReadOnly(
+            Script script, ScriptArgOptionsGlideString options, Route route);
+
+    /**
      * Checks existence of scripts in the script cache by their SHA1 digest.<br>
      * The command will be routed to all primary nodes.
      *

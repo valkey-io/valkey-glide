@@ -1558,6 +1558,76 @@ class ClusterCommands(CoreCommands):
             script.get_hash(), keys=None, args=args, route=route
         )
 
+    def invoke_script_ro(
+        self,
+        script: Script,
+        keys: Optional[List[TEncodable]] = None,
+        args: Optional[List[TEncodable]] = None,
+    ) -> TClusterResponse[TResult]:
+        """
+        Invokes a read-only Lua script with its keys and arguments.
+        Works like `invoke_script`, but sends `EVALSHA_RO`, so the client's `read_from` strategy can route the
+        script to a replica, and the server rejects any write the script attempts.
+        If the node does not have the script cached yet, it is loaded with `SCRIPT LOAD` and invoked again.
+
+        See [SCRIPT LOAD](https://valkey.io/commands/script-load/) and [EVALSHA_RO](https://valkey.io/commands/evalsha_ro/)
+        for more details.
+
+        Note:
+            Each `key` must map to the same hash slot. A call without keys goes to a random node.
+
+        Args:
+            script (Script): The Lua script to execute.
+            keys (Optional[List[TEncodable]]): The keys that are used in the script.
+            args (Optional[List[TEncodable]]): The non-key arguments for the script.
+
+        Returns:
+            TResult: a value that depends on the script that was executed.
+
+        Examples:
+            >>> lua_script = Script("return redis.call('GET', KEYS[1])")
+            >>> client.invoke_script_ro(lua_script, keys=["foo"])
+                b"bar"
+
+        Since: Valkey 7.0.0.
+        """
+        return self._execute_script(script.get_hash(), keys, args, read_only=True)
+
+    def invoke_script_ro_route(
+        self,
+        script: Script,
+        args: Optional[List[TEncodable]] = None,
+        route: Optional[Route] = None,
+    ) -> TClusterResponse[TResult]:
+        """
+        Invokes a read-only Lua script with its arguments and route.
+        Works like `invoke_script_route`, but sends `EVALSHA_RO`, so the server rejects any write the script
+        attempts.
+        If the node does not have the script cached yet, it is loaded with `SCRIPT LOAD` and invoked again.
+
+        See [SCRIPT LOAD](https://valkey.io/commands/script-load/) and [EVALSHA_RO](https://valkey.io/commands/evalsha_ro/)
+        for more details.
+
+        Args:
+            script (Script): The Lua script to execute.
+            args (Optional[List[TEncodable]]): The non-key arguments for the script.
+            route (Optional[Route]): The command will be routed automatically to a random node, unless `route` is provided, in
+                which case the client will route the command to the nodes defined by `route`. Defaults to None.
+
+        Returns:
+            TClusterResponse[TResult]: a value that depends on the script that was executed.
+
+        Examples:
+            >>> lua_script = Script("return { ARGV[1] }")
+            >>> client.invoke_script_ro_route(lua_script, args=["bar"], route=RandomNode())
+                [b"bar"]
+
+        Since: Valkey 7.0.0.
+        """
+        return self._execute_script(
+            script.get_hash(), keys=None, args=args, route=route, read_only=True
+        )
+
     def scan(
         self,
         cursor: ClusterScanCursor,

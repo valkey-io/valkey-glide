@@ -105,6 +105,7 @@ class CoreCommands(Protocol):
         keys: Optional[List[TEncodable]] = None,
         args: Optional[List[TEncodable]] = None,
         route: Optional[Route] = None,
+        read_only: bool = False,
     ) -> TResult: ...
 
     def _cluster_scan(

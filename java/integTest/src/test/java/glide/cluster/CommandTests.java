@@ -103,6 +103,7 @@ import glide.api.models.commands.scan.ClusterScanCursor;
 import glide.api.models.commands.scan.ScanOptions;
 import glide.api.models.configuration.AdvancedGlideClusterClientConfiguration;
 import glide.api.models.configuration.ProtocolVersion;
+import glide.api.models.configuration.ReadFrom;
 import glide.api.models.configuration.RequestRoutingConfiguration;
 import glide.api.models.configuration.RequestRoutingConfiguration.ByAddressRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.Route;
@@ -3810,6 +3811,27 @@ public class CommandTests {
                             .invokeScript(script, ScriptOptionsGlideString.builder().key(gs(key2)).build())
                             .get();
             assertEquals("value2", getResponse2);
+        }
+    }
+
+    /** Under PREFER_REPLICA a read-only script runs on a replica, which has to load it first. */
+    @SneakyThrows
+    @Test
+    public void invokeScriptReadOnly_runs_on_a_replica() {
+        assumeTrue(SERVER_VERSION.isGreaterThanOrEqualTo("7.0.0"), "EVALSHA_RO was added in 7.0");
+        assumeTrue(!isWindows(), "The Windows test cluster has no replicas");
+        String key = UUID.randomUUID().toString();
+        // A body no node has cached, so the call gets NOSCRIPT and reloads it.
+        try (GlideClusterClient client =
+                        GlideClusterClient.createClient(
+                                        commonClusterClientConfig().readFrom(ReadFrom.PREFER_REPLICA).build())
+                                .get();
+                Script script =
+                        new Script("-- " + key + "\nreturn redis.call('INFO', 'replication')", false)) {
+            String info =
+                    (String)
+                            client.invokeScriptReadOnly(script, ScriptOptions.builder().key(key).build()).get();
+            assertTrue(info.contains("role:slave"), info);
         }
     }
 

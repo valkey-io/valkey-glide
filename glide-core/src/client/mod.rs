@@ -3147,9 +3147,24 @@ impl Client {
             .await
     }
 
-    /// [`Self::invoke_script`] with its `EVALSHA` already built by [`eval_cmd`], for a caller that
-    /// has to build it before handing the call to another task. `eval` must be built for this same
-    /// `hash`, which reloads the script after a `NOSCRIPT` reply.
+    /// [`Self::invoke_script`] for a read-only script: sends `EVALSHA_RO`, so with no `routing`
+    /// the client's `ReadFrom` can send a keyed call to a replica, and the server refuses a write
+    /// in the script. Needs Valkey 7.0 or later.
+    pub async fn invoke_script_read_only<'a>(
+        &'a mut self,
+        hash: &'a str,
+        keys: &Vec<&[u8]>,
+        args: &Vec<&[u8]>,
+        routing: Option<RoutingInfo>,
+    ) -> redis::RedisResult<Value> {
+        self.invoke_script_cmd(hash, eval_ro_cmd(hash, keys, args), routing)
+            .await
+    }
+
+    /// [`Self::invoke_script`] with its `EVALSHA` already built by [`eval_cmd`] (or `EVALSHA_RO`
+    /// by [`eval_ro_cmd`]), for a caller that has to build it before handing the call to another
+    /// task. `eval` must be built for this same `hash`, which reloads the script after a
+    /// `NOSCRIPT` reply.
     pub async fn invoke_script_cmd(
         &mut self,
         hash: &str,
@@ -3518,7 +3533,16 @@ fn load_cmd(code: &[u8]) -> Cmd {
 
 /// The `EVALSHA` that [`Client::invoke_script`] sends.
 pub fn eval_cmd(hash: &str, keys: &Vec<&[u8]>, args: &Vec<&[u8]>) -> Cmd {
-    let mut cmd = redis::cmd("EVALSHA");
+    script_cmd("EVALSHA", hash, keys, args)
+}
+
+/// The `EVALSHA_RO` that [`Client::invoke_script_read_only`] sends.
+pub fn eval_ro_cmd(hash: &str, keys: &Vec<&[u8]>, args: &Vec<&[u8]>) -> Cmd {
+    script_cmd("EVALSHA_RO", hash, keys, args)
+}
+
+fn script_cmd(name: &str, hash: &str, keys: &Vec<&[u8]>, args: &Vec<&[u8]>) -> Cmd {
+    let mut cmd = redis::cmd(name);
     cmd.arg(hash).arg(keys.len());
     for key in keys {
         cmd.arg(key);
@@ -9112,5 +9136,30 @@ mod tests {
         {
             panic!("IAM with non-empty cluster name and region must be accepted");
         }
+    }
+
+    /// A read-only script routes like a read, so `ReadFrom` can send it to a replica, while
+    /// `invoke_script`'s `EVALSHA` stays on the slot's primary.
+    #[test]
+    fn test_read_only_script_routes_to_a_replica() {
+        use redis::cluster_routing::{RoutingInfo, SingleNodeRoutingInfo, SlotAddr};
+
+        let slot_addr = |cmd: &Cmd| match RoutingInfo::for_routable(cmd) {
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::SpecificNode(route))) => {
+                route.slot_addr()
+            }
+            other => panic!("expected a slot route, got {other:?}"),
+        };
+        let keys: Vec<&[u8]> = vec![b"key"];
+        let args: Vec<&[u8]> = vec![b"arg"];
+
+        assert_eq!(
+            slot_addr(&super::eval_ro_cmd("sha", &keys, &args)),
+            SlotAddr::ReplicaOptional
+        );
+        assert_eq!(
+            slot_addr(&super::eval_cmd("sha", &keys, &args)),
+            SlotAddr::Master
+        );
     }
 }

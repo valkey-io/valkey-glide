@@ -183,6 +183,20 @@ class _GlideFFI:
                 size_t route_bytes_len,
                 uint64_t span_ptr
             );
+            CommandResult* invoke_script_read_only(
+                const void* client_adapter_ptr,
+                uintptr_t request_id,
+                const char* hash,
+                unsigned long keys_count,
+                const size_t* keys,
+                const unsigned long* keys_len,
+                unsigned long args_count,
+                const size_t* args,
+                const unsigned long* args_len,
+                const unsigned char* route_bytes,
+                size_t route_bytes_len,
+                uint64_t span_ptr
+            );
 
             CommandResult* update_connection_password(
                 const void* client_adapter_ptr,

@@ -243,12 +243,14 @@ macro_rules! impl_sync_script_invoke {
                 hash: &str,
                 keys: &[Vec<u8>],
                 args: &[Vec<u8>],
+                read_only: bool,
             ) -> ValkeyResult<ValkeyValue> {
                 runtime().block_on(crate::script::ScriptInvoke::glide_invoke_script(
                     &self.inner,
                     hash,
                     keys,
                     args,
+                    read_only,
                 ))
             }
         }

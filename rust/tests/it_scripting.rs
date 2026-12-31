@@ -4,8 +4,8 @@
 mod common;
 
 use glide::{
-    AsyncTypedCommands, FromValkeyValue, FunctionFlushOptions, Route, Script, ScriptingCommands,
-    ValkeyValue,
+    AsyncTypedCommands, FromValkeyValue, FunctionFlushOptions, ReadFrom, Route, Script,
+    ScriptingCommands, ValkeyValue,
 };
 
 // TODO #7362: Add a `matrix_test!` test for `function_stats`.
@@ -183,4 +183,20 @@ async fn cluster_script_noscript_fallback() {
         let v: i64 = script.invoke_async(&client).await.unwrap();
         assert_eq!(v, 42);
     }
+}
+
+/// Under `PreferReplica` a read-only script runs on a replica, which has to load it first.
+#[tokio::test]
+async fn cluster_read_only_script_runs_on_a_replica() {
+    let cluster = common::ClusterHarness::start().await;
+    let client = cluster
+        .client_with_config(cluster.config().read_from(ReadFrom::PreferReplica))
+        .await;
+    skip_if_version_below!(client, 7, 0, 0);
+    let k = common::key("ro_script");
+    // A body no node has cached, so the call gets NOSCRIPT and reloads it.
+    let script = Script::new(&format!("-- {k}\nreturn redis.call('INFO', 'replication')"));
+
+    let info: String = script.key(&k).invoke_ro_async(&client).await.unwrap();
+    assert!(info.contains("role:slave"), "{info}");
 }

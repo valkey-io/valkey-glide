@@ -3311,19 +3311,7 @@ func (client *ClusterClient) InvokeScriptWithRoute(
 	script options.Script,
 	route options.RouteOption,
 ) (models.ClusterValue[any], error) {
-	response, err := client.baseClient.executeScriptWithRoute(ctx, script.GetHash(), []string{}, []string{}, route.Route)
-	if err != nil {
-		return models.CreateEmptyClusterValue[any](), err
-	}
-	if route.Route != nil && route.Route.IsMultiNode() {
-		data, err := handleStringToAnyMapResponse(response)
-		if err != nil {
-			return models.CreateEmptyClusterValue[any](), err
-		}
-		return models.CreateClusterMultiValue[any](data), nil
-	}
-
-	return models.CreateClusterSingleValue[any](response), nil
+	return client.invokeScriptWithRoute(ctx, script, []string{}, route.Route, false)
 }
 
 // Executes a Lua script on the server with cluster script options.
@@ -3358,10 +3346,102 @@ func (client *ClusterClient) InvokeScriptWithClusterOptions(
 	script options.Script,
 	clusterScriptOptions options.ClusterScriptOptions,
 ) (models.ClusterValue[any], error) {
-	args := clusterScriptOptions.Args
-	route := clusterScriptOptions.Route
+	return client.invokeScriptWithRoute(
+		ctx,
+		script,
+		clusterScriptOptions.Args,
+		clusterScriptOptions.Route,
+		false,
+	)
+}
 
-	response, err := client.baseClient.executeScriptWithRoute(ctx, script.GetHash(), []string{}, args, route)
+// Executes a read-only Lua script on the server with routing information.
+//
+// Works like [ClusterClient.InvokeScriptWithRoute], but sends `EVALSHA_RO`, so the server
+// rejects any write the script attempts. If the node does not have the script cached yet, it is
+// loaded with `SCRIPT LOAD` and invoked again.
+//
+// Note:
+//
+//	The command will be routed to a random node, unless `route` is provided.
+//
+// Since:
+//
+//	Valkey 7.0.0.
+//
+// See [LOAD] and [EVALSHA_RO] for details.
+//
+// Parameters:
+//
+//	ctx - The context for controlling the command execution.
+//	script - The Lua script to execute.
+//	route - Routing information for the script execution.
+//
+// Return value:
+//
+//	The result of the script execution.
+//
+// [LOAD]: https://valkey.io/commands/script-load/
+// [EVALSHA_RO]: https://valkey.io/commands/evalsha_ro/
+func (client *ClusterClient) InvokeScriptReadOnlyWithRoute(
+	ctx context.Context,
+	script options.Script,
+	route options.RouteOption,
+) (models.ClusterValue[any], error) {
+	return client.invokeScriptWithRoute(ctx, script, []string{}, route.Route, true)
+}
+
+// Executes a read-only Lua script on the server with cluster script options.
+//
+// Works like [ClusterClient.InvokeScriptWithClusterOptions], but sends `EVALSHA_RO`, so the
+// server rejects any write the script attempts. If the node does not have the script cached yet,
+// it is loaded with `SCRIPT LOAD` and invoked again.
+//
+// Note:
+//
+//	The command will be routed based on the Route specified in clusterScriptOptions.
+//
+// Since:
+//
+//	Valkey 7.0.0.
+//
+// See [LOAD] and [EVALSHA_RO] for details.
+//
+// Parameters:
+//
+//	ctx - The context for controlling the command execution.
+//	script - The script to execute.
+//	clusterScriptOptions - Combined options for script execution including arguments and routing information.
+//
+// Return value:
+//
+//	The result of the script execution.
+//
+// [LOAD]: https://valkey.io/commands/script-load/
+// [EVALSHA_RO]: https://valkey.io/commands/evalsha_ro/
+func (client *ClusterClient) InvokeScriptReadOnlyWithClusterOptions(
+	ctx context.Context,
+	script options.Script,
+	clusterScriptOptions options.ClusterScriptOptions,
+) (models.ClusterValue[any], error) {
+	return client.invokeScriptWithRoute(
+		ctx,
+		script,
+		clusterScriptOptions.Args,
+		clusterScriptOptions.Route,
+		true,
+	)
+}
+
+// invokeScriptWithRoute runs a script with `args` on `route` and wraps the reply, per node for a multi-node route.
+func (client *ClusterClient) invokeScriptWithRoute(
+	ctx context.Context,
+	script options.Script,
+	args []string,
+	route config.Route,
+	readOnly bool,
+) (models.ClusterValue[any], error) {
+	response, err := client.baseClient.executeScriptWithRoute(ctx, script.GetHash(), []string{}, args, route, readOnly)
 	if err != nil {
 		return models.CreateEmptyClusterValue[any](), err
 	}
@@ -3373,8 +3453,11 @@ func (client *ClusterClient) InvokeScriptWithClusterOptions(
 		}
 		return models.CreateClusterMultiValue[any](data), nil
 	}
-
-	return models.CreateClusterSingleValue[any](response), nil
+	data, err := handleAnyResponse(response)
+	if err != nil {
+		return models.CreateEmptyClusterValue[any](), err
+	}
+	return models.CreateClusterSingleValue[any](data), nil
 }
 
 // Checks existence of scripts in the script cache by their SHA1 digest.

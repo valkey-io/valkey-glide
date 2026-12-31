@@ -35,6 +35,14 @@ type ScriptingAndFunctionBaseCommands interface {
 
 	InvokeScriptWithOptions(ctx context.Context, script options.Script, scriptOptions options.ScriptOptions) (any, error)
 
+	InvokeScriptReadOnly(ctx context.Context, script options.Script) (any, error)
+
+	InvokeScriptReadOnlyWithOptions(
+		ctx context.Context,
+		script options.Script,
+		scriptOptions options.ScriptOptions,
+	) (any, error)
+
 	ScriptExists(ctx context.Context, sha1s []string) ([]bool, error)
 
 	ScriptFlush(ctx context.Context) (string, error)

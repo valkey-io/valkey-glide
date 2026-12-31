@@ -71,6 +71,7 @@ else:
 # call. `_SYNC_FFI.ffi` is a process-wide singleton so this buffer is safe to
 # share across clients.
 _EVALSHA_SPAN_NAME = _SYNC_FFI.ffi.new("char[]", b"EVALSHA")
+_EVALSHA_RO_SPAN_NAME = _SYNC_FFI.ffi.new("char[]", b"EVALSHA_RO")
 
 ENCODING = "utf-8"
 
@@ -1750,6 +1751,7 @@ class BaseClient(CoreCommands):
         keys: Optional[List[TEncodable]] = None,
         args: Optional[List[TEncodable]] = None,
         route: Optional[Route] = None,
+        read_only: bool = False,
     ) -> TResult:
 
         if self._is_closed:
@@ -1786,12 +1788,14 @@ class BaseClient(CoreCommands):
         span = 0
         if OpenTelemetry.is_tracing_enabled() and OpenTelemetry.should_sample():
             parent_ctx = OpenTelemetry._get_parent_span_context()
-            span = _create_command_span(
-                self._ffi, self._lib, _EVALSHA_SPAN_NAME, parent_ctx
-            )
+            span_name = _EVALSHA_RO_SPAN_NAME if read_only else _EVALSHA_SPAN_NAME
+            span = _create_command_span(self._ffi, self._lib, span_name, parent_ctx)
 
+        invoke = (
+            self._lib.invoke_script_read_only if read_only else self._lib.invoke_script
+        )
         try:
-            result = self._lib.invoke_script(
+            result = invoke(
                 client_adapter_ptr,
                 0,  # Request ID - placeholder for sync clients
                 hash_buffer,

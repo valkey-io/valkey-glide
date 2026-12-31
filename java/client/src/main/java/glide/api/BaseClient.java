@@ -338,6 +338,7 @@ import java.util.Arrays;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -2821,6 +2822,38 @@ public abstract class BaseClient
             return commandManager.submitScript(
                     script, options.getKeys(), options.getArgs(), this::handleObjectOrNullResponse);
         }
+    }
+
+    @Override
+    public CompletableFuture<Object> invokeScriptReadOnly(@NonNull Script script) {
+        return invokeScriptReadOnly(script, Collections.emptyList(), Collections.emptyList());
+    }
+
+    @Override
+    public CompletableFuture<Object> invokeScriptReadOnly(
+            @NonNull Script script, @NonNull ScriptOptions options) {
+        return invokeScriptReadOnly(
+                script,
+                options.getKeys().stream().map(GlideString::gs).collect(Collectors.toList()),
+                options.getArgs().stream().map(GlideString::gs).collect(Collectors.toList()));
+    }
+
+    @Override
+    public CompletableFuture<Object> invokeScriptReadOnly(
+            @NonNull Script script, @NonNull ScriptOptionsGlideString options) {
+        return invokeScriptReadOnly(script, options.getKeys(), options.getArgs());
+    }
+
+    private CompletableFuture<Object> invokeScriptReadOnly(
+            Script script, List<GlideString> keys, List<GlideString> args) {
+        return commandManager.submitScript(
+                script,
+                keys,
+                args,
+                true,
+                script.getBinaryOutput()
+                        ? this::handleBinaryObjectOrNullResponse
+                        : this::handleObjectOrNullResponse);
     }
 
     @Override

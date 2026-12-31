@@ -249,6 +249,88 @@ public interface ScriptingAndFunctionsBaseCommands {
     CompletableFuture<Object> invokeScript(Script script, ScriptOptionsGlideString options);
 
     /**
+     * Invokes a read-only Lua script.<br>
+     * Works like {@link #invokeScript(Script)}, but sends <code>EVALSHA_RO</code>, so the server
+     * rejects any write the script attempts. If the node does not have the script cached yet, it is
+     * loaded with <code>SCRIPT LOAD</code> and invoked again.
+     *
+     * @apiNote When in cluster mode, the command will be routed to a random node.
+     * @since Valkey 7.0.0.
+     * @see <a href="https://valkey.io/commands/script-load/">SCRIPT LOAD</a> and <a
+     *     href="https://valkey.io/commands/evalsha_ro/">EVALSHA_RO</a> for details.
+     * @param script The Lua script to execute.
+     * @return A value that depends on the script that was executed.
+     * @example
+     *     <pre>{@code
+     * try(Script luaScript = new Script("return 'Hello'", false)) {
+     *     String result = (String) client.invokeScriptReadOnly(luaScript).get();
+     *     assert result.equals("Hello");
+     * }
+     * }</pre>
+     */
+    CompletableFuture<Object> invokeScriptReadOnly(Script script);
+
+    /**
+     * Invokes a read-only Lua script with its keys and arguments.<br>
+     * Works like {@link #invokeScript(Script, ScriptOptions)}, but sends <code>EVALSHA_RO</code>, so
+     * the client's {@link ReadFrom} strategy can route a call with keys to a replica, and the server
+     * rejects any write the script attempts. If the node does not have the script cached yet, it is
+     * loaded with <code>SCRIPT LOAD</code> and invoked again.
+     *
+     * @apiNote When in cluster mode
+     *     <ul>
+     *       <li>all <code>keys</code> in <code>options</code> must map to the same hash slot.
+     *       <li>if no <code>keys</code> are given, the command will be routed to a random node.
+     *     </ul>
+     *
+     * @since Valkey 7.0.0.
+     * @see <a href="https://valkey.io/commands/script-load/">SCRIPT LOAD</a> and <a
+     *     href="https://valkey.io/commands/evalsha_ro/">EVALSHA_RO</a> for details.
+     * @param script The Lua script to execute.
+     * @param options The script option that contains keys and arguments for the script.
+     * @return A value that depends on the script that was executed.
+     * @example
+     *     <pre>{@code
+     * try(Script luaScript = new Script("return redis.call('GET', KEYS[1])", false)) {
+     *     ScriptOptions scriptOptions = ScriptOptions.builder().key("foo").build();
+     *     String result = (String) client.invokeScriptReadOnly(luaScript, scriptOptions).get();
+     *     assert result.equals("bar");
+     * }
+     * }</pre>
+     */
+    CompletableFuture<Object> invokeScriptReadOnly(Script script, ScriptOptions options);
+
+    /**
+     * Invokes a read-only Lua script with its keys and arguments.<br>
+     * Works like {@link #invokeScript(Script, ScriptOptionsGlideString)}, but sends <code>EVALSHA_RO
+     * </code>, so the client's {@link ReadFrom} strategy can route a call with keys to a replica, and
+     * the server rejects any write the script attempts. If the node does not have the script cached
+     * yet, it is loaded with <code>SCRIPT LOAD</code> and invoked again.
+     *
+     * @apiNote When in cluster mode
+     *     <ul>
+     *       <li>all <code>keys</code> in <code>options</code> must map to the same hash slot.
+     *       <li>if no <code>keys</code> are given, the command will be routed to a random node.
+     *     </ul>
+     *
+     * @since Valkey 7.0.0.
+     * @see <a href="https://valkey.io/commands/script-load/">SCRIPT LOAD</a> and <a
+     *     href="https://valkey.io/commands/evalsha_ro/">EVALSHA_RO</a> for details.
+     * @param script The Lua script to execute.
+     * @param options The script option that contains keys and arguments for the script.
+     * @return A value that depends on the script that was executed.
+     * @example
+     *     <pre>{@code
+     * try(Script luaScript = new Script(gs("return redis.call('GET', KEYS[1])"), true)) {
+     *     ScriptOptionsGlideString scriptOptions = ScriptOptionsGlideString.builder().key(gs("foo")).build();
+     *     GlideString result = (GlideString) client.invokeScriptReadOnly(luaScript, scriptOptions).get();
+     *     assert result.equals(gs("bar"));
+     * }
+     * }</pre>
+     */
+    CompletableFuture<Object> invokeScriptReadOnly(Script script, ScriptOptionsGlideString options);
+
+    /**
      * Executes a read-only Lua script.<br>
      * This command is routed depending on the client's {@link ReadFrom} strategy.
      *

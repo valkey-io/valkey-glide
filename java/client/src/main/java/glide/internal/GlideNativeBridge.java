@@ -120,7 +120,10 @@ public class GlideNativeBridge {
     /** Close and release a native client */
     public static native void closeClient(long clientPtr);
 
-    /** Execute script asynchronously using glide-core's invoke_script */
+    /**
+     * Execute script asynchronously using glide-core's invoke_script, or invoke_script_read_only
+     * (EVALSHA_RO) when readOnly is set
+     */
     public static native void executeScriptAsync(
             long clientPtr,
             long callbackId,
@@ -130,7 +133,8 @@ public class GlideNativeBridge {
             boolean hasRoute,
             int routeType,
             String routeParam,
-            boolean expectUtf8Response);
+            boolean expectUtf8Response,
+            boolean readOnly);
 
     /** Get glide-core default connection timeout in milliseconds */
     public static native long getGlideCoreDefaultConnectionTimeoutMs();

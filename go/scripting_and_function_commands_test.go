@@ -1127,6 +1127,72 @@ func ExampleClusterClient_InvokeScriptWithClusterOptions() {
 	// Hello
 }
 
+func ExampleClient_InvokeScriptReadOnly() {
+	client := getExampleClient()
+
+	// Create a read-only Lua script that returns a string
+	script := options.NewScript("return 'Hello from a read-only script'")
+
+	// Execute the script with EVALSHA_RO
+	result, err := client.InvokeScriptReadOnly(context.Background(), *script)
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+		return
+	}
+
+	fmt.Println(result)
+
+	// Output:
+	// Hello from a read-only script
+}
+
+func ExampleClusterClient_InvokeScriptReadOnlyWithOptions() {
+	client := getExampleClusterClient()
+
+	// Create a unique key and set it
+	testKey := "test-key-" + uuid.New().String()
+	client.Set(context.Background(), testKey, "Hello World")
+
+	// A read-only script that reads the key. With a ReadFrom strategy that reads from replicas,
+	// the call can run on a replica.
+	script := options.NewScript("return redis.call('GET', KEYS[1])")
+	scriptOptions := options.NewScriptOptions().WithKeys([]string{testKey})
+
+	result, err := client.InvokeScriptReadOnlyWithOptions(context.Background(), *script, *scriptOptions)
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+		return
+	}
+
+	fmt.Println(result)
+
+	// Output:
+	// Hello World
+}
+
+func ExampleClusterClient_InvokeScriptReadOnlyWithClusterOptions() {
+	client := getExampleClusterClient()
+
+	// Create a read-only Lua script
+	script := options.NewScript("return ARGV[1]")
+
+	// Send it to a random node with one argument
+	clusterScriptOptions := options.NewClusterScriptOptions()
+	clusterScriptOptions.Args = []string{"Hello"}
+	clusterScriptOptions.Route = config.RandomRoute
+
+	result, err := client.InvokeScriptReadOnlyWithClusterOptions(context.Background(), *script, *clusterScriptOptions)
+	if err != nil {
+		fmt.Println("Glide example failed with an error: ", err)
+		return
+	}
+
+	fmt.Println(result.SingleValue())
+
+	// Output:
+	// Hello
+}
+
 func ExampleClient_ScriptExists() {
 	client := getExampleClient()
 
