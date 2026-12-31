@@ -867,6 +867,35 @@ export function checkFunctionStatsResponse(
 }
 
 /**
+ * Waits until `FUNCTION STATS` reports the given library and function counts on every node.
+ * Unrouted `FUNCTION LOAD` and `FUNCTION FLUSH` run on the primary and reach the replicas through
+ * asynchronous replication, but unrouted `FUNCTION STATS` reads every node, replicas included.
+ *
+ * @param client - The standalone client.
+ * @param libCount - Expected libraries count.
+ * @param functionCount - Expected functions count.
+ */
+export async function waitForFunctionStats(
+    client: GlideClient,
+    libCount: number,
+    functionCount: number,
+) {
+    await waitFor(
+        async () =>
+            Object.values(await client.functionStats()).every((response) => {
+                const lua = (
+                    response.engines as Record<string, Record<string, number>>
+                ).LUA;
+                return (
+                    lua?.libraries_count === libCount &&
+                    lua?.functions_count === functionCount
+                );
+            }),
+        `FUNCTION STATS never reported ${libCount} libraries and ${functionCount} functions on every node`,
+    );
+}
+
+/**
  * Checks if the given test is a known flaky test. If it is, we test it accordingly.
  *
  * This function returns false in two cases:
