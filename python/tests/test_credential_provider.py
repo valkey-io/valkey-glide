@@ -217,19 +217,28 @@ class TestCredentialProviderCallback:
         assert owner.last_error.exceptions[0].__traceback__ is None
         owner.close()
 
-    def test_a_failure_chained_to_an_unraised_group_keeps_no_traceback(self):
+    @pytest.mark.parametrize("link", ["cause", "context", "member"])
+    def test_a_failure_chained_to_an_unraised_group_keeps_no_traceback(self, link):
+        failures = []
+
         def provider():
             try:
                 raise OSError("vault is unreachable")
             except OSError as error:
-                failure = error
-            group = ExceptionGroup("credential fetches failed", [failure])
-            raise RuntimeError("no credentials") from group
+                failures.append(error)
+            group = ExceptionGroup("credential fetches failed", failures)
+            if link == "cause":
+                raise RuntimeError("no credentials") from group
+            if link == "member":
+                raise ExceptionGroup("no credentials", [group])
+            failure = RuntimeError("no credentials")
+            failure.__context__ = group
+            raise failure
 
         callback, owner = create_credential_provider_callback(GlideFFI.ffi, provider)
         assert owner is not None
         assert _invoke_callback(callback, owner.callback_id)[0] == 0
-        assert owner.last_error.__cause__.exceptions[0].__traceback__ is None
+        assert failures[0].__traceback__ is None
         owner.close()
 
     def test_a_failure_whose_chain_loops_keeps_no_traceback(self):
