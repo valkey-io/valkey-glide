@@ -217,6 +217,21 @@ class TestCredentialProviderCallback:
         assert owner.last_error.exceptions[0].__traceback__ is None
         owner.close()
 
+    def test_a_failure_chained_to_an_unraised_group_keeps_no_traceback(self):
+        def provider():
+            try:
+                raise OSError("vault is unreachable")
+            except OSError as error:
+                failure = error
+            group = ExceptionGroup("credential fetches failed", [failure])
+            raise RuntimeError("no credentials") from group
+
+        callback, owner = create_credential_provider_callback(GlideFFI.ffi, provider)
+        assert owner is not None
+        assert _invoke_callback(callback, owner.callback_id)[0] == 0
+        assert owner.last_error.__cause__.exceptions[0].__traceback__ is None
+        owner.close()
+
     def test_a_failure_whose_chain_loops_keeps_no_traceback(self):
         def provider():
             try:
