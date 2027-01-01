@@ -467,8 +467,8 @@ public class CommandManager {
         }
         if (route instanceof SlotKeyRoute) {
             int routeType = ((SlotKeyRoute) route).getSlotType().ordinal();
-            GlideString slotKey = ((SlotKeyRoute) route).getBinarySlotKey();
-            return new DirectRouteArgs(true, routeType, slotKey == null ? null : slotKey.getBytes());
+            byte[] routeParam = ((SlotKeyRoute) route).getBinarySlotKey().getBytes();
+            return new DirectRouteArgs(true, routeType, routeParam);
         }
         if (route instanceof SlotIdRoute) {
             // Offset by 100 to distinguish from SlotKeyRoute on the native side

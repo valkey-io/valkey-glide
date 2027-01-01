@@ -122,7 +122,10 @@ public class RequestRoutingConfiguration {
          * @param slotKey The request will be sent to nodes managing this key.
          * @param slotType Defines the type of the node being addressed.
          */
-        public SlotKeyRoute(GlideString slotKey, SlotType slotType) {
+        @SuppressFBWarnings(
+                value = "CT_CONSTRUCTOR_THROW",
+                justification = "Constructor rejects a null slot key before the route is used")
+        public SlotKeyRoute(@NonNull GlideString slotKey, SlotType slotType) {
             this.slotKey = slotKey;
             this.slotType = slotType;
         }
@@ -132,7 +135,7 @@ public class RequestRoutingConfiguration {
          *     is not valid UTF-8.
          */
         public String getSlotKey() {
-            return slotKey == null ? null : slotKey.getString();
+            return slotKey.getString();
         }
 
         /**

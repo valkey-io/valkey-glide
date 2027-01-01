@@ -3,6 +3,7 @@ package glide.api.models.configuration;
 
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import glide.api.models.GlideString;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotKeyRoute;
 import glide.api.models.configuration.RequestRoutingConfiguration.SlotType;
 import org.junit.jupiter.api.Test;
@@ -14,5 +15,7 @@ public class RequestRoutingConfigurationTest {
         // The native layer reads a missing route parameter as a multi-node route.
         assertThrows(
                 NullPointerException.class, () -> new SlotKeyRoute((String) null, SlotType.PRIMARY));
+        assertThrows(
+                NullPointerException.class, () -> new SlotKeyRoute((GlideString) null, SlotType.PRIMARY));
     }
 }
