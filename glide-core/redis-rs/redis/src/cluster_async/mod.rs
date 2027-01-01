@@ -1324,12 +1324,22 @@ fn waits_for_owner(name: &[u8]) -> bool {
 /// [`RoutingInfo::other_nodes`] does not let every node get, such as a key scan, CLUSTER
 /// COUNTKEYSINSLOT or a script called with no keys. On its own that command stays off the
 /// random-node fallback, so the pipeline does too. A command that does not wait, such as PING,
-/// is skipped, so that the pipeline still waits for a reconnect in progress.
+/// is skipped, so that the pipeline still waits for a reconnect in progress. A slot assignment
+/// (see [`RoutingInfo::is_slot_assignment_command`]) may still reach any node, so it is picked
+/// only when no other command qualifies.
 fn restricting_cmd_in(pipeline: &crate::Pipeline) -> Option<&Cmd> {
-    pipeline.cmd_iter().map(|cmd| &**cmd).find(|cmd| {
-        cmd.command().is_some_and(|name| waits_for_owner(&name))
-            && RoutingInfo::other_nodes(*cmd) != OtherNodes::Redirect
-    })
+    let mut assignment = None;
+    for cmd in pipeline.cmd_iter().map(|cmd| &**cmd) {
+        let Some(name) = cmd.command() else { continue };
+        if !waits_for_owner(&name) || RoutingInfo::other_nodes(cmd) == OtherNodes::Redirect {
+            continue;
+        }
+        if !RoutingInfo::is_slot_assignment_command(&name) {
+            return Some(cmd);
+        }
+        assignment.get_or_insert(cmd);
+    }
+    assignment
 }
 
 #[derive(Clone, Default)]
@@ -9621,6 +9631,22 @@ pub(super) mod refresh_task_resolution_tests {
         let mut pipeline = crate::Pipeline::new();
         pipeline.cmd("PING");
         assert!(restricting_cmd_in(&pipeline).is_none());
+    }
+
+    #[test]
+    fn restricting_cmd_in_prefers_a_command_that_is_not_a_slot_assignment() {
+        // ADDSLOTS of a slot with no listed owner may reach any node, but SCAN may not, so the
+        // batch must go where SCAN would, whichever comes first.
+        let addslots = crate::cmd("CLUSTER").arg("ADDSLOTS").arg(12182).clone();
+        let scan = crate::cmd("SCAN").arg(17).clone();
+        for cmds in [[&addslots, &scan], [&scan, &addslots]] {
+            let mut pipeline = crate::Pipeline::new();
+            for cmd in cmds {
+                pipeline.add_command(cmd.clone());
+            }
+            let picked = restricting_cmd_in(&pipeline).and_then(|cmd| cmd.command());
+            assert_eq!(picked.as_deref(), Some(&b"SCAN"[..]));
+        }
     }
 
     #[tokio::test]
