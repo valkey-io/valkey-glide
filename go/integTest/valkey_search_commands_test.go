@@ -755,9 +755,10 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithSortKeys() {
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
 	assert.NoError(suite.T(), err)
 
+	// Sort keys "#9" < "#10" < "#100" numerically, but not as strings.
 	client.HSet(ctx, prefix+"1", map[string]string{"price": "10", "name": "Aardvark"})
-	client.HSet(ctx, prefix+"2", map[string]string{"price": "20", "name": "Mango"})
-	client.HSet(ctx, prefix+"3", map[string]string{"price": "30", "name": "Zebra"})
+	client.HSet(ctx, prefix+"2", map[string]string{"price": "9", "name": "Mango"})
+	client.HSet(ctx, prefix+"3", map[string]string{"price": "100", "name": "Zebra"})
 	time.Sleep(time.Second)
 
 	result, err := glideft.ClusterFtSearch(ctx, client, index, "@price:[1 +inf]",
@@ -772,27 +773,15 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithSortKeys() {
 	// With WITHSORTKEYS, documents have SortKey populated
 	assert.Equal(suite.T(), 3, len(result.Documents))
 
-	// Verify sort keys are present and documents are in ascending price order
-	var sortKeyPrices []string
+	// Documents are in ascending price order, each with its '#'-prefixed numeric sort key
+	var sortKeyPrices, sortKeys []string
 	for _, doc := range result.Documents {
-		assert.NotEmpty(suite.T(), doc.SortKey)
 		assert.NotNil(suite.T(), doc.Fields)
 		sortKeyPrices = append(sortKeyPrices, doc.Fields["price"].(string))
+		sortKeys = append(sortKeys, doc.SortKey)
 	}
-	assert.Equal(suite.T(), []string{"10", "20", "30"}, sortKeyPrices)
-
-	// Sort keys for numeric fields are prefixed with '#'; verify all three appear
-	foundPrices := map[string]bool{}
-	for _, doc := range result.Documents {
-		for _, p := range []string{"10", "20", "30"} {
-			if strings.Contains(doc.SortKey, p) {
-				foundPrices[p] = true
-			}
-		}
-	}
-	assert.True(suite.T(), foundPrices["10"])
-	assert.True(suite.T(), foundPrices["20"])
-	assert.True(suite.T(), foundPrices["30"])
+	assert.Equal(suite.T(), []string{"9", "10", "100"}, sortKeyPrices)
+	assert.Equal(suite.T(), []string{"#9", "#10", "#100"}, sortKeys)
 
 	glideft.ClusterFtDropIndex(ctx, client, index)
 }
@@ -1850,9 +1839,10 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithSortKeysStandalone() {
 		&options.FtCreateOptions{DataType: constants.IndexDataTypeHash, Prefixes: []string{prefix}})
 	assert.NoError(suite.T(), err)
 
+	// Sort keys "#9" < "#10" < "#100" numerically, but not as strings.
 	client.HSet(ctx, prefix+"1", map[string]string{"price": "10", "name": "Aardvark"})
-	client.HSet(ctx, prefix+"2", map[string]string{"price": "20", "name": "Mango"})
-	client.HSet(ctx, prefix+"3", map[string]string{"price": "30", "name": "Zebra"})
+	client.HSet(ctx, prefix+"2", map[string]string{"price": "9", "name": "Mango"})
+	client.HSet(ctx, prefix+"3", map[string]string{"price": "100", "name": "Zebra"})
 	time.Sleep(time.Second)
 
 	result, err := glideft.FtSearch(ctx, client, index, "@price:[1 +inf]",
@@ -1865,25 +1855,14 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithSortKeysStandalone() {
 	assert.Equal(suite.T(), int64(3), result.TotalResults)
 	assert.Equal(suite.T(), 3, len(result.Documents))
 
-	var sortKeyPrices []string
+	var sortKeyPrices, sortKeys []string
 	for _, doc := range result.Documents {
-		assert.NotEmpty(suite.T(), doc.SortKey)
 		assert.NotNil(suite.T(), doc.Fields)
 		sortKeyPrices = append(sortKeyPrices, doc.Fields["price"].(string))
+		sortKeys = append(sortKeys, doc.SortKey)
 	}
-	assert.Equal(suite.T(), []string{"10", "20", "30"}, sortKeyPrices)
-
-	foundPrices := map[string]bool{}
-	for _, doc := range result.Documents {
-		for _, p := range []string{"10", "20", "30"} {
-			if strings.Contains(doc.SortKey, p) {
-				foundPrices[p] = true
-			}
-		}
-	}
-	assert.True(suite.T(), foundPrices["10"])
-	assert.True(suite.T(), foundPrices["20"])
-	assert.True(suite.T(), foundPrices["30"])
+	assert.Equal(suite.T(), []string{"9", "10", "100"}, sortKeyPrices)
+	assert.Equal(suite.T(), []string{"#9", "#10", "#100"}, sortKeys)
 
 	glideft.FtDropIndex(ctx, client, index)
 }
@@ -2219,10 +2198,7 @@ func (suite *GlideTestSuite) TestModuleFtInfoWithOptionsStandalone() {
 }
 
 // --- ft_search_sortby_with_return_excluding_sort_field ---
-// Verifies that SORTBY still works when the sort field is excluded from RETURN.
-// The client-side sort falls back gracefully: all fieldAsString values are ""
-// so SliceStable preserves the original order. Using WITHSORTKEYS is the
-// correct way to guarantee order in this scenario.
+// Verifies that SORTBY order is kept when the sort field is excluded from RETURN.
 
 func (suite *GlideTestSuite) TestModuleFtSearchSortByReturnExcludesSortField() {
 	client := suite.defaultClusterClient()
@@ -2244,11 +2220,7 @@ func (suite *GlideTestSuite) TestModuleFtSearchSortByReturnExcludesSortField() {
 	client.HSet(ctx, prefix+"3", map[string]string{"price": "30", "name": "Mango"})
 	time.Sleep(time.Second)
 
-	// SORTBY price ASC, but RETURN only "name" (price excluded).
-	// The server sorts by price, but the Go client iterates a map[string]any
-	// which loses insertion order. Without WITHSORTKEYS the client-side re-sort
-	// cannot recover the order (price field is missing). The result should still
-	// succeed (no error) and all 3 documents should be present.
+	// SORTBY price ASC, but RETURN only "name" (price excluded): Zebra, Aardvark, Mango
 	result, err := glideft.ClusterFtSearch(ctx, client, index, "@price:[1 +inf]",
 		&options.FtSearchOptions{
 			SortBy:       "price",
@@ -2258,20 +2230,16 @@ func (suite *GlideTestSuite) TestModuleFtSearchSortByReturnExcludesSortField() {
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), int64(3), result.TotalResults)
 	assert.Equal(suite.T(), 3, len(result.Documents))
-	names := map[string]bool{}
+	var names []string
 	for _, doc := range result.Documents {
 		n, _ := doc.Fields["name"].(string)
-		names[n] = true
+		names = append(names, n)
 		_, hasPrice := doc.Fields["price"]
 		assert.False(suite.T(), hasPrice, "price should not be in RETURN fields")
 	}
-	assert.True(suite.T(), names["Zebra"])
-	assert.True(suite.T(), names["Aardvark"])
-	assert.True(suite.T(), names["Mango"])
+	assert.Equal(suite.T(), []string{"Zebra", "Aardvark", "Mango"}, names)
 
-	// With WITHSORTKEYS the client-side re-sort uses the sort key values to
-	// reconstruct the server's order.
-	// ASC by price: 10→20→30 → Zebra, Aardvark, Mango
+	// ASC by price with WITHSORTKEYS: 10→20→30 → Zebra, Aardvark, Mango
 	result, err = glideft.ClusterFtSearch(ctx, client, index, "@price:[1 +inf]",
 		&options.FtSearchOptions{
 			SortBy:       "price",
@@ -2336,7 +2304,7 @@ func (suite *GlideTestSuite) TestModuleFtSearchSortByReturnExcludesSortFieldStan
 	client.HSet(ctx, prefix+"3", map[string]string{"price": "30", "name": "Mango"})
 	time.Sleep(time.Second)
 
-	// SORTBY price ASC, RETURN only "name" — no error, all docs present
+	// SORTBY price ASC, RETURN only "name": 10→20→30 → Zebra, Aardvark, Mango
 	result, err := glideft.FtSearch(ctx, client, index, "@price:[1 +inf]",
 		&options.FtSearchOptions{
 			SortBy:       "price",
@@ -2345,15 +2313,12 @@ func (suite *GlideTestSuite) TestModuleFtSearchSortByReturnExcludesSortFieldStan
 		})
 	assert.NoError(suite.T(), err)
 	assert.Equal(suite.T(), int64(3), result.TotalResults)
-	assert.Equal(suite.T(), 3, len(result.Documents))
-	names := map[string]bool{}
+	var names []string
 	for _, doc := range result.Documents {
 		n, _ := doc.Fields["name"].(string)
-		names[n] = true
+		names = append(names, n)
 	}
-	assert.True(suite.T(), names["Zebra"])
-	assert.True(suite.T(), names["Aardvark"])
-	assert.True(suite.T(), names["Mango"])
+	assert.Equal(suite.T(), []string{"Zebra", "Aardvark", "Mango"}, names)
 
 	// ASC by price with WITHSORTKEYS: 10→20→30 → Zebra, Aardvark, Mango
 	result, err = glideft.FtSearch(ctx, client, index, "@price:[1 +inf]",
