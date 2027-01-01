@@ -8,7 +8,6 @@ use crate::cluster_routing::{
     SingleNodeRoutingInfo,
 };
 use crate::cluster_routing::{OtherNodes, RoutingInfo};
-use crate::cluster_slotmap::ReadFromReplicaStrategy;
 use crate::types::{RetryMethod, ServerError};
 use crate::Pipeline;
 use crate::{cluster_routing, RedisResult, Value};
@@ -394,10 +393,9 @@ impl BatchRouting<'_> {
             // them all in order; with none connected, the slot stays on the fallback node.
             let primary = {
                 let container = core.conn_lock.read();
-                (container.read_from_replica_strategy != ReadFromReplicaStrategy::AlwaysFromPrimary
-                    && !container.is_primary(&address))
-                .then(|| container.all_primary_connections().choose(&mut rand::rng()))
-                .flatten()
+                (!container.may_send_to(OtherNodes::NotReadonly, &address))
+                    .then(|| container.random_connection_for(OtherNodes::NotReadonly))
+                    .flatten()
             };
             if let Some((primary, primary_conn)) = primary {
                 address = primary;
@@ -1649,6 +1647,7 @@ mod tests {
         insert_in_progress_refresh,
     };
     use crate::cluster_routing::Slot;
+    use crate::cluster_slotmap::ReadFromReplicaStrategy;
     use std::sync::atomic::Ordering;
 
     /// The nodes the batch's command at `command` was mapped to, sorted.

@@ -4823,9 +4823,9 @@ where
                         // Some nodes answer the command wrongly: a READONLY replica answers a
                         // scan with a cursor it did not issue, and any node answers a slot
                         // argument command or a script called with no keys from its own data.
-                        // The command goes only to a node that redirects it. With no such node,
-                        // failing refreshes the slot map instead. A slot the slot map lists no
-                        // owner for is still assigned on any node by ADDSLOTS or SETSLOT.
+                        // The command goes only to a node that redirects it. If there is none, it
+                        // fails, which refreshes the slot map. A slot the slot map lists no owner
+                        // for is still assigned on any node by ADDSLOTS or SETSLOT.
                         match core.conn_lock.read().random_connection_for(other_nodes) {
                             Some(found) => ConnectionCheck::Found(found),
                             None => return Err(not_found()),

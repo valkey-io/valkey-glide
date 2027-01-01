@@ -9030,7 +9030,12 @@ mod cluster_async {
             ])))
         });
         runtime
-            .block_on(cmd("HSCAN").arg("key1").arg("0").query_async::<_, Value>(&mut connection))
+            .block_on(
+                cmd("HSCAN")
+                    .arg("key1")
+                    .arg("0")
+                    .query_async::<_, Value>(&mut connection),
+            )
             .unwrap();
     }
 
