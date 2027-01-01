@@ -444,7 +444,8 @@ impl ClusterClientBuilder {
 
     /// Sets raw TLS certificates for the new ClusterClient.
     ///
-    /// When set, enforces the connection must be TLS secured.
+    /// When set, the connection uses TLS. It keeps a mode set with
+    /// [`ClusterClientBuilder::tls`] and uses [`TlsMode::Secure`] otherwise.
     ///
     /// All certificates must be provided as byte streams loaded from PEM files their consistency is
     /// checked during `build()` call.
@@ -458,7 +459,7 @@ impl ClusterClientBuilder {
     /// If `ClientTlsConfig` ( cert+key pair ) is not provided, then client-side authentication is not enabled.
     /// If `root_cert` is not provided, then system root certificates are used instead.
     pub fn certs(mut self, certificates: TlsCertificates) -> ClusterClientBuilder {
-        self.builder_params.tls = Some(TlsMode::Secure);
+        self.builder_params.tls.get_or_insert(TlsMode::Secure);
         self.builder_params.certs = Some(certificates);
         self
     }
@@ -956,6 +957,22 @@ mod tests {
             .certs(bad_certs)
             .build();
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn certs_use_secure_tls_when_no_mode_is_set() {
+        let certs = TlsCertificates {
+            client_tls: None,
+            root_cert: None,
+        };
+        let client = ClusterClientBuilder::new(get_connection_data())
+            .certs(certs)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            client.cluster_params.tls,
+            Some(crate::cluster::TlsMode::Secure)
+        ));
     }
 
     #[test]
