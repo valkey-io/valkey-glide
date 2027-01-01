@@ -2175,8 +2175,57 @@ mod standalone_client_tests {
     }
 
     #[rstest]
+    #[case(ReadFrom::Primary, 0)]
+    #[case(ReadFrom::PreferReplica, 1)]
+    #[serial_test::parallel]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_tracking_redirect_uses_single_node(
+        #[case] read_from: ReadFrom,
+        #[case] tracked_node: usize,
+    ) {
+        let mocks = create_primary_mock_with_replicas(1);
+        let addresses = get_mock_addresses(&mocks);
+        let mut connection_request =
+            create_connection_request(addresses.as_slice(), &Default::default());
+        connection_request.read_from = read_from.into();
+        let mut tracking = redis::cmd("CLIENT");
+        tracking
+            .arg("TRACKING")
+            .arg("ON")
+            .arg("REDIRECT")
+            .arg(42)
+            .arg("OPTIN");
+        let mut caching = redis::cmd("CLIENT");
+        caching.arg("CACHING").arg("YES");
+        for (index, mock) in mocks.iter().enumerate() {
+            let reply = if index == tracked_node {
+                mock.add_response(&tracking, "+OK\r\n".to_string());
+                "+OK\r\n"
+            } else {
+                "-ERR CLIENT CACHING requires tracking with OPTIN or OPTOUT\r\n"
+            };
+            mock.add_response(&caching, reply.to_string());
+        }
+
+        block_on_all(async {
+            let mut client =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .unwrap();
+            assert_eq!(client.send_command(&tracking).await, Ok(Value::Okay));
+            assert_eq!(client.send_command(&caching).await, Ok(Value::Okay));
+        });
+
+        for (index, mock) in mocks.iter().enumerate() {
+            let expected = if index == tracked_node { 2 } else { 0 };
+            assert_eq!(mock.get_number_of_received_commands(), expected);
+        }
+    }
+
+    #[rstest]
     #[serial_test::parallel]
     #[case("ACL", &["SETUSER", "foo"])]
+    #[case("CLIENT", &["TRACKING", "ON", "BCAST", "PREFIX", "redirect"])]
     #[case("SELECT", &["1"])]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_send_request_to_all_nodes(#[case] command: &str, #[case] arguments: &[&str]) {

@@ -1247,7 +1247,12 @@ impl StandaloneClient {
             reject_write_command(cmd_bytes)?;
         }
 
-        if RoutingInfo::is_all_nodes(cmd_bytes) {
+        // Keep the single-node read strategy for server-local redirect IDs
+        // and CLIENT CACHING. Untracked connections reject CLIENT CACHING.
+        if RoutingInfo::is_all_nodes(cmd_bytes)
+            && cmd_bytes != b"CLIENT CACHING"
+            && !cluster_routing::is_tracking_redirect(cmd)
+        {
             let response_policy = ResponsePolicy::for_command(cmd_bytes);
             if matches!(cmd_bytes, b"SELECT" | b"RESET") {
                 return self

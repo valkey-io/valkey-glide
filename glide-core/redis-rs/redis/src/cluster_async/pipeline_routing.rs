@@ -231,6 +231,8 @@ where
                     .await?;
                 }
                 MultiNode((multi_node_routing, response_policy)) => {
+                    cluster_routing::check_broadcast(cmd.as_ref())
+                        .map_err(|err| (OperationTarget::FanOut, err))?;
                     //save the routing info and response policy, so we will be able to aggregate the results later
                     response_policies
                         .entry(index)
@@ -1590,54 +1592,43 @@ fn get_original_cmd(
     Ok(cmd)
 }
 
-/// This function returns the route for a given pipeline.
-/// The function goes over the commands in the pipeline, checks that all key-based commands are routed to the same slot,
-/// and returns the route for that specific node.
-/// If the pipeline contains no key-based commands, the function returns None.
-/// For non-atomic pipelines, the function will return None, regardless of the commands in it.
+/// A transaction runs on one node. Its keys choose the slot, while a keyless
+/// write such as FUNCTION LOAD can require a primary without choosing a slot.
 pub(crate) fn route_for_pipeline(pipeline: &crate::Pipeline) -> RedisResult<Option<Route>> {
-    fn route_for_command(cmd: &Cmd) -> Option<Route> {
-        match cluster_routing::RoutingInfo::for_routable(cmd) {
-            Some(cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::Random)) => None,
-            Some(cluster_routing::RoutingInfo::SingleNode(
-                SingleNodeRoutingInfo::SpecificNode(route),
-            )) => Some(route),
-            Some(cluster_routing::RoutingInfo::SingleNode(
-                SingleNodeRoutingInfo::RandomPrimary,
-            )) => Some(Route::new_random_primary()),
-            Some(cluster_routing::RoutingInfo::MultiNode(_)) => None,
-            Some(cluster_routing::RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
-                ..
-            })) => None,
-            None => None,
+    if !pipeline.is_atomic() {
+        return Ok(None);
+    }
+
+    let mut route: Option<Route> = None;
+    let mut needs_primary = false;
+    for cmd in pipeline.cmd_iter() {
+        match RoutingInfo::for_routable(cmd.as_ref()) {
+            Some(SingleNode(SingleNodeRoutingInfo::SpecificNode(next))) => {
+                if let Some(current) = route {
+                    if current.slot() != next.slot() {
+                        return Err(
+                            (ErrorKind::CrossSlot, "Received crossed slots in pipeline").into()
+                        );
+                    }
+                    if current.slot_addr() != SlotAddr::ReplicaOptional {
+                        continue;
+                    }
+                }
+                route = Some(next);
+            }
+            Some(SingleNode(SingleNodeRoutingInfo::RandomPrimary)) => needs_primary = true,
+            Some(MultiNode((MultipleNodeRoutingInfo::AllMasters, _))) => {
+                needs_primary = needs_primary || !cluster_routing::is_readonly(cmd.as_ref());
+            }
+            _ => {}
         }
     }
 
-    if pipeline.is_atomic() {
-        // Find first specific slot and send to it. There's no need to check If later commands
-        // should be routed to a different slot, since the server will return an error indicating this.
-        pipeline
-            .cmd_iter()
-            .map(|cmd| route_for_command(cmd.as_ref()))
-            .try_fold(None, |chosen_route, next_cmd_route| {
-                match (chosen_route, next_cmd_route) {
-                    (None, _) => Ok(next_cmd_route),
-                    (_, None) => Ok(chosen_route),
-                    (Some(chosen_route), Some(next_cmd_route)) => {
-                        if chosen_route.slot() != next_cmd_route.slot() {
-                            Err((ErrorKind::CrossSlot, "Received crossed slots in pipeline").into())
-                        } else if chosen_route.slot_addr() == SlotAddr::ReplicaOptional {
-                            Ok(Some(next_cmd_route))
-                        } else {
-                            Ok(Some(chosen_route))
-                        }
-                    }
-                }
-            })
-    } else {
-        // Pipeline is not atomic, so we can have commands with different slots.
-        Ok(None)
-    }
+    Ok(match route {
+        Some(r) if needs_primary => Some(Route::new(r.slot(), SlotAddr::Master)),
+        None if needs_primary => Some(Route::new_random_primary()),
+        _ => route,
+    })
 }
 
 #[cfg(test)]
