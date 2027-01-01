@@ -95,9 +95,7 @@ jobs:
               uses: github/codeql-action/init@458d36d7d4f47d0dd16ca424c1d3cda0060f1360 # v3
               with:
                   languages: ${{ matrix.language }}
-                  # Go and Java/Kotlin are built below. The only C in the repo is glide-rdma's
-                  # libfabric wrapper; building glide-core traced just third-party C
-                  # (aws-lc-sys, zstd-sys, lz4-sys), so C/C++ analyzes the sources instead.
+                  # Go and Java/Kotlin are built below; the other languages are analyzed from source.
                   build-mode: ${{ (matrix.language == 'go' || matrix.language == 'java-kotlin') && 'manual' || 'none' }}
                   config-file: .github/codeql/codeql-config.yml
                   # Pin to 2.23.9 due to hang in 2.24.0 Rust analyzer
