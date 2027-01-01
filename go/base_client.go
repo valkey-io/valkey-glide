@@ -39,6 +39,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"runtime"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -479,6 +480,8 @@ func (client *baseClient) executeCommandWithOptions(
 			C.uint64_t(spanPtr),
 		)
 	}
+	// args must stay reachable until the call above returns; see toCStrings.
+	runtime.KeepAlive(args)
 	client.mu.Unlock()
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
 	if err != nil {
@@ -491,7 +494,10 @@ func (client *baseClient) executeCommandWithOptions(
 	return payload.value, nil
 }
 
-// Zero copying conversion from go's []string into C pointers
+// Zero copying conversion from go's []string into C pointers. The pointers are plain uintptr values, which the GC
+// does not track, so a string referenced only from args (such as a score formatted by ZAdd) can be freed and reused
+// while the core reads it. The caller must call runtime.KeepAlive(args) after the C call that reads the pointers; the
+// core copies them before that call returns.
 func toCStrings(args []string) ([]C.uintptr_t, []C.ulong) {
 	cStrings := make([]C.uintptr_t, len(args))
 	stringLengths := make([]C.ulong, len(args))
@@ -9977,6 +9983,9 @@ func (client *baseClient) executeScriptWithRoute(
 		routeBytesCount,
 		C.uint64_t(spanPtr),
 	)
+	// keys and args must stay reachable until the call above returns; see toCStrings.
+	runtime.KeepAlive(keys)
+	runtime.KeepAlive(args)
 	client.mu.Unlock()
 
 	payload, err := client.waitForResponse(ctx, requestID, resultChannel)
