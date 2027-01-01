@@ -362,7 +362,7 @@ mod graph_query {
         if read_only {
             request.read_only = Some(true);
         }
-        Client::new(request.into(), None)
+        Client::new(request.try_into().unwrap(), None)
             .await
             .expect("connect to the FalkorDB test servers")
     }
@@ -1257,7 +1257,9 @@ mod graph_query {
                 ..configuration(servers, protocol)
             };
             let request = create_connection_request(&addresses(servers), &configuration);
-            let mut client = Client::new(request.into(), None).await.unwrap();
+            let mut client = Client::new(request.try_into().unwrap(), None)
+                .await
+                .unwrap();
             let graph = graph_name("timeout");
             let primary = &addresses(servers)[0];
             send_to(primary, &["CLIENT", "PAUSE", "2000", "ALL"]);

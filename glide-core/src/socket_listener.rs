@@ -914,7 +914,9 @@ async fn create_client(
         .credential_provider_key
         .as_ref()
         .map(ToString::to_string);
-    let mut conn_request: crate::client::ConnectionRequest = request.into();
+    let mut conn_request: crate::client::ConnectionRequest = request
+        .try_into()
+        .map_err(ClientCreationError::ConnectionError)?;
     let mut provider_claim = take_credential_provider(credential_provider_key, &mut conn_request)?;
 
     // Preserve ordinary address-resolver behavior from main.

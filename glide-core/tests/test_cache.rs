@@ -1905,7 +1905,8 @@ pub(crate) mod test_cache {
 
             let connection_request =
                 create_connection_request(std::slice::from_ref(&addr), &configuration);
-            let result = glide_core::client::Client::new(connection_request.into(), None).await;
+            let result =
+                glide_core::client::Client::new(connection_request.try_into().unwrap(), None).await;
             assert!(
                 result.is_err(),
                 "server_assisted=true with RESP2 should fail at connection time"
@@ -1969,7 +1970,7 @@ pub(crate) mod test_cache {
                     &configuration(server_assisted),
                 );
                 request.connection_timeout = 5_000;
-                glide_core::client::Client::new(request.into(), None)
+                glide_core::client::Client::new(request.try_into().unwrap(), None)
             };
 
             // Control: the same user connects when the cache needs no tracking.
@@ -2276,7 +2277,7 @@ pub(crate) mod test_cache {
                     min_compression_size: 64,
                     ..Default::default()
                 });
-            let mut client = glide_core::client::Client::new(request.into(), None)
+            let mut client = glide_core::client::Client::new(request.try_into().unwrap(), None)
                 .await
                 .expect("client with compression");
 
@@ -2397,7 +2398,7 @@ pub(crate) mod test_cache {
                     ..Default::default()
                 },
             );
-            let mut client = glide_core::client::Client::new(request.into(), None)
+            let mut client = glide_core::client::Client::new(request.try_into().unwrap(), None)
                 .await
                 .expect("client with a breaker");
             set_and_fill(&mut client, &key, "v").await;

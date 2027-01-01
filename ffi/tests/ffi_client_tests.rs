@@ -802,6 +802,58 @@ fn test_ffi_monitor_rejects_unix_socket_with_tls() {
     }
 }
 
+/// A monitor request with a value the core cannot honor fails as a configuration error instead of
+/// connecting with a changed value (plaintext, or port 1 after a 16-bit wrap).
+#[rstest]
+#[case::unknown_tls_mode(7, 1, "tls_mode 7")]
+#[case::port_above_65535(0, 65537, "port 65537")]
+fn test_ffi_monitor_rejects_a_value_the_core_cannot_honor(
+    #[case] tls_mode: i32,
+    #[case] port: u32,
+    #[case] named: &str,
+) {
+    unsafe extern "C-unwind" fn no_op_monitor_callback(
+        _client_ptr: usize,
+        _timestamp: f64,
+        _db: i64,
+        _client_addr: *const u8,
+        _client_addr_len: i64,
+        _command: *const u8,
+        _command_len: i64,
+        _args_json: *const u8,
+        _args_json_len: i64,
+    ) {
+    }
+
+    let mut request = ConnectionRequest::new();
+    request.tls_mode = protobuf::EnumOrUnknown::from_i32(tls_mode);
+    let mut address = NodeAddress::new();
+    address.host = "127.0.0.1".into();
+    address.port = port;
+    request.addresses.push(address);
+    let request_bytes = request.write_to_bytes().expect("Failed to serialize");
+
+    unsafe {
+        let response_ptr = create_monitor_client(
+            request_bytes.as_ptr(),
+            request_bytes.len(),
+            no_op_monitor_callback,
+        );
+
+        assert!(!response_ptr.is_null());
+        let response = &*response_ptr;
+        assert!(response.conn_ptr.is_null());
+        let error = parse_error_msg(response.connection_error_message);
+        assert!(error.contains(named), "{error}");
+        assert_eq!(
+            response.connection_error_type,
+            ConnectionErrorType::Configuration
+        );
+
+        free_connection_response(response_ptr as *mut ConnectionResponse);
+    }
+}
+
 /// A monitor that passes request validation but fails while connecting (here over TLS) keeps the
 /// unspecified type, even though connection setup can report `InvalidClientConfig` (TLS).
 #[test]

@@ -133,7 +133,9 @@ mod hello_rejected_tests {
             }),
             ..Default::default()
         };
-        create_connection_request(&[server.get_client_addr()], &configuration).into()
+        create_connection_request(&[server.get_client_addr()], &configuration)
+            .try_into()
+            .unwrap()
     }
 
     async fn create_client_error(server: &RedisServer, use_cluster: bool) -> String {

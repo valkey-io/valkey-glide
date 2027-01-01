@@ -127,11 +127,13 @@ pub struct ConnectionRequest {
     pub authentication_info: Option<AuthenticationInfoMock>,
 }
 
-impl From<connection_request::ConnectionRequest> for ConnectionRequest {
-    fn from(_value: connection_request::ConnectionRequest) -> Self {
-        ConnectionRequest {
+impl TryFrom<connection_request::ConnectionRequest> for ConnectionRequest {
+    type Error = String;
+
+    fn try_from(_value: connection_request::ConnectionRequest) -> Result<Self, String> {
+        Ok(ConnectionRequest {
             address_resolver: None,
             authentication_info: None,
-        }
+        })
     }
 }

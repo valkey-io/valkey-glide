@@ -57,7 +57,9 @@ fn test_configuration() -> TestConfiguration {
 /// Returns `None` instead of panicking, because forked children call it too.
 async fn connect(addr: &ConnectionAddr) -> Option<Client> {
     Client::new(
-        create_connection_request(std::slice::from_ref(addr), &test_configuration()).into(),
+        create_connection_request(std::slice::from_ref(addr), &test_configuration())
+            .try_into()
+            .unwrap(),
         None,
     )
     .await

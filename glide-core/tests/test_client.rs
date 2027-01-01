@@ -89,7 +89,8 @@ pub(crate) mod shared_client_tests {
                             std::slice::from_ref(&connection_addr),
                             &configuration,
                         )
-                        .into(),
+                        .try_into()
+                        .unwrap(),
                         None,
                     )
                     .await
@@ -488,7 +489,7 @@ pub(crate) mod shared_client_tests {
                     ..Default::default()
                 },
             );
-            let client = Client::new(request.into(), None)
+            let client = Client::new(request.try_into().unwrap(), None)
                 .await
                 .expect("client with a circuit breaker");
             let key = format!("{{{}}}", generate_random_string(6));
@@ -659,7 +660,7 @@ pub(crate) mod shared_client_tests {
             subscriptions.channels_or_patterns_by_type.insert(0, exact);
             request.pubsub_subscriptions = protobuf::MessageField::some(subscriptions);
             let (push_tx, mut push_rx) = tokio::sync::mpsc::unbounded_channel();
-            let mut client = Client::new(request.into(), Some(push_tx))
+            let mut client = Client::new(request.try_into().unwrap(), Some(push_tx))
                 .await
                 .expect("subscribed client");
 
@@ -1226,7 +1227,9 @@ pub(crate) mod shared_client_tests {
                     ..Default::default()
                 },
             );
-            let mut client = Client::new(connection_request.into(), None).await.unwrap();
+            let mut client = Client::new(connection_request.try_into().unwrap(), None)
+                .await
+                .unwrap();
 
             let err = client
                 .update_connection_password(Some("password".to_string()), false)
@@ -1347,9 +1350,12 @@ pub(crate) mod shared_client_tests {
             // The server never answers, so a command that waited for the connect would
             // take the whole 5 s connection timeout.
             let (port, _listener) = silent_listener().await;
-            let mut client = Client::new(background_connect_request(port, 5_000).into(), None)
-                .await
-                .expect("creation does not wait for the server");
+            let mut client = Client::new(
+                background_connect_request(port, 5_000).try_into().unwrap(),
+                None,
+            )
+            .await
+            .expect("creation does not wait for the server");
 
             let started = std::time::Instant::now();
             let err = send_get(&mut client, "foo").await.unwrap_err();
@@ -1393,7 +1399,9 @@ pub(crate) mod shared_client_tests {
                 request.node_discovery_mode =
                     glide_core::connection_request::NodeDiscoveryMode::Static.into();
             }
-            let client = Client::new(request.into(), None).await.unwrap();
+            let client = Client::new(request.try_into().unwrap(), None)
+                .await
+                .unwrap();
             // Every attempt fails AUTH, so commands keep failing fast. Once one attempt
             // has failed, the error carries the server's reply, WRONGPASS.
             let err = retry_until_timeout(
@@ -1429,9 +1437,14 @@ pub(crate) mod shared_client_tests {
             // The proxy holds the attempt, so the discard lands while it is in flight.
             let proxy = held_proxy(server_port).await;
 
-            let client = Client::new(background_connect_request(proxy.port, 5_000).into(), None)
-                .await
-                .unwrap();
+            let client = Client::new(
+                background_connect_request(proxy.port, 5_000)
+                    .try_into()
+                    .unwrap(),
+                None,
+            )
+            .await
+            .unwrap();
             wait_for_accepts(&proxy.accepted, 1).await;
             client.mark_pool_discarded();
             proxy.release.send(true).unwrap();
@@ -1472,7 +1485,9 @@ pub(crate) mod shared_client_tests {
             let proxy = held_proxy(server_port).await;
             let mut request = background_connect_request(proxy.port, 5_000);
             request.authentication_info = password_auth("old-password");
-            let mut client = Client::new(request.into(), None).await.unwrap();
+            let mut client = Client::new(request.try_into().unwrap(), None)
+                .await
+                .unwrap();
             wait_for_accepts(&proxy.accepted, 1).await;
             client
                 .update_connection_password(Some("new-password".to_string()), false)
@@ -1532,7 +1547,8 @@ pub(crate) mod shared_client_tests {
                         ..Default::default()
                     },
                 )
-                .into(),
+                .try_into()
+                .unwrap(),
                 None,
             )
             .await
@@ -1557,7 +1573,9 @@ pub(crate) mod shared_client_tests {
             let mut request = background_connect_request(proxy.port, 5_000);
             request.authentication_info = password_auth("old-password");
             request.cluster_mode_enabled = use_cluster;
-            let mut client = Client::new(request.into(), None).await.unwrap();
+            let mut client = Client::new(request.try_into().unwrap(), None)
+                .await
+                .unwrap();
             wait_for_accepts(&proxy.accepted, 1).await;
             // The attempt is held with the old password when the new one is stored.
             client
@@ -1614,10 +1632,14 @@ pub(crate) mod shared_client_tests {
                 .channels_or_patterns_by_type
                 .insert(0, channels);
             request.pubsub_subscriptions = protobuf::MessageField::some(subscriptions);
-            let _subscriber = Client::new(request.into(), None).await.unwrap();
+            let _subscriber = Client::new(request.try_into().unwrap(), None)
+                .await
+                .unwrap();
 
             let observer = Client::new(
-                create_connection_request(&[server.get_client_addr()], &Default::default()).into(),
+                create_connection_request(&[server.get_client_addr()], &Default::default())
+                    .try_into()
+                    .unwrap(),
                 None,
             )
             .await
@@ -1770,7 +1792,7 @@ pub(crate) mod shared_client_tests {
             );
 
             // Attempt to create client with IAM authentication
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             match client_result {
                 Ok(mut client) => {
@@ -1830,7 +1852,7 @@ pub(crate) mod shared_client_tests {
             );
 
             // Attempt to create client with IAM authentication
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             match client_result {
                 Ok(mut client) => {
@@ -1890,7 +1912,7 @@ pub(crate) mod shared_client_tests {
             );
 
             // Attempt to create client with IAM authentication
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             match client_result {
                 Ok(mut client) => {
@@ -1953,7 +1975,7 @@ pub(crate) mod shared_client_tests {
             connection_request.lazy_connect = true;
 
             // Create client with lazy connection
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             match client_result {
                 Ok(mut client) => {
@@ -2049,7 +2071,7 @@ pub(crate) mod shared_client_tests {
             connection_request.lazy_connect = true;
 
             // Create client with lazy connection
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             match client_result {
                 Ok(mut client) => {
@@ -2200,7 +2222,7 @@ pub(crate) mod shared_client_tests {
             };
 
             // Create client with IAM authentication
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             match client_result {
                 Ok(mut client) => {
@@ -2268,7 +2290,7 @@ pub(crate) mod shared_client_tests {
             );
 
             // Attempt to create client with IAM authentication
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             match client_result {
                 Ok(mut client) => {
@@ -2377,7 +2399,7 @@ pub(crate) mod shared_client_tests {
             );
 
             // Attempt to create client with IAM authentication
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             match client_result {
                 Ok(mut client) => {
@@ -2544,7 +2566,7 @@ pub(crate) mod shared_client_tests {
             };
 
             // Create client with IAM authentication
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             match client_result {
                 Ok(mut client) => {
@@ -3021,7 +3043,9 @@ pub(crate) mod shared_client_tests {
         let mut request =
             glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes).unwrap();
         request.read_only = Some(true);
-        let mut parent = Client::new(request.into(), None).await.unwrap();
+        let mut parent = Client::new(request.try_into().unwrap(), None)
+            .await
+            .unwrap();
         let parent_err = parent
             .send_command(cmd("SET").arg(key).arg("v"), None)
             .await
@@ -3977,7 +4001,7 @@ pub(crate) mod shared_client_tests {
         let bytes = scope_request_bytes(server, configuration);
         let request =
             glide_core::connection_request::ConnectionRequest::parse_from_bytes(&bytes).unwrap();
-        let client = Client::new(request.into(), None)
+        let client = Client::new(request.try_into().unwrap(), None)
             .await
             .expect("pooled client connects");
         let pool_arc = std::sync::Arc::new(glide_core::pool::PoolMutex::new(
@@ -6750,7 +6774,7 @@ pub(crate) mod shared_client_tests {
             let connection_request =
                 create_connection_request(std::slice::from_ref(&server_addr), &configuration);
 
-            let client = Client::new(connection_request.into(), None)
+            let client = Client::new(connection_request.try_into().unwrap(), None)
                 .await
                 .expect("Failed to create mTLS client");
             let mut test_basics = TestBasics {
@@ -6896,7 +6920,8 @@ pub(crate) mod shared_client_tests {
 
             let client = Client::new(
                 create_connection_request(std::slice::from_ref(&server_addr), &configuration)
-                    .into(),
+                    .try_into()
+                    .unwrap(),
                 None,
             )
             .await
@@ -6993,7 +7018,9 @@ pub(crate) mod shared_client_tests {
             };
 
             let client = Client::new(
-                create_connection_request(&cluster_addresses, &configuration).into(),
+                create_connection_request(&cluster_addresses, &configuration)
+                    .try_into()
+                    .unwrap(),
                 None,
             )
             .await
@@ -7071,7 +7098,8 @@ pub(crate) mod shared_client_tests {
 
             let client = Client::new(
                 create_connection_request(std::slice::from_ref(&server_addr), &configuration)
-                    .into(),
+                    .try_into()
+                    .unwrap(),
                 None,
             )
             .await
@@ -7144,7 +7172,9 @@ pub(crate) mod shared_client_tests {
             };
 
             let mut client = Client::new(
-                create_connection_request(&addresses, &configuration).into(),
+                create_connection_request(&addresses, &configuration)
+                    .try_into()
+                    .unwrap(),
                 None,
             )
             .await
@@ -7258,7 +7288,8 @@ pub(crate) mod shared_client_tests {
 
             let mut client = Client::new(
                 create_connection_request(std::slice::from_ref(&server_addr), &configuration)
-                    .into(),
+                    .try_into()
+                    .unwrap(),
                 None,
             )
             .await
@@ -7543,7 +7574,7 @@ pub(crate) mod shared_client_tests {
             let bytes = proto_request
                 .write_to_bytes()
                 .expect("serialize scope connection request");
-            let mut client = Client::new(proto_request.into(), None)
+            let mut client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with the initial password should succeed");
 
@@ -7587,7 +7618,7 @@ pub(crate) mod shared_client_tests {
         block_on_all(async {
             let (_server, mut admin_conn, proto_request) =
                 setup_password_local_server("old-password").await;
-            let mut client = Client::new(proto_request.into(), None)
+            let mut client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with initial password should succeed");
 
@@ -7650,7 +7681,7 @@ pub(crate) mod shared_client_tests {
             let bytes = proto_request
                 .write_to_bytes()
                 .expect("serialize scope connection request");
-            let client = Client::new(proto_request.into(), None)
+            let client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with the initial password should succeed");
 
@@ -7714,7 +7745,7 @@ pub(crate) mod shared_client_tests {
             let bytes = proto_request
                 .write_to_bytes()
                 .expect("serialize scope connection request");
-            let client = Client::new(proto_request.into(), None)
+            let client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with the initial password should succeed");
 
@@ -7787,7 +7818,7 @@ pub(crate) mod shared_client_tests {
             let bytes = proto_request
                 .write_to_bytes()
                 .expect("serialize scope connection request");
-            let client = Client::new(proto_request.into(), None)
+            let client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with the initial password should succeed");
 
@@ -7865,7 +7896,7 @@ pub(crate) mod shared_client_tests {
                 .write_to_bytes()
                 .expect("serialize scope connection request");
 
-            let client = Client::new(proto_request.into(), None)
+            let client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with IAM config should succeed against local server");
 
@@ -7926,7 +7957,7 @@ pub(crate) mod shared_client_tests {
                 .write_to_bytes()
                 .expect("serialize scope connection request");
 
-            let client = Client::new(proto_request.into(), None)
+            let client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with IAM config should succeed against local server");
 
@@ -8152,7 +8183,7 @@ pub(crate) mod shared_client_tests {
                 .write_to_bytes()
                 .expect("serialize scope connection request");
 
-            let mut client = Client::new(proto_request.into(), None)
+            let mut client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with IAM config should succeed against local server");
             let scope = ScopeHandle::setup(client.clone(), bytes, 0).await;
@@ -8242,7 +8273,7 @@ pub(crate) mod shared_client_tests {
             let (_tempdir, _server, addr, proto_request) =
                 setup_iam_local_server(iam_username).await;
 
-            let mut client = Client::new(proto_request.into(), None)
+            let mut client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with IAM config should succeed against local server");
 
@@ -8355,7 +8386,7 @@ pub(crate) mod shared_client_tests {
             let (_tempdir, _server, addr, proto_request) =
                 setup_iam_local_server(iam_username).await;
 
-            let mut client = Client::new(proto_request.into(), None)
+            let mut client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with IAM config should succeed against local server");
             // The borrow reconcile applies only to pool-managed clients; this is
@@ -8446,7 +8477,7 @@ pub(crate) mod shared_client_tests {
             let (_tempdir, _server, addr, proto_request) =
                 setup_iam_local_server(iam_username).await;
 
-            let mut client = Client::new(proto_request.into(), None)
+            let mut client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with IAM config should succeed against local server");
             client.mark_pool_managed();
@@ -8527,7 +8558,7 @@ pub(crate) mod shared_client_tests {
             let (_tempdir, _server, addr, proto_request) =
                 setup_iam_local_server(iam_username).await;
 
-            let mut client = Client::new(proto_request.into(), None)
+            let mut client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("Client::new with IAM config should succeed against local server");
             client.mark_pool_managed();
@@ -8685,7 +8716,7 @@ pub(crate) mod shared_client_tests {
                 req
             };
 
-            let mut client = Client::new(proto_request.into(), None)
+            let mut client = Client::new(proto_request.try_into().unwrap(), None)
                 .await
                 .expect("cluster IAM client should connect");
             client.mark_pool_managed();
@@ -8860,7 +8891,7 @@ pub(crate) mod shared_client_tests {
             let all_nodes = || RoutingInfo::MultiNode((MultipleNodeRoutingInfo::AllNodes, None));
 
             // ── 1. open MULTI on every primary, release, require all clean ──
-            let client = Client::new(connection_request.clone().into(), None)
+            let client = Client::new(connection_request.clone().try_into().unwrap(), None)
                 .await
                 .expect("cluster client creation");
             let client_id = add_and_acquire(&pool_arc, client);
@@ -8934,7 +8965,7 @@ pub(crate) mod shared_client_tests {
             // succeeded. Section 1's all-nodes MULTI makes every DISCARD succeed
             // (aggregate Ok), so only this single-node case exercises the
             // classify-by-message branch on a live cluster.
-            let client = Client::new(connection_request.clone().into(), None)
+            let client = Client::new(connection_request.clone().try_into().unwrap(), None)
                 .await
                 .expect("cluster client creation");
             let client_id = add_and_acquire(&pool_arc, client);
@@ -9002,7 +9033,7 @@ pub(crate) mod shared_client_tests {
                     ..Default::default()
                 },
             );
-            let client = Client::new(short_timeout.into(), None)
+            let client = Client::new(short_timeout.try_into().unwrap(), None)
                 .await
                 .expect("cluster client creation");
             let client_id = add_and_acquire(&pool_arc, client);
@@ -9030,7 +9061,7 @@ pub(crate) mod shared_client_tests {
             // and "without MULTI" elsewhere, and the aggregate keeps whichever comes
             // first. A holder on each primary puts a sibling first at least once, which
             // only the post-DISCARD PING catches. A-B: re-idled without it.
-            let mut admin = Client::new(connection_request.clone().into(), None)
+            let mut admin = Client::new(connection_request.clone().try_into().unwrap(), None)
                 .await
                 .expect("cluster admin client");
             for slot in [0u16, 8000, 16000] {
@@ -9071,7 +9102,7 @@ pub(crate) mod shared_client_tests {
                         ..Default::default()
                     },
                 );
-                let client = Client::new(as_user.into(), None)
+                let client = Client::new(as_user.try_into().unwrap(), None)
                     .await
                     .expect("cluster client as the restricted user");
                 let client_id = add_and_acquire(&pool_arc, client);
@@ -9109,7 +9140,7 @@ pub(crate) mod shared_client_tests {
                     ..Default::default()
                 },
             );
-            let client = Client::new(short_timeout.into(), None)
+            let client = Client::new(short_timeout.try_into().unwrap(), None)
                 .await
                 .expect("cluster client creation");
             let client_id = add_and_acquire(&pool_arc, client);
@@ -9241,7 +9272,7 @@ pub(crate) mod shared_client_tests {
                     ..Default::default()
                 },
             );
-            let client = Client::new(breaker_request.into(), None)
+            let client = Client::new(breaker_request.try_into().unwrap(), None)
                 .await
                 .expect("cluster client with a breaker");
             let breaker_id = add_and_acquire(&pool_arc, client);
@@ -9298,7 +9329,7 @@ pub(crate) mod shared_client_tests {
                     port,
                 }))
             };
-            let client = Client::new(connection_request.clone().into(), None)
+            let client = Client::new(connection_request.clone().try_into().unwrap(), None)
                 .await
                 .expect("cluster client creation");
             let client_id = add_and_acquire(&pool_arc, client);
@@ -9314,7 +9345,7 @@ pub(crate) mod shared_client_tests {
 
             // Same for a batch's WATCH. A-B: re-idled when a batch WATCH was always
             // treated as any primary.
-            let client = Client::new(connection_request.clone().into(), None)
+            let client = Client::new(connection_request.clone().try_into().unwrap(), None)
                 .await
                 .expect("cluster client creation");
             let client_id = add_and_acquire(&pool_arc, client);
@@ -9339,7 +9370,7 @@ pub(crate) mod shared_client_tests {
             // Same for a WATCH with its own route in a batch without a batch-level route.
             // A-B: re-idled when `send_pipeline` didn't pass the command's route to the
             // WATCH tracking, which then classified the WATCH from its key as a primary.
-            let client = Client::new(connection_request.clone().into(), None)
+            let client = Client::new(connection_request.clone().try_into().unwrap(), None)
                 .await
                 .expect("cluster client creation");
             let client_id = add_and_acquire(&pool_arc, client);
@@ -9370,7 +9401,7 @@ pub(crate) mod shared_client_tests {
             // A `Random`-routed batch goes to any node, replicas included (only a
             // single command is narrowed to a random primary). A-B: re-idled when
             // `Random` was classified as any primary for a batch too.
-            let client = Client::new(connection_request.clone().into(), None)
+            let client = Client::new(connection_request.clone().try_into().unwrap(), None)
                 .await
                 .expect("cluster client creation");
             let client_id = add_and_acquire(&pool_arc, client);
@@ -9391,11 +9422,12 @@ pub(crate) mod shared_client_tests {
             );
 
             // ── 3. db drift must be restored (Valkey 9.0+ multi-db cluster) ──
-            let mut version_probe = Client::new(connection_request.clone().into(), None)
-                .await
-                .expect("cluster client creation");
+            let mut version_probe =
+                Client::new(connection_request.clone().try_into().unwrap(), None)
+                    .await
+                    .expect("cluster client creation");
             if utilities::version_greater_or_equal(&mut version_probe, "9.0.0").await {
-                let client = Client::new(connection_request.into(), None)
+                let client = Client::new(connection_request.try_into().unwrap(), None)
                     .await
                     .expect("cluster client creation");
                 let client_id = add_and_acquire(&pool_arc, client);

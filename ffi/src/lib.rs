@@ -3218,7 +3218,11 @@ fn create_client_internal(
         // tasks (connection drivers, cluster manager) are registered there.
         // The current_thread runtime is only used for block_on in the command path.
         let create_rt = background_runtime.as_ref().unwrap_or(&runtime);
-        let mut connection_request = ConnectionRequest::from(request);
+        let mut connection_request =
+            ConnectionRequest::try_from(request).map_err(|err| CreateClientError {
+                error_type: ConnectionErrorType::Configuration,
+                message: err.to_string(),
+            })?;
         if has_external_blocking_provider
             && connection_request
                 .authentication_info
@@ -3489,24 +3493,6 @@ pub unsafe extern "C-unwind" fn create_client_with_credential_provider(
     }
 }
 
-/// Validates the client-side caching configuration in a connection request.
-///
-/// TODO: Move this validation into the shared `create_client` path so protobuf and ProtoJSON
-/// requests use the same checks.
-fn validate_client_side_caching(
-    request: &connection_request::ConnectionRequest,
-) -> Result<(), String> {
-    if let Some(cache) = request.client_side_cache.as_ref() {
-        if cache.cache_id.is_empty() {
-            return Err("Cache ID must not be empty".to_string());
-        }
-        if cache.max_cache_kb == 0 {
-            return Err("Client-side cache max cache size must be greater than zero".to_string());
-        }
-    }
-    Ok(())
-}
-
 /// Parses a ProtoJSON-encoded `ConnectionRequest`.
 ///
 /// Parsing is strict: unknown fields are rejected, so a misspelled or not-yet-supported
@@ -3519,14 +3505,8 @@ fn parse_proto_json_request(
         .map_err(|err| format!("Invalid UTF-8 in ProtoJSON connection request: {err}"))?;
     serde_json::from_str::<serde_json::Value>(connection_request_json)
         .map_err(|err| format!("Invalid ProtoJSON connection request: {err}"))?;
-    let request: connection_request::ConnectionRequest =
-        protobuf_json_mapping::parse_from_str(connection_request_json)
-            .map_err(|err| format!("Invalid ProtoJSON connection request: {err}"))?;
-
-    // TODO: Move this validation into the shared `create_client`.
-    validate_client_side_caching(&request)?;
-
-    Ok(request)
+    protobuf_json_mapping::parse_from_str(connection_request_json)
+        .map_err(|err| format!("Invalid ProtoJSON connection request: {err}"))
 }
 
 /// Converts a ProtoJSON connection request into serialized protobuf bytes.
@@ -3612,12 +3592,8 @@ unsafe fn make_connection_request(
 ///
 /// # Other notes
 ///
-/// - Unknown numeric enum values are accepted but treated as the enum's default value. For example,
-///   `{"tlsMode": 99}` is treated as `NoTls` (`0`).
-/// - Values above `65535` in `addresses[].port` wrap when core converts them to 16 bits.
-///   For example, `120580` becomes `55044`.
-///
-/// Both behaviors are tracked in [#8229](https://github.com/valkey-io/valkey-glide/issues/8229).
+/// - A numeric enum value the schema does not define, such as `{"tlsMode": 99}`, and a port above
+///   `65535` fail client creation with a configuration error.
 ///
 /// # Parameters
 /// * `connection_request_ptr`: A `*const u8` pointing to the UTF-8 ProtoJSON byte buffer. The
@@ -3689,7 +3665,7 @@ pub unsafe extern "C-unwind" fn create_client_from_json(
 #[cfg(test)]
 mod tests_parse_proto_json_request {
     //! Unit tests for `parse_proto_json_request`, scoped to what this crate owns: the UTF-8
-    //! guard, client-side cache validation, and the documented current parser behavior exposed to
+    //! guard and the documented current parser behavior exposed to
     //! bindings (strict parsing, value types, both naming styles, and one anchor per value
     //! encoding).
     //! Library failure modes with no contract attached are not retested here.
@@ -3827,32 +3803,6 @@ mod tests_parse_proto_json_request {
     #[test]
     fn invalid_base64_for_bytes_field_is_rejected() {
         assert!(parse_proto_json_request(br#"{"clientCert":"not base64!"}"#).is_err());
-    }
-
-    #[test]
-    fn empty_cache_id_is_rejected() {
-        let err = parse_proto_json_request(
-            r#"{"addresses": [], "clientSideCache": {"cacheId": "", "maxCacheKb": 1024, "entryTtlMs": 0}}"#
-                .as_bytes(),
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("Cache ID must not be empty"),
-            "unexpected error: {err}"
-        );
-    }
-
-    #[test]
-    fn zero_max_cache_kb_is_rejected() {
-        let err = parse_proto_json_request(
-            r#"{"addresses": [], "clientSideCache": {"cacheId": "mine", "maxCacheKb": 0, "entryTtlMs": 0}}"#
-                .as_bytes(),
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("Client-side cache max cache size must be greater than zero"),
-            "unexpected error: {err}"
-        );
     }
 
     #[test]
@@ -4014,7 +3964,7 @@ mod tests_create_client_from_json_errors {
 ///   - `cluster_mode_enabled`: Boolean for cluster mode (bool)
 ///   - `refresh_topology_from_initial_nodes`: When cluster mode is enabled, refresh topology using only the initial seed nodes (bool)
 ///   - `protocol`: Protocol version - "RESP2" or "RESP3" (string)
-///   - `read_from`: Read routing - "Primary", "PreferReplica", "LowestLatency", "AZAffinity", "AZAffinityReplicasAndPrimary", "AllNodes", or "AZAffinityAllNodes" (string)
+///   - `read_from`: Read routing - "Primary", "PreferReplica", "AZAffinity", "AZAffinityReplicasAndPrimary", "AllNodes", or "AZAffinityAllNodes" (string)
 ///   - `connection_retry_strategy`: Retry configuration with `number_of_retries`, `factor`, `exponent_base`, and optional `jitter_percent` (object)
 ///   - `root_certs`: Array of PEM-encoded CA certificates for TLS (array of strings)
 ///   - `client_az`: Client availability zone for AZ affinity routing (string)
@@ -9425,8 +9375,8 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
             connection_error_type: ConnectionErrorType::Unspecified,
         }));
     }
-    // Extract address, tls, and auth from the protobuf ConnectionRequest BEFORE .into(),
-    // so this compiles against the mock-glide-core stub (which lacks these fields).
+    // Read the address, TLS mode and auth from the protobuf request itself, so this compiles
+    // against the mock-glide-core stub, whose converted request lacks these fields.
     let Some(proto_addr) = connection_request.addresses.first() else {
         let err_msg = CString::new("No addresses provided").unwrap_or_default();
         return Box::into_raw(Box::new(ConnectionResponse {
@@ -9435,21 +9385,20 @@ pub unsafe extern "C-unwind" fn create_monitor_client(
             connection_error_type: ConnectionErrorType::Unspecified,
         }));
     };
-    let address = NodeAddress {
-        host: proto_addr.host.to_string(),
-        port: proto_addr.port as u16,
-        unix_socket_path: proto_addr
-            .unix_socket_path
-            .as_deref()
-            .map(std::path::PathBuf::from),
-    };
-    let tls_mode = match connection_request.tls_mode.enum_value_or_default() {
-        glide_core::connection_request::TlsMode::NoTls => glide_core::client::TlsMode::NoTls,
-        glide_core::connection_request::TlsMode::SecureTls => {
-            glide_core::client::TlsMode::SecureTls
-        }
-        glide_core::connection_request::TlsMode::InsecureTls => {
-            glide_core::client::TlsMode::InsecureTls
+    let monitor_settings = NodeAddress::try_from(proto_addr).and_then(|address| {
+        glide_core::client::TlsMode::try_from(connection_request.tls_mode)
+            .map(|tls_mode| (address, tls_mode))
+    });
+    let (address, tls_mode) = match monitor_settings {
+        Ok(settings) => settings,
+        Err(e) => {
+            let err_msg =
+                CString::new(format!("Failed to create monitor client: {e}")).unwrap_or_default();
+            return Box::into_raw(Box::new(ConnectionResponse {
+                conn_ptr: std::ptr::null(),
+                connection_error_message: err_msg.into_raw(),
+                connection_error_type: ConnectionErrorType::Configuration,
+            }));
         }
     };
     let redis_conn_info = redis::RedisConnectionInfo {

@@ -91,7 +91,7 @@ mod graph_routing {
         if read_only {
             request.read_only = Some(true);
         }
-        Client::new(request.into(), None)
+        Client::new(request.try_into().unwrap(), None)
             .await
             .expect("connect to the FalkorDB test servers")
     }

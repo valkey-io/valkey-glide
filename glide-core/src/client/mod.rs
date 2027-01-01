@@ -299,6 +299,56 @@ pub(crate) fn validate_unix_socket_addresses(request: &ConnectionRequest) -> Res
         .try_for_each(|address| validate_unix_socket_address(address, tls))
 }
 
+/// Validate a client-side cache: clients with the same ID share one cache, so the ID must
+/// not be empty, and a cache of zero kilobytes stores nothing.
+pub(crate) fn validate_client_side_cache(cache: &ClientSideCache) -> Result<(), String> {
+    if cache.cache_id.is_empty() {
+        return Err("Cache ID must not be empty".to_string());
+    }
+    if cache.max_cache_kb == 0 {
+        return Err("Client-side cache max cache size must be greater than zero".to_string());
+    }
+    Ok(())
+}
+
+/// The circuit breaker settings a request asks for. Zero picks the default; a failure rate
+/// threshold outside (0, 1] is rejected, since the breaker could never trip or would trip
+/// on every error.
+pub(crate) fn resolve_circuit_breaker_config(
+    config: &ClientCircuitBreakerConfig,
+) -> Result<circuit_breaker::ClientCircuitBreakerConfig, String> {
+    let defaults = circuit_breaker::ClientCircuitBreakerConfig::default();
+    let threshold = config.failure_rate_threshold;
+    if threshold != 0.0 && !(threshold > 0.0 && threshold <= 1.0) {
+        return Err(format!(
+            "client_circuit_breaker.failure_rate_threshold {threshold} must be above 0.0 and at most 1.0"
+        ));
+    }
+    let or_default = |value: u32, default: u32| if value > 0 { value } else { default };
+    let millis_or_default = |value: u32, default: Duration| {
+        if value > 0 {
+            Duration::from_millis(value.into())
+        } else {
+            default
+        }
+    };
+    Ok(circuit_breaker::ClientCircuitBreakerConfig {
+        window_size: millis_or_default(config.window_size_ms, defaults.window_size),
+        failure_rate_threshold: if threshold == 0.0 {
+            defaults.failure_rate_threshold
+        } else {
+            threshold
+        },
+        min_errors: or_default(config.min_errors, defaults.min_errors),
+        open_timeout: millis_or_default(config.open_timeout_ms, defaults.open_timeout),
+        count_timeouts: config.count_timeouts,
+        consecutive_successes: or_default(
+            config.consecutive_successes,
+            defaults.consecutive_successes,
+        ),
+    })
+}
+
 /// Get Valkey connection info with IAM token integration
 ///
 /// If IAM config + token manager exist, use the IAM token as the password; otherwise use the provided password.
@@ -4175,6 +4225,15 @@ impl Client {
             None => RetryStrategy::default(),
         };
         validate_unix_socket_addresses(&request).map_err(ConnectionError::Configuration)?;
+        if let Some(cache) = &request.client_side_cache {
+            validate_client_side_cache(cache).map_err(ConnectionError::Configuration)?;
+        }
+        let circuit_breaker_config = request
+            .client_circuit_breaker
+            .as_ref()
+            .map(resolve_circuit_breaker_config)
+            .transpose()
+            .map_err(ConnectionError::Configuration)?;
         // TODO #7683: Reject Pub/Sub subscriptions combined with RESP2 with a configuration error.
         // TODO #7690: Reject sharded subscriptions on a standalone client with a configuration
         // error.
@@ -4283,41 +4342,8 @@ impl Client {
                     #[cfg(feature = "rdma")]
                     rdma_regions: Default::default(),
                     latency_tracker: Arc::new(crate::timeout_watchdog::LatencyTracker::new(4096)),
-                    circuit_breaker: request.client_circuit_breaker.as_ref().map(|config| {
-                        let defaults = circuit_breaker::ClientCircuitBreakerConfig::default();
-                        Arc::new(circuit_breaker::ClientCircuitBreaker::new(
-                            circuit_breaker::ClientCircuitBreakerConfig {
-                                window_size: Duration::from_millis(if config.window_size_ms > 0 {
-                                    config.window_size_ms as u64
-                                } else {
-                                    defaults.window_size.as_millis() as u64
-                                }),
-                                failure_rate_threshold: if config.failure_rate_threshold > 0.0 {
-                                    config.failure_rate_threshold
-                                } else {
-                                    defaults.failure_rate_threshold
-                                },
-                                min_errors: if config.min_errors > 0 {
-                                    config.min_errors
-                                } else {
-                                    defaults.min_errors
-                                },
-                                open_timeout: Duration::from_millis(
-                                    if config.open_timeout_ms > 0 {
-                                        config.open_timeout_ms as u64
-                                    } else {
-                                        defaults.open_timeout.as_millis() as u64
-                                    },
-                                ),
-                                count_timeouts: config.count_timeouts,
-                                consecutive_successes: if config.consecutive_successes > 0 {
-                                    config.consecutive_successes
-                                } else {
-                                    defaults.consecutive_successes
-                                },
-                            },
-                        ))
-                    }),
+                    circuit_breaker: circuit_breaker_config
+                        .map(|config| Arc::new(circuit_breaker::ClientCircuitBreaker::new(config))),
                     current_database: Arc::new(AtomicU32::new(request.database_id as u32)),
                     db_maybe_dirty: Arc::new(AtomicBool::new(false)),
                     unresettable: Arc::new(AtomicBool::new(false)),
@@ -5835,6 +5861,105 @@ mod tests {
         assert!(error.to_string().contains("library name"));
     }
 
+    #[rstest::rstest]
+    #[case::above_one(1.5)]
+    #[case::infinite(f32::INFINITY)]
+    #[case::not_a_number(f32::NAN)]
+    #[case::negative(-0.5)]
+    #[tokio::test]
+    async fn test_new_rejects_a_failure_rate_threshold_outside_zero_to_one(#[case] threshold: f32) {
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            client_circuit_breaker: Some(super::ClientCircuitBreakerConfig {
+                window_size_ms: 0,
+                failure_rate_threshold: threshold,
+                min_errors: 0,
+                open_timeout_ms: 0,
+                count_timeouts: false,
+                consecutive_successes: 0,
+            }),
+            ..Default::default()
+        };
+
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("threshold {threshold} should fail client creation"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, ConnectionError::Configuration(_)));
+        assert!(
+            error.to_string().contains("failure_rate_threshold"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn test_resolve_circuit_breaker_config_uses_the_default_for_each_zero() {
+        let resolved = super::resolve_circuit_breaker_config(&super::ClientCircuitBreakerConfig {
+            window_size_ms: 0,
+            failure_rate_threshold: 0.0,
+            min_errors: 0,
+            open_timeout_ms: 0,
+            count_timeouts: true,
+            consecutive_successes: 0,
+        })
+        .expect("zero means unset");
+        let defaults = super::circuit_breaker::ClientCircuitBreakerConfig::default();
+        assert_eq!(resolved.window_size, defaults.window_size);
+        assert_eq!(
+            resolved.failure_rate_threshold,
+            defaults.failure_rate_threshold
+        );
+        assert_eq!(resolved.min_errors, defaults.min_errors);
+        assert_eq!(resolved.open_timeout, defaults.open_timeout);
+        assert!(resolved.count_timeouts);
+        assert_eq!(
+            resolved.consecutive_successes,
+            defaults.consecutive_successes
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::empty_cache_id("", 1024, "Cache ID must not be empty")]
+    #[case::zero_size("mine", 0, "max cache size must be greater than zero")]
+    #[tokio::test]
+    async fn test_new_rejects_a_client_side_cache_it_cannot_use(
+        #[case] cache_id: &str,
+        #[case] max_cache_kb: u64,
+        #[case] expected: &str,
+    ) {
+        let request = ConnectionRequest {
+            addresses: vec![NodeAddress {
+                host: "127.0.0.1".to_string(),
+                port: 1,
+                unix_socket_path: None,
+            }],
+            lazy_connect: true,
+            client_side_cache: Some(super::ClientSideCache {
+                cache_id: cache_id.to_string(),
+                max_cache_kb,
+                entry_ttl_ms: 0,
+                eviction_policy: None,
+                enable_metrics: false,
+                server_assisted: false,
+            }),
+            ..Default::default()
+        };
+
+        let error = match Client::new(request, None).await {
+            Ok(_) => panic!("cache {cache_id:?} of {max_cache_kb} KB should fail client creation"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, ConnectionError::Configuration(_)));
+        assert!(error.to_string().contains(expected), "{error}");
+    }
+
     /// Builds the lazy request a binding sends, so creation never touches the network.
     #[cfg(feature = "proto")]
     fn lazy_request_with_read_from(
@@ -5852,7 +5977,7 @@ mod tests {
         request.lazy_connect = true;
         request.read_from = read_from.into();
         request.client_az = client_az.into();
-        request.into()
+        request.try_into().expect("a valid request converts")
     }
 
     #[rstest::rstest]
