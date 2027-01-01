@@ -15,6 +15,10 @@ public class RequestRoutingConfigurationTest {
         // The native layer reads a missing route parameter as a multi-node route.
         assertThrows(
                 NullPointerException.class, () -> new SlotKeyRoute((String) null, SlotType.PRIMARY));
+    }
+
+    @Test
+    public void binary_slot_key_route_rejects_a_null_key() {
         assertThrows(
                 NullPointerException.class, () -> new SlotKeyRoute((GlideString) null, SlotType.PRIMARY));
     }
