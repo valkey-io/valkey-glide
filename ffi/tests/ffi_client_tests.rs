@@ -8,7 +8,7 @@ use lazy_static::lazy_static;
 use protobuf::Message;
 use rstest::rstest;
 use std::collections::HashMap;
-use std::ffi::{CStr, c_char, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::process::{Child, Command};
@@ -215,15 +215,14 @@ fn execute_command(
     client_ptr: *const c_void,
     index: usize,
     command_bytes: &[u8],
-    arg_count: c_ulong,
+    arg_count: usize,
     command_type: RequestType,
 ) -> Option<Box<CommandResult>> {
     let command_len = command_bytes.len();
     // Convert command arguments into a vector of pointers
     let command_vec = [command_bytes.as_ptr()];
     let command_ptr = command_vec.as_ptr() as *const usize;
-    let args_len = command_len as c_ulong;
-    let args_len_vec = [args_len];
+    let args_len_vec = [command_len];
     let args_len_ptr = args_len_vec.as_ptr();
 
     let empty_data: Vec<u8> = vec![];
@@ -332,15 +331,14 @@ fn execute_command_with_route_info(
     client_ptr: *const c_void,
     index: usize,
     command_bytes: &[u8],
-    arg_count: c_ulong,
+    arg_count: usize,
     command_type: RequestType,
     route_info: *const RouteInfo,
 ) -> Option<Box<CommandResult>> {
     let command_len = command_bytes.len();
     let command_vec = [command_bytes.as_ptr()];
     let command_ptr = command_vec.as_ptr() as *const usize;
-    let args_len = command_len as c_ulong;
-    let args_len_vec = [args_len];
+    let args_len_vec = [command_len];
     let args_len_ptr = args_len_vec.as_ptr();
 
     let command_res_ptr = unsafe {
@@ -584,8 +582,8 @@ fn test_invoke_script_copies_its_inputs() {
     let mut hash = format!("{script_hash}\0").into_bytes();
     let mut key = *b"key-1";
     let mut arg = *b"arg-1";
-    let (keys, keys_len) = ([key.as_ptr() as usize], [key.len() as c_ulong]);
-    let (args, args_len) = ([arg.as_ptr() as usize], [arg.len() as c_ulong]);
+    let (keys, keys_len) = ([key.as_ptr() as usize], [key.len()]);
+    let (args, args_len) = ([arg.as_ptr() as usize], [arg.len()]);
     unsafe {
         let response = create_client(
             request_bytes.as_ptr(),
@@ -1108,7 +1106,7 @@ fn test_inflight_request_limit_sync_client() {
         let key = b"test_key";
         let value = b"test_value";
         let args = [key.as_ptr() as usize, value.as_ptr() as usize];
-        let args_len = [key.len() as c_ulong, value.len() as c_ulong];
+        let args_len = [key.len(), value.len()];
 
         // Send a successful command first
         let result = command(
@@ -1308,7 +1306,7 @@ fn rdma_close_regions_cancels_transfers_and_keeps_the_client() {
         // The client still serves every other command.
         let (key, value) = (b"plain-key", b"plain-value");
         let args = [key.as_ptr() as usize, value.as_ptr() as usize];
-        let args_len = [key.len() as c_ulong, value.len() as c_ulong];
+        let args_len = [key.len(), value.len()];
         let result = command(
             client_ptr,
             0,

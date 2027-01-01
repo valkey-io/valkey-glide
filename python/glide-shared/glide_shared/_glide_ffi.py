@@ -120,9 +120,9 @@ class _GlideFFI:
                 const void* client_adapter_ptr,
                 uintptr_t channel,
                 int command_type,
-                unsigned long arg_count,
+                size_t arg_count,
                 const size_t *args,
-                const unsigned long* args_len,
+                const size_t* args_len,
                 const unsigned char* route_bytes,
                 size_t route_bytes_len,
                 uint64_t span_ptr
@@ -132,9 +132,9 @@ class _GlideFFI:
                 const void* client_adapter_ptr,
                 uintptr_t request_id,
                 int command_type,
-                unsigned long arg_count,
+                size_t arg_count,
                 const size_t *args,
-                const unsigned long* args_len,
+                const size_t* args_len,
                 const unsigned char* route_bytes,
                 size_t route_bytes_len,
                 uint64_t span_ptr
@@ -144,9 +144,9 @@ class _GlideFFI:
                 const void* client_adapter_ptr,
                 uintptr_t request_id,
                 int command_type,
-                unsigned long arg_count,
+                size_t arg_count,
                 const size_t *args,
-                const unsigned long* args_len,
+                const size_t* args_len,
                 const unsigned char* route_bytes,
                 size_t route_bytes_len,
                 uint8_t* target_buf,
@@ -158,9 +158,9 @@ class _GlideFFI:
                 const void* client_adapter_ptr,
                 uintptr_t request_id,
                 int command_type,
-                unsigned long arg_count,
+                size_t arg_count,
                 const size_t *args,
-                const unsigned long* args_len,
+                const size_t* args_len,
                 const unsigned char* route_bytes,
                 size_t route_bytes_len,
                 uint8_t** response_bufs,
@@ -173,12 +173,12 @@ class _GlideFFI:
                 const void* client_adapter_ptr,
                 uintptr_t request_id,
                 const char* hash,
-                unsigned long keys_count,
+                size_t keys_count,
                 const size_t* keys,
-                const unsigned long* keys_len,
-                unsigned long args_count,
+                const size_t* keys_len,
+                size_t args_count,
                 const size_t* args,
-                const unsigned long* args_len,
+                const size_t* args_len,
                 const unsigned char* route_bytes,
                 size_t route_bytes_len,
                 uint64_t span_ptr
@@ -354,9 +354,9 @@ class _GlideFFI:
                 const void* client_adapter_ptr,
                 uintptr_t request_id,
                 const char* cursor,
-                unsigned long arg_count,
+                size_t arg_count,
                 const size_t* args,
-                const unsigned long* args_len
+                const size_t* args_len
             );
 
             void remove_cluster_scan_cursor(const char* cursor_id);
@@ -527,7 +527,7 @@ class _GlideFFI:
 
             // ============== UTILITY FUNCTIONS ==============
             void free_c_string(char* s);
-            unsigned long get_min_compressed_size();
+            size_t get_min_compressed_size();
 
             // ============== CLIENT-INSTANCE POOL ==============
             int64_t glide_pool_create(

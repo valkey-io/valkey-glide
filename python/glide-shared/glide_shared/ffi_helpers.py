@@ -196,7 +196,7 @@ def to_c_strings(ffi, args):
     c_strings = ffi.new(
         "size_t[]", [ffi.cast("size_t", ffi.from_buffer(b)) for b in buffers]
     )
-    c_lengths = ffi.new("unsigned long[]", [len(b) for b in buffers])
+    c_lengths = ffi.new("size_t[]", [len(b) for b in buffers])
     return c_strings, c_lengths, buffers
 
 

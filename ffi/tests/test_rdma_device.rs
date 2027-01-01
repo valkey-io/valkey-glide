@@ -54,7 +54,7 @@ use glide_core::connection_request::{
 use glide_core::request_type::RequestType;
 use glide_ffi::*;
 use protobuf::Message;
-use std::ffi::{CStr, c_char, c_ulong, c_void};
+use std::ffi::{CStr, c_char, c_void};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::OnceLock;
@@ -560,13 +560,13 @@ fn crc(bytes: &[u8]) -> u32 {
 fn delete(client: *const c_void, names: &[&str]) {
     let keys: Vec<String> = names.iter().map(|name| key(name)).collect();
     let args: Vec<usize> = keys.iter().map(|key| key.as_ptr() as usize).collect();
-    let lengths: Vec<c_ulong> = keys.iter().map(|key| key.len() as c_ulong).collect();
+    let lengths: Vec<usize> = keys.iter().map(|key| key.len()).collect();
     unsafe {
         let result = command(
             client,
             0,
             RequestType::Del,
-            keys.len() as c_ulong,
+            keys.len(),
             args.as_ptr(),
             lengths.as_ptr(),
             std::ptr::null(),

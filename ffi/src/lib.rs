@@ -43,7 +43,7 @@ use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{
     ffi::{CString, c_void},
-    os::raw::{c_char, c_double, c_ulong},
+    os::raw::{c_char, c_double},
 };
 use tokio::runtime::Builder;
 use tokio::runtime::Runtime;
@@ -3043,7 +3043,7 @@ mod tests_block_on_worker {
     unsafe fn blocking_command(client: *const c_void) -> *mut CommandResult {
         let args = [b"key".as_slice(), b"0".as_slice()];
         let ptrs = args.map(|arg| arg.as_ptr() as usize);
-        let lens = args.map(|arg| arg.len() as c_ulong);
+        let lens = args.map(|arg| arg.len());
         unsafe {
             command(
                 client,
@@ -5723,16 +5723,16 @@ fn resolve_custom_command_type(args: &[Vec<u8>]) -> RequestType {
 /// into pointers with [`std::ptr::with_exposed_provenance`]) or pointers (`*const u8`).
 unsafe fn convert_double_pointer_to_vec<'a, T: Copy>(
     data: *const T,
-    len: c_ulong,
-    data_len: *const c_ulong,
+    len: usize,
+    data_len: *const usize,
     to_ptr: fn(T) -> *const u8,
 ) -> Vec<&'a [u8]> {
-    let string_ptrs = unsafe { ffi_slice(data, len as usize) };
-    let string_lengths = unsafe { ffi_slice(data_len, len as usize) };
+    let string_ptrs = unsafe { ffi_slice(data, len) };
+    let string_lengths = unsafe { ffi_slice(data_len, len) };
     string_ptrs
         .iter()
         .zip(string_lengths)
-        .map(|(&str_ptr, &str_len)| unsafe { ffi_slice(to_ptr(str_ptr), str_len as usize) })
+        .map(|(&str_ptr, &str_len)| unsafe { ffi_slice(to_ptr(str_ptr), str_len) })
         .collect()
 }
 
@@ -5777,6 +5777,38 @@ mod tests_ffi_slice {
             is_atomic: false,
         };
         assert!(unsafe { create_pipeline(&batch, None) }.is_ok());
+    }
+
+    fn args_of(cmd: &Cmd) -> Vec<Vec<u8>> {
+        #[cfg(miri)]
+        return cmd.args().to_vec();
+        #[cfg(not(miri))]
+        return cmd
+            .args_iter()
+            .map(|arg| match arg {
+                redis::Arg::Simple(bytes) => bytes.to_vec(),
+                redis::Arg::Cursor => panic!("unexpected cursor argument"),
+            })
+            .collect();
+    }
+
+    /// The bindings fill `CmdInfo.args_len` with pointer-sized lengths. Reading them as a 32-bit
+    /// type (`c_ulong` on Windows) breaks every argument after the first: `SET key value` becomes
+    /// `SET "" val`.
+    #[test]
+    fn batch_command_keeps_every_argument_length() {
+        let args: [&[u8]; 3] = [b"SET", b"key", b"value"];
+        let arg_ptrs: Vec<*const u8> = args.iter().map(|a| a.as_ptr()).collect();
+        let arg_lens: Vec<usize> = args.iter().map(|a| a.len()).collect();
+        let info = CmdInfo {
+            request_type: RequestType::CustomCommand,
+            args: arg_ptrs.as_ptr(),
+            arg_count: args.len(),
+            args_len: arg_lens.as_ptr(),
+            route_info: std::ptr::null(),
+        };
+        let cmd = unsafe { create_cmd(&info, None) }.expect("cmd");
+        assert_eq!(args_of(&cmd), args.map(<[u8]>::to_vec));
     }
 }
 
@@ -6362,9 +6394,9 @@ pub unsafe extern "C-unwind" fn command(
     client_adapter_ptr: *const c_void,
     request_id: usize,
     command_type: RequestType,
-    arg_count: c_ulong,
+    arg_count: usize,
     args: *const usize,
-    args_len: *const c_ulong,
+    args_len: *const usize,
     route_bytes: *const u8,
     route_bytes_len: usize,
     span_ptr: u64,
@@ -6408,9 +6440,9 @@ pub unsafe extern "C-unwind" fn command_with_partial_results(
     client_adapter_ptr: *const c_void,
     request_id: usize,
     command_type: RequestType,
-    arg_count: c_ulong,
+    arg_count: usize,
     args: *const usize,
-    args_len: *const c_ulong,
+    args_len: *const usize,
     route_bytes: *const u8,
     route_bytes_len: usize,
     span_ptr: u64,
@@ -6524,9 +6556,9 @@ pub unsafe extern "C-unwind" fn command_with_buffer(
     client_adapter_ptr: *const c_void,
     request_id: usize,
     command_type: RequestType,
-    arg_count: c_ulong,
+    arg_count: usize,
     args: *const usize,
-    args_len: *const c_ulong,
+    args_len: *const usize,
     route_bytes: *const u8,
     route_bytes_len: usize,
     response_buf: *mut u8,
@@ -6600,9 +6632,9 @@ unsafe fn execute_command(
     client_adapter_ptr: *const c_void,
     request_id: usize,
     command_type: RequestType,
-    arg_count: c_ulong,
+    arg_count: usize,
     args: *const usize,
-    args_len: *const c_ulong,
+    args_len: *const usize,
     route_input: RouteInput,
     response_buffer: Option<ResponseBuffer>,
     span_ptr: u64,
@@ -6800,9 +6832,9 @@ unsafe fn execute_command_with_buffer(
     client_adapter_ptr: *const c_void,
     request_id: usize,
     command_type: RequestType,
-    arg_count: c_ulong,
+    arg_count: usize,
     args: *const usize,
-    args_len: *const c_ulong,
+    args_len: *const usize,
     route_bytes: *const u8,
     route_bytes_len: usize,
     response_buffer: Option<ResponseBuffer>,
@@ -6853,9 +6885,9 @@ pub unsafe extern "C-unwind" fn command_with_buffers(
     client_adapter_ptr: *const c_void,
     request_id: usize,
     command_type: RequestType,
-    arg_count: c_ulong,
+    arg_count: usize,
     args: *const usize,
-    args_len: *const c_ulong,
+    args_len: *const usize,
     route_bytes: *const u8,
     route_bytes_len: usize,
     response_bufs: *const *mut u8,
@@ -7114,9 +7146,9 @@ pub unsafe extern "C-unwind" fn request_cluster_scan(
     client_adapter_ptr: *const c_void,
     request_id: usize,
     cursor: *const c_char,
-    arg_count: c_ulong,
+    arg_count: usize,
     args: *const usize,
-    args_len: *const c_ulong,
+    args_len: *const usize,
 ) -> *mut CommandResult {
     let client_adapter = unsafe {
         // we increment the strong count to ensure that the client is not dropped just because we turned it into an Arc.
@@ -7484,12 +7516,12 @@ pub unsafe extern "C-unwind" fn invoke_script(
     client_adapter_ptr: *const c_void,
     request_id: usize,
     hash: *const c_char,
-    keys_count: c_ulong,
+    keys_count: usize,
     keys: *const usize,
-    keys_len: *const c_ulong,
-    args_count: c_ulong,
+    keys_len: *const usize,
+    args_count: usize,
     args: *const usize,
-    args_len: *const c_ulong,
+    args_len: *const usize,
     route_bytes: *const u8,
     route_bytes_len: usize,
     span_ptr: u64,
@@ -7956,12 +7988,7 @@ pub(crate) unsafe fn create_cmd(
 ) -> Result<Cmd, String> {
     let info = unsafe { *ptr };
     let arg_vec = unsafe {
-        convert_double_pointer_to_vec(
-            info.args,
-            info.arg_count as c_ulong,
-            info.args_len as *const c_ulong,
-            |arg| arg,
-        )
+        convert_double_pointer_to_vec(info.args, info.arg_count, info.args_len, |arg| arg)
     };
 
     let Some(mut cmd) = info.request_type.get_command() else {
@@ -9355,8 +9382,8 @@ pub extern "C" fn get_statistics() -> Statistics {
 /// The smallest accepted `min_compression_size` in bytes (currently 6 bytes: 5-byte header + 1 byte
 /// data).
 #[unsafe(no_mangle)]
-pub extern "C" fn get_min_compressed_size() -> c_ulong {
-    glide_core::compression::MIN_COMPRESSED_SIZE as c_ulong
+pub extern "C" fn get_min_compressed_size() -> usize {
+    glide_core::compression::MIN_COMPRESSED_SIZE
 }
 
 /// Register a pubsub callback for an existing client.
@@ -9716,9 +9743,9 @@ pub unsafe extern "C-unwind" fn command_with_route_info(
     client_adapter_ptr: *const c_void,
     request_id: usize,
     command_type: RequestType,
-    arg_count: c_ulong,
+    arg_count: usize,
     args: *const usize,
-    args_len: *const c_ulong,
+    args_len: *const usize,
     route_info: *const RouteInfo,
     response_buf: *mut u8,
     response_buf_len: usize,

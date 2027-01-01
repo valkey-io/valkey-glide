@@ -165,7 +165,11 @@ jobs:
             - name: Test FFI ABI
               if: matrix.build.PYTHON_VERSION == '3.14'
               shell: pwsh
-              run: cargo test --locked --manifest-path ffi\Cargo.toml --test test_command_response_layout --test test_statistics
+              run: |
+                  cargo test --locked --manifest-path ffi\Cargo.toml --test test_command_response_layout --test test_statistics
+                  if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+                  # Only a Windows target can catch a length read as 32-bit c_ulong.
+                  cargo test --locked --manifest-path ffi\Cargo.toml --lib tests_ffi_slice
               env:
                   GLIDE_NAME: GlidePySync
                   GLIDE_VERSION: ${{ env.BUILD_VERSION }}
