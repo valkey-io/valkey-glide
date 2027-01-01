@@ -71,6 +71,7 @@ from glide_shared.ffi_helpers import (
     convert_commands_to_c_batch_info,
     create_c_batch_options,
     create_credential_provider_callback,
+    slot_for_key,
     to_c_route_ptr_and_len,
     to_c_strings,
 )
@@ -230,32 +231,6 @@ class _ScopeAcquireResponse:
 
 
 _TPendingFuture = Union[TFuture, _ScopeAcquireResponse]
-
-
-def _slot_for_key(key: bytes) -> int:
-    """Compute the Redis cluster hash slot for a key (CRC16 mod 16384).
-
-    Handles hash tags: if the key contains {...}, only the content between the
-    first { and first } after it is hashed.
-    """
-    # Extract hash tag if present
-    start = key.find(b"{")
-    if start != -1:
-        end = key.find(b"}", start + 1)
-        if end != -1 and end != start + 1:
-            key = key[start + 1 : end]
-
-    # CRC16-CCITT (XMODEM)
-    crc = 0
-    for b in key:
-        crc ^= b << 8
-        for _ in range(8):
-            if crc & 0x8000:
-                crc = (crc << 1) ^ 0x1021
-            else:
-                crc <<= 1
-            crc &= 0xFFFF
-    return crc % 16384
 
 
 _async_pipe_read_fd: int = -1
@@ -1599,7 +1574,7 @@ class BaseClient(CoreCommands):
         # (any primary) rather than being pinned to slot 0, which is a real slot.
         has_routing_slot = routing_key is not None
         routing_slot = (
-            _slot_for_key(routing_key.encode("utf-8")) if routing_key is not None else 0
+            slot_for_key(routing_key.encode("utf-8")) if routing_key is not None else 0
         )
 
         callback_id = self._get_callback_id()

@@ -16,12 +16,12 @@ use protobuf::EnumOrUnknown;
 /// The encoding convention from Java:
 /// - `route_type >= 0` with `route_param = None` → SimpleRoutes (0=AllNodes, 1=AllPrimaries, else Random)
 /// - `route_type >= 100` with `route_param = Some(slot_id_str)` → SlotIdRoute (offset by 100)
-/// - `route_type >= 0` with `route_param = Some(slot_key)` → SlotKeyRoute
+/// - `route_type >= 0` with `route_param = Some(slot_key)` → SlotKeyRoute (the key's raw bytes)
 /// - `route_type < 0` with `route_param = Some("host:port")` → ByAddressRoute
 pub(crate) fn resolve_routing_from_params(
     has_route: bool,
     route_type: i32,
-    route_param: Option<&str>,
+    route_param: Option<&[u8]>,
     cmd: Option<&Cmd>,
 ) -> RedisResult<Option<RoutingInfo>> {
     if !has_route {
@@ -44,8 +44,8 @@ pub(crate) fn resolve_routing_from_params(
             1 => SlotTypes::Replica,
             _ => SlotTypes::Primary,
         };
-        let param_str = route_param.unwrap_or_default();
-        if let Ok(slot_id) = param_str.parse::<i32>() {
+        let param_str = route_param.and_then(|p| std::str::from_utf8(p).ok());
+        if let Some(slot_id) = param_str.and_then(|p| p.parse::<i32>().ok()) {
             routes.set_slot_id_route(SlotIdRoute {
                 slot_type: EnumOrUnknown::new(slot_type),
                 slot_id,
@@ -61,13 +61,15 @@ pub(crate) fn resolve_routing_from_params(
         // An empty key is still a key: it hashes to slot 0, as in the other clients.
         routes.set_slot_key_route(SlotKeyRoute {
             slot_type: EnumOrUnknown::new(slot_type),
-            slot_key: route_param.unwrap_or_default().into(),
+            slot_key: bytes::Bytes::copy_from_slice(route_param.unwrap_or_default()),
             ..Default::default()
         });
     } else if route_type < 0 && route_param.is_some() {
         // ByAddressRoute: route_type = -1, param = "host:port". The port follows the last
         // colon, because an IPv6 host has colons of its own.
-        let param_str = route_param.unwrap_or_default();
+        let param_str = route_param
+            .and_then(|p| std::str::from_utf8(p).ok())
+            .unwrap_or_default();
         if let Some((host, port_str)) = param_str.rsplit_once(':')
             && let Ok(port) = port_str.parse::<i32>()
         {
@@ -84,7 +86,10 @@ pub(crate) fn resolve_routing_from_params(
         return Err(RedisError::from((
             redis::ErrorKind::ClientError,
             "Invalid route",
-            format!("route type {route_type} with parameter {route_param:?}"),
+            format!(
+                "route type {route_type} with parameter {:?}",
+                route_param.map(String::from_utf8_lossy)
+            ),
         )));
     }
     get_route(routes, cmd)
@@ -162,7 +167,7 @@ pub(crate) fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<
         }
         Value::SlotKeyRoute(slot_key_route) => Ok(Some(RoutingInfo::SingleNode(
             SingleNodeRoutingInfo::SpecificNode(Route::new(
-                redis::cluster_topology::get_slot(slot_key_route.slot_key.as_bytes()),
+                redis::cluster_topology::get_slot(&slot_key_route.slot_key),
                 get_slot_addr(&slot_key_route.slot_type)?,
             )),
         ))),
@@ -215,7 +220,8 @@ mod tests {
     #[test]
     fn by_address_route_keeps_an_ipv6_host() {
         assert_eq!(
-            resolve_routing_from_params(true, -1, Some("2001:db8::7:6379"), None).unwrap(),
+            resolve_routing_from_params(true, -1, Some(b"2001:db8::7:6379".as_slice()), None)
+                .unwrap(),
             Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
                 host: "2001:db8::7".to_string(),
                 port: 6379,
@@ -226,7 +232,7 @@ mod tests {
     #[test]
     fn empty_slot_key_routes_to_slot_zero() {
         assert_eq!(
-            resolve_routing_from_params(true, 0, Some(""), None).unwrap(),
+            resolve_routing_from_params(true, 0, Some(b"".as_slice()), None).unwrap(),
             Some(RoutingInfo::SingleNode(
                 SingleNodeRoutingInfo::SpecificNode(Route::new(0, SlotAddr::Master))
             ))
@@ -236,8 +242,8 @@ mod tests {
     #[test]
     fn requested_route_that_cannot_be_built_is_an_error() {
         for (route_type, route_param) in [
-            (-1, Some("host-without-port")),
-            (100, Some("x")),
+            (-1, Some(b"host-without-port".as_slice())),
+            (100, Some(b"x".as_slice())),
             (-1, None),
         ] {
             let err = resolve_routing_from_params(true, route_type, route_param, None).unwrap_err();

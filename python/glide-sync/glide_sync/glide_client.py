@@ -38,7 +38,9 @@ from glide_shared.exceptions import (
 from glide_shared.ffi_helpers import (
     _is_credential_provider_executing,
     create_credential_provider_callback,
+    encode_arg,
     handle_command_result,
+    slot_for_key,
 )
 from glide_shared.opentelemetry import _create_batch_span, _create_command_span
 from glide_shared.protobuf.command_request_pb2 import RequestType
@@ -102,30 +104,6 @@ _RDMA_CANCELLED = "RDMA transfer cancelled"
 class FFIClientTypeEnum:
     Async = 0
     Sync = 1
-
-
-def _slot_for_key(key: bytes) -> int:
-    """Compute the Redis cluster hash slot for a key (CRC16 mod 16384).
-
-    Handles hash tags: if the key contains {...}, only the content between the
-    first { and first } after it is hashed.
-    """
-    start = key.find(b"{")
-    if start != -1:
-        end = key.find(b"}", start + 1)
-        if end != -1 and end != start + 1:
-            key = key[start + 1 : end]
-
-    crc = 0
-    for b in key:
-        crc ^= b << 8
-        for _ in range(8):
-            if crc & 0x8000:
-                crc = (crc << 1) ^ 0x1021
-            else:
-                crc <<= 1
-            crc &= 0xFFFF
-    return crc % 16384
 
 
 @dataclass(frozen=True)
@@ -1696,7 +1674,6 @@ class BaseClient(CoreCommands):
 
         refs = []
 
-        slot_key_ptr = self._ffi.NULL
         hostname_ptr = self._ffi.NULL
         route_type = 2  # Default to Random
         slot_id = 0
@@ -1714,11 +1691,9 @@ class BaseClient(CoreCommands):
             slot_id = route.slot_id
             slot_type = 0 if route.slot_type == SlotType.PRIMARY else 1
         elif isinstance(route, SlotKeyRoute):
-            route_type = 4
-            # Null termination needed for safety instructions of the FFI layer's `ptr_to_str` call.
-            slot_key_bytes = route.slot_key.encode(ENCODING) + b"\0"
-            refs.append(slot_key_bytes)
-            slot_key_ptr = self._ffi.from_buffer(slot_key_bytes)
+            # A RouteInfo slot key is a NUL-terminated UTF-8 string, so send the key's slot instead.
+            route_type = 3
+            slot_id = slot_for_key(encode_arg(route.slot_key))
             slot_type = 0 if route.slot_type == SlotType.PRIMARY else 1
         elif isinstance(route, ByAddressRoute):
             route_type = 5
@@ -1735,7 +1710,7 @@ class BaseClient(CoreCommands):
             {
                 "route_type": route_type,
                 "slot_id": slot_id,
-                "slot_key": slot_key_ptr,
+                "slot_key": self._ffi.NULL,
                 "slot_type": slot_type,
                 "hostname": hostname_ptr,
                 "port": port,
@@ -2659,7 +2634,7 @@ class BaseClient(CoreCommands):
         # rather than being pinned to slot 0, which is a real slot.
         has_routing_slot = routing_key is not None
         routing_slot = (
-            _slot_for_key(routing_key.encode("utf-8")) if routing_key is not None else 0
+            slot_for_key(routing_key.encode("utf-8")) if routing_key is not None else 0
         )
 
         buf = self._ffi.from_buffer(conn_req_bytes)

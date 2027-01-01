@@ -2,6 +2,7 @@
 
 """Shared FFI helper utilities for converting Python arguments to C-compatible arrays."""
 
+import binascii
 import contextvars
 import os
 import threading
@@ -187,6 +188,23 @@ def encode_arg(arg):
     raise TypeError(f"Unsupported argument type: {type(arg)}")
 
 
+def slot_for_key(key: bytes) -> int:
+    """Compute the cluster hash slot for a key (CRC16 mod 16384).
+
+    Handles hash tags: if the key contains {...}, only the content between the
+    first { and first } after it is hashed.
+    """
+    # Extract hash tag if present
+    start = key.find(b"{")
+    if start != -1:
+        end = key.find(b"}", start + 1)
+        if end != -1 and end != start + 1:
+            key = key[start + 1 : end]
+
+    # crc_hqx with a zero start value is CRC16-CCITT (XMODEM), the cluster key hash.
+    return binascii.crc_hqx(key, 0) % 16384
+
+
 def to_c_strings(ffi, args):
     """Convert Python arguments to C-compatible (pointers_array, lengths_array, buffers).
 
@@ -254,7 +272,6 @@ def to_c_route_info(ffi, route):
     )
 
     refs = []
-    slot_key_ptr = ffi.NULL
     hostname_ptr = ffi.NULL
     route_type = _RouteType.RANDOM
     slot_id = 0
@@ -272,10 +289,9 @@ def to_c_route_info(ffi, route):
         slot_id = route.slot_id
         slot_type = 0 if route.slot_type == SlotType.PRIMARY else 1
     elif isinstance(route, SlotKeyRoute):
-        route_type = _RouteType.SLOT_KEY
-        slot_key_bytes = route.slot_key.encode(ENCODING) + b"\0"
-        refs.append(slot_key_bytes)
-        slot_key_ptr = ffi.from_buffer(slot_key_bytes)
+        # A RouteInfo slot key is a NUL-terminated UTF-8 string, so send the key's slot instead.
+        route_type = _RouteType.SLOT_ID
+        slot_id = slot_for_key(encode_arg(route.slot_key))
         slot_type = 0 if route.slot_type == SlotType.PRIMARY else 1
     elif isinstance(route, ByAddressRoute):
         route_type = _RouteType.BY_ADDRESS
@@ -289,7 +305,7 @@ def to_c_route_info(ffi, route):
         {
             "route_type": route_type,
             "slot_id": slot_id,
-            "slot_key": slot_key_ptr,
+            "slot_key": ffi.NULL,
             "slot_type": slot_type,
             "hostname": hostname_ptr,
             "port": port,

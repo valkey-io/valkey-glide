@@ -48,7 +48,7 @@ func TestSlotKeyRoute(t *testing.T) {
 		Value: &protobuf.Routes_SlotKeyRoute{
 			SlotKeyRoute: &protobuf.SlotKeyRoute{
 				SlotType: protobuf.SlotTypes_Primary,
-				SlotKey:  "Slot1",
+				SlotKey:  []byte("Slot1"),
 			},
 		},
 	}

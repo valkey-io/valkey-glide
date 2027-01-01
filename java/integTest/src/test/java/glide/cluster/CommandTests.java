@@ -114,6 +114,7 @@ import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.GlideException;
 import glide.api.models.exceptions.RequestException;
 import glide.api.models.exceptions.TimeoutException;
+import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
@@ -325,6 +326,26 @@ public class CommandTests {
                         + slotId
                         + ". Slot ID must be between 0 and 16383",
                 exception.getCause().getMessage());
+    }
+
+    @ParameterizedTest(autoCloseArguments = false)
+    @MethodSource("getClients")
+    @SneakyThrows
+    public void custom_command_routes_by_binary_slot_key(GlideClusterClient clusterClient) {
+        // Not valid UTF-8 and holds a NUL byte.
+        GlideString key = gs("\u00ff\u00fe\u0000binary-1".getBytes(StandardCharsets.ISO_8859_1));
+        long slot = clusterClient.clusterKeySlot(key).get();
+        Object ownerId =
+                clusterClient
+                        .customCommand(new String[] {"CLUSTER", "MYID"}, new SlotIdRoute((int) slot, PRIMARY))
+                        .get()
+                        .getSingleValue();
+
+        ClusterValue<Object> result =
+                clusterClient
+                        .customCommand(new String[] {"CLUSTER", "MYID"}, new SlotKeyRoute(key, PRIMARY))
+                        .get();
+        assertEquals(ownerId, result.getSingleValue());
     }
 
     @ParameterizedTest(autoCloseArguments = false)

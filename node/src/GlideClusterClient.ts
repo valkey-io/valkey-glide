@@ -537,9 +537,10 @@ export interface SlotKeyTypes {
      */
     type: "primarySlotKey" | "replicaSlotKey";
     /**
-     * The request will be sent to nodes managing this key.
+     * The request will be sent to nodes managing this key. A `Buffer` key may hold any bytes,
+     * including ones that are not valid UTF-8.
      */
-    key: string;
+    key: GlideString;
 }
 
 /**

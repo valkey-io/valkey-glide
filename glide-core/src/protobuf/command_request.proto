@@ -19,7 +19,7 @@ message SlotIdRoute {
 
 message SlotKeyRoute {
     SlotTypes slot_type = 1;
-    string slot_key = 2;
+    bytes slot_key = 2;
 }
 
 message ByAddressRoute {

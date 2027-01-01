@@ -11158,6 +11158,32 @@ class TestClusterRoutes:
         await self.cluster_route_custom_command_slot_route(glide_client, False)
 
     @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize("in_batch", [False, True])
+    async def test_cluster_route_by_binary_slot_key(
+        self, glide_client: GlideClusterClient, in_batch: bool
+    ):
+        # Not valid UTF-8 and holds a NUL byte.
+        key = b"\xff\xfe\x00binary-1"
+        slot = await glide_client.custom_command(["CLUSTER", "KEYSLOT", key])
+        assert isinstance(slot, int)
+        owner_id = await glide_client.custom_command(
+            ["CLUSTER", "MYID"], SlotIdRoute(SlotType.PRIMARY, slot)
+        )
+
+        route = SlotKeyRoute(SlotType.PRIMARY, key)
+        if in_batch:
+            batch = ClusterBatch(is_atomic=False).custom_command(["CLUSTER", "MYID"])
+            assert await glide_client.exec(
+                batch, raise_on_error=True, options=ClusterBatchOptions(route=route)
+            ) == [owner_id]
+        else:
+            assert (
+                await glide_client.custom_command(["CLUSTER", "MYID"], route)
+                == owner_id
+            )
+
+    @pytest.mark.parametrize("cluster_mode", [True])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     async def test_info_random_route(self, glide_client: GlideClusterClient):
         info = await glide_client.info([InfoSection.SERVER], RandomNode())

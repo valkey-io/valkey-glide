@@ -206,7 +206,7 @@ public class GlideCoreClient implements AutoCloseable {
             boolean retryConnectionError,
             boolean hasRoute,
             int routeType,
-            String routeParam,
+            byte[] routeParam,
             boolean expectUtf8Response,
             long timeoutMs,
             long spanPtr) {
@@ -404,7 +404,7 @@ public class GlideCoreClient implements AutoCloseable {
             byte[][] args,
             boolean hasRoute,
             int routeType,
-            String routeParam,
+            byte[] routeParam,
             boolean expectUtf8Response,
             boolean allowPartialResults,
             long timeoutMs,
@@ -457,7 +457,7 @@ public class GlideCoreClient implements AutoCloseable {
             byte[][] args,
             boolean hasRoute,
             int routeType,
-            String routeParam,
+            byte[] routeParam,
             boolean expectUtf8Response) {
         try {
             long handle = nativeClientHandle.get();

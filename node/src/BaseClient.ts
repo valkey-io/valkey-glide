@@ -1727,14 +1727,20 @@ export class BaseClient {
             return command_request.Routes.create({
                 slotKeyRoute: command_request.SlotKeyRoute.create({
                     slotType: command_request.SlotTypes.Primary,
-                    slotKey: route.key,
+                    slotKey:
+                        typeof route.key === "string"
+                            ? Buffer.from(route.key)
+                            : route.key,
                 }),
             });
         } else if (route.type === "replicaSlotKey") {
             return command_request.Routes.create({
                 slotKeyRoute: command_request.SlotKeyRoute.create({
                     slotType: command_request.SlotTypes.Replica,
-                    slotKey: route.key,
+                    slotKey:
+                        typeof route.key === "string"
+                            ? Buffer.from(route.key)
+                            : route.key,
                 }),
             });
         } else if (route.type === "primarySlotId") {

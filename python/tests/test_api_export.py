@@ -130,6 +130,7 @@ excluded_shared_symbols = [
     "OpenTelemetry",  # ClassDef - re-exported via glide.opentelemetry / glide_sync.opentelemetry
     # python/glide-shared/glide_shared/ffi_helpers.py
     "encode_arg",  # FunctionDef
+    "slot_for_key",  # FunctionDef
     "to_c_strings",  # FunctionDef
     "to_c_route_ptr_and_len",  # FunctionDef
     "to_c_route_info",  # FunctionDef
