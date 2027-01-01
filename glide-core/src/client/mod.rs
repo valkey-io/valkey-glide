@@ -5067,8 +5067,8 @@ impl Client {
     /// Record a batch `SELECT` or `RESET`'s db, mirroring the single-command
     /// `handle_select_command` so all three db trackers stay in step: the reconnect
     /// db (through the standalone or cluster client), the OTel `db_namespace`, and
-    /// `current_database` (read by scope connections, and flushing the client-side
-    /// cache).
+    /// `current_database` (read by scope connections). `set_current_database` also
+    /// flushes the client-side cache.
     ///
     /// A standalone batch ran the change on the primary only. The standalone
     /// client records it without the `internal_client` write lock and selects the
