@@ -42,6 +42,11 @@ from glide_shared.commands.server_modules.ft_options.ft_search_options import (
     FtSearchOptions,
 )
 from glide_shared.commands.server_modules.json_options import JsonGetOptions
+from glide_shared.commands.sorted_set import (
+    GeoSearchByRadius,
+    GeoUnit,
+    _create_geosearch_args,
+)
 from glide_shared.commands.stream import (
     ExclusiveIdBound,
     StreamClaimOptions,
@@ -492,6 +497,20 @@ class TestStreamBytesLikeArgs:
     )
     def test_exclusive_id_bound_bytes_like(self, stream_id: TEncodable):
         assert ExclusiveIdBound(stream_id).to_arg() == b"(0-1"
+
+
+class TestGeoSearchArgs:
+    @pytest.mark.parametrize(
+        "member",
+        [b"m", bytearray(b"m"), memoryview(b"m")],
+        ids=["bytes", "bytearray", "memoryview"],
+    )
+    def test_bytes_like_member_is_sent_as_frommember(self, member: TEncodable):
+        args = _create_geosearch_args(
+            ["key"], member, GeoSearchByRadius(10, GeoUnit.METERS)
+        )
+        assert args == ["key", "FROMMEMBER", member, "BYRADIUS", "10", "m"]
+        assert args[2] is member
 
 
 class TestFtHybridVsimArm:

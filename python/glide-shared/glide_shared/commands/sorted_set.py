@@ -371,7 +371,7 @@ def _create_zinter_zunion_cmd_args(
 
 def _create_geosearch_args(
     keys: List[TEncodable],
-    search_from: Union[str, bytes, GeospatialData],
+    search_from: Union[TEncodable, GeospatialData],
     search_by: Union[GeoSearchByRadius, GeoSearchByBox],
     order_by: Optional[OrderBy] = None,
     count: Optional[GeoSearchCount] = None,
@@ -381,9 +381,7 @@ def _create_geosearch_args(
     store_dist: bool = False,
 ) -> List[TEncodable]:
     args: List[TEncodable] = keys
-    if isinstance(search_from, (str, bytes)):
-        args.extend(["FROMMEMBER", search_from])
-    else:
+    if isinstance(search_from, GeospatialData):
         args.extend(
             [
                 "FROMLONLAT",
@@ -391,6 +389,8 @@ def _create_geosearch_args(
                 str(search_from.latitude),
             ]
         )
+    else:
+        args.extend(["FROMMEMBER", search_from])
 
     args.extend(search_by.to_args())
 
