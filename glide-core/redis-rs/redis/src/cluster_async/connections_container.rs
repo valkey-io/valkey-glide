@@ -679,6 +679,27 @@ where
         }
     }
 
+    /// A random connection that [`Self::may_send_to`] allows for `other_nodes`, or `None` if
+    /// there is no such connection.
+    pub(crate) fn random_connection_for(
+        &self,
+        other_nodes: OtherNodes,
+    ) -> Option<ConnectionAndAddress<Connection>> {
+        match other_nodes {
+            OtherNodes::None => None,
+            OtherNodes::NotReadonly
+                if self.read_from_replica_strategy
+                    != ReadFromReplicaStrategy::AlwaysFromPrimary =>
+            {
+                self.all_primary_connections().choose(&mut rand::rng())
+            }
+            _ => self
+                .random_connections(1, ConnectionType::User)?
+                .into_iter()
+                .next(),
+        }
+    }
+
     pub(crate) fn connection_for_route(
         &self,
         route: &Route,
