@@ -198,20 +198,25 @@ func isExpiryTypeSeconds(duration time.Duration) bool {
 // NewExpiryIn creates a new Expiry with a duration from now. Whole seconds are sent as EX and whole milliseconds as PX.
 // Any other duration is sent as PX with its fraction ("PX 0.5"), which the server rejects.
 func NewExpiryIn(duration time.Duration) *Expiry {
-	dur := int(duration.Milliseconds())
-	expiryType := constants.Milliseconds
-	if isExpiryTypeSeconds(duration) {
-		expiryType = constants.Seconds
-		dur = int(duration.Seconds())
-	}
-	expiry := &Expiry{
-		Type:     expiryType,
-		Duration: uint64(dur),
-	}
 	if duration%time.Millisecond != 0 {
-		expiry.Timestamp = time.Unix(0, int64(duration))
+		return newFractionalExpiryIn(duration)
 	}
-	return expiry
+	if duration%time.Second == 0 {
+		return &Expiry{Type: constants.Seconds, Duration: uint64(duration / time.Second)}
+	}
+	return &Expiry{Type: constants.Milliseconds, Duration: uint64(duration / time.Millisecond)}
+}
+
+// newFractionalExpiryIn builds the expiry for a duration that is not whole milliseconds. It is kept out of line so the
+// whole-unit path through NewExpiryIn stays short.
+//
+//go:noinline
+func newFractionalExpiryIn(duration time.Duration) *Expiry {
+	return &Expiry{
+		Type:      constants.Milliseconds,
+		Duration:  uint64(duration.Milliseconds()),
+		Timestamp: time.Unix(0, int64(duration)),
+	}
 }
 
 // NewExpiryAt creates a new Expiry with a specific timestamp

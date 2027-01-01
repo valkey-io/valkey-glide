@@ -4594,7 +4594,11 @@ func (client *baseClient) ExpireAtWithOptions(
 //
 // [valkey.io]: https://valkey.io/commands/pexpire/
 func (client *baseClient) PExpire(ctx context.Context, key string, expireTime time.Duration) (bool, error) {
-	result, err := client.executeCommand(ctx, C.PExpire, []string{key, utils.DurationToMillisecondsString(expireTime)})
+	expireTimeArg := utils.IntToString(expireTime.Milliseconds())
+	if expireTime%time.Millisecond != 0 {
+		expireTimeArg = utils.DurationToMillisecondsString(expireTime)
+	}
+	result, err := client.executeCommand(ctx, C.PExpire, []string{key, expireTimeArg})
 	if err != nil {
 		return models.DefaultBoolResponse, err
 	}
@@ -4631,10 +4635,14 @@ func (client *baseClient) PExpireWithOptions(
 	if err != nil {
 		return models.DefaultBoolResponse, err
 	}
+	expireTimeArg := utils.IntToString(expireTime.Milliseconds())
+	if expireTime%time.Millisecond != 0 {
+		expireTimeArg = utils.DurationToMillisecondsString(expireTime)
+	}
 	result, err := client.executeCommand(
 		ctx,
 		C.PExpire,
-		[]string{key, utils.DurationToMillisecondsString(expireTime), expireConditionStr},
+		[]string{key, expireTimeArg, expireConditionStr},
 	)
 	if err != nil {
 		return models.DefaultBoolResponse, err

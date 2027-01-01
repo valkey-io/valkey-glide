@@ -2698,12 +2698,11 @@ func (b *BaseBatch[T]) ExpireAtWithOptions(
 //
 // [valkey.io]: https://valkey.io/commands/pexpire/
 func (b *BaseBatch[T]) PExpire(key string, expireTime time.Duration) *T {
-	return b.addCmdAndTypeChecker(
-		C.PExpire,
-		[]string{key, utils.DurationToMillisecondsString(expireTime)},
-		reflect.Bool,
-		false,
-	)
+	expireTimeArg := utils.IntToString(expireTime.Milliseconds())
+	if expireTime%time.Millisecond != 0 {
+		expireTimeArg = utils.DurationToMillisecondsString(expireTime)
+	}
+	return b.addCmdAndTypeChecker(C.PExpire, []string{key, expireTimeArg}, reflect.Bool, false)
 }
 
 // Sets a timeout on key in milliseconds. After the timeout has expired, the key will automatically be deleted.
@@ -2730,9 +2729,13 @@ func (b *BaseBatch[T]) PExpireWithOptions(key string, expireTime time.Duration, 
 	if err != nil {
 		return b.addError("PExpireWithOptions", err)
 	}
+	expireTimeArg := utils.IntToString(expireTime.Milliseconds())
+	if expireTime%time.Millisecond != 0 {
+		expireTimeArg = utils.DurationToMillisecondsString(expireTime)
+	}
 	return b.addCmdAndTypeChecker(
 		C.PExpire,
-		[]string{key, utils.DurationToMillisecondsString(expireTime), expireConditionStr},
+		[]string{key, expireTimeArg, expireConditionStr},
 		reflect.Bool,
 		false,
 	)

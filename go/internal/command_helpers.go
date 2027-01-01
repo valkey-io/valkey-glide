@@ -123,11 +123,20 @@ func BuildHExpireArgs(
 	switch t := expireTime.(type) {
 	case time.Duration:
 		// A duration that is not a whole number of the command's unit keeps its fraction, so the server rejects it.
-		// Truncating would turn a sub-unit duration into 0, which deletes the fields.
+		// Truncating would turn a sub-unit duration into 0, which deletes the fields. Whole units are formatted here
+		// rather than by the helpers, which the compiler does not inline, to keep this path as fast as it was.
+		unit := time.Second
 		if useMilliseconds {
-			timeArg = utils.DurationToMillisecondsString(t)
+			unit = time.Millisecond
+		}
+		if t%unit != 0 {
+			if useMilliseconds {
+				timeArg = utils.DurationToMillisecondsString(t)
+			} else {
+				timeArg = utils.DurationToSecondsString(t)
+			}
 		} else {
-			timeArg = utils.DurationToSecondsString(t)
+			timeArg = utils.IntToString(int64(t / unit))
 		}
 	case time.Time:
 		if useMilliseconds {
