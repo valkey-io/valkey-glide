@@ -589,6 +589,8 @@ pub enum ScopeCreateError {
     /// The standalone seed is an invalid Unix domain socket address (for example, one
     /// combined with TLS).
     InvalidUnixSocketAddress(String),
+    /// The standalone TCP seed has a port above 65535.
+    InvalidSeedAddress(String),
     /// `redis::Client::open` rejected the constructed `ConnectionInfo`.
     ClientOpenFailed(RedisError),
     /// The connect attempt failed.
@@ -621,6 +623,7 @@ pub enum ScopeCreateErrorKind {
     NoSeedAddress,
     InvalidClusterTarget,
     InvalidUnixSocketAddress,
+    InvalidSeedAddress,
     ParentCertMaterialUnavailable,
     ClientOpenFailed,
     ConnectFailed,
@@ -646,7 +649,8 @@ impl ScopeCreateErrorKind {
             | Self::InvalidLibName
             | Self::NoSeedAddress
             | Self::InvalidClusterTarget
-            | Self::InvalidUnixSocketAddress => Some(ScopeFailCause::InvalidConfiguration),
+            | Self::InvalidUnixSocketAddress
+            | Self::InvalidSeedAddress => Some(ScopeFailCause::InvalidConfiguration),
             Self::IamRequiresTls => Some(ScopeFailCause::IamRequiresTls),
             Self::ParentCertMaterialUnavailable => {
                 Some(ScopeFailCause::ParentCertMaterialUnavailable)
@@ -673,6 +677,7 @@ impl ScopeCreateError {
             Self::NoSeedAddress => ScopeCreateErrorKind::NoSeedAddress,
             Self::InvalidClusterTarget(_) => ScopeCreateErrorKind::InvalidClusterTarget,
             Self::InvalidUnixSocketAddress(_) => ScopeCreateErrorKind::InvalidUnixSocketAddress,
+            Self::InvalidSeedAddress(_) => ScopeCreateErrorKind::InvalidSeedAddress,
             Self::ParentCertMaterialUnavailable => {
                 ScopeCreateErrorKind::ParentCertMaterialUnavailable
             }
@@ -704,6 +709,7 @@ impl std::fmt::Display for ScopeCreateError {
             Self::InvalidUnixSocketAddress(reason) => {
                 write!(f, "invalid Unix domain socket address: {reason}")
             }
+            Self::InvalidSeedAddress(reason) => write!(f, "invalid seed address: {reason}"),
             Self::ClientOpenFailed(e) => write!(f, "client open failed: {e}"),
             Self::ConnectFailed(e) => write!(f, "connect failed: {e}"),
             Self::ConnectTimedOut => write!(f, "connect timed out after {SCOPE_CONNECT_TIMEOUT:?}"),
@@ -789,14 +795,17 @@ fn unix_socket_scope_addr(
     seed: &crate::connection_request::NodeAddress,
     tls_mode: crate::connection_request::TlsMode,
 ) -> Result<Option<redis::ConnectionAddr>, ScopeCreateError> {
-    let address = crate::client::NodeAddress::from(seed);
-    let Some(path) = address.unix_socket_path.clone() else {
+    let Some(path) = seed.unix_socket_path.as_ref() else {
         return Ok(None);
     };
+    let address = crate::client::NodeAddress::try_from(seed)
+        .map_err(ScopeCreateError::InvalidUnixSocketAddress)?;
     let tls = tls_mode != crate::connection_request::TlsMode::NoTls;
     crate::client::validate_unix_socket_address(&address, tls)
         .map_err(ScopeCreateError::InvalidUnixSocketAddress)?;
-    Ok(Some(redis::ConnectionAddr::Unix(path)))
+    Ok(Some(redis::ConnectionAddr::Unix(std::path::PathBuf::from(
+        &**path,
+    ))))
 }
 
 /// The certificate material a scope inherits from its parent.
@@ -877,11 +886,9 @@ async fn build_scope_connection(
             if let Some(unix_addr) = unix_socket_scope_addr(addr, tls_mode)? {
                 unix_addr
             } else {
-                let port = if addr.port == 0 {
-                    6379
-                } else {
-                    addr.port as u16
-                };
+                let seed = crate::client::NodeAddress::try_from(addr)
+                    .map_err(ScopeCreateError::InvalidSeedAddress)?;
+                let port = if seed.port == 0 { 6379 } else { seed.port };
                 // Trim brackets here too, so a configured `[::1]` standalone host works
                 // like the cluster branch — redis-rs's tuple `lookup_host` wants bare `::1`.
                 let host = strip_host_brackets(&addr.host);

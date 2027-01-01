@@ -1319,7 +1319,14 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createClient(
         }
 
         // Convert protobuf to glide_core ConnectionRequest
-        let mut connection_request = glide_core::client::ConnectionRequest::from(request);
+        let mut connection_request = match glide_core::client::ConnectionRequest::try_from(request)
+        {
+            Ok(request) => request,
+            Err(e) => {
+                throw_client_creation_error(&mut env, &e.to_string());
+                return Some(0);
+            }
+        };
 
         // Cache JVM for push callbacks
         if let Ok(jvm) = env.get_java_vm() {
@@ -1414,36 +1421,35 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createClient(
                 Some(safe_handle as jlong)
             }
             Err(e) => {
-                // Do not include the full error in the log to prevent leaking credential
-                // material. The error is thrown as a Java exception so the caller can
-                // inspect it.
-                log::error!("Failed to create client.");
-                // Throw a ClosingException so the caller receives the actual error detail
-                // rather than a generic ClosingException("Connection refused") from handle==0.
-                let msg = e.to_string();
-                match env.exception_check() {
-                    Ok(false) => {
-                        if env
-                            .throw_new("glide/api/models/exceptions/ClosingException", &msg)
-                            .is_err()
-                        {
-                            log::error!(
-                                "Failed to throw ClosingException for client creation error."
-                            );
-                        }
-                    }
-                    Ok(true) => {
-                        // An exception is already pending; don't clobber it.
-                    }
-                    Err(err) => {
-                        log::error!("Failed to check pending exception: {err}");
-                    }
-                }
+                throw_client_creation_error(&mut env, &e.to_string());
                 Some(0)
             }
         }
     })
     .unwrap_or(0)
+}
+
+/// Throw a `ClosingException` carrying a client creation error, so the caller receives the
+/// actual error detail rather than a generic `ClosingException("Connection refused")` from
+/// handle 0. The log omits the detail to avoid leaking credential material.
+fn throw_client_creation_error(env: &mut JNIEnv, message: &str) {
+    log::error!("Failed to create client.");
+    match env.exception_check() {
+        Ok(false) => {
+            if env
+                .throw_new("glide/api/models/exceptions/ClosingException", message)
+                .is_err()
+            {
+                log::error!("Failed to throw ClosingException for client creation error.");
+            }
+        }
+        Ok(true) => {
+            // An exception is already pending; don't clobber it.
+        }
+        Err(err) => {
+            log::error!("Failed to check pending exception: {err}");
+        }
+    }
 }
 
 /// Close client and release resources.
@@ -2925,7 +2931,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createMonitorClient
                 .addresses
                 .first()
                 .ok_or_else(|| FFIError::Logger("No addresses in ConnectionRequest".to_string()))?;
-            let address = glide_core::client::NodeAddress::from(addr_proto);
+            let address =
+                glide_core::client::NodeAddress::try_from(addr_proto).map_err(FFIError::Logger)?;
 
             let lib_name = if proto_request.lib_name.is_empty() {
                 None
@@ -2980,15 +2987,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_createMonitorClient
                 };
 
             // TLS mode
-            let tls_mode = match proto_request.tls_mode.enum_value_or_default() {
-                glide_core::connection_request::TlsMode::SecureTls => {
-                    glide_core::client::TlsMode::SecureTls
-                }
-                glide_core::connection_request::TlsMode::InsecureTls => {
-                    glide_core::client::TlsMode::InsecureTls
-                }
-                _ => glide_core::client::TlsMode::NoTls,
-            };
+            let tls_mode = glide_core::client::TlsMode::try_from(proto_request.tls_mode)
+                .map_err(FFIError::Logger)?;
 
             // Cache JVM if not already cached
             if let Ok(jvm) = env.get_java_vm() {

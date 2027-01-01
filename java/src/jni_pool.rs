@@ -296,7 +296,8 @@ async fn create_pool_client(bytes: &[u8]) -> Result<glide_core::client::Client, 
     use protobuf::Message;
     let proto = glide_core::connection_request::ConnectionRequest::parse_from_bytes(bytes)
         .map_err(|e| format!("Protobuf parse error: {}", e))?;
-    let req = glide_core::client::ConnectionRequest::from(proto);
+    let req = glide_core::client::ConnectionRequest::try_from(proto)
+        .map_err(|e| format!("Client creation failed: {}", e))?;
     glide_core::client::Client::new(req, None)
         .await
         .map_err(|e| format!("Client creation failed: {}", e))

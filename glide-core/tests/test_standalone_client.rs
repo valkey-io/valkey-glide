@@ -184,7 +184,7 @@ mod standalone_client_tests {
 
             let request = create_connection_request(&addresses, &Default::default());
             let create = tokio::spawn(StandaloneClient::create_client(
-                request.into(),
+                request.try_into().unwrap(),
                 None,
                 None,
                 None,
@@ -301,10 +301,14 @@ mod standalone_client_tests {
             };
             let connection_request =
                 create_connection_request(&[server.get_client_addr()], &configuration);
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             drop(server);
 
             // A send on the dead socket starts the reconnect.
@@ -436,10 +440,14 @@ mod standalone_client_tests {
                 )],
                 &Default::default(),
             );
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             let (first, _) = accepted_rx.recv().await.expect("the initial connection");
 
             // Cut the initial connection; the client's next send reconnects.
@@ -571,10 +579,14 @@ mod standalone_client_tests {
                     ..Default::default()
                 },
             );
-            let client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             accepted_rx.recv().await.expect("the initial connection");
             let mut admin = redis::Client::open(redis::ConnectionInfo {
                 addr: server.get_client_addr(),
@@ -853,10 +865,14 @@ mod standalone_client_tests {
         }
 
         block_on_all(async {
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             glide_logger::log_info(
                 "Test",
                 format!(
@@ -916,10 +932,14 @@ mod standalone_client_tests {
         connection_request.read_from = ReadFrom::PreferReplica.into();
 
         block_on_all(async {
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             let result = client
                 .send_pipeline(&pipeline, 0, command_count)
                 .await
@@ -968,10 +988,14 @@ mod standalone_client_tests {
         connection_request.client_az = "test-az".to_string().into();
 
         block_on_all(async {
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             let mut pipeline = redis::Pipeline::new();
             pipeline.add_command(first_get).add_command(second_get);
 
@@ -1014,10 +1038,14 @@ mod standalone_client_tests {
             }
         }
         block_on_all(async {
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
             for _ in 0..CURSOR_CALLS {
                 client.send_command(command).await.unwrap();
             }
@@ -1270,7 +1298,7 @@ mod standalone_client_tests {
             create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1313,7 +1341,7 @@ mod standalone_client_tests {
             create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1353,7 +1381,7 @@ mod standalone_client_tests {
             create_replica_read_client_request(&servers, ReadFrom::Primary, None);
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             assert_eq!(
@@ -1388,7 +1416,7 @@ mod standalone_client_tests {
         );
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             let started = std::time::Instant::now();
@@ -1437,7 +1465,7 @@ mod standalone_client_tests {
             create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             send_batch(&mut client, &[select_cmd(1)]).await;
@@ -1481,7 +1509,7 @@ mod standalone_client_tests {
         connection_request.client_az = "az-1".to_string().into();
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             send_batch(&mut client, &[select_cmd(1)]).await;
@@ -1525,7 +1553,7 @@ mod standalone_client_tests {
             create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             send_batch(&mut client, &[select_cmd(1)]).await;
@@ -1569,7 +1597,7 @@ mod standalone_client_tests {
             create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             send_batch(&mut client, &[select_cmd(1)]).await;
@@ -1612,7 +1640,7 @@ mod standalone_client_tests {
             create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             let mut transaction = redis::Pipeline::new();
@@ -1657,7 +1685,7 @@ mod standalone_client_tests {
             create_replica_read_client_request(&servers, ReadFrom::PreferReplica, None);
 
         block_on_all(async {
-            let mut client = GlideClient::new(connection_request.into(), None)
+            let mut client = GlideClient::new(connection_request.try_into().unwrap(), None)
                 .await
                 .unwrap();
             if multi_in_batch {
@@ -2009,7 +2037,9 @@ mod standalone_client_tests {
             }
         }
         let mut request: glide_core::client::ConnectionRequest =
-            create_connection_request(&get_mock_addresses(&servers), &Default::default()).into();
+            create_connection_request(&get_mock_addresses(&servers), &Default::default())
+                .try_into()
+                .unwrap();
         request.read_from = Some(read_from(" us-east-1a ".to_string()));
 
         block_on_all(async {
@@ -2100,10 +2130,14 @@ mod standalone_client_tests {
         let connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
         block_on_all(async {
-            let client_res =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .map_err(ConnectionError::Standalone);
+            let client_res = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_err(ConnectionError::Standalone);
             assert!(client_res.is_err());
             let error = client_res.unwrap_err();
             assert!(matches!(error, ConnectionError::Standalone(_),));
@@ -2157,11 +2191,15 @@ mod standalone_client_tests {
         let connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
         block_on_all(async {
-            let error =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .map_err(ConnectionError::Standalone)
-                    .expect_err("client creation should fail without a primary");
+            let error = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .map_err(ConnectionError::Standalone)
+            .expect_err("client creation should fail without a primary");
             let err_msg = error.to_string();
             assert!(err_msg.contains("No primary node found"), "{err_msg}");
             for address in &addresses {
@@ -2193,10 +2231,14 @@ mod standalone_client_tests {
             create_connection_request(addresses.as_slice(), &Default::default());
 
         block_on_all(async {
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
 
             let result = client.send_command(&cmd).await;
             assert_eq!(result, Ok(Value::Okay));
@@ -2342,9 +2384,10 @@ mod standalone_client_tests {
                 lazy_client_connection_request_pb;
 
             // We need to use the generic Client::new for lazy loading behavior
-            let mut lazy_glide_client_enum = GlideClient::new(core_connection_request.into(), None)
-                .await
-                .expect("Failed to create lazy GlideClient for dedicated server");
+            let mut lazy_glide_client_enum =
+                GlideClient::new(core_connection_request.try_into().unwrap(), None)
+                    .await
+                    .expect("Failed to create lazy GlideClient for dedicated server");
 
             // 6. Assert that no new connection was made yet by the lazy client
             tokio::time::sleep(std::time::Duration::from_millis(100)).await;
@@ -2417,10 +2460,14 @@ mod standalone_client_tests {
             connection_request.root_certs = vec![ca_cert_bytes.into()];
 
             // Test that connection works with custom root cert
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .expect("Failed to create client with custom root cert");
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to create client with custom root cert");
 
             assert_connected(&mut client).await;
         });
@@ -2464,7 +2511,7 @@ mod standalone_client_tests {
             request.connection_timeout = 5_000;
 
             let start = std::time::Instant::now();
-            let err = match GlideClient::new(request.into(), None).await {
+            let err = match GlideClient::new(request.try_into().unwrap(), None).await {
                 Ok(_) => panic!("client creation should fail"),
                 Err(err) => err,
             };
@@ -2510,8 +2557,13 @@ mod standalone_client_tests {
             ];
 
             // Client creation should fail during certificate parsing
-            let client_result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let client_result = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await;
             assert!(
                 client_result.is_err(),
                 "Expected client creation to fail with invalid certificate bytes"
@@ -2542,8 +2594,13 @@ mod standalone_client_tests {
             connection_request.root_certs = vec![b"some certificate".to_vec().into()];
 
             // Client creation should fail due to invalid configuration
-            let client_result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let client_result = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await;
             assert!(
                 client_result.is_err(),
                 "Expected client creation to fail when custom certs provided with NoTls mode"
@@ -2597,10 +2654,14 @@ mod standalone_client_tests {
                 vec![invalid_ca_cert_bytes.into(), valid_ca_cert_bytes.into()];
 
             // Connection should succeed using the second (valid) certificate
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .expect("Failed to create client with multiple root certs");
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to create client with multiple root certs");
 
             assert_connected(&mut client).await;
         });
@@ -2652,10 +2713,14 @@ mod standalone_client_tests {
             connection_request.client_key = client_key_bytes.into();
 
             // Test that connection works with custom root cert and client TLS auth
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .expect("Failed to create client with custom root cert");
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to create client with custom root cert");
 
             assert_connected(&mut client).await;
         });
@@ -2701,10 +2766,14 @@ mod standalone_client_tests {
             connection_request.tls_mode = glide_core::connection_request::TlsMode::SecureTls.into();
             connection_request.root_certs = vec![ca_cert_bytes.into()];
 
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .expect("Failed to create client with IP address");
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to create client with IP address");
 
             assert_connected(&mut client).await;
         });
@@ -2732,10 +2801,14 @@ mod standalone_client_tests {
                 },
             );
 
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .expect("Failed to create client with IP address");
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("Failed to create client with IP address");
 
             assert_connected(&mut client).await;
         });
@@ -2757,10 +2830,14 @@ mod standalone_client_tests {
         connection_request.lib_name = "GlideRust(framework:1.2)".into();
 
         block_on_all(async {
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .expect("unsupported CLIENT SETINFO should not prevent client creation");
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("unsupported CLIENT SETINFO should not prevent client creation");
 
             assert_connected(&mut client).await;
         });
@@ -2788,10 +2865,14 @@ mod standalone_client_tests {
         connection_request.lib_name = "GlideSETINFOClient".into();
 
         block_on_all(async {
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .expect("SETINFO in the library name should not desynchronize setup responses");
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .expect("SETINFO in the library name should not desynchronize setup responses");
 
             assert_connected(&mut client).await;
         });
@@ -2844,8 +2925,13 @@ mod standalone_client_tests {
 
         block_on_all(async {
             // This should succeed because read_only mode doesn't require a primary
-            let client_result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let client_result = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await;
             assert!(
                 client_result.is_ok(),
                 "read_only mode should connect without requiring a primary node"
@@ -2871,10 +2957,14 @@ mod standalone_client_tests {
         connection_request.read_only = Some(true);
 
         block_on_all(async {
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
 
             // Write command should be blocked before reaching the server
             let mut set_cmd = redis::cmd("SET");
@@ -2909,10 +2999,14 @@ mod standalone_client_tests {
         connection_request.read_only = Some(true);
 
         block_on_all(async {
-            let mut client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let mut client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
 
             // Read command should be allowed
             let result = client.send_command(&get_cmd).await;
@@ -2938,8 +3032,13 @@ mod standalone_client_tests {
         connection_request.client_az = "us-east-1a".into();
 
         block_on_all(async {
-            let result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let result = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await;
             assert!(
                 result.is_err(),
                 "AZAffinity should be rejected with read_only mode"
@@ -2967,8 +3066,13 @@ mod standalone_client_tests {
         connection_request.client_az = "us-east-1a".into();
 
         block_on_all(async {
-            let result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let result = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await;
             assert!(
                 result.is_err(),
                 "AZAffinityReplicasAndPrimary should be rejected with read_only mode"
@@ -2996,8 +3100,13 @@ mod standalone_client_tests {
         connection_request.client_az = "us-east-1a".into();
 
         block_on_all(async {
-            let result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let result = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await;
             assert!(
                 result.is_err(),
                 "AZAffinityAllNodes should be rejected with read_only mode"
@@ -3024,8 +3133,13 @@ mod standalone_client_tests {
         connection_request.read_from = ReadFrom::PreferReplica.into();
 
         block_on_all(async {
-            let result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let result = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await;
             assert!(
                 result.is_ok(),
                 "PreferReplica should be accepted with read_only mode"
@@ -3046,8 +3160,13 @@ mod standalone_client_tests {
         connection_request.read_from = ReadFrom::Primary.into();
 
         block_on_all(async {
-            let result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let result = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await;
             assert!(
                 result.is_ok(),
                 "Primary ReadFrom should be accepted with read_only mode (reads go to connected nodes)"
@@ -3068,10 +3187,14 @@ mod standalone_client_tests {
         connection_request.read_only = Some(true);
 
         block_on_all(async {
-            let _client =
-                StandaloneClient::create_client(connection_request.into(), None, None, None)
-                    .await
-                    .unwrap();
+            let _client = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
 
             // In read_only mode, INFO REPLICATION should not be sent
             // The mock should only receive connection-related commands, not INFO REPLICATION
@@ -3093,8 +3216,13 @@ mod standalone_client_tests {
         // read_only is false by default
 
         block_on_all(async {
-            let result =
-                StandaloneClient::create_client(connection_request.into(), None, None, None).await;
+            let result = StandaloneClient::create_client(
+                connection_request.try_into().unwrap(),
+                None,
+                None,
+                None,
+            )
+            .await;
             // Normal mode should fail because no primary is found
             assert!(
                 result.is_err(),
@@ -3131,7 +3259,7 @@ mod standalone_client_tests {
             let primary_connection_request =
                 create_connection_request(primary_address.as_slice(), &Default::default());
             let mut primary_client = StandaloneClient::create_client(
-                primary_connection_request.into(),
+                primary_connection_request.try_into().unwrap(),
                 None,
                 None,
                 None,
@@ -3144,7 +3272,7 @@ mod standalone_client_tests {
                 create_connection_request(replica_address.as_slice(), &Default::default());
             replica_connection_request.read_only = Some(true);
             let mut replica_client = StandaloneClient::create_client(
-                replica_connection_request.into(),
+                replica_connection_request.try_into().unwrap(),
                 None,
                 None,
                 None,
@@ -3219,7 +3347,9 @@ mod standalone_client_tests {
                     ..Default::default()
                 },
             );
-            let mut client = GlideClient::new(request.into(), None).await.unwrap();
+            let mut client = GlideClient::new(request.try_into().unwrap(), None)
+                .await
+                .unwrap();
 
             let mut admin = redis::Client::open(redis::ConnectionInfo {
                 addr: addr.clone(),
@@ -3275,7 +3405,9 @@ mod standalone_client_tests {
         let mut request = create_connection_request(&[get_shared_server_address(false)], &config);
         request.cluster_mode_enabled = false;
         request.read_only = Some(true);
-        let client = GlideClient::new(request.into(), None).await.unwrap();
+        let client = GlideClient::new(request.try_into().unwrap(), None)
+            .await
+            .unwrap();
         (client, checker)
     }
 
@@ -3412,7 +3544,7 @@ mod standalone_client_tests {
             );
             request.connection_timeout = 300;
 
-            let error = match GlideClient::new(request.into(), None).await {
+            let error = match GlideClient::new(request.try_into().unwrap(), None).await {
                 Ok(_) => panic!("creation against a listener that never speaks RESP should fail"),
                 Err(error) => error,
             };

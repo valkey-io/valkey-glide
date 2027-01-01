@@ -1535,7 +1535,13 @@ pub fn create_direct_client<'a>(
     };
 
     // Convert protobuf ConnectionRequest to internal ConnectionRequest
-    let mut connection_request: ConnectionRequest = proto_connection_request.into();
+    let mut connection_request: ConnectionRequest =
+        proto_connection_request.try_into().map_err(|err| {
+            napi::Error::new(
+                client_creation_status(&err),
+                format!("Failed to create client: {err}"),
+            )
+        })?;
     let credential_provider_claim =
         claim_credential_provider(credential_provider_key, &mut connection_request)?;
 
@@ -3336,12 +3342,10 @@ pub fn create_monitor_client<'a>(
         .addresses
         .first()
         .ok_or_else(|| napi::Error::new(Status::InvalidArg, "No addresses provided"))?;
-    let address = NodeAddress::from(proto_addr);
-    let tls_mode = match conn_req.tls_mode.enum_value_or_default() {
-        connection_request::TlsMode::NoTls => TlsMode::NoTls,
-        connection_request::TlsMode::SecureTls => TlsMode::SecureTls,
-        connection_request::TlsMode::InsecureTls => TlsMode::InsecureTls,
-    };
+    let address =
+        NodeAddress::try_from(proto_addr).map_err(|e| napi::Error::new(Status::InvalidArg, e))?;
+    let tls_mode = TlsMode::try_from(conn_req.tls_mode)
+        .map_err(|e| napi::Error::new(Status::InvalidArg, e))?;
     let redis_conn_info = redis::RedisConnectionInfo {
         db: conn_req.database_id as i64,
         username: conn_req.authentication_info.as_ref().and_then(|a| {

@@ -153,8 +153,16 @@ async fn warmup_dial(pool_id: u64, conn_bytes: &[u8], seat_then_discard: bool) -
         .filter(|k| !k.is_empty())
         .map(ToString::to_string);
 
-    let mut internal_req: ConnectionRequest = connection_request.into();
-
+    let mut internal_req: ConnectionRequest = match connection_request.try_into() {
+        Ok(req) => req,
+        Err(e) => {
+            release_warmup_slots(pool_id, 1);
+            return WarmupOutcome::Failed(Error::new(
+                crate::client_creation_status(&e),
+                format!("Pool warmup: failed to create client: {e}"),
+            ));
+        }
+    };
     // Pool connections share the resolver — use get() not remove() so
     // subsequent pool connections (warmup, on-demand, reconnects) also
     // have the resolver.  The resolver is cleaned up in ClientPool.close()
@@ -484,8 +492,9 @@ async fn create_raw_pool_client(conn_bytes: &[u8]) -> std::result::Result<Client
         .filter(|k| !k.is_empty())
         .map(ToString::to_string);
 
-    let mut internal_req: ConnectionRequest = connection_request.into();
-
+    let mut internal_req: ConnectionRequest = connection_request
+        .try_into()
+        .map_err(|e| format!("On-demand pool client creation failed: {e}"))?;
     // Pool connections share the resolver — use get() not remove() so
     // subsequent pool connections (warmup, on-demand, reconnects) also
     // have the resolver.  The resolver is cleaned up in ClientPool.close()

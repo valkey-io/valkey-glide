@@ -17,6 +17,33 @@ pub enum TlsMode {
     InsecureTls,
 }
 
+impl TryFrom<&crate::connection_request::NodeAddress> for NodeAddress {
+    type Error = String;
+
+    fn try_from(value: &crate::connection_request::NodeAddress) -> Result<Self, String> {
+        let address = glide_core::client::NodeAddress::try_from(value)?;
+        Ok(NodeAddress {
+            host: address.host,
+            port: address.port,
+            unix_socket_path: address.unix_socket_path,
+        })
+    }
+}
+
+impl TryFrom<protobuf::EnumOrUnknown<crate::connection_request::TlsMode>> for TlsMode {
+    type Error = String;
+
+    fn try_from(
+        value: protobuf::EnumOrUnknown<crate::connection_request::TlsMode>,
+    ) -> Result<Self, String> {
+        Ok(match glide_core::client::TlsMode::try_from(value)? {
+            glide_core::client::TlsMode::NoTls => TlsMode::NoTls,
+            glide_core::client::TlsMode::SecureTls => TlsMode::SecureTls,
+            glide_core::client::TlsMode::InsecureTls => TlsMode::InsecureTls,
+        })
+    }
+}
+
 use crate::ConnectionRequest;
 use redis::{
     ClusterScanArgs, Cmd, Pipeline, PipelineRetryStrategy, PushInfo, RedisResult, RoutingInfo,

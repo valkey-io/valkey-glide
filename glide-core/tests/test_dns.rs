@@ -55,7 +55,9 @@ mod dns_tests {
         // Wait to ensure server is ready before connecting.
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
-        let client = Client::new(connection_request.into(), None).await.ok()?;
+        let client = Client::new(connection_request.try_into().unwrap(), None)
+            .await
+            .ok()?;
         Some((client, cluster))
     }
 
@@ -86,7 +88,9 @@ mod dns_tests {
         // Wait to ensure server is ready before connecting.
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
-        let client = Client::new(connection_request.into(), None).await.ok()?;
+        let client = Client::new(connection_request.try_into().unwrap(), None)
+            .await
+            .ok()?;
         Some((client, cluster))
     }
 
@@ -107,9 +111,14 @@ mod dns_tests {
         // Wait to ensure server is ready before connecting.
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
-        let client = StandaloneClient::create_client(connection_request.into(), None, None, None)
-            .await
-            .ok()?;
+        let client = StandaloneClient::create_client(
+            connection_request.try_into().unwrap(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .ok()?;
         Some((client, server))
     }
 
@@ -140,9 +149,14 @@ mod dns_tests {
         // Wait to ensure server is ready before connecting.
         tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
 
-        let client = StandaloneClient::create_client(connection_request.into(), None, None, None)
-            .await
-            .ok()?;
+        let client = StandaloneClient::create_client(
+            connection_request.try_into().unwrap(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .ok()?;
         Some((client, server))
     }
 

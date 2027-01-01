@@ -128,7 +128,9 @@ mod cluster_client_tests {
                 ..Default::default()
             };
             let mut request: glide_core::client::ConnectionRequest =
-                create_connection_request(&addresses, &configuration).into();
+                create_connection_request(&addresses, &configuration)
+                    .try_into()
+                    .unwrap();
             let provider: glide_core::iam::CredentialsProvider = std::sync::Arc::new(|| {
                 Ok((
                     "test_access_key".to_string(),
@@ -475,9 +477,10 @@ mod cluster_client_tests {
                             connection_request.pubsub_subscriptions =
                                 protobuf::MessageField::from_option(Some(subs.clone()));
 
-                            let _client = Client::new(connection_request.clone().into(), None)
-                                .await
-                                .unwrap();
+                            let _client =
+                                Client::new(connection_request.clone().try_into().unwrap(), None)
+                                    .await
+                                    .unwrap();
 
                             // Now try to create a client with a Sharded subscription which should fail
                             subs.channels_or_patterns_by_type
@@ -485,7 +488,8 @@ mod cluster_client_tests {
                             connection_request.pubsub_subscriptions =
                                 protobuf::MessageField::from_option(Some(subs));
 
-                            let client = Client::new(connection_request.into(), None).await;
+                            let client =
+                                Client::new(connection_request.try_into().unwrap(), None).await;
                             assert!(client.is_err());
                         }
                     }
@@ -743,9 +747,10 @@ mod cluster_client_tests {
             );
 
             // 5. Create the client
-            let mut lazy_glide_client = Client::new(lazy_connection_request.into(), None)
-                .await
-                .expect("Failed to create lazy client for Cluster A");
+            let mut lazy_glide_client =
+                Client::new(lazy_connection_request.try_into().unwrap(), None)
+                    .await
+                    .expect("Failed to create lazy client for Cluster A");
 
             // 6. Assert that no new connections were made yet by the lazy client on Cluster A.
             let clients_after_lazy_init =
@@ -827,7 +832,7 @@ mod cluster_client_tests {
             connection_request.root_certs = vec![ca_cert_bytes.into()];
 
             // Test that connection works with custom root cert
-            let mut client = Client::new(connection_request.into(), None)
+            let mut client = Client::new(connection_request.try_into().unwrap(), None)
                 .await
                 .expect("Failed to create cluster client with custom root cert");
 
@@ -866,7 +871,7 @@ mod cluster_client_tests {
             connection_request.root_certs = vec![wrong_ca_cert_bytes.into()];
 
             // Connection should fail due to certificate mismatch
-            let client_result = Client::new(connection_request.into(), None).await;
+            let client_result = Client::new(connection_request.try_into().unwrap(), None).await;
             assert!(
                 client_result.is_err(),
                 "Expected cluster connection to fail with wrong root certificate"
@@ -912,7 +917,7 @@ mod cluster_client_tests {
             connection_request.tls_mode = glide_core::connection_request::TlsMode::SecureTls.into();
             connection_request.root_certs = vec![ca_cert_bytes.into()];
 
-            let mut client = Client::new(connection_request.into(), None)
+            let mut client = Client::new(connection_request.try_into().unwrap(), None)
                 .await
                 .expect("Failed to create cluster client with IP address");
 
@@ -949,7 +954,7 @@ mod cluster_client_tests {
                 },
             );
 
-            let mut client = Client::new(connection_request.into(), None)
+            let mut client = Client::new(connection_request.try_into().unwrap(), None)
                 .await
                 .expect("Failed to create cluster client with IP address");
 
@@ -1012,7 +1017,7 @@ mod cluster_client_tests {
             connection_request.connection_timeout = 10_000;
 
             // Reconnect with the restricted user.
-            let result = Client::new(connection_request.into(), None).await;
+            let result = Client::new(connection_request.try_into().unwrap(), None).await;
 
             // Assert that connection failed
             assert!(
@@ -1466,7 +1471,8 @@ mod cluster_client_tests {
                     ..Default::default()
                 },
             )
-            .into();
+            .try_into()
+            .unwrap();
             // One counted error in two requests opens it.
             request.client_circuit_breaker = Some(glide_core::client::ClientCircuitBreakerConfig {
                 window_size_ms: 60_000,
@@ -1772,7 +1778,9 @@ mod cluster_client_tests {
                 ..config
             };
             let mut kill_client = Client::new(
-                create_connection_request(&addresses, &kill_config).into(),
+                create_connection_request(&addresses, &kill_config)
+                    .try_into()
+                    .unwrap(),
                 None,
             )
             .await

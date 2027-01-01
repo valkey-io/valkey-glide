@@ -256,18 +256,21 @@ impl ::std::fmt::Display for NodeAddress {
     }
 }
 
-/// Keeps an empty `unix_socket_path` so client creation rejects it.
+/// Rejects a port above 65535. Keeps an empty `unix_socket_path` so client creation rejects it.
 #[cfg(feature = "proto")]
-impl From<&protobuf::NodeAddress> for NodeAddress {
-    fn from(value: &protobuf::NodeAddress) -> Self {
-        NodeAddress {
+impl TryFrom<&protobuf::NodeAddress> for NodeAddress {
+    type Error = String;
+
+    fn try_from(value: &protobuf::NodeAddress) -> Result<Self, String> {
+        Ok(NodeAddress {
             host: value.host.to_string(),
-            port: value.port as u16,
+            port: u16::try_from(value.port)
+                .map_err(|_| format!("port {} is out of range (0-65535)", value.port))?,
             unix_socket_path: value
                 .unix_socket_path
                 .as_ref()
                 .map(|path| PathBuf::from(&**path)),
-        }
+        })
     }
 }
 
@@ -365,6 +368,28 @@ fn chars_to_string_option(chars: &::protobuf::Chars) -> Option<String> {
     }
 }
 
+/// The value of a protobuf enum field, or an error naming the field and the unknown number.
+#[cfg(feature = "proto")]
+fn known_enum<E: ::protobuf::Enum>(field: &str, value: EnumOrUnknown<E>) -> Result<E, String> {
+    value
+        .enum_value()
+        .map_err(|number| format!("{field} {number} is not a known value"))
+}
+
+/// Rejects a TLS mode number the schema does not define, so it never falls back to plaintext.
+#[cfg(feature = "proto")]
+impl TryFrom<EnumOrUnknown<protobuf::TlsMode>> for TlsMode {
+    type Error = String;
+
+    fn try_from(value: EnumOrUnknown<protobuf::TlsMode>) -> Result<Self, String> {
+        Ok(match known_enum("tls_mode", value)? {
+            protobuf::TlsMode::NoTls => TlsMode::NoTls,
+            protobuf::TlsMode::SecureTls => TlsMode::SecureTls,
+            protobuf::TlsMode::InsecureTls => TlsMode::InsecureTls,
+        })
+    }
+}
+
 #[cfg(feature = "proto")]
 pub(crate) fn none_if_zero(value: u32) -> Option<u32> {
     if value == 0 { None } else { Some(value) }
@@ -419,13 +444,26 @@ fn convert_rdma(config: Option<&protobuf::RdmaConfig>) -> RdmaSetting {
     RdmaSetting::Configured(fabric)
 }
 
+/// Rejects what the core cannot honor as asked: an unknown enum number, `LowestLatency`
+/// and a port above 65535. Client creation checks the values that parse.
 #[cfg(feature = "proto")]
-impl From<protobuf::ConnectionRequest> for ConnectionRequest {
-    fn from(value: protobuf::ConnectionRequest) -> Self {
-        let read_from = value.read_from.enum_value().ok().map(|val| match val {
+impl TryFrom<protobuf::ConnectionRequest> for ConnectionRequest {
+    type Error = super::ConnectionError;
+
+    fn try_from(value: protobuf::ConnectionRequest) -> Result<Self, Self::Error> {
+        Self::try_from_protobuf(value).map_err(super::ConnectionError::Configuration)
+    }
+}
+
+#[cfg(feature = "proto")]
+impl ConnectionRequest {
+    fn try_from_protobuf(value: protobuf::ConnectionRequest) -> Result<Self, String> {
+        let read_from = Some(match known_enum("read_from", value.read_from)? {
             protobuf::ReadFrom::Primary => ReadFrom::Primary,
             protobuf::ReadFrom::PreferReplica => ReadFrom::PreferReplica,
-            protobuf::ReadFrom::LowestLatency => todo!(),
+            protobuf::ReadFrom::LowestLatency => {
+                return Err("read_from LowestLatency is not supported".to_string());
+            }
             protobuf::ReadFrom::AllNodes => ReadFrom::AllNodes,
             protobuf::ReadFrom::AZAffinity => ReadFrom::AZAffinity(value.client_az.to_string()),
             protobuf::ReadFrom::AZAffinityReplicasAndPrimary => {
@@ -438,48 +476,56 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
 
         let client_name = chars_to_string_option(&value.client_name);
         let lib_name = chars_to_string_option(&value.lib_name);
-        let authentication_info = value.authentication_info.0.map(|authentication_info| {
-            let password = chars_to_string_option(&authentication_info.password);
-            let username = chars_to_string_option(&authentication_info.username);
-            let iam_config = authentication_info.iam_credentials.0.map(|iam_creds| {
-                let cluster_name =
-                    chars_to_string_option(&iam_creds.cluster_name).unwrap_or_default();
-                let region = chars_to_string_option(&iam_creds.region).unwrap_or_default();
-                let service_type = match iam_creds.service_type.enum_value() {
-                    Ok(protobuf::ServiceType::MEMORYDB) => ServiceType::MemoryDB,
-                    _ => ServiceType::ElastiCache,
-                };
-                let refresh_interval_seconds = iam_creds.refresh_interval_seconds;
-
-                IamAuthenticationConfig {
-                    cluster_name,
-                    region,
-                    service_type,
-                    refresh_interval_seconds,
-                    credentials_provider: None,
-                }
-            });
-
-            AuthenticationInfo {
-                password,
-                username,
-                iam_config,
-            }
-        });
+        let authentication_info = value
+            .authentication_info
+            .0
+            .map(|authentication_info| {
+                let password = chars_to_string_option(&authentication_info.password);
+                let username = chars_to_string_option(&authentication_info.username);
+                let iam_config = authentication_info
+                    .iam_credentials
+                    .0
+                    .map(|iam_creds| {
+                        let cluster_name =
+                            chars_to_string_option(&iam_creds.cluster_name).unwrap_or_default();
+                        let region = chars_to_string_option(&iam_creds.region).unwrap_or_default();
+                        let service_type = match known_enum(
+                            "iam_credentials.service_type",
+                            iam_creds.service_type,
+                        )? {
+                            protobuf::ServiceType::ELASTICACHE => ServiceType::ElastiCache,
+                            protobuf::ServiceType::MEMORYDB => ServiceType::MemoryDB,
+                        };
+                        Ok::<_, String>(IamAuthenticationConfig {
+                            cluster_name,
+                            region,
+                            service_type,
+                            refresh_interval_seconds: iam_creds.refresh_interval_seconds,
+                            credentials_provider: None,
+                        })
+                    })
+                    .transpose()?;
+                Ok::<_, String>(AuthenticationInfo {
+                    password,
+                    username,
+                    iam_config,
+                })
+            })
+            .transpose()?;
 
         let database_id = value.database_id as i64;
-        let protocol = value.protocol.enum_value().ok().map(|val| match val {
+        let protocol = Some(match known_enum("protocol", value.protocol)? {
             protobuf::ProtocolVersion::RESP3 => redis::ProtocolVersion::RESP3,
             protobuf::ProtocolVersion::RESP2 => redis::ProtocolVersion::RESP2,
         });
 
-        let tls_mode = value.tls_mode.enum_value().ok().map(|val| match val {
-            protobuf::TlsMode::NoTls => TlsMode::NoTls,
-            protobuf::TlsMode::SecureTls => TlsMode::SecureTls,
-            protobuf::TlsMode::InsecureTls => TlsMode::InsecureTls,
-        });
+        let tls_mode = Some(TlsMode::try_from(value.tls_mode)?);
 
-        let addresses = value.addresses.iter().map(NodeAddress::from).collect();
+        let addresses = value
+            .addresses
+            .iter()
+            .map(NodeAddress::try_from)
+            .collect::<Result<_, _>>()?;
         let cluster_mode_enabled = value.cluster_mode_enabled;
         let request_timeout = none_if_zero(value.request_timeout);
         let connection_timeout = none_if_zero(value.connection_timeout);
@@ -573,20 +619,25 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
         let client_side_cache = value
             .client_side_cache
             .0
-            .map(|proto_cache| ClientSideCache {
-                cache_id: chars_to_string_option(&proto_cache.cache_id).unwrap_or_default(),
-                max_cache_kb: proto_cache.max_cache_kb,
-                entry_ttl_ms: proto_cache.entry_ttl_ms,
-                eviction_policy: proto_cache
+            .map(|proto_cache| {
+                let eviction_policy = proto_cache
                     .eviction_policy
-                    .and_then(|enum_or_unknown| enum_or_unknown.enum_value().ok())
-                    .map(|val| match val {
+                    .map(|policy| known_enum("client_side_cache.eviction_policy", policy))
+                    .transpose()?
+                    .map(|policy| match policy {
                         protobuf::EvictionPolicy::LRU => EvictionPolicy::Lru,
                         protobuf::EvictionPolicy::LFU => EvictionPolicy::Lfu,
-                    }),
-                enable_metrics: proto_cache.enable_metrics,
-                server_assisted: proto_cache.server_assisted,
-            });
+                    });
+                Ok::<_, String>(ClientSideCache {
+                    cache_id: chars_to_string_option(&proto_cache.cache_id).unwrap_or_default(),
+                    max_cache_kb: proto_cache.max_cache_kb,
+                    entry_ttl_ms: proto_cache.entry_ttl_ms,
+                    eviction_policy,
+                    enable_metrics: proto_cache.enable_metrics,
+                    server_assisted: proto_cache.server_assisted,
+                })
+            })
+            .transpose()?;
 
         // Convert protobuf compression config to internal compression config
         let compression_config = value.compression_config.as_ref().map(|proto_config| {
@@ -621,18 +672,14 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
             value.pubsub_reconciliation_interval_ms.filter(|&v| v != 0);
         let read_only = value.read_only.unwrap_or(false);
 
-        let node_discovery_mode = value
-            .node_discovery_mode
-            .enum_value()
-            .ok()
-            .map(|val| match val {
+        let node_discovery_mode =
+            match known_enum("node_discovery_mode", value.node_discovery_mode)? {
                 protobuf::NodeDiscoveryMode::Standard => NodeDiscoveryMode::Standard,
                 protobuf::NodeDiscoveryMode::Static => NodeDiscoveryMode::Static,
                 protobuf::NodeDiscoveryMode::DiscoverAll => NodeDiscoveryMode::DiscoverAll,
-            })
-            .unwrap_or_default();
+            };
 
-        ConnectionRequest {
+        Ok(ConnectionRequest {
             read_from,
             client_name,
             lib_name,
@@ -679,7 +726,7 @@ impl From<protobuf::ConnectionRequest> for ConnectionRequest {
                     consecutive_successes: cb.consecutive_successes,
                 }
             }),
-        }
+        })
     }
 }
 #[cfg(test)]
@@ -711,6 +758,8 @@ mod tests {
         use crate::connection_request as protobuf;
         use ::protobuf::EnumOrUnknown;
 
+        type Proto = protobuf::ConnectionRequest;
+
         #[cfg(feature = "rdma")]
         #[test]
         fn device_memory_reaches_the_fabric_config_only_when_asked_for() {
@@ -721,7 +770,7 @@ mod tests {
                 rdma.device_memory = device_memory;
                 let mut proto_request = protobuf::ConnectionRequest::new();
                 proto_request.rdma_config = ::protobuf::MessageField::some(rdma);
-                ConnectionRequest::from(proto_request).rdma
+                ConnectionRequest::try_from(proto_request).unwrap().rdma
             };
             for (asked, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
                 let RdmaSetting::Configured(config) = request_with(asked) else {
@@ -738,9 +787,17 @@ mod tests {
         #[test]
         fn search_coordinator_is_off_unless_requested() {
             let mut proto_request = protobuf::ConnectionRequest::new();
-            assert!(!ConnectionRequest::from(proto_request.clone()).search_coordinator);
+            assert!(
+                !ConnectionRequest::try_from(proto_request.clone())
+                    .unwrap()
+                    .search_coordinator
+            );
             proto_request.search_coordinator = true;
-            assert!(ConnectionRequest::from(proto_request).search_coordinator);
+            assert!(
+                ConnectionRequest::try_from(proto_request)
+                    .unwrap()
+                    .search_coordinator
+            );
         }
 
         #[test]
@@ -755,7 +812,7 @@ mod tests {
             let name = "LibraryName";
             proto_request.lib_name = name.into();
 
-            let request: ConnectionRequest = proto_request.into();
+            let request = ConnectionRequest::try_from(proto_request).unwrap();
             assert_eq!(request.lib_name.as_deref(), Some(name));
             assert_eq!(request.lib_ver, None);
         }
@@ -767,7 +824,7 @@ mod tests {
                 port: 6380,
                 ..Default::default()
             };
-            let address = crate::client::NodeAddress::from(&tcp);
+            let address = crate::client::NodeAddress::try_from(&tcp).unwrap();
             assert_eq!((address.host.as_str(), address.port), ("10.0.0.1", 6380));
             assert!(address.unix_socket_path.is_none());
 
@@ -778,11 +835,61 @@ mod tests {
                     unix_socket_path: Some(path.into()),
                     ..Default::default()
                 };
-                let address = crate::client::NodeAddress::from(&unix);
+                let address = crate::client::NodeAddress::try_from(&unix).unwrap();
                 assert_eq!(
                     address.unix_socket_path.as_deref(),
                     Some(std::path::Path::new(path))
                 );
+            }
+        }
+
+        #[rstest::rstest]
+        #[case::lowest_latency(
+            |r: &mut Proto| r.read_from = protobuf::ReadFrom::LowestLatency.into(),
+            "read_from LowestLatency"
+        )]
+        #[case::unknown_read_from(|r: &mut Proto| r.read_from = EnumOrUnknown::from_i32(9), "read_from 9")]
+        #[case::unknown_tls_mode(|r: &mut Proto| r.tls_mode = EnumOrUnknown::from_i32(7), "tls_mode 7")]
+        #[case::unknown_protocol(|r: &mut Proto| r.protocol = EnumOrUnknown::from_i32(7), "protocol 7")]
+        #[case::unknown_node_discovery_mode(
+            |r: &mut Proto| r.node_discovery_mode = EnumOrUnknown::from_i32(9),
+            "node_discovery_mode 9"
+        )]
+        #[case::unknown_iam_service_type(
+            |r: &mut Proto| {
+                let mut iam = protobuf::IamCredentials::new();
+                iam.service_type = EnumOrUnknown::from_i32(5);
+                let mut auth = protobuf::AuthenticationInfo::new();
+                auth.iam_credentials = ::protobuf::MessageField::some(iam);
+                r.authentication_info = ::protobuf::MessageField::some(auth);
+            },
+            "iam_credentials.service_type 5"
+        )]
+        #[case::unknown_eviction_policy(
+            |r: &mut Proto| {
+                let mut cache = protobuf::ClientSideCache::new();
+                cache.eviction_policy = Some(EnumOrUnknown::from_i32(5));
+                r.client_side_cache = ::protobuf::MessageField::some(cache);
+            },
+            "client_side_cache.eviction_policy 5"
+        )]
+        #[case::port_above_65535(|r: &mut Proto| r.addresses[0].port = 65536, "port 65536")]
+        fn conversion_rejects_a_value_the_core_cannot_honor(
+            #[case] change: fn(&mut Proto),
+            #[case] named: &str,
+        ) {
+            let mut proto_request = protobuf::ConnectionRequest::new();
+            proto_request.addresses.push(protobuf::NodeAddress {
+                host: "localhost".into(),
+                port: 6379,
+                ..Default::default()
+            });
+            change(&mut proto_request);
+            match ConnectionRequest::try_from(proto_request) {
+                Err(crate::client::ConnectionError::Configuration(message)) => {
+                    assert!(message.contains(named), "{message}");
+                }
+                other => panic!("expected a configuration error naming {named}, got {other:?}"),
             }
         }
 
@@ -796,7 +903,7 @@ mod tests {
             });
             // compression_config is not set (None)
 
-            let request: ConnectionRequest = proto_request.into();
+            let request = ConnectionRequest::try_from(proto_request).unwrap();
             assert!(request.compression_config.is_none());
         }
 
@@ -817,7 +924,7 @@ mod tests {
 
             proto_request.compression_config = ::protobuf::MessageField::some(compression_config);
 
-            let request: ConnectionRequest = proto_request.into();
+            let request = ConnectionRequest::try_from(proto_request).unwrap();
             assert!(request.compression_config.is_some());
 
             let config = request.compression_config.unwrap();
@@ -849,7 +956,7 @@ mod tests {
 
             proto_request.compression_config = ::protobuf::MessageField::some(compression_config);
 
-            let request: ConnectionRequest = proto_request.into();
+            let request = ConnectionRequest::try_from(proto_request).unwrap();
             assert!(request.compression_config.is_some());
 
             let config = request.compression_config.unwrap();
@@ -877,7 +984,7 @@ mod tests {
 
             proto_request.compression_config = ::protobuf::MessageField::some(compression_config);
 
-            let request: ConnectionRequest = proto_request.into();
+            let request = ConnectionRequest::try_from(proto_request).unwrap();
             assert!(request.compression_config.is_some());
 
             let config = request.compression_config.unwrap();
@@ -899,7 +1006,7 @@ mod tests {
                 ..Default::default()
             });
             proto_request.rdma_config = ::protobuf::MessageField::some(rdma);
-            proto_request.into()
+            proto_request.try_into().unwrap()
         }
 
         /// A release build carries only `efa-direct`, so a `tcp` request must name

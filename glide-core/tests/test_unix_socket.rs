@@ -80,7 +80,7 @@ mod unix_socket_tests {
     }
 
     async fn expect_configuration_error(request: connection_request::ConnectionRequest) -> String {
-        match Client::new(request.into(), None).await {
+        match Client::new(request.try_into().unwrap(), None).await {
             Ok(_) => panic!("client creation should have been rejected"),
             Err(ConnectionError::Configuration(message)) => message,
             Err(other) => panic!("expected a configuration error, got: {other}"),
@@ -121,7 +121,7 @@ mod unix_socket_tests {
                 },
             );
 
-            let mut client = Client::new(request.into(), None)
+            let mut client = Client::new(request.try_into().unwrap(), None)
                 .await
                 .expect("client over a Unix socket should connect");
 
@@ -137,7 +137,9 @@ mod unix_socket_tests {
         block_on_all(async {
             let (server, addr) = start_unix_server().await;
             let request = unix_request(&addr, TestConfiguration::default());
-            let mut client = Client::new(request.into(), None).await.unwrap();
+            let mut client = Client::new(request.try_into().unwrap(), None)
+                .await
+                .unwrap();
             assert_connected(&mut client).await;
 
             // Stopping the server also removes the socket file.
@@ -168,7 +170,7 @@ mod unix_socket_tests {
             let mut request = unix_request(&addr, TestConfiguration::default());
             request.connection_timeout = 500;
 
-            let error = match Client::new(request.into(), None).await {
+            let error = match Client::new(request.try_into().unwrap(), None).await {
                 Ok(_) => panic!("connecting to a missing socket path should fail"),
                 Err(error) => error.to_string(),
             };
@@ -229,7 +231,9 @@ mod unix_socket_tests {
             .expect("MonitorClient over a Unix socket should connect");
 
             let request = unix_request(&addr, TestConfiguration::default());
-            let mut client = Client::new(request.into(), None).await.unwrap();
+            let mut client = Client::new(request.try_into().unwrap(), None)
+                .await
+                .unwrap();
             set_and_get(&mut client, "monitor-unix-key").await;
 
             let expected_client_addr = format!("unix:{}", path.display());
