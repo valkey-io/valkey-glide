@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Dict, List, Optional, Set, Tuple, Union, cast
+from typing import Dict, List, Optional, Set, Tuple, cast
 
 import anyio
 import pytest
@@ -13,7 +13,7 @@ from glide_shared.config import (
     GlideClusterClientConfiguration,
     ProtocolVersion,
 )
-from glide_shared.constants import OK
+from glide_shared.constants import OK, TEncodable
 from glide_shared.exceptions import ConfigurationError, RequestError
 from glide_shared.exceptions import TimeoutError as GlideTimeoutError
 from glide_shared.routes import AllNodes
@@ -3585,7 +3585,7 @@ class TestPubSub:
         admin_client = await create_client(request, cluster_mode)
 
         # Create user without pubsub permissions
-        acl_command: List[Union[str, bytes]] = [
+        acl_command: List[TEncodable] = [
             "ACL",
             "SETUSER",
             username,
@@ -3606,7 +3606,7 @@ class TestPubSub:
         client = await create_client(request, cluster_mode)
 
         try:
-            auth_cmd: List[Union[str, bytes]] = ["AUTH", username, password]
+            auth_cmd: List[TEncodable] = ["AUTH", username, password]
             if cluster_mode:
                 await cast(GlideClusterClient, client).custom_command(
                     auth_cmd, route=AllNodes()
@@ -3623,7 +3623,7 @@ class TestPubSub:
 
         finally:
             # Cleanup ACL user
-            acl_delete_command: List[Union[str, bytes]] = ["ACL", "DELUSER", username]
+            acl_delete_command: List[TEncodable] = ["ACL", "DELUSER", username]
             if cluster_mode:
                 await cast(GlideClusterClient, admin_client).custom_command(
                     acl_delete_command, route=AllNodes()
@@ -3654,7 +3654,7 @@ class TestPubSub:
             admin_client = await create_client(request, cluster_mode)
 
             # Create user without pubsub permissions
-            acl_command: List[Union[str, bytes]] = [
+            acl_command: List[TEncodable] = [
                 "ACL",
                 "SETUSER",
                 username,
@@ -3724,7 +3724,7 @@ class TestPubSub:
             )
 
             # Now grant pubsub permissions
-            acl_grant_command: List[Union[str, bytes]] = [
+            acl_grant_command: List[TEncodable] = [
                 "ACL",
                 "SETUSER",
                 username,
@@ -3759,7 +3759,7 @@ class TestPubSub:
         finally:
             # Cleanup ACL user
             if admin_client:
-                acl_delete_command: List[Union[str, bytes]] = [
+                acl_delete_command: List[TEncodable] = [
                     "ACL",
                     "DELUSER",
                     username,
@@ -3803,7 +3803,7 @@ class TestPubSub:
             admin_client = await create_client(request, cluster_mode)
 
             # Create user WITHOUT pubsub permissions
-            acl_create_command: List[Union[str, bytes]] = [
+            acl_create_command: List[TEncodable] = [
                 "ACL",
                 "SETUSER",
                 username,
@@ -3868,7 +3868,7 @@ class TestPubSub:
 
         finally:
             if admin_client:
-                acl_delete_command: List[Union[str, bytes]] = [
+                acl_delete_command: List[TEncodable] = [
                     "ACL",
                     "DELUSER",
                     username,
@@ -4020,7 +4020,7 @@ class TestPubSub:
             # Subscribe using custom_command
             if subscription_method == SubscriptionMethod.Lazy:
                 # SUBSCRIBE is the lazy (non-blocking) command
-                cmd: List[Union[str, bytes]] = ["SUBSCRIBE", channel]
+                cmd: List[TEncodable] = ["SUBSCRIBE", channel]
             else:  # Blocking
                 # SUBSCRIBE_BLOCKING takes channels followed by timeout_ms
                 timeout_ms = 500
@@ -4061,7 +4061,7 @@ class TestPubSub:
             # Unsubscribe using custom_command
             if subscription_method == SubscriptionMethod.Lazy:
                 # UNSUBSCRIBE is the lazy (non-blocking) command
-                unsub_cmd: List[Union[str, bytes]] = ["UNSUBSCRIBE", channel]
+                unsub_cmd: List[TEncodable] = ["UNSUBSCRIBE", channel]
             else:  # Blocking
                 # UNSUBSCRIBE_BLOCKING takes channels followed by timeout_ms
                 timeout_ms = 5000

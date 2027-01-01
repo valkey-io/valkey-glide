@@ -8115,7 +8115,7 @@ class CoreCommands(Protocol):
             >>> # Unsubscribe from all channels
             >>> client.unsubscribe_lazy()
         """
-        args: List[Union[str, bytes]] = list(channels) if channels else []
+        args: List[TEncodable] = list(channels) if channels else []
         self._execute_command(RequestType.Unsubscribe, args)
 
     def punsubscribe_lazy(self, patterns: Optional[Set[str]] = None) -> None:
@@ -8138,7 +8138,7 @@ class CoreCommands(Protocol):
             >>> # Unsubscribe from all patterns
             >>> client.punsubscribe_lazy()
         """
-        args: List[Union[str, bytes]] = list(patterns) if patterns else []
+        args: List[TEncodable] = list(patterns) if patterns else []
         self._execute_command(RequestType.PUnsubscribe, args)
 
     def subscribe(self, channels: Set[str], timeout_ms: int = 0) -> None:
@@ -8155,8 +8155,8 @@ class CoreCommands(Protocol):
         """
         if timeout_ms < 0:
             raise ValueError(f"Timeout must be non-negative, got: {timeout_ms}")
-        args: List[Union[str, bytes]] = cast(
-            List[Union[str, bytes]], list(channels) + [str(timeout_ms)]
+        args: List[TEncodable] = cast(
+            List[TEncodable], list(channels) + [str(timeout_ms)]
         )
         self._execute_command(RequestType.SubscribeBlocking, args)
 
@@ -8174,8 +8174,8 @@ class CoreCommands(Protocol):
         """
         if timeout_ms < 0:
             raise ValueError(f"Timeout must be non-negative, got: {timeout_ms}")
-        args: List[Union[str, bytes]] = cast(
-            List[Union[str, bytes]], list(patterns) + [str(timeout_ms)]
+        args: List[TEncodable] = cast(
+            List[TEncodable], list(patterns) + [str(timeout_ms)]
         )
         self._execute_command(RequestType.PSubscribeBlocking, args)
 
@@ -8197,8 +8197,8 @@ class CoreCommands(Protocol):
         """
         if timeout_ms < 0:
             raise ValueError(f"Timeout must be non-negative, got: {timeout_ms}")
-        args: List[Union[str, bytes]] = cast(
-            List[Union[str, bytes]],
+        args: List[TEncodable] = cast(
+            List[TEncodable],
             (list(channels) if channels else []) + [str(timeout_ms)],
         )
         self._execute_command(RequestType.UnsubscribeBlocking, args)
@@ -8220,8 +8220,8 @@ class CoreCommands(Protocol):
         """
         if timeout_ms < 0:
             raise ValueError(f"Timeout must be non-negative, got: {timeout_ms}")
-        args: List[Union[str, bytes]] = cast(
-            List[Union[str, bytes]],
+        args: List[TEncodable] = cast(
+            List[TEncodable],
             (list(patterns) if patterns else []) + [str(timeout_ms)],
         )
         self._execute_command(RequestType.PUnsubscribeBlocking, args)

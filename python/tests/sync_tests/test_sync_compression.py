@@ -6,7 +6,7 @@ import base64
 import json
 import os
 import random
-from typing import Any, List, Optional, Union, cast
+from typing import Any, Dict, List, Optional, cast
 
 import pytest
 from glide_shared.commands.batch import Batch, ClusterBatch
@@ -309,7 +309,7 @@ class TestBasicCompression:
 
         # Use MGET to retrieve all values
         keys = [k for k, _ in keys_and_values]
-        retrieved_values = compression_client.mget(cast(List[Union[str, bytes]], keys))
+        retrieved_values = compression_client.mget(cast(List[TEncodable], keys))
 
         # Verify all values are properly decompressed
         for i, (key, expected_value) in enumerate(keys_and_values):
@@ -323,7 +323,7 @@ class TestBasicCompression:
             )
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], keys))
+        compression_client.delete(cast(List[TEncodable], keys))
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -340,12 +340,10 @@ class TestBasicCompression:
             ([compressed_key, plain_key], [value.encode(), HEADER_SHAPED_PLAIN]),
             ([plain_key, compressed_key], [HEADER_SHAPED_PLAIN, value.encode()]),
         ):
-            assert (
-                compression_client.mget(cast(List[Union[str, bytes]], keys)) == expected
-            )
+            assert compression_client.mget(cast(List[TEncodable], keys)) == expected
 
         no_compression_client.delete(
-            cast(List[Union[str, bytes]], [compressed_key, plain_key])
+            cast(List[TEncodable], [compressed_key, plain_key])
         )
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -379,7 +377,7 @@ class TestBasicCompression:
         )
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], [key]))
+        compression_client.delete(cast(List[TEncodable], [key]))
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -432,9 +430,7 @@ class TestBasicCompression:
             key_value_map[key] = value
 
         # Use MSET to set all values
-        compression_client.mset(
-            cast(dict[Union[str, bytes], Union[str, bytes]], key_value_map)
-        )
+        compression_client.mset(cast(Dict[TEncodable, TEncodable], key_value_map))
 
         # Verify compression was applied to all values
         stats = compression_client.get_statistics()
@@ -449,7 +445,7 @@ class TestBasicCompression:
             assert retrieved == expected_value.encode(), f"Value mismatch for key {key}"
 
         # Cleanup
-        keys_to_delete = cast(List[Union[str, bytes]], list(key_value_map.keys()))
+        keys_to_delete = cast(List[TEncodable], list(key_value_map.keys()))
         compression_client.delete(keys_to_delete)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -471,7 +467,7 @@ class TestBasicCompression:
 
         # Use MSETNX to set all values
         result = compression_client.msetnx(
-            cast(dict[Union[str, bytes], Union[str, bytes]], key_value_map)
+            cast(Dict[TEncodable, TEncodable], key_value_map)
         )
         assert result is True, "MSETNX should succeed for new keys"
 
@@ -488,7 +484,7 @@ class TestBasicCompression:
             assert retrieved == expected_value.encode(), f"Value mismatch for key {key}"
 
         # Cleanup
-        keys_to_delete = cast(List[Union[str, bytes]], list(key_value_map.keys()))
+        keys_to_delete = cast(List[TEncodable], list(key_value_map.keys()))
         compression_client.delete(keys_to_delete)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -504,7 +500,7 @@ class TestBasicCompression:
 
         # Use SETEX via custom command
         result = compression_client.custom_command(
-            cast(List[Union[str, bytes]], ["SETEX", key, "10", value])
+            cast(List[TEncodable], ["SETEX", key, "10", value])
         )
         assert result == OK
 
@@ -525,7 +521,7 @@ class TestBasicCompression:
         assert ttl > 0 and ttl <= 10, "SETEX should set expiration"
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], [key]))
+        compression_client.delete(cast(List[TEncodable], [key]))
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -540,7 +536,7 @@ class TestBasicCompression:
 
         # Use PSETEX via custom command (10000ms = 10s)
         result = compression_client.custom_command(
-            cast(List[Union[str, bytes]], ["PSETEX", key, "10000", value])
+            cast(List[TEncodable], ["PSETEX", key, "10000", value])
         )
         assert result == OK
 
@@ -561,7 +557,7 @@ class TestBasicCompression:
         assert ttl > 0 and ttl <= 10, "PSETEX should set expiration"
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], [key]))
+        compression_client.delete(cast(List[TEncodable], [key]))
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -576,7 +572,7 @@ class TestBasicCompression:
 
         # Use SETNX via custom command
         result = compression_client.custom_command(
-            cast(List[Union[str, bytes]], ["SETNX", key, value])
+            cast(List[TEncodable], ["SETNX", key, value])
         )
         assert result == 1  # SETNX returns 1 when key is set
 
@@ -594,7 +590,7 @@ class TestBasicCompression:
 
         # Verify SETNX doesn't overwrite existing key
         result2 = compression_client.custom_command(
-            cast(List[Union[str, bytes]], ["SETNX", key, "different_value"])
+            cast(List[TEncodable], ["SETNX", key, "different_value"])
         )
         assert result2 == 0  # SETNX returns 0 when key already exists
 
@@ -603,7 +599,7 @@ class TestBasicCompression:
         assert retrieved2 == value.encode(), "SETNX should not overwrite existing key"
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], [key]))
+        compression_client.delete(cast(List[TEncodable], [key]))
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -629,7 +625,7 @@ class TestBasicCompression:
 
         # Use custom GET command to retrieve value
         retrieved = compression_client.custom_command(
-            cast(List[Union[str, bytes]], ["GET", key])
+            cast(List[TEncodable], ["GET", key])
         )
 
         # Verify value is properly decompressed
@@ -640,7 +636,7 @@ class TestBasicCompression:
         )
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], [key]))
+        compression_client.delete(cast(List[TEncodable], [key]))
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -671,7 +667,7 @@ class TestBasicCompression:
         # Use custom MGET command to retrieve all values
         keys = [k for k, _ in keys_and_values]
         retrieved_values = compression_client.custom_command(
-            cast(List[Union[str, bytes]], ["MGET"] + keys)
+            cast(List[TEncodable], ["MGET"] + keys)
         )
 
         # Verify all values are properly decompressed
@@ -689,7 +685,7 @@ class TestBasicCompression:
             )
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], keys))
+        compression_client.delete(cast(List[TEncodable], keys))
 
 
 class TestCompressionDataTypes:
@@ -815,7 +811,7 @@ class TestCompressionBatch:
             assert retrieved == expected_value.encode()
 
         # Cleanup
-        keys_to_delete: list[str | bytes] = [k for k, _ in keys_and_values]
+        keys_to_delete: List[TEncodable] = [k for k, _ in keys_and_values]
         compression_client.delete(keys_to_delete)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -901,7 +897,7 @@ class TestCompressionBatch:
             assert retrieved == expected_value.encode()
 
         # Cleanup
-        keys_to_delete: list[str | bytes] = [k for k, _ in keys_and_values]
+        keys_to_delete: List[TEncodable] = [k for k, _ in keys_and_values]
         compression_client.delete(keys_to_delete)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
@@ -927,7 +923,7 @@ class TestCompressionBatch:
             else ClusterBatch(is_atomic=False)
         )
 
-        keys: list[str | bytes] = []
+        keys: List[TEncodable] = []
         value = generate_compressible_text(value_size)
         for i in range(num_keys):
             key = f"{key_prefix}_{i}"
@@ -1001,7 +997,7 @@ class TestCompressionBatch:
         )
 
         # Add MSET to batch
-        batch.mset(cast(dict[Union[str, bytes], Union[str, bytes]], key_value_map))
+        batch.mset(cast(Dict[TEncodable, TEncodable], key_value_map))
 
         # Execute batch
         if isinstance(compression_client, GlideClient):
@@ -1033,7 +1029,7 @@ class TestCompressionBatch:
 
         # Use MGET to retrieve all values and verify decompression
         keys = list(key_value_map.keys())
-        retrieved_values = compression_client.mget(cast(List[Union[str, bytes]], keys))
+        retrieved_values = compression_client.mget(cast(List[TEncodable], keys))
 
         # Verify all values are properly decompressed
         for i, (key, expected_value) in enumerate(key_value_map.items()):
@@ -1046,7 +1042,7 @@ class TestCompressionBatch:
             ), f"MGET should return decompressed value for key {key}"
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], keys))
+        compression_client.delete(cast(List[TEncodable], keys))
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -1075,8 +1071,8 @@ class TestCompressionBatch:
         )
 
         keys_and_values = {key1: value1, key2: value2, key3: value3}
-        batch.mset(cast(dict[Union[str, bytes], Union[str, bytes]], keys_and_values))
-        batch.mget(cast(List[Union[str, bytes]], [key1, key2, key3]))
+        batch.mset(cast(Dict[TEncodable, TEncodable], keys_and_values))
+        batch.mget(cast(List[TEncodable], [key1, key2, key3]))
 
         # Execute batch
         if isinstance(compression_client, GlideClient):
@@ -1114,7 +1110,7 @@ class TestCompressionBatch:
         ), f"Batch MGET should decompress all 3 values, got {decompressed_count}"
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], [key1, key2, key3]))
+        compression_client.delete(cast(List[TEncodable], [key1, key2, key3]))
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -1143,8 +1139,8 @@ class TestCompressionBatch:
         )
 
         keys_and_values = {key1: value1, key2: value2, key3: value3}
-        batch.mset(cast(dict[Union[str, bytes], Union[str, bytes]], keys_and_values))
-        batch.mget(cast(List[Union[str, bytes]], [key1, key2, key3]))
+        batch.mset(cast(Dict[TEncodable, TEncodable], keys_and_values))
+        batch.mget(cast(List[TEncodable], [key1, key2, key3]))
 
         # Execute transaction
         if isinstance(compression_client, GlideClient):
@@ -1182,7 +1178,7 @@ class TestCompressionBatch:
         ), f"Transaction MGET should decompress all 3 values, got {decompressed_count}"
 
         # Cleanup
-        compression_client.delete(cast(List[Union[str, bytes]], [key1, key2, key3]))
+        compression_client.delete(cast(List[TEncodable], [key1, key2, key3]))
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -1203,7 +1199,7 @@ class TestCompressionBatch:
         assert results == [value.encode(), HEADER_SHAPED_PLAIN]
 
         no_compression_client.delete(
-            cast(List[Union[str, bytes]], [compressed_key, plain_key])
+            cast(List[TEncodable], [compressed_key, plain_key])
         )
 
 
@@ -1382,7 +1378,7 @@ class TestCompressionCluster:
             assert retrieved == expected_value.encode()
 
         # Cleanup
-        keys_to_delete: list[str | bytes] = [k for k, _ in keys_and_values]
+        keys_to_delete: List[TEncodable] = [k for k, _ in keys_and_values]
         compression_client.delete(keys_to_delete)
 
 
@@ -1845,7 +1841,7 @@ class TestCompressionMaxDecompressedSize:
             try:
                 # MGET should raise an error with size limit message
                 with pytest.raises(Exception) as exc_info:
-                    limited_client.mget(cast(List[Union[str, bytes]], keys))
+                    limited_client.mget(cast(List[TEncodable], keys))
 
                 error_msg = str(exc_info.value).lower()
                 assert (
@@ -1857,7 +1853,7 @@ class TestCompressionMaxDecompressedSize:
                 limited_client.close()
 
             # Cleanup
-            unlimited_client.delete(cast(List[Union[str, bytes]], keys))
+            unlimited_client.delete(cast(List[TEncodable], keys))
         finally:
             unlimited_client.close()
 

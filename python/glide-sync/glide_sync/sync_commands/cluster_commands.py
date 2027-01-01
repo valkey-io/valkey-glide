@@ -1696,7 +1696,7 @@ class ClusterCommands(CoreCommands):
             >>> # Unsubscribe from all sharded channels
             >>> client.sunsubscribe_lazy()
         """
-        args: List[Union[str, bytes]] = list(channels) if channels else []
+        args: List[TEncodable] = list(channels) if channels else []
         self._execute_command(RequestType.SUnsubscribe, args)
 
     def ssubscribe(self, channels: Set[str], timeout_ms: int = 0) -> None:
@@ -1713,8 +1713,8 @@ class ClusterCommands(CoreCommands):
         """
         if timeout_ms < 0:
             raise ValueError(f"Timeout must be non-negative, got: {timeout_ms}")
-        args: List[Union[str, bytes]] = cast(
-            List[Union[str, bytes]], list(channels) + [str(timeout_ms)]
+        args: List[TEncodable] = cast(
+            List[TEncodable], list(channels) + [str(timeout_ms)]
         )
         self._execute_command(RequestType.SSubscribeBlocking, args)
 
@@ -1736,8 +1736,8 @@ class ClusterCommands(CoreCommands):
         """
         if timeout_ms < 0:
             raise ValueError(f"Timeout must be non-negative, got: {timeout_ms}")
-        args: List[Union[str, bytes]] = cast(
-            List[Union[str, bytes]],
+        args: List[TEncodable] = cast(
+            List[TEncodable],
             (list(channels) if channels else []) + [str(timeout_ms)],
         )
         self._execute_command(RequestType.SUnsubscribeBlocking, args)

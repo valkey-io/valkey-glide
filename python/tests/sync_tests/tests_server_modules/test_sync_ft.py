@@ -3579,7 +3579,8 @@ class TestSyncFt:
         prefix = "{ft-hybrid-bytes-field-" + str(uuid.uuid4()) + "}:"
         index = self._create_hybrid_index(glide_sync_client, prefix)
 
-        for field in [b"vec", bytearray(b"vec"), memoryview(b"vec")]:
+        fields: List[TEncodable] = [b"vec", bytearray(b"vec"), memoryview(b"vec")]
+        for field in fields:
             result = cast(
                 List,
                 ft.hybrid(

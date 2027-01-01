@@ -95,7 +95,8 @@ class ProtobufCodec:
         msg_buf = read_bytes_view[offset:end]
         offset += msg_len
         message = message_class()
-        message.ParseFromString(msg_buf)
+        # ParseFromString reads any buffer; its stub only declares bytes.
+        message.ParseFromString(msg_buf)  # type: ignore[arg-type]
         return (message, offset)
 
     @classmethod

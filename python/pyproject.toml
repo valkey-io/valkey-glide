@@ -7,6 +7,8 @@ known_first_party = ["glide-sync", "glide-async", "glide-shared", "tests"]
 target-version = ['py39', 'py310', 'py311', 'py312']
 
 [tool.mypy]
+# mypy 2.x enables strict bytes by default; set it so the pinned 1.x on Python 3.9 agrees.
+strict_bytes = true
 exclude = "^(.*\\/)?(\\.env|glide-shared/glide_shared/protobuf|glide-async/python/glide_shared|utils/release-candidate-testing|target|ort|build)(\\/|$)"
 
 [[tool.mypy.overrides]]
