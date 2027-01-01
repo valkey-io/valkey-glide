@@ -182,8 +182,11 @@ func (opts *GetExOptions) ToArgs() ([]string, error) {
 
 // Expiry is used to configure the lifetime of a value.
 type Expiry struct {
-	Type      constants.ExpiryType
-	Duration  uint64
+	Type     constants.ExpiryType
+	Duration uint64
+	// Timestamp is the expiry time for the "EXAT" and "PXAT" types. For a "PX" expiry that [NewExpiryIn] built from a
+	// duration that is not whole milliseconds, it holds that duration as nanoseconds since the Unix epoch, because
+	// Duration cannot hold the fraction.
 	Timestamp time.Time
 }
 
@@ -192,17 +195,27 @@ func isExpiryTypeSeconds(duration time.Duration) bool {
 	return duration%time.Second == 0
 }
 
-// NewExpiryIn creates a new Expiry with a duration from now
+// NewExpiryIn creates a new Expiry with a duration from now. Whole seconds are sent as EX and whole milliseconds as PX.
+// Any other duration is sent as PX with its fraction ("PX 0.5"), which the server rejects.
 func NewExpiryIn(duration time.Duration) *Expiry {
-	dur := int(duration.Milliseconds())
-	expiryType := constants.Milliseconds
-	if isExpiryTypeSeconds(duration) {
-		expiryType = constants.Seconds
-		dur = int(duration.Seconds())
+	if duration%time.Millisecond != 0 {
+		return newFractionalExpiryIn(duration)
 	}
+	if duration%time.Second == 0 {
+		return &Expiry{Type: constants.Seconds, Duration: uint64(duration / time.Second)}
+	}
+	return &Expiry{Type: constants.Milliseconds, Duration: uint64(duration / time.Millisecond)}
+}
+
+// newFractionalExpiryIn builds the expiry for a duration that is not whole milliseconds. It is kept out of line so the
+// whole-unit path through NewExpiryIn stays short.
+//
+//go:noinline
+func newFractionalExpiryIn(duration time.Duration) *Expiry {
 	return &Expiry{
-		Type:     expiryType,
-		Duration: uint64(dur),
+		Type:      constants.Milliseconds,
+		Duration:  uint64(duration.Milliseconds()),
+		Timestamp: time.Unix(0, int64(duration)),
 	}
 }
 
@@ -242,7 +255,12 @@ func (ex *Expiry) SetType(expiryType constants.ExpiryType) *Expiry {
 // Callers are responsible for rejecting expiry types that their command does not support.
 func (ex *Expiry) ToArgs() ([]string, error) {
 	switch ex.Type {
-	case constants.Seconds, constants.Milliseconds, constants.UnixSeconds, constants.UnixMilliseconds:
+	case constants.Milliseconds:
+		if !ex.Timestamp.IsZero() {
+			return []string{string(ex.Type), utils.DurationToMillisecondsString(time.Duration(ex.Timestamp.UnixNano()))}, nil
+		}
+		fallthrough
+	case constants.Seconds, constants.UnixSeconds, constants.UnixMilliseconds:
 		return []string{string(ex.Type), strconv.FormatUint(ex.GetTime(), 10)}, nil
 	case constants.KeepExisting, constants.Persist:
 		return []string{string(ex.Type)}, nil

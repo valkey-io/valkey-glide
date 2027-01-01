@@ -1969,6 +1969,60 @@ func (suite *GlideTestSuite) TestHPExpire_WithFields() {
 	})
 }
 
+// A duration below the command's unit must fail and leave the value alone. Truncated to 0, it would delete the value.
+func (suite *GlideTestSuite) TestExpire_DurationBelowTheUnitIsRejectedAndKeepsTheValue() {
+	suite.SkipIfServerVersionLowerThan("9.0.0", suite.T())
+	ctx := context.Background()
+	testCases := []struct {
+		name   string
+		isHash bool
+		expire func(client interfaces.BaseClientCommands, key string) error
+	}{
+		{"HExpire(500ms)", true, func(client interfaces.BaseClientCommands, key string) error {
+			_, err := client.HExpire(ctx, key, 500*time.Millisecond, []string{"f"}, options.HExpireOptions{})
+			return err
+		}},
+		{"HPExpire(500µs)", true, func(client interfaces.BaseClientCommands, key string) error {
+			_, err := client.HPExpire(ctx, key, 500*time.Microsecond, []string{"f"}, options.HExpireOptions{})
+			return err
+		}},
+		{"HGetEx(NewExpiryIn(500µs))", true, func(client interfaces.BaseClientCommands, key string) error {
+			expiry := options.NewExpiryIn(500 * time.Microsecond)
+			_, err := client.HGetEx(ctx, key, []string{"f"}, options.NewHGetExOptions().SetExpiry(expiry))
+			return err
+		}},
+		{"PExpire(500µs)", false, func(client interfaces.BaseClientCommands, key string) error {
+			_, err := client.PExpire(ctx, key, 500*time.Microsecond)
+			return err
+		}},
+	}
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		for _, tc := range testCases {
+			key := uuid.NewString()
+			var err error
+			if tc.isHash {
+				_, err = client.HSet(ctx, key, map[string]string{"f": "v"})
+			} else {
+				_, err = client.Set(ctx, key, "v")
+			}
+			require.NoError(suite.T(), err, tc.name)
+
+			suite.ErrorContains(tc.expire(client, key), "not an integer", tc.name)
+
+			// -1: the value still exists and has no TTL.
+			if tc.isHash {
+				ttls, err := client.HTtl(ctx, key, []string{"f"})
+				require.NoError(suite.T(), err, tc.name)
+				suite.Equal([]int64{-1}, ttls, tc.name)
+			} else {
+				ttl, err := client.PTTL(ctx, key)
+				require.NoError(suite.T(), err, tc.name)
+				suite.Equal(int64(-1), ttl, tc.name)
+			}
+		}
+	})
+}
+
 func (suite *GlideTestSuite) TestHPExpireAt_WithFields() {
 	suite.SkipIfServerVersionLowerThan("9.0.0", suite.T())
 
@@ -4434,7 +4488,7 @@ func (suite *GlideTestSuite) TestPExpire() {
 
 		suite.verifyOK(client.Set(context.Background(), key, value))
 
-		resultExpire, err := client.PExpire(context.Background(), key, 500)
+		resultExpire, err := client.PExpire(context.Background(), key, 500*time.Millisecond)
 		suite.NoError(err)
 		assert.True(suite.T(), resultExpire)
 
