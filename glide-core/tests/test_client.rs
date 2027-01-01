@@ -1418,7 +1418,9 @@ pub(crate) mod shared_client_tests {
     #[rstest]
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
-    fn test_background_connect_keeps_a_pool_discarded_client_closed() {
+    fn test_background_connect_keeps_a_closed_client_closed(
+        #[values(false, true)] pool_discard: bool,
+    ) {
         block_on_all(async {
             use std::sync::atomic::Ordering;
             let server = RedisServer::new(ServerType::Tcp { tls: false });
@@ -1426,18 +1428,24 @@ pub(crate) mod shared_client_tests {
                 panic!("expected a TCP server");
             };
             wait_for_server_to_become_ready(&server.get_client_addr()).await;
-            // The proxy holds the attempt, so the discard lands while it is in flight.
+            // The proxy holds the attempt, so the discard or kill lands while it is in flight.
             let proxy = held_proxy(server_port).await;
 
-            let client = Client::new(background_connect_request(proxy.port, 5_000).into(), None)
-                .await
-                .unwrap();
+            let mut client =
+                Client::new(background_connect_request(proxy.port, 5_000).into(), None)
+                    .await
+                    .unwrap();
             wait_for_accepts(&proxy.accepted, 1).await;
-            client.mark_pool_discarded();
+            if pool_discard {
+                client.mark_pool_discarded();
+            } else {
+                client.kill().await;
+            }
             proxy.release.send(true).unwrap();
 
-            // The attempt now reaches the server and succeeds. A discarded client must
-            // drop that connection instead of installing it, so the connection closes.
+            // The attempt now reaches the server and succeeds. A discarded or killed client
+            // must drop that connection instead of installing it, so the connection closes,
+            // and its commands keep failing as closed.
             retry_until_timeout(
                 || async {
                     let closed = proxy.proxied.load(Ordering::SeqCst) > 0
@@ -1447,6 +1455,11 @@ pub(crate) mod shared_client_tests {
                 std::time::Duration::from_secs(10),
             )
             .await;
+            let reply = client.send_command(&mut redis::cmd("PING"), None).await;
+            assert_eq!(
+                reply.map_err(|err| err.kind()),
+                Err(redis::ErrorKind::ClientClosed)
+            );
         });
     }
 

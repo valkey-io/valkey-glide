@@ -3203,30 +3203,26 @@ mod standalone_client_tests {
 
     #[rstest]
     #[serial_test::parallel]
-    #[timeout(LONG_STANDALONE_TEST_TIMEOUT)]
-    fn test_drop_after_request_timed_out_closes_connection() {
-        // A request that timed out while the server was paused is still owed a reply.
-        // Once the client is dropped and the server answers, the connection must close.
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_drop_closes_connection_at_once() {
+        // The periodic connection check holds the connection between its wakeups,
+        // every 3 s. Dropping the client must close the connection without waiting
+        // for the next one.
         block_on_all(async {
-            const CLIENT_NAME: &str = "drop-after-timeout";
+            const CLIENT_NAME: &str = "drop-closes-at-once";
             let server = RedisServer::new(ServerType::Tcp { tls: false });
             let addr = server.get_client_addr();
             let request = create_connection_request(
                 std::slice::from_ref(&addr),
                 &TestConfiguration {
                     client_name: Some(CLIENT_NAME.to_string()),
-                    request_timeout: Some(500),
                     ..Default::default()
                 },
             );
-            let mut client = GlideClient::new(request.into(), None).await.unwrap();
-
+            let client = GlideClient::new(request.into(), None).await.unwrap();
             let mut admin = redis::Client::open(redis::ConnectionInfo {
-                addr: addr.clone(),
-                redis: redis::RedisConnectionInfo {
-                    protocol: redis::ProtocolVersion::RESP2,
-                    ..Default::default()
-                },
+                addr,
+                redis: Default::default(),
             })
             .unwrap()
             .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
@@ -3234,32 +3230,17 @@ mod standalone_client_tests {
             .unwrap();
             assert_eq!(connections_named(&mut admin, CLIENT_NAME).await, 1);
 
-            // The periodic connection check keeps a handle to the connection until its next
-            // tick (every 3 s), and the connection only starts closing once every handle is
-            // gone. The pause outlasts that, so the reply is still owed when it does.
-            let mut pause = redis::cmd("CLIENT");
-            pause.arg("PAUSE").arg(8000).arg("ALL");
-            let _: () = pause.query_async(&mut admin).await.unwrap();
-            let mut get = redis::cmd("GET");
-            get.arg("key");
-            let result = client.send_command(&mut get, None).await;
-            assert!(
-                result.as_ref().is_err_and(|err| err.is_timeout()),
-                "GET under CLIENT PAUSE: {result:?}"
-            );
-
             drop(client);
 
-            // CLIENT LIST itself waits for the pause to end.
-            let closed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            let closed = tokio::time::timeout(std::time::Duration::from_secs(1), async {
                 while connections_named(&mut admin, CLIENT_NAME).await > 0 {
-                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
                 }
             })
             .await;
             assert!(
                 closed.is_ok(),
-                "the dropped client's connection is still open after the server answered"
+                "the dropped client's connection is still open 1 s later"
             );
         });
     }

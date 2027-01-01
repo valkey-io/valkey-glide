@@ -128,6 +128,8 @@ impl Client {
         false
     }
 
+    pub async fn kill(&self) {}
+
     /// Mock compression_manager method for Miri tests
     pub fn compression_manager(
         &self,

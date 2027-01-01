@@ -494,14 +494,19 @@ export async function waitForNotBusy(client: GlideClusterClient | GlideClient) {
 export async function waitFor(
     condition: () => Promise<boolean>,
     failure: string,
+    timeout = 10000,
 ): Promise<void> {
-    const timeout = 10000;
     const interval = 100;
     const start = Date.now();
 
     while (Date.now() - start < timeout) {
         if (await condition()) {
-            return;
+            // A success seen after the deadline is late.
+            if (Date.now() - start <= timeout) {
+                return;
+            }
+
+            break;
         }
 
         await new Promise((resolve) => setTimeout(resolve, interval));

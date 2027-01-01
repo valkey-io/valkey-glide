@@ -1464,8 +1464,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_closeClient(
             // Schedule async cleanup
             let runtime = get_runtime();
             runtime.spawn(async move {
-                // Drop the client; core will close connections via Drop implementations
-                drop(client);
+                // Close the sockets now: a command in flight holds its own clone of the
+                // client, so dropping this one would leave a blocked command attached.
+                client.kill().await;
             });
         }
         Some(())
@@ -1754,10 +1755,10 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
         // Synchronously detect if any command in the batch is a blocking command and
         // raise the counter BEFORE spawning, so the abandon monitor cannot observe
         // is_blocking=0 in the window between spawn() and task execution.
+        let has_blocking = built_cmds
+            .iter()
+            .any(glide_core::client::is_blocking_command);
         let batch_pre_blocking_arc: Option<Arc<AtomicU32>> = {
-            let has_blocking = built_cmds
-                .iter()
-                .any(glide_core::client::is_blocking_command);
             if has_blocking {
                 let arc = if crate::jni_pool::get_pool_client_map().contains_key(&handle_id) {
                     glide_core::pool::get_blocking_flag(handle_id)
@@ -1773,6 +1774,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
             }
         };
 
+        let mut accepted = jni_client::accept_request(handle_id, has_blocking);
         get_runtime().spawn(async move {
             // RAII guard: ensures is_blocking counter is decremented on every exit path —
             // client-not-found, routing/pipeline errors (via ?), normal completion,
@@ -1780,7 +1782,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeBatchAsync(
             // Guard arms immediately on task entry — counter was already incremented before spawn.
             let unmark_guard = UnmarkOnDrop(batch_pre_blocking_arc.clone());
 
-            let client_result = jni_client::ensure_client_for_handle(handle_id).await;
+            let client_result = accepted.client().await;
             match client_result {
                 Ok(mut client) => {
                     // Create "send_batch" child span for OTel tracing
@@ -2011,14 +2013,13 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
         // BEFORE spawning the async task, so the abandon monitor cannot observe
         // is_blocking=0 in the window between spawn() and task execution on
         // a worker thread (Bug fix: pre-spawn counter race).
-        let pre_blocking_arc: Option<Arc<AtomicU32>> = {
+        let is_blocking = {
             let proto_rt =
                 protobuf::EnumOrUnknown::<glide_core::command_request::RequestType>::from_i32(
                     request_type,
                 );
             let rt: glide_core::request_type::RequestType = proto_rt.into();
-            let is_blocking = if matches!(rt, glide_core::request_type::RequestType::CustomCommand)
-            {
+            if matches!(rt, glide_core::request_type::RequestType::CustomCommand) {
                 // For CustomCommand the actual command name is args_data[0].
                 // Use is_blocking_command_name with the remaining args so XREAD BLOCK is
                 // handled correctly.
@@ -2040,7 +2041,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
                 glide_core::client::is_blocking_command(&cmd)
             } else {
                 false
-            };
+            }
+        };
+        let pre_blocking_arc: Option<Arc<AtomicU32>> = {
             if is_blocking {
                 let arc = if crate::jni_pool::get_pool_client_map().contains_key(&handle_id) {
                     glide_core::pool::get_blocking_flag(handle_id)
@@ -2056,21 +2059,20 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeCommandAsync
             }
         };
 
+        let mut accepted = jni_client::accept_request(handle_id, is_blocking);
         get_runtime().spawn(async move {
             // Guard arms immediately on task entry — counter was already incremented before spawn.
             // This ensures the counter is decremented on every exit path: normal completion,
             // early ?-return inside the inner async block, and task cancellation.
             let unmark_guard = UnmarkOnDrop(pre_blocking_arc.clone());
             let result: Result<redis::Value, redis::RedisError> = async {
-                let mut client = jni_client::ensure_client_for_handle(handle_id)
-                    .await
-                    .map_err(|e| {
-                        redis::RedisError::from((
-                            redis::ErrorKind::ClientError,
-                            "Client not found",
-                            e.to_string(),
-                        ))
-                    })?;
+                let mut client = accepted.client().await.map_err(|e| {
+                    redis::RedisError::from((
+                        redis::ErrorKind::ClientError,
+                        "Client not found",
+                        e.to_string(),
+                    ))
+                })?;
 
                 // Build redis::Cmd directly from requestType int and args
                 let proto_request_type = protobuf::EnumOrUnknown::<
@@ -2321,6 +2323,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
         };
 
         // Spawn async task for script execution using FFI-imported patterns
+        let mut accepted = jni_client::accept_request(client_handle_id, false);
         let runtime = get_runtime();
         runtime.spawn(async move {
             // RAII guard: ensures is_blocking counter is decremented on every exit path —
@@ -2328,7 +2331,7 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeScriptAsync(
             // Guard arms immediately on task entry — counter was already incremented before spawn.
             let unmark_guard = UnmarkOnDrop(script_pre_blocking_arc.clone());
 
-            let client_result = ensure_client_for_handle(client_handle_id).await;
+            let client_result = accepted.client().await;
             match client_result {
                 Ok(mut client) => {
                     // Determine routing: explicit route if provided, otherwise infer from keys via EVALSHA-shaped command
@@ -2451,8 +2454,9 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_updateConnectionPas
             return Some(());
         };
 
+        let mut accepted = jni_client::accept_request(handle_id, false);
         get_runtime().spawn(async move {
-            let client_result = ensure_client_for_handle(handle_id).await;
+            let client_result = accepted.client().await;
             match client_result {
                 Ok(mut client) => {
                     let result = client
@@ -2494,6 +2498,8 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_refreshIamToken(
             return Some(());
         };
 
+        // Not accepted as a request: a refresh sends nothing to the server, so closeClient
+        // does not wait for it.
         get_runtime().spawn(async move {
             let client_result = ensure_client_for_handle(handle_id).await;
             match client_result {
@@ -2614,9 +2620,10 @@ pub extern "system" fn Java_glide_internal_GlideNativeBridge_executeClusterScanA
         let count_value = if count > 0 { Some(count as u32) } else { None };
 
         // Spawn async task for cluster scan execution
+        let mut accepted = jni_client::accept_request(client_handle_id, false);
         let runtime = get_runtime();
         runtime.spawn(async move {
-            let client_result = ensure_client_for_handle(client_handle_id).await;
+            let client_result = accepted.client().await;
             match client_result {
                 Ok(mut client) => {
                     // Get or create scan state cursor - using redis compatible types for now

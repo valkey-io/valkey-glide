@@ -152,6 +152,40 @@ pub async fn create_glide_client(
     Ok(client)
 }
 
+/// A request's client, taken when the JNI call accepts the request, before the request is
+/// spawned. A `closeClient` that follows can then neither remove the client from under the
+/// request nor close its connections before a non-blocking request ends
+/// (see `Client::track_request`).
+pub struct AcceptedRequest {
+    handle_id: u64,
+    client: Option<GlideClient>,
+    _unfinished: Option<glide_core::client::UnfinishedRequest>,
+}
+
+/// Accepts a request for `handle_id`. A blocking one is not counted as unfinished, so
+/// `closeClient` still cuts it off.
+pub fn accept_request(handle_id: u64, blocking: bool) -> AcceptedRequest {
+    let entry = get_handle_table().get(&handle_id);
+    AcceptedRequest {
+        handle_id,
+        _unfinished: entry
+            .as_ref()
+            .filter(|_| !blocking)
+            .map(|client| client.track_request()),
+        client: entry.map(|client| client.value().clone()),
+    }
+}
+
+impl AcceptedRequest {
+    /// The client taken on acceptance, or else the handle's, created now if it is pending.
+    pub async fn client(&mut self) -> Result<GlideClient> {
+        match self.client.take() {
+            Some(client) => Ok(client),
+            None => ensure_client_for_handle(self.handle_id).await,
+        }
+    }
+}
+
 pub async fn ensure_client_for_handle(handle_id: u64) -> Result<GlideClient> {
     let table = get_handle_table();
     if let Some(entry) = table.get(&handle_id) {
