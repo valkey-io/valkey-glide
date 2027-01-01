@@ -2447,7 +2447,10 @@ class TestPubSub:
             await pubsub_client_cleanup(client)
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
-    async def test_pubsub_numsub(self, request, cluster_mode: bool):
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_pubsub_numsub(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
         """
         Tests the pubsub_numsub command functionality.
 
@@ -2507,7 +2510,7 @@ class TestPubSub:
                 expected_channels={channel3},
             )
 
-            client4 = await create_client(request, cluster_mode)
+            client4 = await create_client(request, cluster_mode, protocol=protocol)
 
             # Test pubsub_numsub
             subscribers = await client4.pubsub_numsub(
@@ -2519,6 +2522,22 @@ class TestPubSub:
                 channel3_bytes: 3,
                 channel4_bytes: 0,
             }
+
+            assert (
+                await client4.pubsub_numsub(
+                    [
+                        channel1_bytes,
+                        channel2_bytes,
+                        channel1_bytes,
+                        channel3_bytes,
+                        channel2_bytes,
+                        channel3_bytes,
+                        channel4_bytes,
+                        channel4_bytes,
+                    ]
+                )
+                == subscribers
+            )
 
             # Test pubsub_numsub with no channels
             empty_subscribers = await client4.pubsub_numsub()
@@ -2589,7 +2608,10 @@ class TestPubSub:
 
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
-    async def test_pubsub_shardnumsub(self, request, cluster_mode: bool):
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
+    async def test_pubsub_shardnumsub(
+        self, request, cluster_mode: bool, protocol: ProtocolVersion
+    ):
         """
         Tests the pubsub_shardnumsub command functionality.
 
@@ -2650,7 +2672,7 @@ class TestPubSub:
                 expected_sharded={channel3},
             )
 
-            client4 = await create_client(request, cluster_mode)
+            client4 = await create_client(request, cluster_mode, protocol=protocol)
             assert isinstance(client4, GlideClusterClient)
 
             # Test pubsub_shardnumsub
@@ -2663,6 +2685,22 @@ class TestPubSub:
                 channel3_bytes: 3,
                 channel4_bytes: 0,
             }
+
+            assert (
+                await client4.pubsub_shardnumsub(
+                    [
+                        channel1,
+                        channel2,
+                        channel1,
+                        channel3,
+                        channel2,
+                        channel3,
+                        channel4,
+                        channel4,
+                    ]
+                )
+                == subscribers
+            )
 
             # Test pubsub_shardnumsub with no channels
             empty_subscribers = await client4.pubsub_shardnumsub()
