@@ -173,11 +173,17 @@ jobs:
                   github-token: ${{ secrets.GITHUB_TOKEN }}
                   engine-version: ${{ matrix.engine.version }}
 
-            # Setup Node.js
+            # Setup Node.js. The npm cache lets `npm ci` install from local tarballs
+            # instead of downloading every package from the registry in each job.
             - name: Setup Node
               uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
               with:
                   node-version: ${{ matrix.node }}
+                  cache: npm
+                  cache-dependency-path: |
+                      node/package-lock.json
+                      node/rust-client/package-lock.json
+                      utils/package-lock.json
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
@@ -265,6 +271,11 @@ jobs:
               uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
               with:
                   node-version: 26.x
+                  cache: npm
+                  cache-dependency-path: |
+                      node/package-lock.json
+                      node/rust-client/package-lock.json
+                      node/hybrid-node-tests/*/package-lock.json
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
@@ -447,6 +458,11 @@ jobs:
               uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
               with:
                   node-version: ${{ matrix.node }}
+                  cache: npm
+                  cache-dependency-path: |
+                      node/package-lock.json
+                      node/rust-client/package-lock.json
+                      utils/package-lock.json
 
             - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
               with:
