@@ -4677,7 +4677,7 @@ where
     }
 
     /// The first cursor command of `pipeline`. A pipeline reaches `get_connection` without a
-    /// command, so this lets it keep a cursor command off the random-node fallback.
+    /// command, so this lets its fallback send a cursor command only to a node that redirects it.
     pub(crate) fn cursor_cmd_in(pipeline: &crate::Pipeline) -> Option<Arc<Cmd>> {
         pipeline
             .cmd_iter()
@@ -4809,20 +4809,27 @@ where
 
                     if let Some(found) = conn_option {
                         ConnectionCheck::Found(found)
-                    } else if cmd
+                    } else if let Some(other_nodes) = cmd
                         .as_deref()
-                        .is_some_and(|cmd| RoutingInfo::other_nodes(cmd) != OtherNodes::Redirect)
-                        && !(routable_cmd
-                            .as_deref()
-                            .is_some_and(RoutingInfo::is_slot_assignment_command)
-                            && core.conn_lock.read().address_for_route(&route).is_none())
+                        .map(RoutingInfo::other_nodes)
+                        .filter(|other_nodes| {
+                            *other_nodes != OtherNodes::Redirect
+                                && !(routable_cmd
+                                    .as_deref()
+                                    .is_some_and(RoutingInfo::is_slot_assignment_command)
+                                    && core.conn_lock.read().address_for_route(&route).is_none())
+                        })
                     {
-                        // A random node may answer the command wrongly: a READONLY replica answers
-                        // a scan with a cursor it did not issue, and any node answers a slot
+                        // Some nodes answer the command wrongly: a READONLY replica answers a
+                        // scan with a cursor it did not issue, and any node answers a slot
                         // argument command or a script called with no keys from its own data.
-                        // Failing refreshes the slot map instead. A slot the slot map lists no
+                        // The command goes only to a node that redirects it. With no such node,
+                        // failing refreshes the slot map instead. A slot the slot map lists no
                         // owner for is still assigned on any node by ADDSLOTS or SETSLOT.
-                        return Err(not_found());
+                        match core.conn_lock.read().random_connection_for(other_nodes) {
+                            Some(found) => ConnectionCheck::Found(found),
+                            None => return Err(not_found()),
+                        }
                     } else {
                         log_debug_lazy!(
                             "cluster",
@@ -9532,7 +9539,7 @@ pub(super) mod refresh_task_resolution_tests {
                 ))
             };
 
-            // Without a refresh in progress, the scan fails instead of going to a random node.
+            // Without a refresh in progress, and with no other node to go to, the scan fails.
             let Some(Err(err)) = lookup(&core).now_or_never() else {
                 panic!("{name}: expected no connection for the route");
             };

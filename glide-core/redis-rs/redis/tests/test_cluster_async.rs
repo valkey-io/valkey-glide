@@ -8911,73 +8911,129 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
-    fn test_async_cluster_dont_route_key_scan_to_a_random_node() {
-        // A random node may be a READONLY replica, which would answer with a cursor it
-        // did not issue. So when no connection is found for the key's slot, the scan must
-        // fail instead of going to a random node.
-        let name = "test_async_cluster_dont_route_key_scan_to_a_random_node";
-        let request_counter = Arc::new(AtomicU32::new(0));
-        let cloned_req_counter = request_counter.clone();
+    fn test_async_cluster_dont_route_key_scan_to_a_readonly_replica() {
+        // 6380 refuses every command, so the slot of "bar" has no connected owner. Under a
+        // replica read strategy, its replica 6379 was sent READONLY and would answer a key scan
+        // of "bar" itself, with a cursor it did not issue. So the scan goes only to another
+        // primary, which redirects it, and fails when no other primary is connected.
+        for (name, other_primary) in [
+            (
+                "test_async_cluster_dont_route_key_scan_to_a_readonly_replica",
+                true,
+            ),
+            (
+                "test_async_cluster_dont_route_key_scan_to_a_readonly_replica_only",
+                false,
+            ),
+        ] {
+            let mut slots = vec![MockSlotRange {
+                primary_port: 6380,
+                replica_ports: vec![6379],
+                slot_range: (0..8000),
+            }];
+            if other_primary {
+                slots.push(MockSlotRange {
+                    primary_port: 6381,
+                    replica_ports: vec![],
+                    slot_range: (8001..16383),
+                });
+            }
+            let ports = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let recorded = ports.clone();
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = env_with_slots_reading_from(
+                name,
+                slots,
+                true,
+                redis::cluster_slotmap::ReadFromReplicaStrategy::RoundRobin,
+                move |_, port| {
+                    recorded.lock().unwrap().push(port);
+                    Err(Ok(Value::Array(vec![
+                        Value::BulkString(b"0".to_vec().into()),
+                        Value::Array(vec![]),
+                    ])))
+                },
+            );
+            runtime.block_on(async {
+                for scan_name in ["HSCAN", "SSCAN", "ZSCAN"] {
+                    let mut scan = cmd(scan_name);
+                    scan.arg("bar").arg("0");
+                    // The node is drawn anew for each call.
+                    for _ in 0..16 {
+                        let reply = connection.req_packed_command(&scan).await;
+                        match (reply, other_primary) {
+                            (Ok(_), true) => {}
+                            (Err(err), false) => assert_eq!(
+                                err.kind(),
+                                ErrorKind::ConnectionNotFoundForRoute,
+                                "{scan_name}: {err:?}"
+                            ),
+                            (reply, _) => panic!("{name} {scan_name}: {reply:?}"),
+                        }
+                    }
+                }
+                if !other_primary {
+                    // A pipeline reaches the connection lookup without a command name.
+                    let route = SingleNodeRoutingInfo::SpecificNode(Route::new(
+                        get_slot(b"bar"),
+                        SlotAddr::Master,
+                    ));
+                    for atomic in [true, false] {
+                        let mut pipeline = redis::pipe();
+                        if atomic {
+                            pipeline.atomic();
+                        }
+                        pipeline.cmd("HSCAN").arg("bar").arg("0");
+                        let err = connection
+                            .route_pipeline(&pipeline, 0, 1, Some(route.clone()), None)
+                            .await
+                            .unwrap_err();
+                        assert_eq!(
+                            err.kind(),
+                            ErrorKind::ConnectionNotFoundForRoute,
+                            "atomic={atomic}: {err:?}"
+                        );
+                    }
+                }
+            });
+            let ports = ports.lock().unwrap();
+            assert!(ports.iter().all(|port| *port == 6381), "{name}: {ports:?}");
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_route_key_scan_to_a_node_that_redirects_it() {
+        // As after a scale-in (#7950): the slot map still lists 6380, which refuses every
+        // command, as the owner of the slot of "key1", which moved to 6381. No node was sent
+        // READONLY, so every other node redirects a key scan of "key1". The scan goes to one of
+        // them and follows its MOVED reply instead of failing until the slot map is refreshed.
+        let name = "test_async_cluster_route_key_scan_to_a_node_that_redirects_it";
         let MockEnv {
             runtime,
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = MockEnv::with_client_builder(
-            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(1),
-            name,
-            move |received_cmd: &[u8], _| {
-                let slots_config_vec = vec![MockSlotRange {
-                    primary_port: 6379,
-                    replica_ports: vec![],
-                    // Don't cover all slots
-                    slot_range: (0_u16..8000_u16),
-                }];
-                respond_startup_with_config(name, received_cmd, Some(slots_config_vec), false)?;
-                // If requests are sent to random nodes, they will be caught and counted here.
-                request_counter.fetch_add(1, Ordering::Relaxed);
-                Err(Ok(Value::Nil))
-            },
-        );
-        runtime
-            .block_on(async move {
-                // The keyslot of "foo" is 12182 and it isn't covered by any node.
-                for name in ["HSCAN", "SSCAN", "ZSCAN"] {
-                    let mut scan = cmd(name);
-                    scan.arg("foo").arg("0");
-                    let res_err = connection.req_packed_command(&scan).await.unwrap_err();
-                    assert_eq!(
-                        res_err.kind(),
-                        ErrorKind::ConnectionNotFoundForRoute,
-                        "{name}: {res_err:?}"
-                    );
-                }
-                // A pipeline reaches the connection lookup without a command name.
-                let route = SingleNodeRoutingInfo::SpecificNode(Route::new(
-                    get_slot(b"foo"),
-                    SlotAddr::Master,
+        } = env_with_slots(name, three_shards(), true, move |_, port| {
+            if port != 6381 {
+                return Err(parse_redis_value(
+                    format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
                 ));
-                for atomic in [true, false] {
-                    let mut pipeline = redis::pipe();
-                    if atomic {
-                        pipeline.atomic();
-                    }
-                    pipeline.cmd("HSCAN").arg("foo").arg("0");
-                    let res_err = connection
-                        .route_pipeline(&pipeline, 0, 1, Some(route.clone()), None)
-                        .await
-                        .unwrap_err();
-                    assert_eq!(
-                        res_err.kind(),
-                        ErrorKind::ConnectionNotFoundForRoute,
-                        "atomic={atomic}: {res_err:?}"
-                    );
-                }
-                assert_eq!(cloned_req_counter.load(Ordering::Relaxed), 0);
-                Ok::<_, RedisError>(())
-            })
+            }
+            Err(Ok(Value::Array(vec![
+                Value::BulkString(b"0".to_vec().into()),
+                Value::Array(vec![]),
+            ])))
+        });
+        runtime
+            .block_on(cmd("HSCAN").arg("key1").arg("0").query_async::<_, Value>(&mut connection))
             .unwrap();
     }
+
     #[test]
     #[serial_test::parallel(otel)]
     fn test_async_cluster_route_to_random_on_key_based_cmd() {
@@ -9081,10 +9137,28 @@ mod cluster_async {
         refuse_6380: bool,
         handler: impl Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync + 'static,
     ) -> MockEnv {
+        env_with_slots_reading_from(
+            name,
+            slots,
+            refuse_6380,
+            redis::cluster_slotmap::ReadFromReplicaStrategy::AlwaysFromPrimary,
+            handler,
+        )
+    }
+
+    /// [`env_with_slots`] with the read strategy `read_from`.
+    fn env_with_slots_reading_from(
+        name: &'static str,
+        slots: Vec<MockSlotRange>,
+        refuse_6380: bool,
+        read_from: redis::cluster_slotmap::ReadFromReplicaStrategy,
+        handler: impl Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync + 'static,
+    ) -> MockEnv {
         let builder = ClusterClient::builder(vec![&*format!("redis://{name}")])
             .retries(1)
             .min_retry_wait(1)
-            .max_retry_wait(2);
+            .max_retry_wait(2)
+            .read_from(read_from);
         MockEnv::with_client_builder(builder, name, move |received_cmd: &[u8], port| {
             if refuse_6380 && port == 6380 {
                 return Err(Err(std::io::Error::from(
