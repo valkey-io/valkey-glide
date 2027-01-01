@@ -17,6 +17,7 @@ import glide.api.models.commands.bitmap.BitmapIndexType;
 import glide.api.models.commands.bitmap.BitwiseOperation;
 import glide.api.models.commands.scan.ClusterScanCursor;
 import glide.api.models.commands.scan.ScanOptions;
+import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.GlideClusterClientConfiguration;
 import java.lang.ref.WeakReference;
 import java.net.URI;
@@ -249,16 +250,16 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
         this.isClusterMode = false;
         this.glideClusterClient = null;
 
+        // Map Jedis config to GLIDE config for standalone
+        GlideClientConfiguration glideConfig =
+                ConfigurationMapper.mapToGlideConfig(
+                        hostAndPort.getHost(), hostAndPort.getPort(), clientConfig, jedis5);
+
         try {
-            this.glideClient =
-                    StandaloneClientFactory.createClient(
-                            hostAndPort.getHost(), hostAndPort.getPort(), clientConfig, jedis5);
+            this.glideClient = GlideClient.createClient(glideConfig).get();
             this.baseClient = this.glideClient; // Set BaseClient reference
             this.resourceId = ResourceLifecycleManager.getInstance().registerResource(this);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new JedisConnectionException("Failed to create GLIDE client", e);
-        } catch (ExecutionException e) {
+        } catch (InterruptedException | ExecutionException e) {
             throw new JedisConnectionException("Failed to create GLIDE client", e);
         }
     }
@@ -479,16 +480,14 @@ public abstract class AbstractUnifiedJedis extends JedisCommon {
             this.isClusterMode = false;
             this.glideClusterClient = null;
 
+            GlideClientConfiguration glideConfig =
+                    ConfigurationMapper.mapToGlideConfig(
+                            hostAndPort.getHost(), hostAndPort.getPort(), config, jedis5);
             try {
-                this.glideClient =
-                        StandaloneClientFactory.createClient(
-                                hostAndPort.getHost(), hostAndPort.getPort(), config, jedis5);
+                this.glideClient = GlideClient.createClient(glideConfig).get();
                 this.baseClient = this.glideClient; // Set BaseClient reference
                 this.resourceId = ResourceLifecycleManager.getInstance().registerResource(this);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new JedisConnectionException("Failed to create GLIDE client", e);
-            } catch (ExecutionException e) {
+            } catch (InterruptedException | ExecutionException e) {
                 throw new JedisConnectionException("Failed to create GLIDE client", e);
             }
         }

@@ -14,6 +14,7 @@ import glide.api.GlideClient;
 import glide.api.models.commands.ScriptDebugMode;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.NodeAddress;
+import glide.cluster.ValkeyCluster;
 import java.lang.reflect.Constructor;
 import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
@@ -21,6 +22,7 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -238,6 +240,40 @@ public class JedisTest {
 
         } catch (Exception e) {
             fail("Constructor test failed: " + e.getMessage(), e);
+        }
+    }
+
+    /**
+     * Like Jedis, the compatibility layer connects to a replica given directly (issue #8252): reads
+     * are served, and a write gets the server's READONLY error. Starts its own primary and replica,
+     * because the shared standalone server has no replica.
+     */
+    @Test
+    void jedis_connects_to_replica_and_gets_readonly_on_write() throws Exception {
+        try (ValkeyCluster server = new ValkeyCluster(false, false, 1, 1, null, null)) {
+            NodeAddress primary = server.getNodesAddr().get(0);
+            NodeAddress replica = server.getNodesAddr().get(1);
+            String key = "jedis_replica_" + UUID.randomUUID();
+            try (Jedis writer = new Jedis(primary.getHost(), primary.getPort());
+                    Jedis reader = new Jedis(replica.getHost(), replica.getPort())) {
+                writer.set(key, "value");
+                long deadline = System.currentTimeMillis() + 10_000;
+                String replicated = reader.get(key);
+                while (replicated == null && System.currentTimeMillis() < deadline) {
+                    Thread.sleep(50);
+                    replicated = reader.get(key);
+                }
+                assertEquals("value", replicated);
+
+                JedisException error = assertThrows(JedisException.class, () -> reader.set(key, "other"));
+                StringBuilder messages = new StringBuilder();
+                for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+                    messages.append(cause.getMessage()).append(" | ");
+                }
+                assertTrue(
+                        messages.toString().toLowerCase(Locale.ROOT).contains("readonly"),
+                        "Expected the server's READONLY error, got: " + messages);
+            }
         }
     }
 
