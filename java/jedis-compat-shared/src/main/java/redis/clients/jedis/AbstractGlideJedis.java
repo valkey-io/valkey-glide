@@ -76,6 +76,7 @@ import glide.api.models.commands.stream.StreamTrimOptions;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.ConnectionException;
+import glide.api.models.exceptions.GlideException;
 import glide.api.models.exceptions.RequestException;
 import java.nio.charset.StandardCharsets;
 import java.util.AbstractMap;
@@ -291,10 +292,26 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      * @param config the jedis client configuration
      */
     AbstractGlideJedis(boolean jedis5, String host, int port, JedisClientConfig config) {
+        this(jedis5, host, port, config, false);
+    }
+
+    /**
+     * Package-private constructor for a Jedis that connects on first use. {@link
+     * AbstractGlideJedisFactory} passes {@code pooled = true} when the server requires a password the
+     * pool config does not have, so the borrower can log in with {@code auth()}.
+     *
+     * @param jedis5 {@code true} for Jedis 5.x semantics, {@code false} for Jedis 4.x semantics
+     * @param host the Valkey server host
+     * @param port the Valkey server port
+     * @param config the jedis client configuration
+     * @param pooled whether a pool lends this instance
+     */
+    AbstractGlideJedis(
+            boolean jedis5, String host, int port, JedisClientConfig config, boolean pooled) {
         this.jedis5CompatibilityMode = jedis5;
         this.host = host;
         this.port = port;
-        this.isPooled = false;
+        this.isPooled = pooled;
         this.dataSource = null;
         this.config = config;
 
@@ -314,18 +331,53 @@ public abstract class AbstractGlideJedis extends JedisCommon {
         if (lazyInitialized) {
             return;
         }
+        initialize(config.getUser(), config.getPassword());
+    }
 
-        // Skip initialization for pooled connections (already initialized)
-        if (isPooled) {
-            lazyInitialized = true;
-            return;
+    /**
+     * Returns whether creating the client failed because the server requires authentication and none
+     * was sent ({@code NOAUTH}).
+     */
+    static boolean isAuthenticationRequired(Throwable failure) {
+        for (Throwable t = failure; t != null; t = t.getCause()) {
+            if (t instanceof GlideException
+                    && t.getMessage() != null
+                    && t.getMessage().contains("NOAUTH")) {
+                return true;
+            }
         }
+        return false;
+    }
+
+    /**
+     * Connects a Jedis that has not connected yet, authenticating with {@code user} and {@code
+     * password} instead of the configured ones, so {@code auth()} as the first call works on a server
+     * that rejects unauthenticated connections.
+     *
+     * @return {@code true} if this call connected the client, {@code false} if it was already
+     *     connected
+     */
+    private boolean initializeWithCredentials(String user, String password) {
+        if (lazyInitialized) {
+            return false; // Already connected: skip the lock.
+        }
+        synchronized (this) {
+            if (lazyInitialized) {
+                return false;
+            }
+            initialize(user, password);
+            return true;
+        }
+    }
+
+    private void initialize(String user, String password) {
         int i = 0;
         try {
             // Map Jedis config to GLIDE config
 
             GlideClientConfiguration glideConfig =
-                    ConfigurationMapper.mapToGlideConfig(host, port, config, isJedis5CompatibilityLayer());
+                    ConfigurationMapper.mapToGlideConfig(
+                            host, port, config, isJedis5CompatibilityLayer(), user, password);
             i++;
             GlideClient client = GlideClient.createClient(glideConfig).get();
             i++;
@@ -935,11 +987,17 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     /**
      * Authenticate with the server.
      *
+     * <p>If this Jedis has not connected yet, it connects with this password instead of the
+     * configured one, and a rejected password throws {@link JedisConnectionException}.
+     *
      * @param password the password
      * @return "OK" if successful
      */
     public String auth(String password) {
         checkNotClosed();
+        if (initializeWithCredentials(null, password)) {
+            return "OK";
+        }
         // TO DO: GLIDE handles auth differently. This is a placeholder for runtime authentication.
         // In case of Glide, the auth is set in  ServerCredentials.
         // Will need to call the constructor again for this to work.
@@ -950,12 +1008,18 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     /**
      * Authenticate with username and password.
      *
+     * <p>If this Jedis has not connected yet, it connects with this user and password instead of the
+     * configured ones, and rejected credentials throw {@link JedisConnectionException}.
+     *
      * @param user the username
      * @param password the password
      * @return "OK" if successful
      */
     public String auth(String user, String password) {
         checkNotClosed();
+        if (initializeWithCredentials(user, password)) {
+            return "OK";
+        }
         // TO DO: GLIDE handles auth differently. This is a placeholder for runtime authentication.
         // In case of Glide, the auth is set in  ServerCredentials.
         // Will need to call the constructor again for this to work.
@@ -1275,24 +1339,26 @@ public abstract class AbstractGlideJedis extends JedisCommon {
     /**
      * Connect to the Valkey server.
      *
-     * <p><strong>Note:</strong> This method is provided for Jedis API compatibility only. In the
-     * Valkey GLIDE compatibility layer, connections are established automatically during object
-     * construction. This method performs no operation since the underlying GLIDE client is already
-     * connected when the Jedis object is created successfully.
-     *
-     * <p>Unlike the original Jedis client which uses lazy connection initialization, this
-     * compatibility layer uses eager connection establishment for better error handling and
-     * simplified resource management.
+     * <p>A {@code Jedis} created from a host and port connects on its first command; this method
+     * connects it now. If the server requires a password that the config does not have, the client
+     * stays unconnected and does not throw, so a later {@code auth()} can connect it, as in Jedis.
      *
      * @throws JedisException if the connection is already closed
+     * @throws JedisConnectionException if the client cannot connect for any other reason
      * @see #isClosed()
      * @see #close()
      */
     public void connect() {
         checkNotClosed();
-        this.ensureInitialized();
-        // No implementation required - connection is established in constructor.
-        // This method exists solely for Jedis API compatibility.
+        try {
+            ensureInitialized();
+        } catch (JedisConnectionException e) {
+            if (!isAuthenticationRequired(e)) {
+                throw e;
+            }
+            // Jedis connects without logging in, so a later auth() can log in. This client cannot
+            // connect without credentials, so it stays unconnected and auth() connects it.
+        }
     }
 
     /**
@@ -7911,7 +7977,6 @@ public abstract class AbstractGlideJedis extends JedisCommon {
      */
     public int getDB() {
         checkNotClosed();
-        ensureInitialized();
         int db = selectedDb;
         return db >= 0 ? db : config.getDatabase();
     }

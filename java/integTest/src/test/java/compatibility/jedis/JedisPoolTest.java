@@ -147,6 +147,21 @@ public class JedisPoolTest {
     }
 
     @Test
+    void pool_without_password_lends_connection_that_auth_logs_in() {
+        String password = "pw_" + UUID.randomUUID().toString().replace("-", "");
+        try (Jedis admin = new Jedis(valkeyHost, valkeyPort)) {
+            admin.configSet("requirepass", password);
+            try (JedisPool pool = new JedisPool(valkeyHost, valkeyPort);
+                    Jedis jedis = pool.getResource()) {
+                assertEquals("OK", jedis.auth(password));
+                assertEquals("default", jedis.aclWhoAmI());
+            } finally {
+                admin.configSet("requirepass", "");
+            }
+        }
+    }
+
+    @Test
     void pool_factory_pattern() {
         // Test pool creation with factory using simple constructor
         GlideJedisFactory factory =

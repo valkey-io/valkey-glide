@@ -54,6 +54,18 @@ public abstract class AbstractGlideJedisFactory<J extends AbstractGlideJedis>
     protected abstract J createJedis(GlideClient glideClient, JedisClientConfig clientConfig);
 
     /**
+     * Instantiate the version-specific pooled Jedis subclass without a GLIDE client. It connects on
+     * first use, with the credentials passed to {@code auth()} if that is the first call.
+     *
+     * @param host the Valkey server host
+     * @param port the Valkey server port
+     * @param clientConfig the Jedis client configuration
+     * @return a new Jedis instance that is not connected yet
+     */
+    protected abstract J createUnconnectedJedis(
+            String host, int port, JedisClientConfig clientConfig);
+
+    /**
      * Set the pool reference. Called by the owning pool after factory creation and before {@code
      * initPool}.
      *
@@ -65,19 +77,26 @@ public abstract class AbstractGlideJedisFactory<J extends AbstractGlideJedis>
 
     @Override
     public PooledObject<J> makeObject() throws Exception {
+        J jedis;
         try {
             GlideClientConfiguration glideConfig =
                     ConfigurationMapper.mapToGlideConfig(
                             host, port, clientConfig, isJedis5CompatibilityLayer());
             GlideClient glideClient = GlideClient.createClient(glideConfig).get();
-            J jedis = createJedis(glideClient, clientConfig);
-            if (pool != null) {
-                jedis.setDataSource(pool);
+            jedis = createJedis(glideClient, clientConfig);
+        } catch (ExecutionException e) {
+            if (!AbstractGlideJedis.isAuthenticationRequired(e)) {
+                throw new JedisException("Failed to create Jedis connection", e);
             }
-            return new DefaultPooledObject<>(jedis);
-        } catch (InterruptedException | ExecutionException e) {
+            // Jedis lends a connection that has not logged in yet, so the borrower can call auth().
+            jedis = createUnconnectedJedis(host, port, clientConfig);
+        } catch (InterruptedException e) {
             throw new JedisException("Failed to create Jedis connection", e);
         }
+        if (pool != null) {
+            jedis.setDataSource(pool);
+        }
+        return new DefaultPooledObject<>(jedis);
     }
 
     @Override

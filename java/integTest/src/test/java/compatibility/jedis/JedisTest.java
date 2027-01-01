@@ -27,6 +27,8 @@ import java.util.UUID;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 import redis.clients.jedis.DefaultJedisClientConfig;
 import redis.clients.jedis.GeoCoordinate;
 import redis.clients.jedis.Jedis;
@@ -40,6 +42,7 @@ import redis.clients.jedis.args.FlushMode;
 import redis.clients.jedis.args.GeoUnit;
 import redis.clients.jedis.args.ListDirection;
 import redis.clients.jedis.args.ListPosition;
+import redis.clients.jedis.exceptions.JedisConnectionException;
 import redis.clients.jedis.exceptions.JedisException;
 import redis.clients.jedis.params.BitPosParams;
 import redis.clients.jedis.params.GetExParams;
@@ -4463,6 +4466,61 @@ public class JedisTest {
         String username = jedis.aclWhoAmI();
         assertNotNull(username);
         assertEquals("default", username);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void auth_as_first_call_connects_to_password_protected_server(boolean withUser) {
+        String user = "user_" + UUID.randomUUID().toString().replace("-", "");
+        String password = "pw_" + UUID.randomUUID().toString().replace("-", "");
+        try {
+            if (withUser) {
+                jedis.aclSetUser(user, "on", ">" + password, "~*", "+@all");
+            }
+            jedis.configSet("requirepass", password);
+
+            try (Jedis fresh = new Jedis(valkeyHost, valkeyPort)) {
+                assertEquals("OK", withUser ? fresh.auth(user, password) : fresh.auth(password));
+                assertEquals(withUser ? user : "default", fresh.aclWhoAmI());
+            }
+        } finally {
+            jedis.configSet("requirepass", "");
+            if (withUser) {
+                jedis.aclDelUser(user);
+            }
+        }
+    }
+
+    @Test
+    void connect_then_auth_connects_to_password_protected_server() {
+        String password = "pw_" + UUID.randomUUID().toString().replace("-", "");
+        try {
+            jedis.configSet("requirepass", password);
+
+            try (Jedis fresh = new Jedis(valkeyHost, valkeyPort)) {
+                fresh.connect();
+                assertEquals("OK", fresh.auth(password));
+                assertEquals("default", fresh.aclWhoAmI());
+            }
+        } finally {
+            jedis.configSet("requirepass", "");
+        }
+    }
+
+    @Test
+    void auth_as_first_call_with_wrong_password_throws_without_connecting() {
+        String password = "pw_" + UUID.randomUUID().toString().replace("-", "");
+        try {
+            jedis.configSet("requirepass", password);
+
+            try (Jedis fresh = new Jedis(valkeyHost, valkeyPort)) {
+                assertThrows(JedisConnectionException.class, () -> fresh.auth("wrong_" + password));
+                assertEquals("OK", fresh.auth(password));
+                assertEquals("default", fresh.aclWhoAmI());
+            }
+        } finally {
+            jedis.configSet("requirepass", "");
+        }
     }
 
     @Test

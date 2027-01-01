@@ -36,6 +36,26 @@ public class ConfigurationMapper {
      */
     public static GlideClientConfiguration mapToGlideConfig(
             String host, int port, JedisClientConfig jedisConfig, boolean jedis5CompatibilityLayer) {
+        return mapToGlideConfig(
+                host,
+                port,
+                jedisConfig,
+                jedis5CompatibilityLayer,
+                jedisConfig.getUser(),
+                jedisConfig.getPassword());
+    }
+
+    /**
+     * Same as {@link #mapToGlideConfig(String, int, JedisClientConfig, boolean)}, but authenticates
+     * with {@code user} and {@code password} instead of the configured user and password.
+     */
+    static GlideClientConfiguration mapToGlideConfig(
+            String host,
+            int port,
+            JedisClientConfig jedisConfig,
+            boolean jedis5CompatibilityLayer,
+            String user,
+            String password) {
 
         // Check for unsupported features early
         if (jedisConfig.getAuthXManager() != null) {
@@ -53,7 +73,7 @@ public class ConfigurationMapper {
         mapConnectionSettings(jedisConfig, host, port, builder, jedis5CompatibilityLayer);
 
         // Map authentication and SSL/TLS settings
-        mapCredentialsAndSsl(jedisConfig, builder, advancedBuilder);
+        mapCredentialsAndSsl(jedisConfig, user, password, builder, advancedBuilder);
 
         // Map advanced settings
         mapAdvancedSettings(jedisConfig, advancedBuilder);
@@ -110,6 +130,8 @@ public class ConfigurationMapper {
     /** Maps authentication and SSL/TLS settings with comprehensive certificate conversion. */
     private static void mapCredentialsAndSsl(
             JedisClientConfig jedisConfig,
+            String user,
+            String password,
             GlideClientConfiguration.GlideClientConfigurationBuilder builder,
             AdvancedGlideClientConfiguration.AdvancedGlideClientConfigurationBuilder advancedBuilder) {
 
@@ -117,17 +139,17 @@ public class ConfigurationMapper {
 
         // Handle authentication
         // Only set credentials if user or password is non-empty
-        boolean hasUser = jedisConfig.getUser() != null && !jedisConfig.getUser().isEmpty();
-        boolean hasPassword = jedisConfig.getPassword() != null && !jedisConfig.getPassword().isEmpty();
+        boolean hasUser = user != null && !user.isEmpty();
+        boolean hasPassword = password != null && !password.isEmpty();
 
         if (hasUser || hasPassword) {
             credentialsBuilder = ServerCredentials.builder();
 
             if (hasUser) {
-                credentialsBuilder.username(jedisConfig.getUser());
+                credentialsBuilder.username(user);
             }
             if (hasPassword) {
-                credentialsBuilder.password(jedisConfig.getPassword());
+                credentialsBuilder.password(password);
             }
         }
 
