@@ -104,12 +104,20 @@ impl Client {
         todo!()
     }
 
+    /// Replies with the command's arguments as an array of bulk strings, so a
+    /// test can check what crossed the FFI boundary in both directions.
     pub fn send_command<'a>(
         &'a mut self,
-        _cmd: &'a Cmd,
+        cmd: &'a Cmd,
         _routing: Option<RoutingInfo>,
     ) -> redis::RedisFuture<'a, redis::Value> {
-        todo!()
+        let reply = Value::Array(
+            cmd.args()
+                .iter()
+                .map(|arg| Value::BulkString(arg.clone().into()))
+                .collect(),
+        );
+        Box::pin(async move { Ok(reply) })
     }
 
     pub async fn cluster_scan<'a>(

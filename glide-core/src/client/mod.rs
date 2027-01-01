@@ -3548,17 +3548,15 @@ pub(super) fn combine_root_certs(root_certs: &[Vec<u8>]) -> RedisResult<Option<V
     if root_certs.is_empty() {
         return Ok(None);
     }
-    let mut combined = Vec::new();
-    for cert in root_certs {
-        if cert.is_empty() {
-            return Err(RedisError::from((
-                ErrorKind::InvalidClientConfig,
-                "Root certificate cannot be empty byte string",
-            )));
-        }
-        combined.extend_from_slice(cert);
+    if root_certs.iter().any(|cert| cert.is_empty()) {
+        return Err(RedisError::from((
+            ErrorKind::InvalidClientConfig,
+            "Root certificate cannot be empty byte string",
+        )));
     }
-    Ok(Some(combined))
+    // Without a newline between entries, an entry's END line runs into the next
+    // entry's BEGIN line and the PEM reader silently skips the next certificate.
+    Ok(Some(root_certs.join(&b'\n')))
 }
 
 /// Validate the combination of byte-based and path-based mTLS client material.
@@ -5461,6 +5459,12 @@ mod tests {
     use std::time::Duration;
 
     use redis::Cmd;
+
+    #[test]
+    fn test_combine_root_certs_rejects_empty_entry() {
+        let err = super::combine_root_certs(&[b"cert".to_vec(), Vec::new()]).unwrap_err();
+        assert_eq!(err.kind(), redis::ErrorKind::InvalidClientConfig);
+    }
 
     /// A command's reply can land after the pool discarded its client and
     /// swapped in the placeholder; its bookkeeping must not panic.
@@ -9092,6 +9096,59 @@ mod tests {
                 .is_some_and(|live| Arc::ptr_eq(&live, &replacement)),
             "the replacement is still installed"
         );
+    }
+
+    /// A reconnect whose post-connect `PING` is held by the peer must time out
+    /// and dial again. The second held `PING` shows the first probe timed out
+    /// and the reconnect loop retried instead of waiting on the reply forever.
+    #[tokio::test]
+    async fn reconnect_probe_times_out_and_retries() {
+        use super::reconnecting_connection::{ReconnectReason, ReconnectingConnection};
+        use tokio::sync::Notify;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let received = Arc::new(Notify::new());
+        tokio::spawn(serve_as_a_primary_holding(
+            listener,
+            Some(HeldReply {
+                name: b"PING",
+                received: received.clone(),
+                release: Arc::new(Notify::new()),
+            }),
+        ));
+        let address = NodeAddress {
+            host: "127.0.0.1".to_string(),
+            port,
+            unix_socket_path: None,
+        };
+        let Ok(connection) = ReconnectingConnection::new(
+            &address,
+            redis::RetryStrategy::default(),
+            redis::RedisConnectionInfo::default(),
+            TlsMode::NoTls,
+            None,
+            false,
+            Duration::from_millis(300),
+            None,
+            false,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+        else {
+            panic!("connects");
+        };
+        let initial = connection.try_get_live().expect("connected");
+        connection.reconnect_if_current(ReconnectReason::ConnectionDropped, &initial);
+        for probe in ["first", "second"] {
+            tokio::time::timeout(Duration::from_secs(10), received.notified())
+                .await
+                .unwrap_or_else(|_| panic!("the {probe} probe never arrived"));
+        }
     }
 
     /// A permit whose slot was moved onto the command (`attach_slot_to`, the RDMA

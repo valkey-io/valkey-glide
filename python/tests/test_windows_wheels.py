@@ -19,6 +19,7 @@ from tests import windows_wheel_smoke as smoke
 WORKFLOW = (
     Path(__file__).resolve().parents[2] / ".github" / "workflows" / "python-windows.yml"
 )
+PWSH = shutil.which("pwsh")
 
 
 def windows_step(name):
@@ -28,7 +29,22 @@ def windows_step(name):
     )[0]
 
 
-@pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is required")
+def run_pwsh(tmp_path, script, **env):
+    # pwsh rewrites a startup profile in its cache directory on every run, and
+    # a concurrent pwsh that reads it mid-write crashes at startup. Give each
+    # test its own cache so parallel test workers never share that file. The
+    # absolute path keeps a relative PATH entry working under cwd=tmp_path.
+    return subprocess.run(
+        [os.path.abspath(PWSH), "-NoProfile", "-NonInteractive", "-File", str(script)],
+        cwd=tmp_path,
+        env={**os.environ, **env, "XDG_CACHE_HOME": str(tmp_path)},
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+
+
+@pytest.mark.skipif(PWSH is None, reason="PowerShell is required")
 @pytest.mark.parametrize("failed_command", [0, 1, 2, 3, 4, 5, 6])
 def test_smoke_step_stops_at_each_native_failure(tmp_path, failed_command):
     step = windows_step("Smoke test wheels")
@@ -53,14 +69,7 @@ def test_smoke_step_stops_at_each_native_failure(tmp_path, failed_command):
         (wheels / "glide-cp312-win_arm64.whl").touch()
     script = tmp_path / "smoke.ps1"
     script.write_text("\n".join(lines) + "\nWrite-Output 'upload-reached'\n")
-    result = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
-        cwd=tmp_path,
-        env={**os.environ, "PYTHON_VERSION": "3.12", "WHEEL_TAG": "win_arm64"},
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    result = run_pwsh(tmp_path, script, PYTHON_VERSION="3.12", WHEEL_TAG="win_arm64")
     if failed_command:
         assert result.returncode != 0
         assert f"native-{failed_command}" in result.stdout
@@ -132,19 +141,15 @@ def test_protobuf_plugin_uses_target_python_scripts(executable):
     assert "throw" in step.split("$mypyPlugin", 2)[2].split("$protoFiles", 1)[0]
 
 
-@pytest.mark.skipif(shutil.which("pwsh") is None, reason="PowerShell is required")
+@pytest.mark.skipif(PWSH is None, reason="PowerShell is required")
 @pytest.mark.parametrize("event", ["pull_request", "workflow_dispatch"])
 def test_windows_matrix(tmp_path, event):
     matrix_job = WORKFLOW.read_text().split("    build-windows-wheels:", 1)[0]
     script = tmp_path / "matrix.ps1"
     script.write_text(textwrap.dedent(matrix_job.split("run: |\n", 1)[1]))
     output = tmp_path / "output"
-    result = subprocess.run(
-        ["pwsh", "-NoProfile", "-NonInteractive", "-File", str(script)],
-        env={**os.environ, "GITHUB_EVENT_NAME": event, "GITHUB_OUTPUT": str(output)},
-        capture_output=True,
-        text=True,
-        timeout=30,
+    result = run_pwsh(
+        tmp_path, script, GITHUB_EVENT_NAME=event, GITHUB_OUTPUT=str(output)
     )
     assert result.returncode == 0, result.stderr
     name, value = output.read_text().strip().split("=", 1)

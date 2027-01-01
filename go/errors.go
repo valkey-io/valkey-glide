@@ -6,10 +6,20 @@ package glide
 import "C"
 
 import (
-	"errors"
 	"fmt"
 	"strings"
 )
+
+// RequestError is a request failure with no more specific error type, such as a server error reply.
+type RequestError struct {
+	msg string
+}
+
+func NewRequestError(message string) *RequestError {
+	return &RequestError{msg: message}
+}
+
+func (e *RequestError) Error() string { return e.msg }
 
 // ConnectionError is a client error that occurs when there is an error while connecting or when a connection
 // disconnects.
@@ -98,6 +108,9 @@ func (e *BatchError) Error() string {
 		len(e.errors), ErrorsToString(e.errors))
 }
 
+// Unwrap returns the errors held by the batch error, so that [errors.Is] and [errors.As] can reach each of them.
+func (e *BatchError) Unwrap() []error { return e.errors }
+
 func IsError(val any) error {
 	if err, ok := val.(error); ok {
 		return err
@@ -119,7 +132,7 @@ func GoError(cErrorType uint32, errorMessage string) error {
 	case C.Closing:
 		return &ClosingError{errorMessage}
 	default:
-		return errors.New(errorMessage)
+		return &RequestError{errorMessage}
 	}
 }
 

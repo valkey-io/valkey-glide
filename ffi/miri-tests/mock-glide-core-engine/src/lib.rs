@@ -36,12 +36,14 @@ pub use redis::{ServerError, TIMEOUT_ERROR_CODE, parse_redis_value};
 
 pub struct Cmd {
     command_bytes: Vec<u8>,
+    args: Vec<Vec<u8>>,
 }
 
 impl Default for Cmd {
     fn default() -> Self {
         Self {
             command_bytes: b"GET".to_vec(),
+            args: Vec::new(),
         }
     }
 }
@@ -49,12 +51,19 @@ impl Default for Cmd {
 impl Routable for Cmd {}
 
 impl Cmd {
-    pub fn arg<T: ToRedisArgs>(&mut self, _arg: T) -> &mut Cmd {
+    pub fn arg<T: ToRedisArgs>(&mut self, arg: T) -> &mut Cmd {
+        self.args.extend(arg.to_redis_args());
         self
     }
 
-    pub fn arg_shared(&mut self, _arg: bytes::Bytes) -> &mut Cmd {
+    pub fn arg_shared(&mut self, arg: bytes::Bytes) -> &mut Cmd {
+        self.args.push(arg.to_vec());
         self
+    }
+
+    /// The arguments appended so far, which the mock client echoes back.
+    pub fn args(&self) -> &[Vec<u8>] {
+        &self.args
     }
 
     pub fn set_span(&mut self, _span: Option<GlideSpan>) -> &mut Cmd {
