@@ -277,6 +277,58 @@ jobs:
                       benchmarks/results/**
                       go/reports/**
 
+    test-go-race:
+        name: Go Race Detector Tests
+        if: ${{ !inputs.rc-version }}
+        timeout-minutes: 35
+        runs-on: ubuntu-24.04
+        steps:
+            - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+            - name: Set up Go
+              uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+              with:
+                  go-version: ${{ env.BASE_GO_VERSION }}
+                  cache-dependency-path: go/go.sum
+
+            - name: Install shared software dependencies
+              uses: ./.github/actions/install-shared-dependencies
+              with:
+                  os: ubuntu
+                  target: x86_64-unknown-linux-gnu
+                  github-token: ${{ secrets.GITHUB_TOKEN }}
+                  engine-version: "9.2"
+
+            - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+              with:
+                  path: |
+                      ffi/target
+                  key: x86_64-unknown-linux-gnu-go
+                  restore-keys: |
+                      x86_64-unknown-linux-gnu-glide-core
+                      x86_64-unknown-linux-gnu
+
+            - name: Install & build & test under the race detector
+              working-directory: go
+              env:
+                  AWS_ACCESS_KEY_ID: test_access_key
+                  AWS_SECRET_ACCESS_KEY: test_secret_key
+                  AWS_SESSION_TOKEN: test_session_token
+              run: |
+                  ulimit -n 65536 2>/dev/null || true
+                  make install-tools build
+                  make -k unit-test integ-test tls-test opentelemetry-test race=true
+
+            - name: Upload logs and reports
+              if: always()
+              continue-on-error: true
+              uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+              with:
+                  name: test-report-go-race
+                  path: |
+                      utils/clusters/**
+                      go/reports/**
+
     lint:
         timeout-minutes: 10
         runs-on: ubuntu-24.04

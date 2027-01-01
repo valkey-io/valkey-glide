@@ -166,7 +166,7 @@ format:
 unit-test:
 	mkdir -p reports
 	set -o pipefail; \
-	go test -v ./... -skip 'Example|TestGlideTestSuite|TestPool|TestScope' $(if $(test-filter), -run $(test-filter)) \
+	go test -v $(RACE_FLAG) ./... -skip 'Example|TestGlideTestSuite|TestPool|TestScope' $(if $(test-filter), -run $(test-filter)) \
 	| tee >(go tool test2json -t -p github.com/valkey-io/valkey-glide/go/v2/internal/utils | go-test-report -o reports/unit-tests.html -t unit-test > /dev/null)
 
 # example tests - skip complete IT suite (including MT)
@@ -219,8 +219,14 @@ long-timeout-test: reports/long-timeout-integ-tests.log
 opentelemetry-test: export TEST_FILTER = -skip "TestGlideTestSuite/TestModule" -otel-test $(if $(test-filter), -testify.m $(test-filter), -testify.m TestOpenTelemetry)
 opentelemetry-test: reports/otel-integ-tests.log
 
+# race=true runs the unit and integration tests under the Go race detector
+RACE_FLAG := $(if $(filter true,$(race)),-race)
+
 # Test command for integration tests
-ifeq ($(IS_MUSL), true)
+ifeq ($(race), true)
+# the race detector cannot run in a binary built with AddressSanitizer, so a race run builds without it
+    TEST_CMD := CC="gcc" go test -race -v ./integTest/...
+else ifeq ($(IS_MUSL), true)
 # musl gcc does not support -fsanitize=address, so we use clang instead
 # TODO - Investigate musl + address sanitizer issue - https://github.com/valkey-io/valkey-glide/issues/4671
 # Disabled for now

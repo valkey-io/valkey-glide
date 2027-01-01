@@ -214,6 +214,16 @@ make integ-test test-filter=TestSet
 make integ-test test-filter="Test\(Set\|Get\)"
 ```
 
+#### Race Detector
+
+Pass `race=true` to `unit-test` or to any integration test target to run it under the Go race detector.
+A race run builds the tests without AddressSanitizer, because a test binary built with both stops at startup.
+CI runs `make unit-test integ-test tls-test opentelemetry-test race=true` in the `Go Race Detector Tests` job.
+
+```bash
+make unit-test integ-test race=true
+```
+
 #### Additional Parameters
 
 Integration and modules tests accept `standalone-endpoints`, `cluster-endpoints` and `tls` parameters to run tests on existing servers.
