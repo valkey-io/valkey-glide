@@ -241,6 +241,22 @@ class TestCredentialProviderCallback:
         assert failures[0].__traceback__ is None
         owner.close()
 
+    def test_a_failure_with_a_cause_keeps_no_traceback_in_its_context(self):
+        def provider():
+            try:
+                raise OSError("vault is unreachable")
+            except OSError as error:
+                try:
+                    raise KeyError("no cached credentials")
+                except KeyError:
+                    raise RuntimeError("no credentials") from error
+
+        callback, owner = create_credential_provider_callback(GlideFFI.ffi, provider)
+        assert owner is not None
+        assert _invoke_callback(callback, owner.callback_id)[0] == 0
+        assert owner.last_error.__context__.__traceback__ is None
+        owner.close()
+
     def test_a_failure_whose_chain_loops_keeps_no_traceback(self):
         def provider():
             try:
