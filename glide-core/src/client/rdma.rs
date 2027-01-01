@@ -436,8 +436,8 @@ impl Client {
     /// see [`glide_rdma::RdmaSharedBuffer::revoke`]. So transfers through them
     /// carry on until the server replies. To cancel one, successfully revoke its
     /// region, which ends every transfer through it. Nor are buffers that another
-    /// client of the same `fabric_group` registered, even when this client transfers
-    /// through them:
+    /// client with the same `group` in [`RdmaSetting::Shared`](crate::rdma::RdmaSetting::Shared)
+    /// registered, even when this client transfers through them:
     /// closing that client, or revoking them, cancels such a transfer.
     ///
     /// When libfabric cannot close a region, that region stays registered
@@ -776,9 +776,10 @@ impl Client {
     }
 }
 
-/// Transfers through a shared region, which every client on the fabric
-/// (`RdmaConfig.fabric_group`) may use at once, a window each. It belongs to the
-/// fabric, so [`Client::close_rdma`] leaves it alone.
+/// Transfers through a shared region. Clients sharing its fabric via
+/// [`RdmaSetting::Shared`](crate::rdma::RdmaSetting::Shared) with the same `group`
+/// may use it at once, a window each. The region belongs to the fabric, so
+/// [`Client::close_rdma`] leaves it alone.
 impl Client {
     /// Register memory owned outside Rust as a shared region.
     ///
@@ -986,9 +987,10 @@ impl Client {
         let rdma_fabric = self.require_rdma_fabric()?;
         if !region.is_registered_on(rdma_fabric) {
             return Err(crate::rdma::protocol::configuration_error(
-                "region is registered on a different fabric; give every client that \
-                 uses it the same `fabric_group`. If its fabric had a close failure, \
-                 register a fresh allocation on the new fabric (see `rdma_leaked_bytes`)"
+                "region is registered on a different fabric. Use the same `group` in \
+                 `RdmaSetting::Shared` for every client that uses it. If its fabric had \
+                 a close failure, register a fresh allocation on the new fabric \
+                 (see `rdma_leaked_bytes`)"
                     .to_string(),
             ));
         }
