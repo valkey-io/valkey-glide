@@ -5017,14 +5017,17 @@ impl Client {
     /// on it too. For a too-deep reply, redis-rs has already dropped the batch's
     /// other replies.
     ///
-    /// Returns the database of the batch's last successful `SELECT` or `RESET`,
-    /// if any.
+    /// Returns the database of the batch's last successful `SELECT` or `RESET`
+    /// when it differs from the one the client recorded before the batch. A batch
+    /// that selects back (`SELECT 1` ... `SELECT 0`) left no node on another
+    /// database, so it returns `None`.
     async fn apply_batch_connection_state_changes(
         &mut self,
         pipeline: &redis::Pipeline,
         values: &[Value],
         db_changes: &[(usize, u32)],
     ) -> Option<u32> {
+        let recorded_database = self.shared.current_database.load(Ordering::Acquire);
         let mut last_database = None;
         for (idx, cmd) in pipeline.cmd_iter().enumerate() {
             if !needs_post_hook(name_bytes(&CmdName::of(cmd))) {
@@ -5077,7 +5080,7 @@ impl Client {
         if let Some(db) = last_database {
             self.apply_batch_db_change(db).await;
         }
-        last_database
+        last_database.filter(|db| *db != recorded_database)
     }
 
     /// A cluster transaction runs on one node, and so does a `SELECT` or `RESET` in
@@ -7620,6 +7623,36 @@ mod tests {
             client.batch_db_changes(&pipeline),
             vec![(0, 3), (2, 0), (3, 5)]
         );
+    }
+
+    /// A batch that selects back to the recorded database (`SELECT 1` ... `SELECT 0`)
+    /// moved no node, so it reports no database change and a cluster batch skips
+    /// the follow-up `SELECT` to every node.
+    #[test]
+    fn batch_that_selects_back_reports_no_database_change() {
+        use redis::Value;
+
+        let mut client = create_test_client(); // recorded on db 0, lazy (no network)
+        let rt = borrow_test_runtime();
+        let mut pipeline = redis::pipe();
+        pipeline
+            .cmd("SELECT")
+            .arg(1)
+            .cmd("SET")
+            .arg("k")
+            .arg("v")
+            .cmd("SELECT")
+            .arg(0);
+        let db_changes = client.batch_db_changes(&pipeline);
+        let values = [Value::Okay, Value::Okay, Value::Okay];
+
+        let changed = rt.block_on(client.apply_batch_connection_state_changes(
+            &pipeline,
+            &values,
+            &db_changes,
+        ));
+
+        assert_eq!(changed, None);
     }
 
     #[test]
