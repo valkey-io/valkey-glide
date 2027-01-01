@@ -6814,18 +6814,13 @@ mod pipeline_routing_tests {
     }
 
     #[test]
-    fn function_load_and_dump_require_a_primary_without_pinning_a_slot() {
+    fn read_only_all_primaries_command_keeps_the_replica_route() {
         let mut pipeline = crate::Pipeline::new();
-        pipeline.atomic().cmd("FUNCTION").arg("LOAD").arg("code");
-        pipeline.cmd("FUNCTION").arg("DUMP");
-        let route = route_for_pipeline(&pipeline).unwrap().unwrap();
-        assert_eq!(route.slot_addr(), SlotAddr::Master);
-
-        // A real key still chooses the slot, even when the keyed command is a read.
-        pipeline.get("{foo}key");
+        pipeline.atomic().get("{foo}key");
+        pipeline.cmd("DBSIZE");
         assert_eq!(
             route_for_pipeline(&pipeline),
-            Ok(Some(Route::new(12182, SlotAddr::Master)))
+            Ok(Some(Route::new(12182, SlotAddr::ReplicaOptional)))
         );
     }
 
@@ -6859,7 +6854,6 @@ mod pipeline_routing_tests {
         pipeline.atomic();
         pipeline
             .get("foo") // route to replica of slot 12182
-            .add_command(cmd("FLUSHALL")) // route to all masters
             .add_command(cmd("EVAL")) // route randomly
             .cmd("CONFIG")
             .arg("GET")

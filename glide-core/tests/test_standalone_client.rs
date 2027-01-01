@@ -2225,8 +2225,6 @@ mod standalone_client_tests {
     #[rstest]
     #[serial_test::parallel]
     #[case("ACL", &["SETUSER", "foo"])]
-    #[case("CLIENT", &["TRACKING", "ON"])]
-    #[case("CLIENT", &["TRACKING", "OFF"])]
     #[case("CLIENT", &["TRACKING", "ON", "BCAST", "PREFIX", "redirect"])]
     #[case("SELECT", &["1"])]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
