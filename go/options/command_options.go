@@ -182,12 +182,12 @@ func (opts *GetExOptions) ToArgs() ([]string, error) {
 
 // Expiry is used to configure the lifetime of a value.
 type Expiry struct {
-	Type      constants.ExpiryType
-	Duration  uint64
+	Type     constants.ExpiryType
+	Duration uint64
+	// Timestamp is the expiry time for the "EXAT" and "PXAT" types. For a "PX" expiry that [NewExpiryIn] built from a
+	// duration that is not whole milliseconds, it holds that duration as nanoseconds since the Unix epoch, because
+	// Duration cannot hold the fraction.
 	Timestamp time.Time
-	// fractionalDuration is set by NewExpiryIn to a duration that is not whole milliseconds. Duration truncates it (to 0
-	// below 1 ms), so ToArgs sends this instead, with its fraction.
-	fractionalDuration time.Duration
 }
 
 // isExpiryTypeSeconds checks if the expiry type should be in seconds
@@ -209,7 +209,7 @@ func NewExpiryIn(duration time.Duration) *Expiry {
 		Duration: uint64(dur),
 	}
 	if duration%time.Millisecond != 0 {
-		expiry.fractionalDuration = duration
+		expiry.Timestamp = time.Unix(0, int64(duration))
 	}
 	return expiry
 }
@@ -251,8 +251,8 @@ func (ex *Expiry) SetType(expiryType constants.ExpiryType) *Expiry {
 func (ex *Expiry) ToArgs() ([]string, error) {
 	switch ex.Type {
 	case constants.Milliseconds:
-		if ex.fractionalDuration != 0 {
-			return []string{string(ex.Type), utils.DurationToMillisecondsString(ex.fractionalDuration)}, nil
+		if !ex.Timestamp.IsZero() {
+			return []string{string(ex.Type), utils.DurationToMillisecondsString(time.Duration(ex.Timestamp.UnixNano()))}, nil
 		}
 		fallthrough
 	case constants.Seconds, constants.UnixSeconds, constants.UnixMilliseconds:
