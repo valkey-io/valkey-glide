@@ -58,20 +58,19 @@ pub(crate) fn resolve_routing_from_params(
             1 => SlotTypes::Replica,
             _ => SlotTypes::Primary,
         };
-        let slot_key = route_param.unwrap_or_default();
-        if !slot_key.is_empty() {
-            routes.set_slot_key_route(SlotKeyRoute {
-                slot_type: EnumOrUnknown::new(slot_type),
-                slot_key: bytes::Bytes::copy_from_slice(slot_key),
-                ..Default::default()
-            });
-        }
+        // An empty key is still a key: it hashes to slot 0, as in the other clients.
+        routes.set_slot_key_route(SlotKeyRoute {
+            slot_type: EnumOrUnknown::new(slot_type),
+            slot_key: bytes::Bytes::copy_from_slice(route_param.unwrap_or_default()),
+            ..Default::default()
+        });
     } else if route_type < 0 && route_param.is_some() {
-        // ByAddressRoute: route_type = -1, param = "host:port"
+        // ByAddressRoute: route_type = -1, param = "host:port". The port follows the last
+        // colon, because an IPv6 host has colons of its own.
         let param_str = route_param
             .and_then(|p| std::str::from_utf8(p).ok())
             .unwrap_or_default();
-        if let Some((host, port_str)) = param_str.split_once(':')
+        if let Some((host, port_str)) = param_str.rsplit_once(':')
             && let Ok(port) = port_str.parse::<i32>()
         {
             routes.set_by_address_route(ByAddressRoute {
@@ -82,6 +81,17 @@ pub(crate) fn resolve_routing_from_params(
         }
     }
 
+    // A route was requested, so never fall back to the command's default routing.
+    if routes.value.is_none() {
+        return Err(RedisError::from((
+            redis::ErrorKind::ClientError,
+            "Invalid route",
+            format!(
+                "route type {route_type} with parameter {:?}",
+                route_param.map(String::from_utf8_lossy)
+            ),
+        )));
+    }
     get_route(routes, cmd)
 }
 
@@ -200,5 +210,48 @@ pub(crate) fn get_route(route: Routes, cmd: Option<&Cmd>) -> RedisResult<Option<
             "Unknown route type.",
             format!("Value: {route:?}"),
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn by_address_route_keeps_an_ipv6_host() {
+        assert_eq!(
+            resolve_routing_from_params(true, -1, Some(b"2001:db8::7:6379".as_slice()), None)
+                .unwrap(),
+            Some(RoutingInfo::SingleNode(SingleNodeRoutingInfo::ByAddress {
+                host: "2001:db8::7".to_string(),
+                port: 6379,
+            }))
+        );
+    }
+
+    #[test]
+    fn empty_slot_key_routes_to_slot_zero() {
+        assert_eq!(
+            resolve_routing_from_params(true, 0, Some(b"".as_slice()), None).unwrap(),
+            Some(RoutingInfo::SingleNode(
+                SingleNodeRoutingInfo::SpecificNode(Route::new(0, SlotAddr::Master))
+            ))
+        );
+    }
+
+    #[test]
+    fn requested_route_that_cannot_be_built_is_an_error() {
+        for (route_type, route_param) in [
+            (-1, Some(b"host-without-port".as_slice())),
+            (100, Some(b"x".as_slice())),
+            (-1, None),
+        ] {
+            let err = resolve_routing_from_params(true, route_type, route_param, None).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                redis::ErrorKind::ClientError,
+                "{route_type} {route_param:?}"
+            );
+        }
     }
 }

@@ -33,6 +33,10 @@ pub fn init(_minimal_level: Option<Level>, _file_name: Option<&str>) -> Level {
     Level::Warn
 }
 
+pub fn try_init(_minimal_level: Option<Level>, _file_name: Option<&str>) -> Result<Level, String> {
+    Ok(Level::Warn)
+}
+
 pub fn log<Message: AsRef<str>, Identifier: AsRef<str>>(
     _log_level: Level,
     _log_identifier: Identifier,

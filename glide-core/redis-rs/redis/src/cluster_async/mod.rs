@@ -35,7 +35,7 @@ use crate::{
     client::GlideConnectionOptions,
     cluster,
     cluster::ReadyToDialAddress,
-    cluster_routing::{is_cursor_cmd, Routable, RoutingInfo, ShardUpdateResult},
+    cluster_routing::{is_cursor_cmd, OtherNodes, Routable, RoutingInfo, ShardUpdateResult},
     cluster_slotmap::SlotMap,
     cluster_topology::{
         calculate_topology, SlotRefreshState, TopologyHash,
@@ -1304,6 +1304,9 @@ impl<C> From<InternalSingleNodeRouting<C>> for InternalRoutingInfo<C> {
 pub(crate) enum InternalSingleNodeRouting<C> {
     #[default]
     Random,
+    /// The owner of a random slot when it is connected, otherwise any connected primary, and with
+    /// no primary connected, that slot routed as `SpecificNode`.
+    RandomPrimary,
     SpecificNode(Route),
     ByAddress(String),
     Connection {
@@ -1340,9 +1343,7 @@ impl<C> From<SingleNodeRoutingInfo> for InternalSingleNodeRouting<C> {
             SingleNodeRoutingInfo::SpecificNode(route) => {
                 InternalSingleNodeRouting::SpecificNode(route)
             }
-            SingleNodeRoutingInfo::RandomPrimary => {
-                InternalSingleNodeRouting::SpecificNode(Route::new_random_primary())
-            }
+            SingleNodeRoutingInfo::RandomPrimary => InternalSingleNodeRouting::RandomPrimary,
             SingleNodeRoutingInfo::ByAddress { host, port } => {
                 InternalSingleNodeRouting::ByAddress(format!("{host}:{port}"))
             }
@@ -4689,6 +4690,22 @@ where
         core: Core<C>,
         cmd: Option<Arc<Cmd>>,
     ) -> RedisResult<(String, C)> {
+        let routing = match routing {
+            InternalSingleNodeRouting::RandomPrimary => {
+                let route = Route::new_random_primary();
+                let primary = {
+                    let container = core.conn_lock.read();
+                    container
+                        .connection_for_route(&route)
+                        .or_else(|| container.all_primary_connections().choose(&mut rand::rng()))
+                };
+                if let Some((address, conn)) = primary {
+                    return Ok((address, conn.await));
+                }
+                InternalSingleNodeRouting::SpecificNode(route)
+            }
+            routing => routing,
+        };
         let conn_check = match routing {
             InternalSingleNodeRouting::Redirect {
                 redirect: Redirect::Moved(moved_addr),
@@ -4727,10 +4744,10 @@ where
                     // Step 2: Handle cases where no connection is found for the route.
                     // - For key-based commands, attempt redirection to a random node,
                     //   hopefully to be redirected afterwards by a MOVED error.
-                    // - For non-key-based commands, avoid attempting redirection to a random node
+                    // - For any other command, avoid attempting redirection to a random node
                     //   as it wouldn't result in MOVED hints and can lead to unwanted results
                     //   (e.g., sending management command to a different node than the user asked for); instead, raise the error.
-                    let routable_cmd = cmd.and_then(|cmd| Routable::command(&*cmd));
+                    let routable_cmd = cmd.as_deref().and_then(|cmd| cmd.command());
                     let not_found = || -> RedisError {
                         (
                             ErrorKind::ConnectionNotFoundForRoute,
@@ -4739,10 +4756,13 @@ where
                         )
                             .into()
                     };
-                    // Cursor commands wait for a pending reconnect like key commands. `SCAN` has
-                    // no key, but it still must not go to a random node.
-                    if routable_cmd.as_deref().is_some_and(|cmd| {
-                        !RoutingInfo::is_key_routing_command(cmd) && !is_cursor_cmd(cmd)
+                    // A command routed by its keys, its slot argument or its cursor waits for a
+                    // pending reconnect of the owner; where it may go without one is decided after
+                    // the wait. Any other command, such as FLUSHALL with a route, fails at once.
+                    if routable_cmd.as_deref().is_some_and(|name| {
+                        !RoutingInfo::is_key_routing_command(name)
+                            && !RoutingInfo::is_slot_argument_command(name)
+                            && !is_cursor_cmd(name)
                     }) {
                         return Err(not_found());
                     }
@@ -4789,9 +4809,19 @@ where
 
                     if let Some(found) = conn_option {
                         ConnectionCheck::Found(found)
-                    } else if routable_cmd.as_deref().is_some_and(is_cursor_cmd) {
-                        // A random node may be a READONLY replica, which would answer with a
-                        // cursor it did not issue. Failing refreshes the slot map instead.
+                    } else if cmd
+                        .as_deref()
+                        .is_some_and(|cmd| RoutingInfo::other_nodes(cmd) != OtherNodes::Redirect)
+                        && !(routable_cmd
+                            .as_deref()
+                            .is_some_and(RoutingInfo::is_slot_assignment_command)
+                            && core.conn_lock.read().address_for_route(&route).is_none())
+                    {
+                        // A random node may answer the command wrongly: a READONLY replica answers
+                        // a scan with a cursor it did not issue, and any node answers a slot
+                        // argument command or a script called with no keys from its own data.
+                        // Failing refreshes the slot map instead. A slot the slot map lists no
+                        // owner for is still assigned on any node by ADDSLOTS or SETSLOT.
                         return Err(not_found());
                     } else {
                         log_debug_lazy!(
@@ -4802,7 +4832,9 @@ where
                     }
                 }
             }
-            InternalSingleNodeRouting::Random => ConnectionCheck::RandomConnection,
+            InternalSingleNodeRouting::Random | InternalSingleNodeRouting::RandomPrimary => {
+                ConnectionCheck::RandomConnection
+            }
             InternalSingleNodeRouting::Connection { address, conn } => {
                 return Ok((address, conn.await));
             }
@@ -5762,28 +5794,20 @@ where
 
     fn poll_close(
         mut self: Pin<&mut Self>,
-        cx: &mut task::Context,
+        _cx: &mut task::Context,
     ) -> Poll<Result<(), Self::Error>> {
-        // Try to drive any in flight requests to completion
-        match self.poll_complete(cx) {
-            Poll::Ready(PollFlushAction::None) => (),
-            Poll::Ready(_) => Err(())?,
-            Poll::Pending => (),
-        };
-        // If we no longer have any requests in flight we are done (skips any reconnection
-        // attempts)
-        if self.in_flight_requests.is_empty() {
-            // Fail any requests buffered during recovery — we are closing, they won't be retried.
-            for request in self.recovery_queue.drain(..) {
-                let _ = request.sender.send(Err(RedisError::from((
-                    ErrorKind::ClientError,
-                    "Connection closed",
-                ))));
-            }
-            return Poll::Ready(Ok(()));
+        // A caller holds a handle while it waits, so once the last handle is gone a request in
+        // flight is awaited by nobody, or only by another request nobody awaits (a batch waits for
+        // its sub-requests). Close at once, skipping any reconnection attempts, as waiting for one
+        // would keep every node's connection open until the server answers it.
+        // Fail any requests buffered during recovery — we are closing, they won't be retried.
+        for request in self.recovery_queue.drain(..) {
+            let _ = request.sender.send(Err(RedisError::from((
+                ErrorKind::ClientError,
+                "Connection closed",
+            ))));
         }
-
-        self.poll_flush(cx)
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -9106,7 +9130,7 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     /// A core whose slot map is `slots`, read with `strategy`, with no connection installed.
-    fn core_with_slots(
+    pub(crate) fn core_with_slots(
         slots: Vec<Slot>,
         strategy: ReadFromReplicaStrategy,
     ) -> Arc<InnerCore<RecordingConnection>> {
@@ -9523,6 +9547,38 @@ pub(super) mod refresh_task_resolution_tests {
                 pending.await.expect("connection found after refresh");
             assert_eq!(found_address, address, "{name}");
             assert_eq!(connection.port, 6381, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn specific_node_routing_command_no_other_node_may_get_waits_for_in_progress_refresh() {
+        use crate::cluster_routing::{Route, SlotAddr};
+        use futures::FutureExt;
+
+        let _guard = gated_test_guard().await;
+        let address = "resolved-node:6381";
+        let route = Route::new(0, SlotAddr::Master);
+        // A command routed by its slot argument, or a script called with no keys and routed by
+        // the slot it was added with, never goes to a random node, but it waits for a reconnect
+        // to its owner that is in progress, like a key command.
+        for args in [
+            &["CLUSTER", "COUNTKEYSINSLOT", "0"][..],
+            &["EVALSHA", "sha", "0"],
+        ] {
+            let name = args[..2].join(" ");
+            let core = core_with_single_node_slot_map(address);
+            let mut command = crate::cmd::cmd(args[0]);
+            command.arg(&args[1..]);
+            insert_in_progress_refresh(&core, address, false);
+            let mut pending = Box::pin(ClusterConnInner::get_connection(
+                InternalSingleNodeRouting::SpecificNode(route),
+                core.clone(),
+                Some(Arc::new(command)),
+            ));
+            assert!((&mut pending).now_or_never().is_none(), "{name}");
+            complete_refresh(&core, address, 6381);
+            let (found_address, _) = pending.await.expect("connection found after refresh");
+            assert_eq!(found_address, address, "{name}");
         }
     }
 
@@ -10090,6 +10146,34 @@ pub(super) mod refresh_task_resolution_tests {
             "nothing is re-sent"
         );
         assert!(matches!(connection.state, ConnectionState::PollComplete));
+    }
+
+    /// Closing waits for no request in flight, so a reply the server never sends can't keep the
+    /// client's connections open.
+    #[tokio::test]
+    async fn close_does_not_wait_for_a_request_in_flight() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        let mut connection = Box::pin(Disposable::new(connection_inner(
+            core.clone(),
+            ConnectionState::PollComplete,
+        )));
+        // Its receiver is kept, as a batch's own request keeps those of its sub-requests.
+        let (request, _receiver) = pending_request(get_cmd());
+        connection.in_flight_requests.push(Request {
+            retry_params: RetryParams::default(),
+            request: Some(request),
+            core: core.clone(),
+            future: RequestState::Future {
+                future: futures::future::pending().boxed(),
+            },
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        assert!(matches!(
+            connection.as_mut().poll_close(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
     }
 
     /// A request kept for a reconnect or a busy-loading retry reads queued for the
