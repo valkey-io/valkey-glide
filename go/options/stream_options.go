@@ -159,7 +159,8 @@ func (xro *XReadOptions) SetCount(count int64) *XReadOptions {
 }
 
 // If set, the request will be blocked for the set amount of milliseconds or until the server has
-// the required number of entries. A value of `0` will block indefinitely. Equivalent to `BLOCK` in the Valkey API.
+// the required number of entries. A value of `0` will block indefinitely, and a positive value below 1 ms blocks for
+// 1 ms. Equivalent to `BLOCK` in the Valkey API.
 func (xro *XReadOptions) SetBlock(block time.Duration) *XReadOptions {
 	xro.Block = block
 	return xro
@@ -171,7 +172,7 @@ func (xro *XReadOptions) ToArgs() ([]string, error) {
 		args = append(args, constants.CountKeyword, utils.IntToString(xro.Count))
 	}
 	if xro.Block >= 0 {
-		args = append(args, constants.BlockKeyword, utils.IntToString(xro.Block.Milliseconds()))
+		args = append(args, constants.BlockKeyword, utils.IntToString(utils.BlockingTimeoutMilliseconds(xro.Block)))
 	}
 	return args, nil
 }
@@ -195,7 +196,8 @@ func (xrgo *XReadGroupOptions) SetCount(count int64) *XReadGroupOptions {
 }
 
 // If set, the request will be blocked for the set amount of milliseconds or until the server has
-// the required number of entries. A value of `0` will block indefinitely. Equivalent to `BLOCK` in the Valkey API.
+// the required number of entries. A value of `0` will block indefinitely, and a positive value below 1 ms blocks for
+// 1 ms. Equivalent to `BLOCK` in the Valkey API.
 func (xrgo *XReadGroupOptions) SetBlock(block time.Duration) *XReadGroupOptions {
 	xrgo.Block = block
 	return xrgo
@@ -214,7 +216,7 @@ func (xrgo *XReadGroupOptions) ToArgs() ([]string, error) {
 		args = append(args, constants.CountKeyword, utils.IntToString(xrgo.Count))
 	}
 	if xrgo.Block >= 0 {
-		args = append(args, constants.BlockKeyword, utils.IntToString(xrgo.Block.Milliseconds()))
+		args = append(args, constants.BlockKeyword, utils.IntToString(utils.BlockingTimeoutMilliseconds(xrgo.Block)))
 	}
 	if xrgo.NoAck {
 		args = append(args, constants.NoAckKeyword)

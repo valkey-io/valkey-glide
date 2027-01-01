@@ -118,3 +118,24 @@ func TestDurationToSecondsString(t *testing.T) {
 		})
 	}
 }
+
+func TestBlockingTimeoutMilliseconds(t *testing.T) {
+	testCases := []struct {
+		timeout  time.Duration
+		expected int64
+	}{
+		// 0 stays 0, which the server reads as "block forever".
+		{0, 0},
+		// A positive timeout below 1 ms must not become 0.
+		{time.Nanosecond, 1},
+		{time.Millisecond - time.Nanosecond, 1},
+		{time.Millisecond, 1},
+		{1500 * time.Microsecond, 1},
+		{-time.Millisecond, -1},
+	}
+	for _, testCase := range testCases {
+		t.Run(testCase.timeout.String(), func(t *testing.T) {
+			assert.Equal(t, testCase.expected, BlockingTimeoutMilliseconds(testCase.timeout))
+		})
+	}
+}

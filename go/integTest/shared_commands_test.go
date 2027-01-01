@@ -5933,6 +5933,33 @@ func (suite *GlideTestSuite) TestXRead() {
 	})
 }
 
+func (suite *GlideTestSuite) TestXRead_SubMillisecondBlockTimesOut() {
+	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
+		key := "{xread}" + uuid.NewString()
+		// A dedicated client, because a read that blocks forever would hold the shared client's connection.
+		var testClient interfaces.BaseClientCommands
+		var err error
+		if _, ok := client.(interfaces.GlideClientCommands); ok {
+			testClient, err = suite.client(suite.defaultClientConfig())
+		} else {
+			testClient, err = suite.clusterClient(suite.defaultClusterClientConfig())
+		}
+		require.NoError(suite.T(), err)
+		defer testClient.Close()
+
+		// BLOCK 0 would block forever, so the deadline only bounds a failing run.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		read, err := testClient.XReadWithOptions(
+			ctx,
+			map[string]string{key: "0-0"},
+			*options.NewXReadOptions().SetBlock(500 * time.Microsecond),
+		)
+		suite.NoError(err)
+		assert.Empty(suite.T(), read)
+	})
+}
+
 func (suite *GlideTestSuite) TestXGroupSetId() {
 	suite.runWithDefaultClients(func(client interfaces.BaseClientCommands) {
 		key := uuid.NewString()
