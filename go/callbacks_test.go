@@ -187,38 +187,47 @@ func TestLateFailureCallbackAfterCancellationIsDropped(t *testing.T) {
 
 // TestFailureCallbackDeliversCopiedError verifies that a registered request receives a converted Go error.
 func TestFailureCallbackDeliversCopiedError(t *testing.T) {
-	const disconnectErrorType = 3 // RequestErrorType::Disconnect
-
-	resultChannel := make(chan payload, 1)
-	requestID := registerRequest(resultChannel)
-	borrowedMessage := []byte("connection lost\x00")
-
-	callback := reflect.ValueOf(deliverFailure)
-	cErrorMessage := unsafe.Pointer(&borrowedMessage[0])
-	callbackMessage := reflect.NewAt(callback.Type().In(1), unsafe.Pointer(&cErrorMessage)).Elem()
-	callbackErrorType := reflect.New(callback.Type().In(2)).Elem()
-	callbackErrorType.SetUint(disconnectErrorType)
-
-	callback.Call([]reflect.Value{
-		reflect.ValueOf(requestID),
-		callbackMessage,
-		callbackErrorType,
-	})
-	clear(borrowedMessage)
-
-	result := <-resultChannel
-	if result.value != nil {
-		t.Fatalf("expected failure without a response value, got %#v", result.value)
+	cases := []struct {
+		name      string
+		errorType uint64 // RequestErrorType: 0 Unspecified, 3 Disconnect
+		isWanted  func(error) bool
+	}{
+		{"RequestError", 0, func(err error) bool { var e *RequestError; return errors.As(err, &e) }},
+		{"DisconnectError", 3, func(err error) bool { var e *DisconnectError; return errors.As(err, &e) }},
 	}
-	if result.error == nil {
-		t.Fatal("expected a converted Go error")
-	}
-	var disconnectError *DisconnectError
-	if !errors.As(result.error, &disconnectError) {
-		t.Fatalf("expected DisconnectError, got %T", result.error)
-	}
-	if !strings.Contains(result.error.Error(), "connection lost") {
-		t.Fatalf("expected error to contain copied C message, got %q", result.error)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			resultChannel := make(chan payload, 1)
+			requestID := registerRequest(resultChannel)
+			borrowedMessage := []byte("connection lost\x00")
+
+			callback := reflect.ValueOf(deliverFailure)
+			cErrorMessage := unsafe.Pointer(&borrowedMessage[0])
+			callbackMessage := reflect.NewAt(callback.Type().In(1), unsafe.Pointer(&cErrorMessage)).Elem()
+			callbackErrorType := reflect.New(callback.Type().In(2)).Elem()
+			callbackErrorType.SetUint(tc.errorType)
+
+			callback.Call([]reflect.Value{
+				reflect.ValueOf(requestID),
+				callbackMessage,
+				callbackErrorType,
+			})
+			clear(borrowedMessage)
+
+			result := <-resultChannel
+			if result.value != nil {
+				t.Fatalf("expected failure without a response value, got %#v", result.value)
+			}
+			if result.error == nil {
+				t.Fatal("expected a converted Go error")
+			}
+			if !tc.isWanted(result.error) {
+				t.Fatalf("expected %s, got %T", tc.name, result.error)
+			}
+			if !strings.Contains(result.error.Error(), "connection lost") {
+				t.Fatalf("expected error to contain copied C message, got %q", result.error)
+			}
+		})
 	}
 }
 

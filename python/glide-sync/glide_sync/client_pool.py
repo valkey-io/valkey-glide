@@ -140,6 +140,12 @@ class ClientPool:
                 "Configure IAM without a credential_provider to use the default AWS credential chain."
             )
 
+        if client_config.address_resolver is not None:
+            raise ValueError(
+                "Pool clients cannot use a custom address resolver. "
+                "Resolve addresses before configuring the pool."
+            )
+
         # Reject pubsub subscriptions — pool state reset doesn't UNSUBSCRIBE
         if (
             hasattr(client_config, "pubsub_subscriptions")
