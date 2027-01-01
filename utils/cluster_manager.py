@@ -308,6 +308,7 @@ def get_random_string(length):
 class NodeCheck(Enum):
     READY = "ready"
     PORT_TAKEN = "port taken"
+    EXITED = "exited"
     NO_VERDICT = "no verdict"
 
 
@@ -317,6 +318,8 @@ class Server:
         self.port = port
         self.pid = -1
         self.is_primary = True
+        # Set by start_server, for the server it started.
+        self.process: Optional[subprocess.Popen] = None
 
     def __str__(self) -> str:
         return f"{self.host}:{self.port}"
@@ -509,6 +512,10 @@ def cli_target_args(server: Server, cluster_folder: str) -> List[str]:
     return ["-h", server.host, "-p", str(server.port)]
 
 
+# What the server prints before its log file is open, such as a config error.
+SERVER_OUTPUT_FILE = "server.out"
+
+
 def start_server(
     host: str,
     port: Optional[int],
@@ -553,8 +560,6 @@ def start_server(
         f"{'yes' if cluster_mode else 'no'}",
         "--dir",
         node_folder,
-        "--daemonize",
-        "yes",
         "--logfile",
         logfile,
         "--protected-mode",
@@ -601,26 +606,19 @@ def start_server(
         Path(node_folder, "unix_socket").write_text(socket_path)
         cmd_args.extend(["--unixsocket", socket_path, "--unixsocketperm", "700"])
     cmd_args += tls_args
-    p = subprocess.Popen(
-        cmd_args,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    output, err = p.communicate(timeout=2)
-    if p.returncode != 0:
-        raise Exception(
-            f"Failed to execute command: {str(p.args)}\n Return code: {p.returncode}\n Error: {err}"
+    # In its own session and with no pipe to this process, the server outlives
+    # this process the way a --daemonize server does. Unlike one, it stays this
+    # process's child, so its pid cannot go to another process before
+    # `server.process` reaps it, and failed-startup cleanup can stop exactly it.
+    with open(f"{node_folder}/{SERVER_OUTPUT_FILE}", "w") as output:
+        server.process = subprocess.Popen(
+            cmd_args,
+            stdin=subprocess.DEVNULL,
+            stdout=output,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
         )
-
-    # Read the process ID from the log file
-    # Note that `p.pid` is not good here since we daemonize the process
-    process_id = wait_for_regex_in_log(
-        logfile, r"version=(.*?)pid=([\d]+), just started", 2
-    )
-    if process_id:
-        server.set_process_id(int(process_id))
-
+    server.set_process_id(server.process.pid)
     return server, node_folder
 
 
@@ -707,19 +705,24 @@ def create_servers(
         # Only a node that reported Ready goes to --cluster create: a PING answer
         # from the port does not prove it is this node's.
         if verdict is not NodeCheck.READY:
+            process = server.process
+            assert process is not None, "start_server sets it"
+            # A server still starting would keep going with its data directory
+            # deleted underneath it. kill() skips a server that has exited.
+            process.kill()
+            try:
+                process.wait(timeout=5)
+                stopped = True
+            except subprocess.TimeoutExpired:
+                stopped = False
+                logging.warning(f"Server {server} did not exit; keeping {node_folder}")
             if verdict is NodeCheck.NO_VERDICT:
-                # Still running, and would keep going with its data directory
-                # deleted underneath it.
-                if server.process_id() > 0:
-                    try:
-                        os.kill(server.process_id(), signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
-                else:
-                    logging.warning(
-                        f"Server {server} never logged its pid; keeping {node_folder} for cleanup"
-                    )
                 failure = "it never reported Ready"
+            elif verdict is NodeCheck.EXITED:
+                output = Path(node_folder, SERVER_OUTPUT_FILE).read_text().strip()
+                failure = f"it exited with code {process.returncode}" + (
+                    f": {output}" if output else ""
+                )
             else:
                 failure = "address already in use"
                 # The node folder is removed below; this is the only record of
@@ -732,7 +735,8 @@ def create_servers(
             if (
                 ports is not None
                 or replacements_left == 0
-                or (verdict is NodeCheck.NO_VERDICT and server.process_id() <= 0)
+                or verdict is NodeCheck.EXITED
+                or not stopped
             ):
                 if verdict is NodeCheck.PORT_TAKEN:
                     # The port belongs to another server now, and the failure
@@ -1039,33 +1043,6 @@ def wait_for_message(
     return False
 
 
-def wait_for_regex_in_log(
-    logfile: str,
-    pattern: str,
-    group: int,
-    timeout: int = 5,
-) -> Optional[str]:
-    """Read the log file and search for a regular expression 'pattern'. If match is found
-    return the regex group identified by 'group'"""
-
-    logging.debug(f"searching regex pattern: '{pattern}' in file: '{logfile}'")
-    timeout_start = time.time()
-
-    while time.time() < timeout_start + timeout:
-        with open(logfile, "r") as f:
-            content = f.read()
-            lines = content.splitlines(keepends=False)
-            for line in lines:
-                result = re.search(pattern, line)
-                if result:
-                    return result.group(group)
-
-            else:
-                time.sleep(0.1)
-                continue
-    return None
-
-
 def check_node_startup(
     server: Server,
     log_file: str,
@@ -1079,23 +1056,20 @@ def check_node_startup(
         "address in use",
     ]
     while time.time() < timeout_start + timeout:
-        if not os.path.exists(log_file):
-            time.sleep(0.1)
-            continue
-
-        with open(log_file, "r") as f:
-            server_log = f.read()
-            # Check for known error message variants because different C libraries
-            if any(error_msg in server_log for error_msg in address_in_use_errors):
-                logging.debug(f"Address is already bind for server {server}")
-                return NodeCheck.PORT_TAKEN
-            # Redis 6.2 and 7.0 with only a Unix socket log "ready to accept connections at <path>".
-            elif "Ready" in server_log or "ready to accept connections" in server_log:
-                logging.debug(f"Address is free for server {server}!")
-                return NodeCheck.READY
-            else:
-                time.sleep(0.1)
-                continue
+        # Polled before the log is read: a server logs why it stops before it exits.
+        exited = server.process is not None and server.process.poll() is not None
+        server_log = Path(log_file).read_text() if os.path.exists(log_file) else ""
+        # Check for known error message variants because different C libraries
+        if any(error_msg in server_log for error_msg in address_in_use_errors):
+            logging.debug(f"Address is already bind for server {server}")
+            return NodeCheck.PORT_TAKEN
+        # Redis 6.2 and 7.0 with only a Unix socket log "ready to accept connections at <path>".
+        elif "Ready" in server_log or "ready to accept connections" in server_log:
+            logging.debug(f"Address is free for server {server}!")
+            return NodeCheck.READY
+        elif exited:
+            return NodeCheck.EXITED
+        time.sleep(0.1)
     logging.warning(
         f"Server {server} reported neither Ready nor a bind error within {timeout}s"
     )
@@ -1268,6 +1242,10 @@ def stop_clusters(
     if pids:
         pid_arr = pids.split(",")
         for pid in pid_arr:
+            if int(pid) <= 0:
+                # os.kill would signal a process group, or every process this user may signal.
+                logging.warning(f"Not killing invalid server PID: {pid}")
+                continue
             try:
                 # Kill the process
                 os.kill(int(pid), signal.SIGKILL)
