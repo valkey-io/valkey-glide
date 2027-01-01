@@ -34,6 +34,19 @@ use std::sync::OnceLock;
 
 static CRYPTO_PROVIDER: OnceLock<()> = OnceLock::new();
 
+/// The aws-lc-rs provider with X25519 ahead of P-384 in its key exchange groups.
+///
+/// rustls 0.23.49 moved P-384 ahead of X25519, so the client sends a P-384 key share
+/// and a server without ML-KEM negotiates P-384, which doubles the handshake time.
+/// Moving P-384 last gives the earlier order: X25519MLKEM768, X25519, P-256, P-384.
+pub(crate) fn default_crypto_provider() -> rustls::crypto::CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider
+        .kx_groups
+        .sort_by_key(|group| group.name() == rustls::NamedGroup::secp384r1);
+    provider
+}
+
 static DEFAULT_PORT: u16 = 6379;
 
 #[inline(always)]
@@ -848,14 +861,14 @@ pub(crate) fn create_rustls_config(
     // Install the default (aws-lc-rs) crypto provider exactly once.
     // This is the recommended approach as of rustls 0.23+ for best security and performance.
     CRYPTO_PROVIDER.get_or_init(|| {
-        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let _ = default_crypto_provider().install_default();
     });
     // Name the provider explicitly (rustls 0.23.49 deprecates the implicit-provider
     // builders). This is the process default installed above, or the one the
     // application installed first, so behaviour matches `ClientConfig::builder()`.
     let provider = rustls::crypto::CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        .unwrap_or_else(|| Arc::new(default_crypto_provider()));
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|err| tls_config_error("Failed to configure TLS protocol versions", err))?;
@@ -1881,6 +1894,24 @@ mod tests {
             Ok(Value::ServerError(e)) => e.into(),
             other => panic!("expected a server error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn test_default_tls_config_offers_x25519_before_p384() {
+        use rustls::NamedGroup;
+        let config = create_rustls_config(false, None).unwrap();
+        let groups: Vec<NamedGroup> = config
+            .crypto_provider()
+            .kx_groups
+            .iter()
+            .map(|group| group.name())
+            .collect();
+        let position = |name| groups.iter().position(|group| *group == name).unwrap();
+        assert_eq!(groups[0], NamedGroup::X25519MLKEM768, "{groups:?}");
+        assert!(
+            position(NamedGroup::X25519) < position(NamedGroup::secp384r1),
+            "{groups:?}"
+        );
     }
 
     #[test]

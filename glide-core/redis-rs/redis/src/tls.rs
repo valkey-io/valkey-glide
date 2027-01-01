@@ -153,7 +153,7 @@ pub fn validate_client_tls_params(params: &TlsConnParams) -> RedisResult<()> {
     // even before the first connection has installed the default.
     let provider = CryptoProvider::get_default()
         .cloned()
-        .unwrap_or_else(|| std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+        .unwrap_or_else(|| std::sync::Arc::new(crate::connection::default_crypto_provider()));
 
     CertifiedKey::from_der(
         client_tls.client_cert_chain.clone(),
