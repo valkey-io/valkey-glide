@@ -8335,6 +8335,90 @@ pub(crate) mod shared_client_tests {
         });
     }
 
+    /// A lazy IAM client's first command waits for the connect, like any lazy
+    /// client's, when the connect outlasts the request timeout. That holds after a
+    /// token rotation, which makes a direct client refresh its password and a pooled
+    /// one re-AUTH before the command. The proxy holds the connect for twice the
+    /// request timeout.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_lazy_iam_first_command_waits_for_the_connect(
+        #[values(false, true)] pool_managed: bool,
+    ) {
+        block_on_all(async {
+            setup_test_credentials();
+            let (_tempdir, _server, addr, mut request) = setup_iam_local_server("iamuser").await;
+            let redis::ConnectionAddr::TcpTls { port, .. } = addr else {
+                panic!("expected a TLS server");
+            };
+            let proxy = held_proxy(port).await;
+            request.addresses[0].port = proxy.port.into();
+            request.lazy_connect = true;
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            if pool_managed {
+                client.mark_pool_managed();
+            }
+            client.refresh_iam_token().await.unwrap();
+
+            let mut first = tokio::spawn(async move { send_get(&mut client, "foo").await });
+            wait_for_accepts(&proxy.accepted, 1).await;
+            let early = tokio::time::timeout(2 * DEFAULT_RESPONSE_TIMEOUT, &mut first).await;
+            assert!(
+                early.is_err(),
+                "the first command ended before its connect did: {early:?}"
+            );
+            proxy.release.send(true).unwrap();
+            first
+                .await
+                .unwrap()
+                .expect("the first command runs once the client connects");
+        });
+    }
+
+    /// A pooled lazy IAM client whose token rotated before it connected does not
+    /// re-AUTH after the connect: the connect authenticated with the current token.
+    #[cfg(feature = "proto")]
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
+    fn test_pooled_lazy_iam_client_skips_the_reauth_after_its_connect() {
+        block_on_all(async {
+            setup_test_credentials();
+            let (_tempdir, _server, addr, mut request) = setup_iam_local_server("iamuser").await;
+            request.lazy_connect = true;
+            let mut client = Client::new(request.into(), None).await.unwrap();
+            client.mark_pool_managed();
+            client.refresh_iam_token().await.unwrap();
+            send_get(&mut client, "foo")
+                .await
+                .expect("the first command connects");
+
+            let admin_client = redis::Client::open(redis::ConnectionInfo {
+                addr,
+                redis: RedisConnectionInfo::default(),
+            })
+            .unwrap();
+            let mut admin_conn = retry(|| async {
+                admin_client
+                    .get_multiplexed_async_connection(redis::GlideConnectionOptions::default())
+                    .await
+                    .ok()
+            })
+            .await;
+            let auth_before = auth_call_count(&mut admin_conn).await;
+            send_get(&mut client, "foo")
+                .await
+                .expect("the second command runs");
+            assert_eq!(
+                auth_call_count(&mut admin_conn).await,
+                auth_before,
+                "the command after the connect re-authenticated"
+            );
+        });
+    }
+
     /// Marks a client pool-managed and drives commands through the real
     /// `send_command` dispatch gate (`prepare_for_borrow`). Mirrors the scope
     /// path's `test_iam_rotation_reauthenticates_each_connection_independently`,

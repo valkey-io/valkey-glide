@@ -1584,10 +1584,21 @@ impl Client {
         // A discard while the config was copied leaves the placeholder here.
         self.reject_if_pool_discarded()?;
         if let ClientWrapper::Lazy(_) = &*guard {
+            // The connect reads the IAM token after this, and a refresh stores its token
+            // before it sets the flag and the generation, so the connect settles every
+            // refresh seen here, as the connect in `Client::new` does.
+            let generation = self.iam_token_manager.as_ref().map(|manager| {
+                manager.clear_token_changed();
+                manager.token_generation()
+            });
             // Replace the lazy client with the real client
             let (wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
             let _ = self.cert_material.set(cert_material);
             *guard = wrapper;
+            if let Some(generation) = generation {
+                self.last_iam_generation
+                    .store(generation, Ordering::Release);
+            }
         }
 
         // We must drop the guard so the pubsub synchronizer can acquire it when subscribing
@@ -2657,6 +2668,12 @@ impl Client {
             .try_read()
             .map(|client| matches!(&*client, ClientWrapper::Lazy(_)))
             .unwrap_or(true)
+    }
+
+    /// True until a lazy client connects. Unlike [`Self::is_lazy`], it waits for the
+    /// lock, so a connected client never reads as lazy.
+    async fn still_lazy(&self) -> bool {
+        matches!(&*self.internal_client.read().await, ClientWrapper::Lazy(_))
     }
 
     /// Returns the cached value for `GET key`, or `None` to send the command as usual (which
@@ -4709,12 +4726,17 @@ impl Client {
     /// the first command runs, so the borrower never runs on a stale-auth connection.
     /// A direct client stays hot and keeps the reconnect-deferred pull model: refresh
     /// the stored password on `token_changed` without an immediate AUTH.
+    ///
+    /// A client that has not connected yet is left alone: refreshing would run its
+    /// connect under the request timeout, and the connect authenticates with the
+    /// current token anyway (see `get_or_initialize_client`).
     async fn reconcile_iam_before_dispatch(&mut self) -> RedisResult<()> {
         if self.is_pool_managed.load(Ordering::Acquire) {
             return self.prepare_for_borrow().await;
         }
         if let Some(iam_manager) = &self.iam_token_manager
             && iam_manager.token_changed()
+            && !self.still_lazy().await
         {
             let current_token = iam_manager.get_token().await;
             if current_token.is_empty() {
@@ -5146,6 +5168,13 @@ impl Client {
         // without a server reply (a timeout), can momentarily desync the flag —
         // both self-heal on release.
         if self.multi_active.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        // Not connected yet: the re-AUTH would run the connect under the request
+        // timeout, and the connect authenticates with the current token anyway. A lazy
+        // connect moves the bookmark; a background one leaves it for the next borrow.
+        if self.still_lazy().await {
             return Ok(());
         }
 
@@ -6896,38 +6925,35 @@ mod tests {
 
     /// A-B-validated rotation detection. A rotation advances the manager's generation
     /// past the client's stale bookmark, so `prepare_for_borrow` passes its gate and
-    /// attempts a re-AUTH. Against this lazy (no live connection) client the AUTH
-    /// fails, so the call returns Err and leaves the bookmark un-advanced — that Err
-    /// is the discriminating signal that the gate fired. Neutralizing the check to an
+    /// attempts a re-AUTH. The server never answers this client's AUTH, so the AUTH
+    /// times out, the call returns Err and leaves the bookmark un-advanced. That Err is
+    /// the discriminating signal that the gate fired. Neutralizing the check to an
     /// early `Ok(())` flips this to Ok and fails the test. The successful-AUTH path is
     /// covered by the IAM integration suite (needs a server).
     #[test]
     fn prepare_for_borrow_detects_rotation_and_attempts_reauth() {
         use std::sync::atomic::Ordering;
-        let client = create_test_client(); // built outside any runtime
         let rt = borrow_test_runtime();
-        let (mut client, seeded) = rt.block_on(async move {
-            let manager = test_iam_manager().await;
-            let seeded = manager.token_generation();
-            // Seed the client at the current generation, then rotate so the bookmark is stale.
-            let client = attach_iam(client, manager.clone(), seeded);
-            manager.refresh_token().await.unwrap(); // bumps token_generation past `seeded`
-            assert!(
-                manager.token_generation() > seeded,
-                "refresh_token must advance the manager generation for a valid A-B setup"
-            );
-            (client, seeded)
+        let (mut client, seeded) = rt.block_on(async {
+            let primary = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = primary.local_addr().unwrap().port();
+            let auth = HeldReply {
+                name: b"AUTH",
+                received: Default::default(),
+                release: Default::default(),
+            };
+            tokio::spawn(serve_as_a_primary_holding(primary, Some(auth)));
+            client_with_stale_iam(&[port]).await
         });
 
         let result = rt.block_on(client.prepare_for_borrow());
         let err = result.expect_err(
             "a pending rotation must drive prepare_for_borrow into a re-AUTH attempt, \
-             which errors here (no live connection); neutralizing the gate makes this Ok",
+             which errors here (AUTH never answered); neutralizing the gate makes this Ok",
         );
-        // Distinguish "reached the AUTH round-trip and it failed against the dead
-        // connection" from "short-circuited at the gate" (which would return Ok, not
-        // Err) or "token unavailable" (a ClientError with a fixed message). The dead
-        // lazy connection fails the password update with an IoError/timeout, so the
+        // Distinguish "reached the AUTH round-trip and it failed" from "short-circuited
+        // at the gate" (which would return Ok, not Err) or "token unavailable" (a
+        // ClientError with a fixed message). The unanswered AUTH times out, so the
         // error must NOT be the token-unavailable ClientError.
         let msg = err.to_string();
         assert!(
