@@ -4375,6 +4375,11 @@ where
         cmd: &Cmd,
         primaries_only: bool,
     ) -> (Vec<ConnectionAndAddress<ConnectionFuture<C>>>, Vec<String>) {
+        // AUTH only re-authenticates the connections the client has. A node with no connection
+        // authenticates with the stored credentials when it reconnects, so it is left out.
+        let connected_only = cmd
+            .arg_idx(0)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"AUTH"));
         loop {
             let reconnects = {
                 let container = core.conn_lock.read();
@@ -4383,17 +4388,16 @@ where
                 {
                     return (connections, Vec::new());
                 }
-                let (connections, unconnected) =
-                    container.connections_and_unconnected_nodes(primaries_only);
-                // AUTH only re-authenticates the connections the client has. A node with no
-                // connection authenticates with the stored credentials when it reconnects, so it
-                // is left out.
-                if cmd
-                    .arg_idx(0)
-                    .is_some_and(|name| name.eq_ignore_ascii_case(b"AUTH"))
-                {
+                if connected_only {
+                    let connections = if primaries_only {
+                        container.all_primary_connections().collect()
+                    } else {
+                        container.all_node_connections().collect()
+                    };
                     return (connections, Vec::new());
                 }
+                let (connections, unconnected) =
+                    container.connections_and_unconnected_nodes(primaries_only);
                 // Register for each notification under the same read guard as the lookup, so
                 // that no refresh-state change can fire a notifier in between.
                 let reconnects: Option<Vec<_>> = unconnected
