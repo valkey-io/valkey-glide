@@ -811,10 +811,12 @@ class TestSyncPubSub:
         messages using three different methods: Async, Sync, and Callback.
         """
 
-        PATTERN = "{{{}}}:{}".format("channel", "*")
+        # Unique tag: other tests on the shared server must not match this pattern
+        tag = "channel_" + get_random_string(8)
+        PATTERN = "{{{}}}:{}".format(tag, "*")
         channels = {
-            "{{{}}}:{}".format("channel", get_random_string(5)): get_random_string(5),
-            "{{{}}}:{}".format("channel", get_random_string(5)): get_random_string(5),
+            "{{{}}}:{}".format(tag, get_random_string(5)): get_random_string(5),
+            "{{{}}}:{}".format(tag, get_random_string(5)): get_random_string(5),
         }
 
         callback, context = None, None
@@ -872,10 +874,12 @@ class TestSyncPubSub:
         can coexist and function correctly.
         """
 
-        PATTERN = "{{{}}}:{}".format("channel", "*")
+        # Unique tag: other tests on the shared server must not match this pattern
+        tag = "channel_" + get_random_string(8)
+        PATTERN = "{{{}}}:{}".format(tag, "*")
         channels = {
-            "{{{}}}:{}".format("channel", get_random_string(5)): get_random_string(5),
-            "{{{}}}:{}".format("channel", get_random_string(5)): get_random_string(5),
+            "{{{}}}:{}".format(tag, get_random_string(5)): get_random_string(5),
+            "{{{}}}:{}".format(tag, get_random_string(5)): get_random_string(5),
         }
 
         with sync_pubsub_test_clients(
@@ -934,9 +938,11 @@ class TestSyncPubSub:
         """
 
         NUM_CHANNELS = 256
-        PATTERN = "{{{}}}:{}".format("channel", "*")
+        # Unique tag: other tests on the shared server must not match this pattern
+        tag = "channel_" + get_random_string(8)
+        PATTERN = "{{{}}}:{}".format(tag, "*")
         channels = {
-            "{{{}}}:{}".format("channel", get_random_string(5)): get_random_string(5)
+            "{{{}}}:{}".format(tag, get_random_string(5)): get_random_string(5)
             for _ in range(NUM_CHANNELS)
         }
 
