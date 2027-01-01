@@ -4,6 +4,7 @@ package redis.clients.jedis;
 import glide.api.models.configuration.AdvancedGlideClientConfiguration;
 import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.NodeAddress;
+import glide.api.models.configuration.NodeDiscoveryMode;
 import glide.api.models.configuration.ProtocolVersion;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.configuration.TlsAdvancedConfiguration;
@@ -75,6 +76,10 @@ public class ConfigurationMapper {
 
         // Address mapping
         builder.address(NodeAddress.builder().host(host).port(port).build());
+
+        // Jedis connects to the given node whatever its role, so a replica is accepted too; writes
+        // then get the server's READONLY error, as in Jedis.
+        builder.nodeDiscoveryMode(NodeDiscoveryMode.STATIC);
 
         // Database selection (standalone only); cluster configurations are rejected in
         // ClusterConfigurationMapper, where only database 0 exists.

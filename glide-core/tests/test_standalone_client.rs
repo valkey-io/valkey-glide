@@ -1071,14 +1071,14 @@ mod standalone_client_tests {
     }
     /// A closed port as a node address, with no retries so it fails at once.
     fn unreachable_node_request(
-        server: &ServerMock,
+        servers: &[ServerMock],
         unreachable_first: bool,
     ) -> glide_core::connection_request::ConnectionRequest {
         let port = get_listener_on_available_port()
             .local_addr()
             .unwrap()
             .port();
-        let mut addresses = get_mock_addresses(std::slice::from_ref(server));
+        let mut addresses = get_mock_addresses(servers);
         let unreachable = redis::ConnectionAddr::Tcp("127.0.0.1".to_string(), port);
         if unreachable_first {
             addresses.insert(0, unreachable);
@@ -1102,7 +1102,7 @@ mod standalone_client_tests {
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_cursor_commands_use_a_connected_node() {
         let server = create_replica_only_mock();
-        let mut connection_request = unreachable_node_request(&server, true);
+        let mut connection_request = unreachable_node_request(std::slice::from_ref(&server), true);
         connection_request.read_only = Some(true);
         connection_request.read_from = ReadFrom::PreferReplica.into();
         let received = send_cursor_calls(
@@ -1112,6 +1112,34 @@ mod standalone_client_tests {
         );
         assert_eq!(received, [CURSOR_CALLS]);
     }
+    // Read-only and Static modes skip role detection, so creation must still fail when
+    // no address connects (#8225).
+    #[rstest]
+    #[serial_test::serial]
+    #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
+    fn test_creation_fails_when_no_address_connects(#[values(true, false)] read_only: bool) {
+        let mut connection_request = unreachable_node_request(&[], true);
+        if read_only {
+            connection_request.read_only = Some(true);
+        } else {
+            connection_request.node_discovery_mode =
+                glide_core::connection_request::NodeDiscoveryMode::Static.into();
+        }
+        let address = format!("127.0.0.1:{}", connection_request.addresses[0].port);
+        block_on_all(async {
+            let error =
+                StandaloneClient::create_client(connection_request.into(), None, None, None)
+                    .await
+                    .map_err(ConnectionError::Standalone)
+                    .expect_err("creation should fail when no address connects");
+            assert!(
+                error
+                    .to_string()
+                    .starts_with(&format!("Received error for address `{address}`")),
+                "{error}"
+            );
+        });
+    }
     // Static mode treats the first address as the primary, even when a later one
     // finishes connecting first (#8330).
     #[rstest]
@@ -1119,7 +1147,7 @@ mod standalone_client_tests {
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_static_discovery_sends_writes_to_the_first_address() {
         let server = create_replica_only_mock();
-        let mut connection_request = unreachable_node_request(&server, false);
+        let mut connection_request = unreachable_node_request(std::slice::from_ref(&server), false);
         connection_request.node_discovery_mode =
             glide_core::connection_request::NodeDiscoveryMode::Static.into();
         let mut set = redis::cmd("SET");
@@ -2836,7 +2864,7 @@ mod standalone_client_tests {
     fn test_read_only_mode_connects_without_primary() {
         // Create a mock server that doesn't respond to INFO REPLICATION as a primary
         let mock = create_replica_only_mock();
-        let addresses = get_mock_addresses(&[mock]);
+        let addresses = get_mock_addresses(std::slice::from_ref(&mock));
 
         let mut connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
@@ -2929,7 +2957,7 @@ mod standalone_client_tests {
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_mode_rejects_az_affinity() {
         let mock = create_replica_only_mock();
-        let addresses = get_mock_addresses(&[mock]);
+        let addresses = get_mock_addresses(std::slice::from_ref(&mock));
 
         let mut connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
@@ -2958,7 +2986,7 @@ mod standalone_client_tests {
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_mode_rejects_az_affinity_replicas_and_primary() {
         let mock = create_replica_only_mock();
-        let addresses = get_mock_addresses(&[mock]);
+        let addresses = get_mock_addresses(std::slice::from_ref(&mock));
 
         let mut connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
@@ -2987,7 +3015,7 @@ mod standalone_client_tests {
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_mode_rejects_az_affinity_all_nodes() {
         let mock = create_replica_only_mock();
-        let addresses = get_mock_addresses(&[mock]);
+        let addresses = get_mock_addresses(std::slice::from_ref(&mock));
 
         let mut connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
@@ -3016,7 +3044,7 @@ mod standalone_client_tests {
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_mode_accepts_prefer_replica() {
         let mock = create_replica_only_mock();
-        let addresses = get_mock_addresses(&[mock]);
+        let addresses = get_mock_addresses(std::slice::from_ref(&mock));
 
         let mut connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
@@ -3038,7 +3066,7 @@ mod standalone_client_tests {
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_read_only_mode_accepts_primary_read_from() {
         let mock = create_replica_only_mock();
-        let addresses = get_mock_addresses(&[mock]);
+        let addresses = get_mock_addresses(std::slice::from_ref(&mock));
 
         let mut connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
@@ -3061,7 +3089,7 @@ mod standalone_client_tests {
     fn test_read_only_mode_skips_info_replication() {
         // Create a mock that tracks received commands
         let mock = create_replica_only_mock();
-        let addresses = get_mock_addresses(&[mock]);
+        let addresses = get_mock_addresses(std::slice::from_ref(&mock));
 
         let mut connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
@@ -3086,7 +3114,7 @@ mod standalone_client_tests {
     fn test_normal_mode_requires_primary() {
         // Create a mock that responds as a replica (not primary)
         let mock = create_replica_only_mock();
-        let addresses = get_mock_addresses(&[mock]);
+        let addresses = get_mock_addresses(std::slice::from_ref(&mock));
 
         let connection_request =
             create_connection_request(addresses.as_slice(), &Default::default());
