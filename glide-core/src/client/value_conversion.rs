@@ -2579,6 +2579,15 @@ mod tests {
             (vec![Value::Nil, pair(1), pair(2), pair(3)], 3),
             (sparse, 1),
             (vec![Value::Nil, Value::Nil], 0),
+            (
+                vec![
+                    Value::Nil,
+                    Value::Nil,
+                    Value::BulkString(b"field".to_vec().into()),
+                    Value::BulkString(b"value".to_vec().into()),
+                ],
+                1,
+            ),
         ] {
             assert_eq!(map_capacity(&array), expected);
         }
