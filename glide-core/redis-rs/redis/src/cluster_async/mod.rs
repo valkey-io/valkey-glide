@@ -9649,6 +9649,16 @@ pub(super) mod refresh_task_resolution_tests {
         }
     }
 
+    #[test]
+    fn restricting_cmd_in_picks_a_slot_assignment_when_nothing_else_restricts() {
+        // ADDSLOTS alone fails when the slot's listed owner has no connection, so a batch that
+        // holds it must too.
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.cmd("CLUSTER").arg("ADDSLOTS").arg(12182);
+        let picked = restricting_cmd_in(&pipeline).and_then(|cmd| cmd.command());
+        assert_eq!(picked.as_deref(), Some(&b"CLUSTER ADDSLOTS"[..]));
+    }
+
     #[tokio::test]
     async fn specific_node_routing_waits_across_superseded_refresh() {
         use crate::cluster_routing::{Route, SlotAddr};
