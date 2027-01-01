@@ -558,7 +558,7 @@ where
         if let Some(addr) = core
             .conn_lock
             .read()
-            .slot_map
+            .slot_map()
             .node_address_for_slot(slot, SlotAddr::ReplicaRequired)
         {
             // Found a valid address for the slot

@@ -25,6 +25,7 @@ use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
 
 use super::boxed_sleep;
+use super::unconnected_nodes_error;
 use super::CmdArg;
 use super::ConnectionFuture;
 use super::PendingRequest;
@@ -237,14 +238,12 @@ where
                         .or_insert((multi_node_routing.clone(), response_policy));
                     match multi_node_routing {
                         MultipleNodeRoutingInfo::AllNodes | MultipleNodeRoutingInfo::AllMasters => {
-                            let connections: Vec<_> = {
-                                let lock = core.conn_lock.read();
-                                if matches!(multi_node_routing, MultipleNodeRoutingInfo::AllNodes) {
-                                    lock.all_node_connections().collect()
-                                } else {
-                                    lock.all_primary_connections().collect()
-                                }
-                            };
+                            let (connections, unconnected) = ClusterConnInner::fan_out_connections(
+                                &core,
+                                cmd,
+                                matches!(multi_node_routing, MultipleNodeRoutingInfo::AllMasters),
+                            )
+                            .await;
 
                             if connections.is_empty() {
                                 let error_message = if matches!(
@@ -261,6 +260,15 @@ where
                                         ErrorKind::AllConnectionsUnavailable,
                                         error_message,
                                     )),
+                                ));
+                            }
+                            // A batch cannot report a node it did not reach, so it fails before
+                            // it is sent rather than answer for some of the nodes.
+                            if !unconnected.is_empty() {
+                                ClusterConnInner::refresh_slots_in_background(&core);
+                                return Err((
+                                    OperationTarget::FatalError,
+                                    unconnected_nodes_error(&unconnected),
                                 ));
                             }
                             for (inner_index, (address, conn)) in

@@ -6194,10 +6194,48 @@ mod cluster_async {
 
     #[test]
     #[serial_test::parallel(otel)]
-    fn test_async_cluster_without_partial_results_skips_unconnected_primary() {
-        let name = "test_async_cluster_without_partial_results_skips_unconnected_primary";
-        let pairs = sorted_map(info_with_one_unconnected_primary(name, false).unwrap());
-        assert_eq!(pairs, vec![(format!("{name}:6379"), info_reply(6379))]);
+    fn test_async_cluster_without_partial_results_fails_on_unconnected_primary() {
+        let name = "test_async_cluster_without_partial_results_fails_on_unconnected_primary";
+        let sent = Arc::new(atomic::AtomicUsize::new(0));
+        let sent_count = sent.clone();
+        let info = cmd("INFO").get_packed_command();
+        let unconnected_primary = one_unconnected_primary(name);
+        let err = info_to_all_primaries(name, false, move |received_cmd, port| {
+            if received_cmd == info.as_slice() {
+                sent_count.fetch_add(1, Ordering::SeqCst);
+            }
+            unconnected_primary(received_cmd, port)
+        })
+        .unwrap_err();
+
+        assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{err:?}");
+        assert!(err.to_string().contains(&format!("{name}:6380")), "{err}");
+        assert_eq!(sent.load(Ordering::SeqCst), 0, "INFO was sent");
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_fails_on_unconnected_primary() {
+        let name = "test_async_cluster_batch_fails_on_unconnected_primary";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = MockEnv::with_client_builder(
+            ClusterClient::builder(vec![&*format!("redis://{name}")]).retries(0),
+            name,
+            one_unconnected_primary(name),
+        );
+
+        let err = runtime
+            .block_on(
+                redis::pipe()
+                    .cmd("INFO")
+                    .query_async::<_, Value>(&mut connection),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ConnectionNotFoundForRoute, "{err:?}");
     }
 
     #[test]
@@ -6374,8 +6412,10 @@ mod cluster_async {
             let replica = format!("{name}:6382");
             let swapped = tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
+                    // A plain call fails while 6380 has no connection; a partial one lists
+                    // every slot-map node.
                     let all_nodes = per_node_route(MultipleNodeRoutingInfo::AllNodes);
-                    if let Ok(value) = connection.route_command(&info, all_nodes).await {
+                    if let Ok(value) = connection.route_command(&partial_info, all_nodes).await {
                         if addresses(value).contains(&replica) {
                             return;
                         }
