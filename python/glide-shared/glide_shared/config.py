@@ -1181,6 +1181,7 @@ class BaseClientConfiguration:
             during connection establishment and during cluster topology refreshes.
             The callback receives the configured host and port, and should return the actual
             host and port to use for the connection.
+            Python client pools do not support custom address resolvers.
 
             This is useful for:
                 - Custom DNS resolution for service discovery

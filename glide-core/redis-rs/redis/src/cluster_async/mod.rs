@@ -4106,6 +4106,16 @@ where
         slot: u16,
         new_primary: Arc<String>,
     ) -> RedisResult<()> {
+        // No slot exists past SLOT_SIZE - 1, and the slot map and cluster SCAN assume none
+        // does, so leave the map unchanged.
+        if slot >= crate::cluster_topology::SLOT_SIZE {
+            log_warn_rate_limited!(
+                "moved_error",
+                10,
+                format!("Ignoring MOVED for slot {slot} to {new_primary}: no such slot")
+            );
+            return Ok(());
+        }
         let curr_shard_addrs = inner.conn_lock.read().slot_map.shard_addrs_for_slot(slot);
         // let curr_shard_addrs = connections_container.slot_map.shard_addrs_for_slot(slot);
         // Check if the new primary is part of the current shard and update if required
@@ -5807,28 +5817,20 @@ where
 
     fn poll_close(
         mut self: Pin<&mut Self>,
-        cx: &mut task::Context,
+        _cx: &mut task::Context,
     ) -> Poll<Result<(), Self::Error>> {
-        // Try to drive any in flight requests to completion
-        match self.poll_complete(cx) {
-            Poll::Ready(PollFlushAction::None) => (),
-            Poll::Ready(_) => Err(())?,
-            Poll::Pending => (),
-        };
-        // If we no longer have any requests in flight we are done (skips any reconnection
-        // attempts)
-        if self.in_flight_requests.is_empty() {
-            // Fail any requests buffered during recovery — we are closing, they won't be retried.
-            for request in self.recovery_queue.drain(..) {
-                let _ = request.sender.send(Err(RedisError::from((
-                    ErrorKind::ClientError,
-                    "Connection closed",
-                ))));
-            }
-            return Poll::Ready(Ok(()));
+        // A caller holds a handle while it waits, so once the last handle is gone a request in
+        // flight is awaited by nobody, or only by another request nobody awaits (a batch waits for
+        // its sub-requests). Close at once, skipping any reconnection attempts, as waiting for one
+        // would keep every node's connection open until the server answers it.
+        // Fail any requests buffered during recovery — we are closing, they won't be retried.
+        for request in self.recovery_queue.drain(..) {
+            let _ = request.sender.send(Err(RedisError::from((
+                ErrorKind::ClientError,
+                "Connection closed",
+            ))));
         }
-
-        self.poll_flush(cx)
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -10176,6 +10178,34 @@ pub(super) mod refresh_task_resolution_tests {
             "nothing is re-sent"
         );
         assert!(matches!(connection.state, ConnectionState::PollComplete));
+    }
+
+    /// Closing waits for no request in flight, so a reply the server never sends can't keep the
+    /// client's connections open.
+    #[tokio::test]
+    async fn close_does_not_wait_for_a_request_in_flight() {
+        let address = "127.0.0.1:7000";
+        let core = core_with_node(address, RecordingConnection { port: 7000 }, Vec::new());
+        let mut connection = Box::pin(Disposable::new(connection_inner(
+            core.clone(),
+            ConnectionState::PollComplete,
+        )));
+        // Its receiver is kept, as a batch's own request keeps those of its sub-requests.
+        let (request, _receiver) = pending_request(get_cmd());
+        connection.in_flight_requests.push(Request {
+            retry_params: RetryParams::default(),
+            request: Some(request),
+            core: core.clone(),
+            future: RequestState::Future {
+                future: futures::future::pending().boxed(),
+            },
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = task::Context::from_waker(&waker);
+        assert!(matches!(
+            connection.as_mut().poll_close(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
     }
 
     /// A request kept for a reconnect or a busy-loading retry reads queued for the

@@ -2370,10 +2370,7 @@ impl ClientAdapter {
                                 arena: _arena_ptr,
                             }));
                         }
-                        Err(err) => {
-                            eprintln!("Error converting value to CommandResponse: {err:?}");
-                            return create_error_result_with_redis_error(err);
-                        }
+                        Err(err) => return create_error_result_with_redis_error(err),
                     }
                 }
             }
@@ -2381,7 +2378,6 @@ impl ClientAdapter {
                 if let Some(failure_callback) = failure_callback {
                     unsafe { Self::send_async_redis_error(failure_callback, err, request_id) };
                 } else {
-                    eprintln!("Error executing command: {err:?}");
                     return create_error_result_with_redis_error(err);
                 }
             }
@@ -9170,10 +9166,16 @@ pub unsafe extern "C" fn init(level: *const Level, file_name: *const c_char) -> 
         }
     };
 
-    let logger_level = glide_logger::init(level_option, file_name_option);
+    let (logger_level, log_error) = match glide_logger::try_init(level_option, file_name_option) {
+        Ok(lvl) => (lvl, std::ptr::null_mut()),
+        Err(err) => {
+            let c_err = CString::new(err).unwrap_or_default().into_raw();
+            (glide_logger::Level::Off, c_err)
+        }
+    };
 
     Box::into_raw(Box::new(LogResult {
-        log_error: std::ptr::null_mut(),
+        log_error,
         level: logger_level.into(),
     }))
 }

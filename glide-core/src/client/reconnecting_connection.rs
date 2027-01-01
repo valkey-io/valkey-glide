@@ -715,6 +715,11 @@ impl ReconnectingConnection {
                 // write into it, and so can `update_connection_password` while the loop runs.
                 let client = conn.backend.get_backend_client().clone();
 
+                // The probe gets its own full `connection_timeout`, so a slow
+                // dial cannot leave the PING without time to answer.
+                let probe_timeout = connection_options
+                    .connection_timeout
+                    .unwrap_or(DEFAULT_CONNECTION_TIMEOUT);
                 if let Ok(connection) =
                     get_multiplexed_connection(&client, &connection_options).await
                 {
@@ -732,12 +737,12 @@ impl ReconnectingConnection {
                     let probe = tokio::select! {
                         biased;
                         _ = &mut killed => None,
-                        result = connection.send_packed_command(&ping) => Some(result),
+                        result = tokio::time::timeout(probe_timeout, connection.send_packed_command(&ping)) => Some(result),
                     };
                     match probe {
-                        Some(Err(_)) => connection.kill(),
+                        Some(Err(_)) | Some(Ok(Err(_))) => connection.kill(),
                         // `None` is killed mid-probe: the dropped check below closes it.
-                        None | Some(Ok(_)) => {
+                        None | Some(Ok(Ok(_))) => {
                             {
                                 let mut guard = conn.state.lock().unwrap();
                                 // Under the lock `kill` takes after setting the flag, so a
