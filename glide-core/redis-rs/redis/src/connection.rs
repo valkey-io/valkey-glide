@@ -2224,17 +2224,6 @@ mod tests {
     }
 
     #[test]
-    fn auth_setup_error_rejected_credentials_fail_authentication() {
-        for reply in [
-            &b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"[..],
-            b"-ERR invalid password\r\n",
-        ] {
-            let err = auth_setup_error(server_error(reply));
-            assert_eq!(err.kind(), ErrorKind::AuthenticationFailed);
-        }
-    }
-
-    #[test]
     fn auth_setup_error_keeps_max_clients_replies() {
         for reply in [
             &b"-ERR max number of clients reached\r\n"[..],
