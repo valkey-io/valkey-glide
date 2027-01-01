@@ -261,6 +261,9 @@ def pytest_sessionfinish(session, exitstatus):
     returning the exit status to the system.
     """
     fail_session_on_unexpected_cluster_skips(session)
+    # A failed session keeps its server logs: CI uploads utils/clusters/**, and a
+    # server-side error such as "Please check the server logs" is only explained there.
+    keep_folders = session.testsfailed > 0
     for attr in (
         "valkey_cluster",
         "standalone_cluster",
@@ -269,10 +272,11 @@ def pytest_sessionfinish(session, exitstatus):
         "valkey_auth_cluster",
         "valkey_auth_tls_cluster",
     ):
-        try:
-            delattr(pytest, attr)
-        except AttributeError:
-            pass
+        cluster = getattr(pytest, attr, None)
+        if cluster is None:
+            continue
+        cluster.keep_folder = keep_folders
+        delattr(pytest, attr)
 
 
 def pytest_collection_modifyitems(config, items):
