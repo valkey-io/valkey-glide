@@ -22,31 +22,70 @@ on:
     workflow_dispatch:
 
 jobs:
-    # Run CodeQL analysis for each language
+    # On a pull request CodeQL reports only alerts on changed lines, so a language
+    # whose files the PR does not touch cannot report anything. Pick the languages
+    # the PR touches. Push, schedule and dispatch runs analyze every language.
+    # actions always runs so every PR gets a CodeQL upload for the code_scanning
+    # merge rule. A change to this workflow or the CodeQL config runs everything.
+    changes:
+        name: Pick languages
+        if: github.event_name == 'pull_request'
+        runs-on: ubuntu-24.04
+        permissions:
+            pull-requests: read
+        outputs:
+            languages: ${{ steps.filter.outputs.changes }}
+        steps:
+            - uses: dorny/paths-filter@ceb8a2b8f2d89434be7ff52d3de7ec3738c5cc9d # v4.0.3
+              id: filter
+              with:
+                  filters: |
+                      actions:
+                          - "**"
+                      c-cpp:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
+                          - "**/*.{c,h,cc,cpp,cxx,hpp,hh}"
+                      go:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
+                          - "**/*.go"
+                          - "**/go.{mod,sum}"
+                      java-kotlin:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
+                          - "**/*.{java,kt,kts,gradle}"
+                          - "**/pom.xml"
+                      javascript-typescript:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
+                          - "**/*.{js,jsx,mjs,cjs,ts,tsx,mts,cts,html,vue}"
+                          - "**/package.json"
+                      python:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
+                          - "**/*.{py,pyi}"
+                      rust:
+                          - .github/workflows/codeql.yml
+                          - .github/codeql/**
+                          - "**/*.rs"
+                          - "**/Cargo.toml"
+
     analyze:
         name: Analyze (${{ matrix.language }})
-        runs-on: ${{ (matrix.language == 'swift' && 'macos-latest') || 'ubuntu-24.04' }}
+        needs: changes
+        # Runs when changes is skipped (not a PR) and, failing closed, when it fails.
+        if: ${{ !cancelled() }}
+        runs-on: ubuntu-24.04
         permissions:
             security-events: write
 
         strategy:
             fail-fast: false
             matrix:
-                include:
-                    - language: go
-                      build-mode: manual
-                    - language: java-kotlin
-                      build-mode: manual
-                    - language: javascript-typescript
-                      build-mode: none
-                    - language: python
-                      build-mode: none
-                    - language: rust
-                      build-mode: none
-                    - language: c-cpp
-                      build-mode: manual
-                    - language: actions
-                      build-mode: none
+                # The PR files API lists at most 3000 files, so a larger PR runs every language.
+                # A PR with no changed files picks none, and an empty matrix fails, so it does too.
+                language: ${{ fromJSON(needs.changes.result == 'success' && github.event.pull_request.changed_files <= 3000 && needs.changes.outputs.languages != '[]' && needs.changes.outputs.languages || '["actions","c-cpp","go","java-kotlin","javascript-typescript","python","rust"]') }}
 
         steps:
             - name: Checkout repository
@@ -56,24 +95,11 @@ jobs:
               uses: github/codeql-action/init@458d36d7d4f47d0dd16ca424c1d3cda0060f1360 # v3
               with:
                   languages: ${{ matrix.language }}
-                  build-mode: ${{ matrix.build-mode }}
+                  # Go and Java/Kotlin are built below; the other languages are analyzed from source.
+                  build-mode: ${{ (matrix.language == 'go' || matrix.language == 'java-kotlin') && 'manual' || 'none' }}
                   config-file: .github/codeql/codeql-config.yml
                   # Pin to 2.23.9 due to hang in 2.24.0 Rust analyzer
                   tools: https://github.com/github/codeql-action/releases/download/codeql-bundle-v2.23.9/codeql-bundle-linux64.tar.gz
-
-            # C++ Build
-            - name: Build C++ components
-              if: matrix.language == 'c-cpp'
-              shell: bash
-              run: |
-                  cd glide-core
-                  cargo build --release --locked
-
-            - name: Ensure C++ CodeQL build leaves the worktree clean
-              if: matrix.language == 'c-cpp'
-              uses: ./.github/actions/ensure-clean-tree
-              with:
-                  context: CodeQL C/C++ Cargo build
 
             # Go Build
             - name: Install protoc-gen-go
