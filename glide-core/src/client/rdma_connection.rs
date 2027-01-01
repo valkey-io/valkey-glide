@@ -67,10 +67,30 @@ mod with_rdma {
             if self.session.initialized() || !needs_session(command) {
                 return Ok(());
             }
-            self.session
-                .get_or_try_init(|| self.handshake_once(connection))
-                .await?;
-            Ok(())
+            let mut started = false;
+            let open = self.session.get_or_try_init(|| {
+                started = true;
+                self.handshake_once(connection)
+            });
+            if let Some(closed) = command.cluster_caller_closed() {
+                tokio::select! {
+                    biased;
+                    () = closed => {}
+                    result = open => return result.map(|_| ()),
+                }
+                // Only the caller that started HELLO can leave an unanswered reply on the socket.
+                let kind = if started {
+                    connection.kill();
+                    redis::ErrorKind::FatalSendError
+                } else {
+                    redis::ErrorKind::ClientError
+                };
+                return Err(RedisError::command_not_sent(
+                    kind,
+                    "Cluster caller dropped while waiting for the RDMA handshake".to_string(),
+                ));
+            }
+            open.await.map(|_| ())
         }
 
         /// Run the handshake, unless an earlier one on this connection may have
@@ -142,9 +162,16 @@ mod with_rdma {
         /// Takes `&self`, like [`MultiplexedConnection::send_packed_command`], so
         /// the standalone client can send through a shared `Arc<GlideConnection>`.
         pub async fn send_packed_command(&self, cmd: &Cmd) -> RedisResult<Value> {
-            if let Some(rdma) = self.rdma.as_ref() {
-                rdma.open_session_if_needed(&self.inner, cmd).await?;
-            }
+            let _progress = if let Some(rdma) = self.rdma.as_ref() {
+                rdma.open_session_if_needed(&self.inner, cmd)
+                    .await
+                    .map_err(RedisError::with_command_not_sent)?;
+                // A cluster attempt can outlive the loan that was driving TCP progress.
+                cmd.cluster_caller_closed()
+                    .and_then(|_| rdma.fabric.drive_progress())
+            } else {
+                None
+            };
             self.inner.send_packed_command(cmd).await
         }
     }

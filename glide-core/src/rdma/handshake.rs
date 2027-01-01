@@ -28,6 +28,20 @@ pub(crate) fn server_is_done_with(error: &redis::RedisError) -> bool {
     error.is_server_reply()
 }
 
+/// Whether a transfer that failed with `error` never reached a server that runs
+/// it, by this attempt or an earlier one, so no server is using its memory.
+///
+/// Requires an explicit before-dispatch marker from the connection or handshake
+/// path. The error kind alone does not establish that.
+///
+/// Cluster transfers retry only after a marked unsent failure or a server reply;
+/// an uncertain attempt ends the request. A final unsent marker therefore also
+/// excludes a still-running earlier attempt. A standalone client never sends a
+/// command again.
+pub(crate) fn never_sent(error: &redis::RedisError) -> bool {
+    error.is_command_not_sent()
+}
+
 /// Whether `error` looks like an `ExtensionError` this client built, rather than
 /// one parsed from a server reply.
 ///
@@ -116,13 +130,10 @@ pub(crate) fn handshake_unsettled(node: &str) -> redis::RedisError {
 /// The error for a handshake that leaves its connection unable to carry a
 /// transfer.
 ///
-/// - `FatalSendError` says the transfer was not sent and the connection must be
-///   replaced. A standalone client reconnects. A cluster client reconnects and
-///   sends the transfer again on the new connection, which is safe because the
-///   first attempt never sent it.
-/// - [`redis::RedisError::command_not_sent`] tells `rdma_transfer` that the
-///   server is done with the buffer, since the transfer was never sent, so it
-///   hands the buffer back.
+/// - `FatalSendError` asks the client to replace the connection.
+/// - [`redis::RedisError::command_not_sent`] records that the transfer was never
+///   sent, so a cluster client may retry it and `rdma_transfer` may hand the
+///   buffer back.
 fn connection_needs_replacing(reason: RdmaUnavailable) -> redis::RedisError {
     redis::RedisError::command_not_sent(redis::ErrorKind::FatalSendError, reason.to_string())
 }
@@ -221,6 +232,47 @@ mod tests {
         ] {
             assert!(!server_is_done_with(&local), "{local}");
         }
+    }
+
+    /// Only an explicit before-dispatch marker proves no attempt went out.
+    #[test]
+    fn only_an_explicit_marker_says_the_transfer_was_never_sent() {
+        let send_error = redis::RedisError::from((
+            redis::ErrorKind::FatalSendError,
+            "the pipeline writer task has terminated",
+        ));
+        let message = send_error.to_string();
+        assert!(!never_sent(&send_error));
+        let send_error = send_error.with_command_not_sent();
+        assert!(never_sent(&send_error));
+        assert_eq!(send_error.kind(), redis::ErrorKind::FatalSendError);
+        assert_eq!(send_error.to_string(), message);
+        assert!(send_error.is_connection_dropped());
+        assert!(send_error.is_unrecoverable_error());
+        assert!(!server_is_done_with(&send_error));
+        assert!(never_sent(&handshake_unsettled("10.0.0.1:6379")));
+        for sent in [
+            redis::RedisError::from((redis::ErrorKind::FatalReceiveError, "connection closed")),
+            redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe)),
+            redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            server_error("ERR not accepting sessions"),
+        ] {
+            assert!(!never_sent(&sent), "{sent}");
+        }
+    }
+
+    #[test]
+    fn marking_a_handshake_error_keeps_its_transport_details() {
+        let error = redis::RedisError::from(std::io::Error::from(std::io::ErrorKind::BrokenPipe));
+        let message = error.to_string();
+        let error = error.with_command_not_sent();
+
+        assert!(never_sent(&error));
+        assert!(!server_is_done_with(&error));
+        assert!(error.is_io_error());
+        assert!(error.is_connection_dropped());
+        assert!(error.is_unrecoverable_error());
+        assert_eq!(error.to_string(), message);
     }
 
     /// An error code the server sent is upper case. The client's own

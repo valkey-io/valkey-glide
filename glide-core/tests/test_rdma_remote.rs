@@ -27,12 +27,23 @@
 //! export GLIDE_RDMA_PROVIDER=efa-direct
 //! cargo test --features rdma --test test_rdma_remote -- --ignored --nocapture
 //! ```
+//!
+//! To run the shared-region round trip against a cluster, point `GLIDE_RDMA_SERVER`
+//! at one of its nodes and select its provider:
+//! ```sh
+//! export GLIDE_RDMA_CLUSTER=1
+//! GLIDE_RDMA_PROVIDER=tcp cargo test --features rdma-tcp-dev --test test_rdma_remote shared_region_round_trip -- --ignored
+//! # For an EFA cluster:
+//! GLIDE_RDMA_PROVIDER=efa-direct cargo test --features rdma --test test_rdma_remote shared_region_round_trip -- --ignored
+//! ```
 
 #![cfg(feature = "rdma")]
 
 #[cfg(test)]
 mod remote_dma_tests {
-    use glide_core::client::{Client, ConnectionRequest, NodeAddress, RdmaOutcome};
+    use glide_core::client::{
+        Client, ConnectionRequest, NodeAddress, RdmaOutcome, RdmaSharedOutcome,
+    };
     use glide_core::rdma::{FabricConfig, Provider, RdmaSetting};
     use glide_rdma::RdmaBuffer;
     use redis::Value;
@@ -66,6 +77,10 @@ mod remote_dma_tests {
     }
 
     async fn dma_client() -> Client {
+        connect_rdma(None, false).await
+    }
+
+    async fn connect_rdma(group: Option<&str>, cluster_mode_enabled: bool) -> Client {
         let (host, port) = server();
         let mut fabric = FabricConfig::new(provider());
         if let Ok(interface) = std::env::var("GLIDE_RDMA_INTERFACE") {
@@ -77,12 +92,90 @@ mod remote_dma_tests {
                 port,
                 unix_socket_path: None,
             }],
-            rdma: RdmaSetting::Configured(fabric),
+            cluster_mode_enabled,
+            rdma: match group {
+                Some(group) => RdmaSetting::Shared {
+                    group: group.into(),
+                    config: fabric,
+                },
+                None => RdmaSetting::Configured(fabric),
+            },
             ..Default::default()
         };
         Client::new(request, None)
             .await
             .expect("RDMA client construction opens the fabric and connects")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    #[serial_test::serial]
+    #[ignore = "needs a server serving the BLOB.* commands"]
+    async fn shared_region_round_trip() {
+        const N: usize = 4096;
+        let group = format!("glide-shared-{}", uuid::Uuid::new_v4());
+        let cluster = std::env::var("GLIDE_RDMA_CLUSTER").as_deref() == Ok("1");
+        let (mut a, mut b) = tokio::join!(
+            connect_rdma(Some(&group), cluster),
+            connect_rdma(Some(&group), cluster)
+        );
+        let (key_a, key_b) = (format!("{group}:{{a}}"), format!("{group}:{{b}}"));
+        let mut memory = vec![0; 4 * N];
+        memory[..N].fill(0x57);
+        memory[N..2 * N].fill(0xa3);
+        let ptr = std::ptr::NonNull::from(memory.as_mut_slice());
+        // SAFETY: the Vec moves into the registration and keeps its allocation alive.
+        let region = unsafe { a.register_rdma_shared_region_raw(ptr, memory) }.unwrap();
+        tokio::join!(
+            shared_succeeded(
+                a.rdma_set_shared(
+                    key_a.as_bytes(),
+                    &region,
+                    0,
+                    N,
+                    glide_rdma::SetChecksum::Compute,
+                ),
+                "SET a",
+            ),
+            shared_succeeded(
+                b.rdma_set_shared(
+                    key_b.as_bytes(),
+                    &region,
+                    N,
+                    N,
+                    glide_rdma::SetChecksum::Compute,
+                ),
+                "SET b",
+            )
+        );
+        let (read_a, read_b) = tokio::join!(
+            shared_succeeded(
+                b.rdma_get_shared(key_a.as_bytes(), &region, 2 * N, N),
+                "GET a",
+            ),
+            shared_succeeded(
+                a.rdma_get_shared(key_b.as_bytes(), &region, 3 * N, N),
+                "GET b",
+            )
+        );
+        assert_eq!(read_a.unwrap().bytes_written, N);
+        assert_eq!(read_b.unwrap().bytes_written, N);
+        // SAFETY: both reads completed; this test owns the live region and has no other transfers.
+        let landed = unsafe { ptr.as_ref() };
+        assert!(landed[2 * N..3 * N].iter().all(|&byte| byte == 0x57));
+        assert!(landed[3 * N..].iter().all(|&byte| byte == 0xa3));
+        run(&mut a, &["DEL", &key_a]).await;
+        run(&mut b, &["DEL", &key_b]).await;
+    }
+
+    async fn shared_succeeded<T>(
+        transfer: impl std::future::Future<Output = RdmaSharedOutcome<T>>,
+        what: &str,
+    ) -> T {
+        match transfer.await {
+            RdmaSharedOutcome::Settled(Ok(value)) => value,
+            RdmaSharedOutcome::Settled(Err(error)) => panic!("{what}: {error}"),
+            RdmaSharedOutcome::Recalled(error) => panic!("{what}: recalled: {error}"),
+        }
     }
 
     /// Unwrap a transfer that must succeed, and the buffer it hands back.

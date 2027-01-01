@@ -746,6 +746,8 @@ where
         // caller it wakes cannot read `false`.
         if let Some(err) = self_.error.take() {
             self_.is_stream_closed.store(true, Ordering::Relaxed);
+            #[cfg(feature = "rdma")]
+            let err = err.with_command_not_sent();
             let _ = output.send(Err(err));
             return Err(());
         }
@@ -757,6 +759,8 @@ where
                 crate::ErrorKind::ProtocolDesync,
                 "Response synchronization lost - connection must be reestablished",
             ));
+            #[cfg(feature = "rdma")]
+            let err = err.with_command_not_sent();
             let _ = output.send(Err(err));
             return Err(());
         }
@@ -937,8 +941,18 @@ where
         is_fenced: bool,
         is_blocking: bool,
     ) -> RedisResult<Value> {
-        self.send_recv(item, None, timeout, true, is_fenced, is_blocking, false)
-            .await
+        self.send_recv(
+            item,
+            None,
+            timeout,
+            true,
+            is_fenced,
+            is_blocking,
+            false,
+            #[cfg(feature = "rdma")]
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -953,6 +967,7 @@ where
         is_blocking: bool,
         // The input starts with `ASKING`, whose reply is discarded.
         asking: bool,
+        #[cfg(feature = "rdma")] cluster_caller: Option<&tokio::sync::watch::Sender<()>>,
     ) -> Result<Value, RedisError> {
         let (sender, receiver) = oneshot::channel();
 
@@ -983,11 +998,14 @@ where
         let permit = match self.sender.try_reserve() {
             Ok(permit) => permit,
             Err(mpsc::error::TrySendError::Closed(())) => {
-                return Err(RedisError::from((
+                let error = RedisError::from((
                     crate::ErrorKind::FatalSendError,
                     "Failed to send the request to the server",
                     "the pipeline writer task has terminated".to_string(),
-                )));
+                ));
+                #[cfg(feature = "rdma")]
+                let error = error.with_command_not_sent();
+                return Err(error);
             }
             // Channel full: fall back to the liveness-aware slow path (unchanged).
             Err(mpsc::error::TrySendError::Full(())) => loop {
@@ -995,11 +1013,14 @@ where
                 match tokio::time::timeout(liveness_tick, self.sender.reserve()).await {
                     Ok(Ok(permit)) => break permit,
                     Ok(Err(_closed)) => {
-                        return Err(RedisError::from((
+                        let error = RedisError::from((
                             crate::ErrorKind::FatalSendError,
                             "Failed to send the request to the server",
                             "the pipeline writer task has terminated".to_string(),
-                        )));
+                        ));
+                        #[cfg(feature = "rdma")]
+                        let error = error.with_command_not_sent();
+                        return Err(error);
                     }
                     Err(_elapsed) => {
                         if send_start.elapsed() >= timeout {
@@ -1017,10 +1038,13 @@ where
                             if no_progress_ticks >= DEAD_TICKS {
                                 // No progress across consecutive ticks while the channel
                                 // stays full: the writer is stuck, not merely slow.
-                                return Err(RedisError::from((
+                                let error = RedisError::from((
                                     crate::ErrorKind::FatalSendError,
                                     "Pipeline channel full — connection likely dead",
-                                )));
+                                ));
+                                #[cfg(feature = "rdma")]
+                                let error = error.with_command_not_sent();
+                                return Err(error);
                             }
                         } else {
                             // A slot freed or a response arrived: backpressure, not
@@ -1031,6 +1055,14 @@ where
                 }
             },
         };
+        #[cfg(feature = "rdma")]
+        if cluster_caller.is_some_and(tokio::sync::watch::Sender::is_closed) {
+            return Err(RedisError::from((
+                crate::ErrorKind::ClientError,
+                "Cluster caller dropped before the command was enqueued",
+            ))
+            .with_command_not_sent());
+        }
         permit.send(PipelineMessage {
             input,
             pipeline_response_count,
@@ -1320,6 +1352,8 @@ impl MultiplexedConnection {
                 cmd.is_fenced(),
                 cmd.is_blocking(),
                 cmd.is_asking(),
+                #[cfg(feature = "rdma")]
+                cmd.cluster_caller.as_ref(),
             )
             .await;
         if self.protocol != ProtocolVersion::RESP2 {
@@ -1360,6 +1394,8 @@ impl MultiplexedConnection {
                 false,
                 false,
                 cmd.is_asking(),
+                #[cfg(feature = "rdma")]
+                None,
             )
             .await;
 
@@ -1736,6 +1772,150 @@ mod tests {
         ) -> Poll<Result<(), Self::Error>> {
             Poll::Ready(Ok(()))
         }
+    }
+
+    fn test_pipeline_sink<T>(sink_stream: T) -> PipelineSink<T>
+    where
+        T: Sink<crate::cmd::SendBuf, Error = RedisError> + Stream<Item = ReadItem> + 'static,
+    {
+        PipelineSink::new(
+            sink_stream,
+            Arc::new(ArcSwap::new(Arc::new(PushManager::default()))),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicU64::new(0)),
+        )
+    }
+
+    fn test_pipeline_message(
+        input: Vec<u8>,
+        is_fenced: bool,
+    ) -> (
+        PipelineMessage<crate::cmd::SendBuf>,
+        oneshot::Receiver<RedisResult<Value>>,
+    ) {
+        let (output, receiver) = oneshot::channel();
+        (
+            PipelineMessage {
+                input: crate::cmd::SendBuf::Contiguous(input),
+                output,
+                pipeline_response_count: None,
+                is_transaction: false,
+                is_fenced,
+                asking: false,
+            },
+            receiver,
+        )
+    }
+
+    #[test]
+    fn test_writer_marks_readiness_refusal_unsent_but_not_accepted_write() {
+        let (writer, peer) = tokio::io::duplex(1);
+        drop(peer);
+        let mut sink = test_pipeline_sink(SplitSinkStream {
+            read: stream::pending(),
+            write: VectoredSink::new(writer),
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let (accepted, mut accepted_result) =
+            test_pipeline_message(vec![0; VECTORED_SINK_HIGH_WATERMARK + 1], false);
+        assert!(Pin::new(&mut sink).poll_ready(&mut cx).is_ready());
+        Pin::new(&mut sink).start_send(accepted).unwrap();
+
+        assert!(matches!(
+            Pin::new(&mut sink).poll_ready(&mut cx),
+            Poll::Ready(Ok(()))
+        ));
+        let saved_error = sink
+            .error
+            .as_ref()
+            .expect("readiness must fail")
+            .to_string();
+        let (refused, mut refused_result) = test_pipeline_message(vec![1], false);
+        assert!(Pin::new(&mut sink).start_send(refused).is_err());
+        let error = refused_result.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::IoError);
+        assert_eq!(error.to_string(), saved_error);
+        assert!(!error.is_server_reply());
+        #[cfg(feature = "rdma")]
+        assert!(error.is_command_not_sent());
+        assert_eq!(
+            sink.sink_stream.write.queued_bytes,
+            VECTORED_SINK_HIGH_WATERMARK + 1
+        );
+        assert_eq!(sink.in_flight.len(), 1);
+
+        assert!(matches!(
+            Pin::new(&mut sink).poll_flush(&mut cx),
+            Poll::Ready(Err(()))
+        ));
+        let error = accepted_result.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::IoError);
+        assert!(!error.is_server_reply());
+        #[cfg(feature = "rdma")]
+        assert!(!error.is_command_not_sent());
+    }
+
+    #[test]
+    fn test_writer_marks_desync_refusal_unsent_but_not_accepted_command() {
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        let mut sink = test_pipeline_sink(ResponseSink {
+            command_tx,
+            response_rx,
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        let (accepted, mut accepted_result) = test_pipeline_message(vec![1], true);
+        assert!(Pin::new(&mut sink).poll_ready(&mut cx).is_ready());
+        Pin::new(&mut sink).start_send(accepted).unwrap();
+        assert_eq!(sent_bytes(command_rx.try_recv().unwrap()), vec![1]);
+        Pin::new(&mut sink).send_result(Ok(Value::Okay));
+        Pin::new(&mut sink).send_result(Ok(Value::Nil));
+        assert!(sink.response_sync_lost);
+        let error = accepted_result.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::ProtocolDesync);
+        #[cfg(feature = "rdma")]
+        assert!(!error.is_command_not_sent());
+
+        let (refused, mut refused_result) = test_pipeline_message(vec![2], false);
+        assert!(Pin::new(&mut sink).poll_ready(&mut cx).is_ready());
+        assert!(Pin::new(&mut sink).start_send(refused).is_err());
+        let error = refused_result.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::ProtocolDesync);
+        assert!(!error.is_server_reply());
+        #[cfg(feature = "rdma")]
+        assert!(error.is_command_not_sent());
+        assert!(matches!(
+            command_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert!(sink.in_flight.is_empty());
+    }
+
+    #[test]
+    fn test_writer_does_not_mark_underlying_start_send_error_unsent() {
+        let (command_tx, command_rx) = mpsc::unbounded_channel();
+        drop(command_rx);
+        let (_response_tx, response_rx) = futures_mpsc::channel(1);
+        let mut sink = test_pipeline_sink(ResponseSink {
+            command_tx,
+            response_rx,
+        });
+        let waker = futures::task::noop_waker();
+        let mut cx = Context::from_waker(&waker);
+        assert!(Pin::new(&mut sink).poll_ready(&mut cx).is_ready());
+        let (message, mut result) = test_pipeline_message(vec![1], false);
+        assert!(Pin::new(&mut sink).start_send(message).is_err());
+        let error = result.try_recv().unwrap().unwrap_err();
+        assert_eq!(error.kind(), crate::ErrorKind::IoError);
+        assert!(!error.is_server_reply());
+        #[cfg(feature = "rdma")]
+        assert!(!error.is_command_not_sent());
+        assert!(sink.in_flight.is_empty());
     }
 
     async fn assert_response_followed_by_invalidation_does_not_cache(
@@ -3115,6 +3295,9 @@ mod tests {
             "dead connection must fail fast via the no-progress dead path, got: {:?}",
             err.kind()
         );
+        #[cfg(feature = "rdma")]
+        assert!(err.is_command_not_sent());
+        assert!(!err.is_server_reply());
         assert!(
             elapsed < Duration::from_secs(1),
             "Send took {:?}, expected to fail fast (~2 liveness ticks), well under \
@@ -3535,6 +3718,9 @@ mod tests {
             "got: {:?}",
             err.kind()
         );
+        #[cfg(feature = "rdma")]
+        assert!(err.is_command_not_sent());
+        assert!(!err.is_server_reply());
         // Prove it took the closed-channel branch (`reserve()` returns Err
         // immediately) rather than the no-progress dead path, which only trips
         // after DEAD_TICKS liveness ticks (~200ms). Both return FatalSendError,
@@ -3544,6 +3730,119 @@ mod tests {
             "closed channel must fail immediately, not via the ~200ms no-progress \
              path; took {elapsed:?}"
         );
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
+    async fn test_rdma_caller_dropped_before_pipeline_enqueue() {
+        for start_full in [true, false] {
+            let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+            let (_response_tx, response_rx) = futures_mpsc::channel(1);
+            let sink = ResponseSink {
+                command_tx,
+                response_rx,
+            };
+            let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+            let connection = MultiplexedConnection::builder(pipeline)
+                .build()
+                .await
+                .unwrap();
+            let mut driver = std::pin::pin!(driver);
+            let occupied = start_full.then(|| connection.pipeline.sender.try_reserve().unwrap());
+            let (caller, caller_guard) = tokio::sync::watch::channel(());
+            let mut cmd = crate::cmd("BLOB.RDMA_GET");
+            cmd.arg("key").arg(1).arg(0).arg(8);
+            cmd.cluster_caller = Some(caller);
+            let mut request = std::pin::pin!(connection.send_packed_command(&cmd));
+            if start_full {
+                assert!(futures::poll!(request.as_mut()).is_pending());
+            }
+
+            drop(caller_guard);
+            drop(occupied);
+            let result = futures::poll!(request.as_mut());
+            assert!(futures::poll!(driver.as_mut()).is_pending());
+            assert!(matches!(
+                command_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+            let Poll::Ready(Err(error)) = result else {
+                panic!("cancelled request must fail before enqueue, got {result:?}");
+            };
+            assert_eq!(error.kind(), crate::ErrorKind::ClientError);
+            assert!(error.is_command_not_sent());
+            assert_eq!(connection.pipeline.sender.capacity(), 1);
+        }
+    }
+
+    #[cfg(feature = "rdma")]
+    #[tokio::test(start_paused = true)]
+    async fn test_rdma_caller_dropped_after_pipeline_enqueue() {
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let (mut response_tx, response_rx) = futures_mpsc::channel(1);
+        let sink = ResponseSink {
+            command_tx,
+            response_rx,
+        };
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let connection = MultiplexedConnection::builder(pipeline)
+            .build()
+            .await
+            .unwrap();
+        let mut driver = std::pin::pin!(driver);
+        let (caller, caller_guard) = tokio::sync::watch::channel(());
+        let mut cmd = crate::cmd("BLOB.RDMA_GET");
+        cmd.arg("key").arg(1).arg(0).arg(8);
+        cmd.cluster_caller = Some(caller);
+        let mut request = std::pin::pin!(connection.send_packed_command(&cmd));
+        assert!(futures::poll!(request.as_mut()).is_pending());
+        assert_eq!(connection.pipeline.sender.capacity(), 0);
+
+        drop(caller_guard);
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+        assert_eq!(
+            sent_bytes(command_rx.try_recv().unwrap()),
+            cmd.get_packed_command()
+        );
+        response_tx.try_send(Ok(Value::Int(8))).unwrap();
+        assert!(futures::poll!(driver.as_mut()).is_pending());
+        assert_eq!(
+            futures::poll!(request.as_mut()),
+            Poll::Ready(Ok(Value::Int(8)))
+        );
+    }
+
+    #[tokio::test]
+    async fn test_writer_termination_distinguishes_waiting_from_enqueued_commands() {
+        let (sink, _server) = MockServerSink::new(Duration::ZERO, usize::MAX);
+        let (pipeline, driver) = Pipeline::new_with_buffer_size(sink, None, None, 1);
+        let mut enqueued = Box::pin(pipeline.send_single(
+            crate::cmd("PING").get_packed_command(),
+            Duration::from_secs(5),
+            false,
+            false,
+        ));
+        assert!(futures::poll!(enqueued.as_mut()).is_pending());
+        assert_eq!(pipeline.sender.capacity(), 0);
+        let mut waiting = Box::pin(pipeline.send_single(
+            crate::cmd("GET").arg("key").get_packed_command(),
+            Duration::from_secs(5),
+            false,
+            false,
+        ));
+        assert!(futures::poll!(waiting.as_mut()).is_pending());
+        drop(driver);
+
+        let before_enqueue = waiting.await.unwrap_err();
+        assert_eq!(before_enqueue.kind(), crate::ErrorKind::FatalSendError);
+        assert!(!before_enqueue.is_server_reply());
+        #[cfg(feature = "rdma")]
+        assert!(before_enqueue.is_command_not_sent());
+        let after_enqueue = enqueued.await.unwrap_err();
+        assert_eq!(after_enqueue.kind(), crate::ErrorKind::FatalReceiveError);
+        assert!(!after_enqueue.is_server_reply());
+        #[cfg(feature = "rdma")]
+        assert!(!after_enqueue.is_command_not_sent());
     }
 
     #[tokio::test]

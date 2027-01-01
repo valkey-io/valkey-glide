@@ -993,6 +993,8 @@ impl fmt::Debug for Value {
 /// struct.
 pub struct RedisError {
     repr: ErrorRepr,
+    #[cfg(feature = "rdma")]
+    command_not_sent: bool,
 }
 
 #[derive(Debug)]
@@ -1022,6 +1024,8 @@ impl PartialEq for RedisError {
 impl From<io::Error> for RedisError {
     fn from(err: io::Error) -> RedisError {
         RedisError {
+            #[cfg(feature = "rdma")]
+            command_not_sent: false,
             repr: ErrorRepr::IoError(err),
         }
     }
@@ -1030,6 +1034,8 @@ impl From<io::Error> for RedisError {
 impl From<Utf8Error> for RedisError {
     fn from(_: Utf8Error) -> RedisError {
         RedisError {
+            #[cfg(feature = "rdma")]
+            command_not_sent: false,
             repr: ErrorRepr::WithDescription(ErrorKind::TypeError, "Invalid UTF-8"),
         }
     }
@@ -1038,6 +1044,8 @@ impl From<Utf8Error> for RedisError {
 impl From<NulError> for RedisError {
     fn from(err: NulError) -> RedisError {
         RedisError {
+            #[cfg(feature = "rdma")]
+            command_not_sent: false,
             repr: ErrorRepr::WithDescriptionAndDetail(
                 ErrorKind::TypeError,
                 "Value contains interior nul terminator",
@@ -1050,6 +1058,8 @@ impl From<NulError> for RedisError {
 impl From<rustls::Error> for RedisError {
     fn from(err: rustls::Error) -> RedisError {
         RedisError {
+            #[cfg(feature = "rdma")]
+            command_not_sent: false,
             repr: ErrorRepr::WithDescriptionAndDetail(
                 ErrorKind::IoError,
                 "TLS error",
@@ -1062,6 +1072,8 @@ impl From<rustls::Error> for RedisError {
 impl From<rustls_pki_types::InvalidDnsNameError> for RedisError {
     fn from(err: rustls_pki_types::InvalidDnsNameError) -> RedisError {
         RedisError {
+            #[cfg(feature = "rdma")]
+            command_not_sent: false,
             repr: ErrorRepr::WithDescriptionAndDetail(
                 ErrorKind::IoError,
                 "TLS Error",
@@ -1074,6 +1086,8 @@ impl From<rustls_pki_types::InvalidDnsNameError> for RedisError {
 impl From<FromUtf8Error> for RedisError {
     fn from(_: FromUtf8Error) -> RedisError {
         RedisError {
+            #[cfg(feature = "rdma")]
+            command_not_sent: false,
             repr: ErrorRepr::WithDescription(ErrorKind::TypeError, "Cannot convert from UTF-8"),
         }
     }
@@ -1082,6 +1096,8 @@ impl From<FromUtf8Error> for RedisError {
 impl From<ParseIntError> for RedisError {
     fn from(_: ParseIntError) -> RedisError {
         RedisError {
+            #[cfg(feature = "rdma")]
+            command_not_sent: false,
             repr: ErrorRepr::WithDescription(
                 ErrorKind::TypeError,
                 "Cannot parse string as an integer",
@@ -1093,6 +1109,8 @@ impl From<ParseIntError> for RedisError {
 impl From<(ErrorKind, &'static str)> for RedisError {
     fn from((kind, desc): (ErrorKind, &'static str)) -> RedisError {
         RedisError {
+            #[cfg(feature = "rdma")]
+            command_not_sent: false,
             repr: ErrorRepr::WithDescription(kind, desc),
         }
     }
@@ -1101,6 +1119,8 @@ impl From<(ErrorKind, &'static str)> for RedisError {
 impl From<(ErrorKind, &'static str, String)> for RedisError {
     fn from((kind, desc, detail): (ErrorKind, &'static str, String)) -> RedisError {
         RedisError {
+            #[cfg(feature = "rdma")]
+            command_not_sent: false,
             repr: ErrorRepr::WithDescriptionAndDetail(kind, desc, detail),
         }
     }
@@ -1214,7 +1234,24 @@ impl RedisError {
     ///
     /// Use this only when the command was never written to the connection.
     pub fn command_not_sent(kind: ErrorKind, reason: String) -> Self {
-        RedisError::from((kind, SERVER_ERROR_DESCRIPTION, reason))
+        let error = RedisError::from((kind, SERVER_ERROR_DESCRIPTION, reason));
+        #[cfg(feature = "rdma")]
+        let error = error.with_command_not_sent();
+        error
+    }
+
+    /// Record that the command failed before dispatch, retaining the underlying
+    /// error for routing, reconnection and diagnostics.
+    #[cfg(feature = "rdma")]
+    pub fn with_command_not_sent(mut self) -> Self {
+        self.command_not_sent = true;
+        self
+    }
+
+    /// Whether the caller recorded that this command never reached the connection.
+    #[cfg(feature = "rdma")]
+    pub fn is_command_not_sent(&self) -> bool {
+        self.command_not_sent
     }
 
     /// Returns the error detail.
@@ -1443,7 +1480,11 @@ impl RedisError {
                 format!("{ioerror_description}: {e}"),
             )),
         };
-        Self { repr }
+        Self {
+            repr,
+            #[cfg(feature = "rdma")]
+            command_not_sent: self.command_not_sent,
+        }
     }
 
     pub(crate) fn retry_method(&self) -> RetryMethod {
@@ -1509,6 +1550,8 @@ impl RedisError {
 
 pub fn make_extension_error(code: String, detail: Option<String>) -> RedisError {
     RedisError {
+        #[cfg(feature = "rdma")]
+        command_not_sent: false,
         repr: ErrorRepr::ExtensionError(
             code,
             match detail {
@@ -2762,6 +2805,29 @@ pub trait AddressResolver: Send + Sync + std::fmt::Debug {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(all(feature = "connection-manager", feature = "rdma"))]
+    #[test]
+    fn cloning_an_extension_error_preserves_its_code_detail_and_send_state() {
+        let error = crate::parse_redis_value(b"-BLOBERR window out of range\r\n")
+            .unwrap()
+            .extract_error()
+            .unwrap_err()
+            .with_command_not_sent();
+        let cloned = error.clone_mostly("connection failed");
+
+        assert!(cloned.is_command_not_sent());
+        assert_eq!(cloned.code(), Some("BLOBERR"));
+        assert_eq!(cloned.detail(), Some("window out of range"));
+        assert_eq!(cloned.to_string(), "BLOBERR: window out of range");
+        assert_eq!(
+            ServerError::from(cloned),
+            ServerError::ExtensionError {
+                code: "BLOBERR".into(),
+                detail: Some("window out of range".into()),
+            }
+        );
+    }
 
     #[test]
     fn is_tls_certificate_error_checks_the_wrapped_io_error() {
