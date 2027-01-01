@@ -1131,18 +1131,26 @@ class TestCommands:
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
-    @pytest.mark.parametrize(
-        "script, unhashable",
-        [
-            ("return {set={[{map={a=1}}]=true}}", "dict"),  # a set member that is a map
-            ("return {map={[{1,2}]=1}}", "list"),  # a map key that is an array
-        ],
-    )
-    def test_sync_unhashable_reply_member_raises_type_error(
-        self, glide_sync_client: TGlideClient, script: str, unhashable: str
+    def test_sync_unhashable_map_key_raises_type_error(
+        self, glide_sync_client: TGlideClient
     ):
-        with pytest.raises(TypeError, match=f"unhashable type: '{unhashable}'"):
-            glide_sync_client.custom_command(["EVAL", script, "0"])
+        with pytest.raises(TypeError, match="unhashable type: 'list'"):
+            glide_sync_client.custom_command(["EVAL", "return {map={[{1,2}]=1}}", "0"])
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_set_of_unhashable_members_is_a_list(
+        self, glide_sync_client: TGlideClient
+    ):
+        script = "return {set={[{map={a=1}}]=true}}"
+        assert glide_sync_client.custom_command(["EVAL", script, "0"]) == [{b"a": 1}]
+
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    def test_sync_command_info(self, glide_sync_client: TGlideClient):
+        # Since Valkey 7.0 the key specs in this reply are a RESP3 set of maps.
+        info = cast(list, glide_sync_client.custom_command(["COMMAND", "INFO", "GET"]))
+        assert info[0][0] == b"get"
 
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])

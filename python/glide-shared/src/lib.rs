@@ -91,6 +91,25 @@ unsafe fn get_exceptions_attr(
         .0
 }
 
+/// A list of the `len` nodes at `items`, or null with the conversion error set.
+unsafe fn list_of(items: *const CommandResponse, len: isize) -> *mut ffi::PyObject {
+    unsafe {
+        let list = ffi::PyList_New(len);
+        if list.is_null() {
+            return std::ptr::null_mut();
+        }
+        for i in 0..len {
+            let item = convert(items.offset(i));
+            if item.is_null() {
+                ffi::Py_DECREF(list);
+                return std::ptr::null_mut();
+            }
+            ffi::PyList_SetItem(list, i, item);
+        }
+        list
+    }
+}
+
 /// Response type values — must match ffi/src/lib.rs `ResponseType` enum exactly.
 /// If you add or change variants, you must also update the ResponseType enum in ffi/src/lib.rs
 /// and the CFFI declarations in python/glide-shared/glide_shared/_glide_ffi.py.
@@ -117,22 +136,7 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
         2 => unsafe { ffi::PyFloat_FromDouble(r.float_value) },
         3 => unsafe { ffi::PyBool_FromLong(r.bool_value as std::ffi::c_long) },
         4 => unsafe { ffi::PyBytes_FromStringAndSize(r.string_value, r.string_value_len as isize) },
-        5 => unsafe {
-            let len = r.array_value_len as isize;
-            let list = ffi::PyList_New(len);
-            if list.is_null() {
-                return std::ptr::null_mut();
-            }
-            for i in 0..len {
-                let item = convert(r.array_value.offset(i));
-                if item.is_null() {
-                    ffi::Py_DECREF(list);
-                    return std::ptr::null_mut();
-                }
-                ffi::PyList_SetItem(list, i, item);
-            }
-            list
-        },
+        5 => unsafe { list_of(r.array_value, r.array_value_len as isize) },
         6 => unsafe {
             // Map — wrapper layout: array_value[i].map_key / .map_value
             let n = r.array_value_len as isize;
@@ -178,10 +182,15 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
                     ffi::Py_DECREF(set);
                     return std::ptr::null_mut();
                 }
-                // Fails with a TypeError for a member Python cannot hash, such as a map.
                 if ffi::PySet_Add(set, item) < 0 {
                     ffi::Py_DECREF(item);
                     ffi::Py_DECREF(set);
+                    if ffi::PyErr_ExceptionMatches(ffi::PyExc_TypeError) != 0 {
+                        // A member Python can't hash, such as a map: return the members as a
+                        // list, the shape the same reply has over RESP2.
+                        ffi::PyErr_Clear();
+                        return list_of(r.sets_value, len);
+                    }
                     return std::ptr::null_mut();
                 }
                 ffi::Py_DECREF(item);
@@ -253,9 +262,9 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
 }
 
 /// Parse a CommandResponse and return (result, arena_ptr).
-/// Raises the error that stopped the conversion, such as the TypeError for a set member or
-/// map key Python cannot hash. The caller still owns the reply and must free its arena,
-/// whether or not this raises.
+/// Raises the error that stopped the conversion, such as the TypeError for a map key Python
+/// can't hash. The caller still owns the reply and must free its arena, whether or not this
+/// raises.
 #[pyfunction]
 fn parse_response(py: Python<'_>, ptr: usize) -> PyResult<(PyObject, usize)> {
     if ptr == 0 {
