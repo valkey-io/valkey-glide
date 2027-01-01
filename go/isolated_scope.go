@@ -241,6 +241,9 @@ func parseScopeResponse(resp *C.struct_CommandResponse) string {
 // The scope provides a dedicated connection for WATCH/MULTI/EXEC, CLIENT TRACKING,
 // and other operations that require per-connection state.
 //
+// It returns a *ClosingError if the client is closed, or closes while waiting, and a
+// *TimeoutError if no scope becomes available within timeout.
+//
 // Usage:
 //
 //	scope, err := client.ScopedConnection(ctx, 5*time.Second)
@@ -256,7 +259,7 @@ func (client *Client) ScopedConnection(ctx context.Context, timeout time.Duratio
 	client.mu.Lock()
 	if client.coreClient == nil {
 		client.mu.Unlock()
-		return nil, errors.New("client is closed")
+		return nil, NewClosingError("client is closed")
 	}
 	clientID := uint64(uintptr(client.coreClient))
 	client.mu.Unlock()
@@ -371,6 +374,9 @@ func (client *Client) getConnectionRequest() (*protobuf.ConnectionRequest, error
 // The scope provides a dedicated connection for WATCH/MULTI/EXEC, CLIENT TRACKING,
 // and other operations that require per-connection state.
 //
+// It returns a *ClosingError if the client is closed, or closes while waiting, and a
+// *TimeoutError if no scope becomes available within timeout.
+//
 // Usage:
 //
 //	scope, err := clusterClient.ScopedConnection(ctx, 5*time.Second)
@@ -390,7 +396,7 @@ func (client *ClusterClient) ScopedConnection(
 	client.mu.Lock()
 	if client.coreClient == nil {
 		client.mu.Unlock()
-		return nil, errors.New("client is closed")
+		return nil, NewClosingError("client is closed")
 	}
 	clientID := uint64(uintptr(client.coreClient))
 	client.mu.Unlock()

@@ -117,6 +117,28 @@ describe("IsolatedScope", () => {
     );
 
     it(
+        "a scope command raises the class of its error code",
+        async () => {
+            const scope = await IsolatedScope.acquire(client, connReqBytes);
+
+            try {
+                const id = await scope.executeCommand("CLIENT", "ID");
+                await client.customCommand([
+                    "CLIENT",
+                    "KILL",
+                    "ID",
+                    String(id),
+                ]);
+                // A scope never reconnects, so a dropped connection is closed for good.
+                await expect(scope.ping()).rejects.toThrow(ClosingError);
+            } finally {
+                scope.release();
+            }
+        },
+        TIMEOUT,
+    );
+
+    it(
         "GET and SET",
         async () => {
             const scope = await IsolatedScope.acquire(client, connReqBytes);
@@ -450,13 +472,16 @@ describe("IsolatedScope", () => {
         TIMEOUT,
     );
 
-    it(
-        "scopedConnection() on a closed client rejects with ClosingError",
-        async () => {
+    it.each<[string, (c: GlideClient) => Promise<IsolatedScope>]>([
+        ["scopedConnection()", (c) => c.scopedConnection()],
+        ["IsolatedScope.acquire()", (c) => IsolatedScope.acquire(c)],
+    ])(
+        "%s on a closed client rejects with ClosingError",
+        async (_, acquire) => {
             const closedClient = await GlideClient.createClient(config);
             closedClient.close();
 
-            const attempt = closedClient.scopedConnection();
+            const attempt = acquire(closedClient);
             await expect(attempt).rejects.toBeInstanceOf(ClosingError);
         },
         TIMEOUT,
@@ -737,6 +762,36 @@ describe("IsolatedScope", () => {
                             500,
                         ),
                     ).rejects.toThrow("pool exhausted");
+                } finally {
+                    held.forEach((s) => s.release());
+                }
+            },
+            TIMEOUT,
+        );
+
+        it(
+            "a failed acquire's stack reaches its caller",
+            async () => {
+                const held = await holdWholePool(client);
+
+                async function acquireFromCaller(): Promise<IsolatedScope> {
+                    const scope = await IsolatedScope.acquire(
+                        client,
+                        connReqBytes,
+                        undefined,
+                        0,
+                    );
+                    return scope;
+                }
+
+                try {
+                    const error = await acquireFromCaller().catch(
+                        (e: unknown) => e,
+                    );
+                    expect(error).toBeInstanceOf(TimeoutError);
+                    expect((error as Error).stack).toContain(
+                        "acquireFromCaller",
+                    );
                 } finally {
                     held.forEach((s) => s.release());
                 }

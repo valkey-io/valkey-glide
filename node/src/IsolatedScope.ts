@@ -18,7 +18,7 @@ import {
     type GlideString,
     getRequestErrorClass,
 } from "./BaseClient";
-import { RequestError } from "./Errors";
+import { ClosingError, RequestError } from "./Errors";
 import { acquireScope } from "./ScopeInternal.js";
 
 // ─── Wire Format Serialization ───────────────────────────────────────────────
@@ -102,31 +102,41 @@ function slotForKey(key: Buffer): number {
     return crc % 16384;
 }
 
-// ─── Acquire Errors ──────────────────────────────────────────────────────────
+// ─── Scope Errors ────────────────────────────────────────────────────────────
 
 /**
- * The native `scopeAcquire` rejection carries the core's numeric
- * `RequestErrorType` as a `<code>: ` prefix on the message (the napi promise
- * path pins the error's `code` to a napi status, so it cannot carry ours).
- * Strip it and pick the error class every other command path uses for it.
+ * The native `scopeAcquire` and `scopeExecute` rejections carry the core's
+ * numeric `RequestErrorType` as a `<code>: ` prefix on the message (the napi
+ * promise path pins the error's `code` to a napi status, so it cannot carry
+ * ours). Strip it and give the error the class every other command path uses
+ * for it.
  *
+ * The native error takes the class's prototype instead of being copied into a
+ * new error, as `restoreErrorPrototype` in `BaseClient.ts` does for errors
+ * inside a reply: building a second error costs about 3 µs per failed command.
  * Reads `.message` by shape rather than `instanceof Error`: the rejection is
  * created in the addon's realm, so `instanceof` can be false under test runners
  * that isolate realms.
  */
-function toAcquireError(e: unknown): Error {
-    const message =
-        typeof e === "object" && e !== null && "message" in e
-            ? String((e as { message: unknown }).message)
-            : String(e);
-    const prefix = /^(\d+): /.exec(message);
-
-    if (!prefix) {
-        return new RequestError(message);
+function toScopeError(e: unknown): Error {
+    if (typeof e !== "object" || e === null || !("message" in e)) {
+        return new RequestError(String(e));
     }
 
-    const ErrorClass = getRequestErrorClass(Number(prefix[1]));
-    return new ErrorClass(message.slice(prefix[0].length));
+    const error = e as Error;
+    const message = String(error.message);
+    const prefix = /^(\d+): /.exec(message);
+    const ErrorClass = prefix
+        ? getRequestErrorClass(Number(prefix[1]))
+        : RequestError;
+
+    Object.setPrototypeOf(error, ErrorClass.prototype);
+
+    if (prefix) {
+        error.message = message.slice(prefix[0].length);
+    }
+
+    return error;
 }
 
 // ─── IsolatedScope ───────────────────────────────────────────────────────────
@@ -183,7 +193,7 @@ export class IsolatedScope {
      * @param timeoutMs - Maximum time to wait for a scope, in milliseconds. Default: 5000.
      * @returns A new IsolatedScope.
      * @throws {TimeoutError} if no scope became available within `timeoutMs`.
-     * @throws {ClosingError} if the client was closed while waiting.
+     * @throws {ClosingError} if the client is closed, or was closed while waiting.
      * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
      */
     static async acquire(
@@ -200,7 +210,7 @@ export class IsolatedScope {
      * @param timeoutMs - Maximum time to wait for a scope, in milliseconds. Default: 5000.
      * @returns A new IsolatedScope.
      * @throws {TimeoutError} if no scope became available within `timeoutMs`.
-     * @throws {ClosingError} if the client was closed while waiting.
+     * @throws {ClosingError} if the client is closed, or was closed while waiting.
      * @throws {RequestError} if the client's configuration cannot produce a scoped connection.
      */
     static async acquire(
@@ -238,7 +248,7 @@ export class IsolatedScope {
         const clientId = client.getClientId();
 
         if (clientId < 0) {
-            throw new Error(
+            throw new ClosingError(
                 "Client does not have a valid handle. Ensure it was created via createClient() or borrowed from a ClientPool, and is still open.",
             );
         }
@@ -267,7 +277,10 @@ export class IsolatedScope {
                 explicitBytes,
             );
         } catch (e) {
-            throw toAcquireError(e);
+            // An acquire fails rarely, so it builds a new error to keep the
+            // caller's stack, which the native error does not have.
+            const error = toScopeError(e);
+            throw new (error.constructor as typeof RequestError)(error.message);
         }
 
         return new IsolatedScope(scopeId, clientId);
@@ -284,6 +297,8 @@ export class IsolatedScope {
      * @param command - Command name (e.g., "GET", "SET", "WATCH").
      * @param args - Command arguments.
      * @returns Result as string, or null for nil.
+     * @throws The error class the client raises for the same failure: {@link RequestError}
+     * for an error reply, and {@link ClosingError} once the scope's connection is gone.
      */
     async executeCommand(
         command: string,
@@ -294,7 +309,12 @@ export class IsolatedScope {
         }
 
         const cmdBytes = serializeCommand(command, args);
-        return scopeExecute(this.scopeId, this.clientId, cmdBytes);
+
+        try {
+            return await scopeExecute(this.scopeId, this.clientId, cmdBytes);
+        } catch (e) {
+            throw toScopeError(e);
+        }
     }
 
     // ─── WATCH/MULTI/EXEC ────────────────────────────────────────────────────

@@ -729,7 +729,8 @@ pub fn scope_acquire<'a>(
     Ok(promise)
 }
 
-/// Execute a command on a scoped connection. Returns `Promise<string | null>`.
+/// Execute a command on a scoped connection. Returns `Promise<string | null>`. A command
+/// error's rejection message is prefixed like [`scope_acquire`]'s.
 #[napi(ts_return_type = "Promise<string | null>")]
 pub fn scope_execute<'a>(
     env: &'a Env,
@@ -781,10 +782,12 @@ pub fn scope_execute<'a>(
             }
             Err(e) => {
                 // A scope's dedicated connection is not reconnected, so skip
-                // error_message's reconnect notice.
+                // error_message's reconnect notice. The `RequestErrorType` travels as
+                // a `<code>: ` prefix, as for `scope_acquire`.
+                let code = glide_core::errors::error_type(&e) as i32;
                 deferred.reject(Error::new(
                     Status::GenericFailure,
-                    glide_core::errors::error_text(&e),
+                    format!("{code}: {}", glide_core::errors::error_text(&e)),
                 ));
             }
         }

@@ -2727,8 +2727,8 @@ class BaseClient(CoreCommands):
         elif resp_type == 9:  # ResponseType::Error
             if resp.string_value != self._ffi.NULL:
                 msg = self._ffi.string(resp.string_value).decode("utf-8")
-                raise RuntimeError(f"Server error: {msg}")
-            raise RuntimeError("Server error (unknown)")
+                raise get_request_error_class(resp.int_value)(f"Server error: {msg}")
+            raise get_request_error_class(resp.int_value)("Server error (unknown)")
         else:
             # Fallback for Map, Sets, etc.
             return None

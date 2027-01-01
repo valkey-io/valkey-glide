@@ -54,10 +54,18 @@ class TestIsolatedScopeBasic:
         """A NOSCRIPT reply keeps the server's text after the scope's own prefix."""
         with client.scoped_connection() as scope:
             with pytest.raises(
-                RuntimeError,
+                RequestError,
                 match=r"^Scope command error: NOSCRIPT No matching script\.( Please use EVAL\.)?$",
             ):
                 scope.execute_command("EVALSHA", "f" * 40, "0")
+
+    def test_scope_command_raises_the_class_of_its_error_code(self, client):
+        """A dropped scope connection is never reconnected, so its command raises ClosingError."""
+        with client.scoped_connection() as scope:
+            scope_connection_id = scope.execute_command("CLIENT", "ID")
+            client.custom_command(["CLIENT", "KILL", "ID", scope_connection_id])
+            with pytest.raises(ClosingError, match="^Scope command error: "):
+                scope.ping()
 
     def test_scope_get_set(self, client):
         """SET and GET on a scoped connection."""
