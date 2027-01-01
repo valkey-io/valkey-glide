@@ -1129,6 +1129,21 @@ class TestCommands:
         assert b"id" in res
         assert b"cmd=client" in res
 
+    @pytest.mark.parametrize("cluster_mode", [False])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    @pytest.mark.parametrize(
+        "script, unhashable",
+        [
+            ("return {set={[{map={a=1}}]=true}}", "dict"),  # a set member that is a map
+            ("return {map={[{1,2}]=1}}", "list"),  # a map key that is an array
+        ],
+    )
+    def test_sync_unhashable_reply_member_raises_type_error(
+        self, glide_sync_client: TGlideClient, script: str, unhashable: str
+    ):
+        with pytest.raises(TypeError, match=f"unhashable type: '{unhashable}'"):
+            glide_sync_client.custom_command(["EVAL", script, "0"])
+
     @pytest.mark.parametrize("cluster_mode", [True, False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
     def test_sync_request_error_raises_exception(self, glide_sync_client: TGlideClient):

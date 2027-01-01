@@ -153,7 +153,14 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
                     ffi::Py_DECREF(dict);
                     return std::ptr::null_mut();
                 }
-                ffi::PyDict_SetItem(dict, key, val);
+                // Fails with the TypeError a dict raises for a key it cannot hash, such as a
+                // RESP3 map key that is itself a map, array or set.
+                if ffi::PyDict_SetItem(dict, key, val) < 0 {
+                    ffi::Py_DECREF(key);
+                    ffi::Py_DECREF(val);
+                    ffi::Py_DECREF(dict);
+                    return std::ptr::null_mut();
+                }
                 ffi::Py_DECREF(key);
                 ffi::Py_DECREF(val);
             }
@@ -171,7 +178,12 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
                     ffi::Py_DECREF(set);
                     return std::ptr::null_mut();
                 }
-                ffi::PySet_Add(set, item);
+                // Fails with a TypeError for a member Python cannot hash, such as a map.
+                if ffi::PySet_Add(set, item) < 0 {
+                    ffi::Py_DECREF(item);
+                    ffi::Py_DECREF(set);
+                    return std::ptr::null_mut();
+                }
                 ffi::Py_DECREF(item);
             }
             set
@@ -241,21 +253,24 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
 }
 
 /// Parse a CommandResponse and return (result, arena_ptr).
-/// The caller must call free_response_arena(arena_ptr) when done.
+/// Raises the error that stopped the conversion, such as the TypeError for a set member or
+/// map key Python cannot hash. The caller still owns the reply and must free its arena,
+/// whether or not this raises.
 #[pyfunction]
-fn parse_response(py: Python<'_>, ptr: usize) -> (PyObject, usize) {
+fn parse_response(py: Python<'_>, ptr: usize) -> PyResult<(PyObject, usize)> {
     if ptr == 0 {
-        return (py.None(), 0);
+        return Ok((py.None(), 0));
     }
     let resp = ptr as *const CommandResponse;
     let arena_ptr = unsafe { (*resp).arena_ptr as usize };
     let raw = unsafe { convert(resp) };
-    let obj = if raw.is_null() {
-        py.None()
-    } else {
-        unsafe { Bound::from_owned_ptr(py, raw).unbind() }
-    };
-    (obj, arena_ptr)
+    if raw.is_null() {
+        return Err(PyErr::take(py).unwrap_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("failed to convert the reply")
+        }));
+    }
+    let obj = unsafe { Bound::from_owned_ptr(py, raw).unbind() };
+    Ok((obj, arena_ptr))
 }
 
 #[pymodule(gil_used = false)]
