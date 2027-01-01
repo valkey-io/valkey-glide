@@ -773,27 +773,15 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithSortKeys() {
 	// With WITHSORTKEYS, documents have SortKey populated
 	assert.Equal(suite.T(), 3, len(result.Documents))
 
-	// Verify sort keys are present and documents are in ascending price order
-	var sortKeyPrices []string
+	// Documents are in ascending price order, each with its '#'-prefixed numeric sort key
+	var sortKeyPrices, sortKeys []string
 	for _, doc := range result.Documents {
-		assert.NotEmpty(suite.T(), doc.SortKey)
 		assert.NotNil(suite.T(), doc.Fields)
 		sortKeyPrices = append(sortKeyPrices, doc.Fields["price"].(string))
+		sortKeys = append(sortKeys, doc.SortKey)
 	}
 	assert.Equal(suite.T(), []string{"9", "10", "100"}, sortKeyPrices)
-
-	// Sort keys for numeric fields are prefixed with '#'; verify all three appear
-	foundPrices := map[string]bool{}
-	for _, doc := range result.Documents {
-		for _, p := range []string{"9", "10", "100"} {
-			if strings.Contains(doc.SortKey, p) {
-				foundPrices[p] = true
-			}
-		}
-	}
-	assert.True(suite.T(), foundPrices["10"])
-	assert.True(suite.T(), foundPrices["9"])
-	assert.True(suite.T(), foundPrices["100"])
+	assert.Equal(suite.T(), []string{"#9", "#10", "#100"}, sortKeys)
 
 	glideft.ClusterFtDropIndex(ctx, client, index)
 }
@@ -1867,25 +1855,14 @@ func (suite *GlideTestSuite) TestModuleFtSearchWithSortKeysStandalone() {
 	assert.Equal(suite.T(), int64(3), result.TotalResults)
 	assert.Equal(suite.T(), 3, len(result.Documents))
 
-	var sortKeyPrices []string
+	var sortKeyPrices, sortKeys []string
 	for _, doc := range result.Documents {
-		assert.NotEmpty(suite.T(), doc.SortKey)
 		assert.NotNil(suite.T(), doc.Fields)
 		sortKeyPrices = append(sortKeyPrices, doc.Fields["price"].(string))
+		sortKeys = append(sortKeys, doc.SortKey)
 	}
 	assert.Equal(suite.T(), []string{"9", "10", "100"}, sortKeyPrices)
-
-	foundPrices := map[string]bool{}
-	for _, doc := range result.Documents {
-		for _, p := range []string{"9", "10", "100"} {
-			if strings.Contains(doc.SortKey, p) {
-				foundPrices[p] = true
-			}
-		}
-	}
-	assert.True(suite.T(), foundPrices["10"])
-	assert.True(suite.T(), foundPrices["9"])
-	assert.True(suite.T(), foundPrices["100"])
+	assert.Equal(suite.T(), []string{"#9", "#10", "#100"}, sortKeys)
 
 	glideft.FtDropIndex(ctx, client, index)
 }
