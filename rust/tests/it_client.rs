@@ -14,8 +14,8 @@ use glide::client::{ClusterScanCursor, PubSubMessageKind};
 use glide::cmd;
 use glide::config::{PubSubChannelMode, PubSubSubscriptions};
 use glide::{
-    AsyncTypedCommands, CustomCommand, FromValkeyValue, GlideClient, GlideClientConfiguration,
-    GlideClusterClientConfiguration, Route,
+    AsyncTypedCommands, ClusterScanOptions, CustomCommand, FromValkeyValue, GlideClient,
+    GlideClientConfiguration, GlideClusterClientConfiguration, Route,
 };
 use std::collections::HashSet;
 use std::time::Duration;
@@ -236,6 +236,50 @@ timed_tokio_test!(
         }
         assert!(found.iter().any(|k| k == matching.as_bytes()));
         assert!(found.iter().all(|k| !k.ends_with(b":other:1")));
+    }
+);
+
+timed_tokio_test!(
+    async fn cluster_scan_options_allows_non_covered_slots() {
+        let cluster = common::ClusterHarness::start().await;
+        let client = cluster.client().await;
+
+        let prefix = common::key("cscan-uncovered");
+        let mut expected = HashSet::new();
+        for i in 0..50 {
+            let k = format!("{prefix}:{i}");
+            let _: () = client.set(&k, "v").await.unwrap();
+            expected.insert(k.into_bytes());
+        }
+
+        // Leave slots 1 to 100 uncovered on every node. DELSLOTSRANGE needs
+        // Redis 7.0, so use DELSLOTS.
+        let delslots = cmd("CLUSTER")
+            .with_arg("DELSLOTS")
+            .with_arg((1..=100).collect::<Vec<u16>>());
+        client
+            .route_command(delslots, Route::AllNodes)
+            .await
+            .unwrap();
+
+        let options = ClusterScanOptions::default()
+            .count(10)
+            .allow_non_covered_slots(true);
+        let mut found: HashSet<Vec<u8>> = HashSet::new();
+        let mut cursor = ClusterScanCursor::new();
+        while !cursor.is_finished() {
+            let (next, keys) =
+                retry_transient!(client.cluster_scan_options(&cursor, &options)).unwrap();
+            found.extend(keys.into_iter().map(|k| k.to_vec()));
+            cursor = next;
+        }
+
+        // SCAN on a node still returns the keys in its uncovered slots, so
+        // every key comes back.
+        assert!(
+            expected.is_subset(&found),
+            "cluster_scan_options missed a key"
+        );
     }
 );
 

@@ -110,6 +110,7 @@ pub use commands::core::TypedCommands;
 
 /// Shared command options.
 pub use commands::options::ClientPauseMode;
+pub use commands::options::ClusterScanOptions;
 pub use commands::options::CopyOptions;
 pub use commands::options::Direction;
 pub use commands::options::ExistenceCheck;

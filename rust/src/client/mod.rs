@@ -476,13 +476,6 @@ impl GlideClusterClient {
         count: Option<u32>,
         object_type: Option<crate::commands::options::ObjectType>,
     ) -> ValkeyResult<(ClusterScanCursor, Vec<Bytes>)> {
-        // TODO #7161: Update to use new glide_core::Client methods.
-        let scan_state = if cursor.is_initial() {
-            ScanStateRC::new()
-        } else {
-            get_cluster_scan_cursor(cursor.0.clone()).map_err(GlideError::from_redis_error)?
-        };
-
         let mut builder = ClusterScanArgs::builder();
         if let Some(p) = match_pattern {
             builder = builder.with_match_pattern(p.to_vec());
@@ -493,7 +486,51 @@ impl GlideClusterClient {
         if let Some(t) = object_type {
             builder = builder.with_object_type(t.to_redis());
         }
-        let args = builder.build();
+        self.cluster_scan_with_args(cursor, builder.build()).await
+    }
+
+    /// Like [`cluster_scan`](Self::cluster_scan), but takes its options as a
+    /// [`ClusterScanOptions`](crate::ClusterScanOptions), which also has
+    /// [`allow_non_covered_slots`](crate::ClusterScanOptions::allow_non_covered_slots).
+    ///
+    /// Pass the same options to every call of one scan.
+    ///
+    /// ```rust,no_run
+    /// # async fn demo(client: glide::GlideClusterClient) -> glide::ValkeyResult<()> {
+    /// use glide::{ClusterScanCursor, ClusterScanOptions};
+    ///
+    /// let options = ClusterScanOptions::default()
+    ///     .match_pattern("user:*")
+    ///     .allow_non_covered_slots(true);
+    /// let mut cursor = ClusterScanCursor::new();
+    /// while !cursor.is_finished() {
+    ///     let (next, keys) = client.cluster_scan_options(&cursor, &options).await?;
+    ///     println!("{keys:?}");
+    ///     cursor = next;
+    /// }
+    /// # Ok(()) }
+    /// ```
+    pub async fn cluster_scan_options(
+        &self,
+        cursor: &ClusterScanCursor,
+        options: &crate::commands::options::ClusterScanOptions,
+    ) -> ValkeyResult<(ClusterScanCursor, Vec<Bytes>)> {
+        self.cluster_scan_with_args(cursor, options.to_redis())
+            .await
+    }
+
+    /// Run one cluster scan iteration with the given core arguments.
+    async fn cluster_scan_with_args(
+        &self,
+        cursor: &ClusterScanCursor,
+        args: ClusterScanArgs,
+    ) -> ValkeyResult<(ClusterScanCursor, Vec<Bytes>)> {
+        // TODO #7161: Update to use new glide_core::Client methods.
+        let scan_state = if cursor.is_initial() {
+            ScanStateRC::new()
+        } else {
+            get_cluster_scan_cursor(cursor.0.clone()).map_err(GlideError::from_redis_error)?
+        };
 
         let mut client = self.inner.clone();
         let reply = client
