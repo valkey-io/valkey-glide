@@ -891,8 +891,8 @@ def pool_exhausted_error(
     """The error a pool raises when no client came free within ``timeout``
     and its credential provider raised ``cause`` on its last call.
 
-    The message says so and ``cause`` is the cause, unless every client is
-    borrowed, or the pool already has all its clients and no provider call
+    The message says so and ``cause`` is the cause, unless the pool already
+    has all its clients and either every one is borrowed or no provider call
     is running.
     """
     message = f"Pool exhausted: could not acquire client within {timeout}s"
