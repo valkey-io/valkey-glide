@@ -850,6 +850,15 @@ pub(crate) fn create_rustls_config(
     CRYPTO_PROVIDER.get_or_init(|| {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     });
+    // Name the provider explicitly (rustls 0.23.49 deprecates the implicit-provider
+    // builders). This is the process default installed above, or the one the
+    // application installed first, so behaviour matches `ClientConfig::builder()`.
+    let provider = rustls::crypto::CryptoProvider::get_default()
+        .cloned()
+        .unwrap_or_else(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider()));
+    let builder = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| tls_config_error("Failed to configure TLS protocol versions", err))?;
 
     use crate::tls::ClientTlsParams;
     use rustls_platform_verifier::BuilderVerifierExt;
@@ -863,7 +872,7 @@ pub(crate) fn create_rustls_config(
             // Custom root certificates explicitly provided - use them instead of platform verifier
             // This is for cases where specific certificate validation is required
             let root_cert_store = tls_params.root_cert_store.unwrap();
-            let config = rustls::ClientConfig::builder().with_root_certificates(root_cert_store);
+            let config = builder.with_root_certificates(root_cert_store);
 
             match tls_params.client_tls_params {
                 Some(ClientTlsParams {
@@ -883,7 +892,7 @@ pub(crate) fn create_rustls_config(
         Some(tls_params) => {
             // TLS params provided but no custom root certificates - use platform verifier (recommended)
             // Platform verifier provides live trust information and matches user expectations
-            let config = rustls::ClientConfig::builder()
+            let config = builder
                 .with_platform_verifier()
                 .map_err(|err| {
                     tls_config_error(
@@ -910,7 +919,7 @@ pub(crate) fn create_rustls_config(
         None => {
             // Default case: use platform verifier with no client authentication
             // This is the recommended default configuration for most applications
-            rustls::ClientConfig::builder()
+            builder
                 .with_platform_verifier()
                 .map_err(|err| {
                     tls_config_error(
@@ -1843,9 +1852,16 @@ pub fn resp3_is_pub_sub_state_cleared(
 }
 
 /// Common logic for checking real cause of hello3 command error
+///
+/// A server without `HELLO` (or with it renamed) replies "unknown command" and
+/// echoes the arguments, which include `AUTH <user> <password>`. That reply must
+/// never be returned as is. Redis before 7.0 quotes the name with backticks;
+/// Redis 7.0+ and Valkey use single quotes.
 pub fn get_resp3_hello_command_error(err: RedisError) -> RedisError {
     if let Some(detail) = err.detail() {
-        if detail.starts_with("unknown command `HELLO`") {
+        if detail.starts_with("unknown command `HELLO`")
+            || detail.starts_with("unknown command 'HELLO'")
+        {
             return (
                 ErrorKind::RESP3NotSupported,
                 "Redis Server doesn't support HELLO command therefore resp3 cannot be used",
@@ -1859,6 +1875,43 @@ pub fn get_resp3_hello_command_error(err: RedisError) -> RedisError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn server_error(reply: &[u8]) -> RedisError {
+        match crate::parse_redis_value(reply) {
+            Ok(Value::ServerError(e)) => e.into(),
+            other => panic!("expected a server error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_hello_unknown_command_hides_the_echoed_password() {
+        for reply in [
+            // Redis 7.0+ and Valkey
+            &b"-ERR unknown command 'HELLO', with args beginning with: '3' 'AUTH' 'app' 's3cretPW' \r\n"[..],
+            // Redis before 7.0
+            &b"-ERR unknown command `HELLO`, with args beginning with: `3`, `AUTH`, `app`, `s3cretPW`, \r\n"[..],
+        ] {
+            let err = get_resp3_hello_command_error(server_error(reply));
+            assert_eq!(err.kind(), ErrorKind::RESP3NotSupported);
+            assert!(!err.to_string().contains("s3cretPW"), "{err}");
+            assert!(!format!("{err:?}").contains("s3cretPW"), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn test_hello_other_errors_pass_through_unchanged() {
+        for reply in [
+            &b"-WRONGPASS invalid username-password pair or user is disabled.\r\n"[..],
+            &b"-ERR max number of clients reached\r\n"[..],
+            &b"-NOPROTO unsupported protocol version\r\n"[..],
+        ] {
+            let original = server_error(reply);
+            let (kind, text) = (original.kind(), original.to_string());
+            let err = get_resp3_hello_command_error(original);
+            assert_eq!(err.kind(), kind);
+            assert_eq!(err.to_string(), text);
+        }
+    }
 
     #[test]
     fn test_read_response_connection_reset_closes_and_notifies() {

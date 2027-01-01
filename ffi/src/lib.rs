@@ -2370,10 +2370,7 @@ impl ClientAdapter {
                                 arena: _arena_ptr,
                             }));
                         }
-                        Err(err) => {
-                            eprintln!("Error converting value to CommandResponse: {err:?}");
-                            return create_error_result_with_redis_error(err);
-                        }
+                        Err(err) => return create_error_result_with_redis_error(err),
                     }
                 }
             }
@@ -2381,7 +2378,6 @@ impl ClientAdapter {
                 if let Some(failure_callback) = failure_callback {
                     unsafe { Self::send_async_redis_error(failure_callback, err, request_id) };
                 } else {
-                    eprintln!("Error executing command: {err:?}");
                     return create_error_result_with_redis_error(err);
                 }
             }
@@ -5731,25 +5727,31 @@ unsafe fn convert_double_pointer_to_vec<'a, T: Copy>(
     data_len: *const usize,
     to_ptr: fn(T) -> *const u8,
 ) -> Vec<&'a [u8]> {
-    // A binding may pass null for an empty list or an empty string (#7849).
+    let string_ptrs = unsafe { ffi_slice(data, len) };
+    let string_lengths = unsafe { ffi_slice(data_len, len) };
+    string_ptrs
+        .iter()
+        .zip(string_lengths)
+        .map(|(&str_ptr, &str_len)| unsafe { ffi_slice(to_ptr(str_ptr), str_len) })
+        .collect()
+}
+
+/// Borrows an array a binding passed as a pointer and an element count.
+///
+/// # Safety
+///
+/// `data` and `len` must meet the safety requirements of [`from_raw_parts`], except that `data`
+/// may be null or dangling when `len` is 0: a binding may pass null for an empty list or string.
+unsafe fn ffi_slice<'a, T>(data: *const T, len: usize) -> &'a [T] {
     if len == 0 {
-        return Vec::new();
+        &[]
+    } else {
+        unsafe { from_raw_parts(data, len) }
     }
-    let string_ptrs = unsafe { from_raw_parts(data, len) };
-    let string_lengths = unsafe { from_raw_parts(data_len, len) };
-    let mut result = Vec::<&[u8]>::with_capacity(string_ptrs.len());
-    for (i, &str_ptr) in string_ptrs.iter().enumerate() {
-        let slice: &[u8] = match string_lengths[i] {
-            0 => &[],
-            len => unsafe { from_raw_parts(to_ptr(str_ptr), len) },
-        };
-        result.push(slice);
-    }
-    result
 }
 
 #[cfg(test)]
-mod tests_convert_double_pointer_to_vec {
+mod tests_ffi_slice {
     use super::*;
 
     /// The Go client sends a batch command with no arguments as null arrays.
@@ -5764,6 +5766,17 @@ mod tests_convert_double_pointer_to_vec {
             )
         };
         assert!(args.is_empty());
+    }
+
+    /// The Go client sends an empty batch as a null command list.
+    #[test]
+    fn null_command_list_is_empty_batch() {
+        let batch = BatchInfo {
+            cmd_count: 0,
+            cmds: std::ptr::null(),
+            is_atomic: false,
+        };
+        assert!(unsafe { create_pipeline(&batch, None) }.is_ok());
     }
 
     fn args_of(cmd: &Cmd) -> Vec<Vec<u8>> {
@@ -6370,6 +6383,7 @@ mod tests_response_arena {
 /// * `arg_count` the number of elements in `args` and `args_len`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `arg_count` must be 0 if `args` and `args_len` are null.
 /// * `args` and `args_len` must either be both null or be both not null.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `route_bytes` is an optional array of bytes that will be parsed into a Protobuf `Routes` object. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `route_bytes_len` is the number of bytes in `route_bytes`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `route_bytes_len` must be 0 if `route_bytes` is null.
@@ -6529,6 +6543,7 @@ impl RouteInput {
 /// * `arg_count` the number of elements in `args` and `args_len`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `arg_count` must be 0 if `args` and `args_len` are null.
 /// * `args` and `args_len` must either be both null or be both not null.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `route_bytes` is an optional array of bytes that will be parsed into a Protobuf `Routes` object. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `route_bytes_len` is the number of bytes in `route_bytes`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `route_bytes_len` must be 0 if `route_bytes` is null.
@@ -7124,6 +7139,7 @@ fn get_slot_addr(slot_type: &protobuf::EnumOrUnknown<SlotTypes>) -> RedisResult<
 /// * `request_id` must be valid until it is passed in a call to [`free_command_response`].
 /// * `cursor` must not be null. It must point to a valid C string ([`CStr`]). See the safety documentation of [`CStr::from_ptr`].
 /// * `cursor` must remain valid until the end of this call. The caller is responsible for freeing the memory allocated for this string.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * Both the `success_callback` and `failure_callback` function pointers need to live while the client is open/active. The caller is responsible for freeing both callbacks.
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn request_cluster_scan(
@@ -7484,10 +7500,12 @@ pub unsafe extern "C-unwind" fn get_cache_metrics(
 /// * `keys_len` is an optional bytes length array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `keys_count` must be 0 if `keys` and `keys_len` are null.
 /// * `keys` and `keys_len` must either be both null or be both not null.
+/// * Each address in `keys` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `args` is an optional bytes pointers array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `args_len` is an optional bytes length array. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `args_count` must be 0 if `args` and `args_len` are null.
 /// * `args` and `args_len` must either be both null or be both not null.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `route_bytes` is an optional array of bytes that will be parsed into a Protobuf `Routes` object. The array must be allocated by the caller and subsequently freed by the caller after this function returns.
 /// * `route_bytes_len` is the number of bytes in `route_bytes`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `route_bytes_len` must be 0 if `route_bytes` is null.
@@ -8030,9 +8048,9 @@ pub(crate) unsafe fn create_cmd(
 ///
 /// # Safety
 /// * `ptr` must be able to be safely casted to a valid [`BatchInfo`].
-/// * `cmds` in a referred [`BatchInfo`] structure must not be `null`.
+/// * `cmds` in a referred [`BatchInfo`] structure must not be `null`, unless `cmd_count` is 0.
 /// * `cmds` in a referred [`BatchInfo`] structure must point to `cmd_count` consecutive [`CmdInfo`] pointers.
-///   They must be able to be safely casted to a valid to a slice of the corresponding type via [`from_raw_parts`]. See the safety documentation of [`from_raw_parts`].
+///   See the safety documentation of [`ffi_slice`].
 /// * Every pointer stored in `cmds` must not be `null` and must point to a valid [`CmdInfo`] structure.
 /// * All data in referred [`CmdInfo`] structure(s) should be valid. See the safety documentation of [`create_cmd`].
 /// * `route_info` in each [`CmdInfo`] could be `null`, but if it is not `null`, it must be a valid pointer to a
@@ -8042,7 +8060,7 @@ pub(crate) unsafe fn create_pipeline(
     compression_manager: Option<&std::sync::Arc<glide_core::compression::CompressionManager>>,
 ) -> Result<Pipeline, String> {
     let info = unsafe { *ptr };
-    let cmd_pointers = unsafe { from_raw_parts(info.cmds, info.cmd_count) };
+    let cmd_pointers = unsafe { ffi_slice(info.cmds, info.cmd_count) };
     let mut pipeline = Pipeline::with_capacity(info.cmd_count);
     for (i, cmd_ptr) in cmd_pointers.iter().enumerate() {
         let cmd = match unsafe { create_cmd(*cmd_ptr, compression_manager) } {
@@ -9258,10 +9276,16 @@ pub unsafe extern "C" fn init(level: *const Level, file_name: *const c_char) -> 
         }
     };
 
-    let logger_level = glide_logger::init(level_option, file_name_option);
+    let (logger_level, log_error) = match glide_logger::try_init(level_option, file_name_option) {
+        Ok(lvl) => (lvl, std::ptr::null_mut()),
+        Err(err) => {
+            let c_err = CString::new(err).unwrap_or_default().into_raw();
+            (glide_logger::Level::Off, c_err)
+        }
+    };
 
     Box::into_raw(Box::new(LogResult {
-        log_error: std::ptr::null_mut(),
+        log_error,
         level: logger_level.into(),
     }))
 }
@@ -9708,6 +9732,7 @@ pub unsafe extern "C-unwind" fn close_monitor_client(client_ptr: *const c_void) 
 /// * `arg_count` the number of elements in `args` and `args_len`. It must also not be greater than the max value of a signed pointer-sized integer.
 /// * `arg_count` must be 0 if `args` and `args_len` are null.
 /// * `args` and `args_len` must either be both null or be both not null.
+/// * Each address in `args` must expose its pointer's provenance, as a C or Go cast or Rust's `as usize` or `expose_provenance` does; an address from Rust's `addr` does not.
 /// * `route_info` could be `null`, which means no route (equivalent to an unset `route_bytes`); if not `null`, it must be a valid pointer to a [`RouteInfo`] struct for the duration of this call.
 /// * When non-null, `response_buf` must point to a writable buffer of at least `response_buf_len` bytes.
 /// * `response_buf_len` must be 0 if `response_buf` is null.

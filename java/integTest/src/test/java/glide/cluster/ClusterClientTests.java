@@ -12,6 +12,8 @@ import static glide.TestUtilities.deleteAclUser;
 import static glide.TestUtilities.getRandomString;
 import static glide.TestUtilities.setNewAclUserPassword;
 import static glide.api.BaseClient.OK;
+import static glide.api.models.commands.InfoOptions.Section.KEYSPACE;
+import static glide.api.models.configuration.RequestRoutingConfiguration.SimpleMultiNodeRoute.ALL_PRIMARIES;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
@@ -20,8 +22,10 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import glide.api.GlideClusterClient;
+import glide.api.models.commands.InfoOptions.Section;
 import glide.api.models.configuration.GlideClusterClientConfiguration;
 import glide.api.models.configuration.NodeAddress;
+import glide.api.models.configuration.RequestRoutingConfiguration.ByAddressRoute;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ClosingException;
 import glide.api.models.exceptions.RequestException;
@@ -571,6 +575,38 @@ public class ClusterClientTests {
 
         try (GlideClusterClient client = GlideClusterClient.createClient(config).get()) {
             assertConnected(client);
+        }
+    }
+
+    @Test
+    @Timeout(90)
+    @SneakyThrows
+    public void by_address_route_with_an_ipv6_host_reaches_only_that_node() {
+        try (ValkeyCluster cluster =
+                        new ValkeyCluster(false, true, 3, 0, null, null, false, IP_ADDRESS_V6);
+                GlideClusterClient client =
+                        GlideClusterClient.createClient(
+                                        GlideClusterClientConfiguration.builder()
+                                                .addresses(cluster.getNodesAddr())
+                                                .build())
+                                .get()) {
+            for (int i = 0; i < 100; i++) {
+                client.set("key" + i, "value").get();
+            }
+            NodeAddress target = cluster.getNodesAddr().get(0);
+
+            assertEquals(
+                    OK, client.flushall(new ByAddressRoute(target.getHost(), target.getPort())).get());
+
+            // Only the addressed primary is empty; the others keep their keys.
+            client
+                    .info(new Section[] {KEYSPACE}, ALL_PRIMARIES)
+                    .get()
+                    .getMultiValue()
+                    .forEach(
+                            (node, keyspace) ->
+                                    assertEquals(
+                                            node.endsWith(":" + target.getPort()), !keyspace.contains("keys="), node));
         }
     }
 }

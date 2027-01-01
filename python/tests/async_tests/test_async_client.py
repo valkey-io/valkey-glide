@@ -21,7 +21,13 @@ else:
 
 import anyio
 import pytest
-from glide import GlideClient, GlideClusterClient, Script, TGlideClient
+from glide import (
+    ClusterScanCursor,
+    GlideClient,
+    GlideClusterClient,
+    Script,
+    TGlideClient,
+)
 from glide.glide_client import _client_registry
 from glide_shared import ClosingError, RequestError
 from glide_shared.commands.batch import Batch, ClusterBatch
@@ -142,6 +148,7 @@ from tests.utils.utils import (
     compare_maps,
     convert_bytes_to_string_object,
     convert_string_to_bytes_object,
+    create_client_config,
     create_long_running_lua_script,
     create_lua_lib_with_long_running_function,
     delete_acl_username_and_password,
@@ -150,6 +157,7 @@ from tests.utils.utils import (
     get_first_result,
     get_info,
     get_random_string,
+    get_standalone_address,
     get_unix_seconds,
     get_version,
     low_busy_reply_threshold,
@@ -9427,10 +9435,30 @@ class TestCommands:
             # use fcall(key) so that it makes a write operation
             await test_client.fcall(func_name, keys=[lib_name])
 
+        # An unrouted FUNCTION KILL goes to every node and reports the last node's
+        # error, so it reports UNKILLABLE only when the function's node replies
+        # last. Send it to that node alone.
+        kill_client = await create_client(
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            request_timeout=15000,
+            addresses=(
+                None
+                if cluster_mode
+                else [get_standalone_address(request.config.getoption("--tls"))]
+            ),
+        )
+
         async def wait_and_function_kill():
             async def kill_reports_unkillable() -> bool:
                 try:
-                    await glide_client.function_kill()
+                    if isinstance(kill_client, GlideClusterClient):
+                        await kill_client.function_kill(
+                            SlotKeyRoute(SlotType.PRIMARY, lib_name)
+                        )
+                    else:
+                        await kill_client.function_kill()
                 except RequestError as e:
                     return "UNKILLABLE" in str(e)
                 return False
@@ -9445,6 +9473,7 @@ class TestCommands:
                 tg.start_soon(wait_and_function_kill)
 
         await test_client.close()
+        await kill_client.close()
 
     @pytest.mark.skip_if_version_below("7.0.0")
     @pytest.mark.parametrize("cluster_mode", [True])
@@ -12018,10 +12047,22 @@ class TestScripts:
             request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=30000
         )
 
-        # Create a second client to kill the script
+        # Create a second client to kill the script. An unrouted SCRIPT KILL goes
+        # to every node and reports the last node's error, so it reports
+        # UNKILLABLE only when the script's node replies last. Send it to that
+        # node alone.
         test_client2 = await create_client(
-            request, cluster_mode=cluster_mode, protocol=protocol, request_timeout=15000
+            request,
+            cluster_mode=cluster_mode,
+            protocol=protocol,
+            request_timeout=15000,
+            addresses=(
+                None
+                if cluster_mode
+                else [get_standalone_address(request.config.getoption("--tls"))]
+            ),
         )
+        key = get_random_string(5)
 
         # Add test for script_kill with writing script
         writing_script = Script("""
@@ -12033,12 +12074,17 @@ class TestScripts:
         """)
 
         async def run_writing_script():
-            await test_client.invoke_script(writing_script, keys=[get_random_string(5)])
+            await test_client.invoke_script(writing_script, keys=[key])
 
         async def attempt_kill_writing_script():
             async def kill_reports_unkillable() -> bool:
                 try:
-                    await test_client2.script_kill()
+                    if isinstance(test_client2, GlideClusterClient):
+                        await test_client2.script_kill(
+                            SlotKeyRoute(SlotType.PRIMARY, key)
+                        )
+                    else:
+                        await test_client2.script_kill()
                 except RequestError as e:
                     return "UNKILLABLE" in str(e)
                 return False
@@ -13542,44 +13588,22 @@ class TestScripts:
         tcp_nodelay: Optional[bool],
     ):
         """Test TCP_NODELAY configuration option."""
-        valkey_cluster = (
-            pytest.valkey_cluster if cluster_mode else pytest.standalone_cluster  # type: ignore
+        key = get_random_string(10)
+        config = create_client_config(request, cluster_mode)
+        assert config.advanced_config is not None
+        config.advanced_config.tcp_nodelay = tcp_nodelay
+        client: TGlideClient = (
+            await GlideClusterClient.create(config)
+            if cluster_mode
+            else await GlideClient.create(config)
         )
-
-        if cluster_mode:
-            cluster_config = GlideClusterClientConfiguration(
-                addresses=valkey_cluster.nodes_addr,
-                advanced_config=AdvancedGlideClusterClientConfiguration(
-                    tcp_nodelay=tcp_nodelay
-                ),
-            )
-            cluster_client = await GlideClusterClient.create(cluster_config)
-            try:
-                # Verify client can connect and execute commands
-                await assert_connected(cluster_client)
-                assert await cluster_client.set("key", "value") == "OK"
-                assert await cluster_client.get("key") == b"value"
-                # Clean up test key
-                await cluster_client.delete(["key"])
-            finally:
-                await cluster_client.close()
-        else:
-            standalone_config = GlideClientConfiguration(
-                addresses=valkey_cluster.nodes_addr,
-                advanced_config=AdvancedGlideClientConfiguration(
-                    tcp_nodelay=tcp_nodelay
-                ),
-            )
-            standalone_client = await GlideClient.create(standalone_config)
-            try:
-                # Verify client can connect and execute commands
-                await assert_connected(standalone_client)
-                assert await standalone_client.set("key", "value") == "OK"
-                assert await standalone_client.get("key") == b"value"
-                # Clean up test key
-                await standalone_client.delete(["key"])
-            finally:
-                await standalone_client.close()
+        try:
+            await assert_connected(client)
+            assert await client.set(key, "value") == "OK"
+            assert await client.get(key) == b"value"
+            await client.delete([key])
+        finally:
+            await client.close()
 
     @pytest.mark.parametrize("cluster_mode", [False])
     @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP2, ProtocolVersion.RESP3])
@@ -13659,6 +13683,33 @@ class TestClientLifecycle:
         assert await glide_client.get("aclose_test") == b"value"
         await glide_client.aclose()
         assert glide_client._is_closed
+
+    @pytest.mark.anyio
+    # Cluster only: every call but scan is shared BaseClient code, and standalone
+    # scan is a plain command.
+    @pytest.mark.parametrize("cluster_mode", [True])
+    @pytest.mark.parametrize("protocol", [ProtocolVersion.RESP3])
+    async def test_bad_argument_leaves_no_pending_future(
+        self, glide_client: GlideClusterClient
+    ):
+        """A call whose arguments fail to convert must not stay pending until close()."""
+        batch = ClusterBatch(is_atomic=False)
+        batch.get(123)  # type: ignore[arg-type]
+        good_batch = ClusterBatch(is_atomic=False).get("key")
+        bad_calls = {
+            "command": lambda: glide_client.get(123),  # type: ignore[arg-type]
+            "batch": lambda: glide_client.exec(batch, raise_on_error=True),
+            "batch flag": lambda: glide_client.exec(good_batch, raise_on_error=None),  # type: ignore[arg-type]
+            "script": lambda: glide_client.invoke_script(Script("return 1"), keys=[123]),  # type: ignore[list-item]
+            "password": lambda: glide_client.update_connection_password(123),  # type: ignore[arg-type]
+            "password flag": lambda: glide_client.update_connection_password(None, immediate_auth=None),  # type: ignore[arg-type]
+            "scope": lambda: glide_client.scoped_connection(timeout=None),  # type: ignore[arg-type]
+            "scan": lambda: glide_client.scan(ClusterScanCursor(), match=123),  # type: ignore[arg-type]
+        }
+        for name, call in bad_calls.items():
+            with pytest.raises((TypeError, AttributeError)):
+                await call()
+            assert glide_client._pending_futures == {}, name
 
     @pytest.mark.anyio
     async def test_client_recreation_after_close(self, request):
