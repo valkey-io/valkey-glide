@@ -84,7 +84,8 @@ jobs:
             fail-fast: false
             matrix:
                 # The PR files API lists at most 3000 files, so a larger PR runs every language.
-                language: ${{ fromJSON(needs.changes.result == 'success' && github.event.pull_request.changed_files <= 3000 && needs.changes.outputs.languages || '["actions","c-cpp","go","java-kotlin","javascript-typescript","python","rust"]') }}
+                # A PR with no changed files picks none, and an empty matrix fails, so it does too.
+                language: ${{ fromJSON(needs.changes.result == 'success' && github.event.pull_request.changed_files <= 3000 && needs.changes.outputs.languages != '[]' && needs.changes.outputs.languages || '["actions","c-cpp","go","java-kotlin","javascript-typescript","python","rust"]') }}
 
         steps:
             - name: Checkout repository
