@@ -107,9 +107,8 @@ public class StandaloneExample {
                         log(WARN, "glide", "Client has closed and needs to be re-created: " + e.getMessage());
                     }
                 } else if (e.getCause() instanceof ConnectionException) {
-                    // The client wasn't able to reestablish the connection within the given retries
-                    log(ERROR, "glide", "Connection error encountered: " + e.getMessage());
-                    throw e;
+                    // The connection dropped. This can be temporary, so retry.
+                    log(WARN, "glide", "Connection lost, retrying: " + e.getMessage());
                 } else if (e.getCause() instanceof TimeoutException) {
                     // A request timed out. You may choose to retry the execution based on your application's
                     // logic
