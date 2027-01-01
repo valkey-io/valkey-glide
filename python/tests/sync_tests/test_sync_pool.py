@@ -31,6 +31,7 @@ from glide_shared.config import (
     ServiceType,
 )
 from glide_shared.exceptions import ClosingError
+from glide_shared.exceptions import TimeoutError as GlideTimeoutError
 from glide_shared.routes import AllNodes
 from glide_sync.client_pool import ClientPool, PoolConfig
 from glide_sync.glide_client import GlideClient, GlideClusterClient
@@ -408,6 +409,18 @@ class TestClientPool:
                 p.acquire(timeout=0)
             assert time.monotonic() - start < 5.0
 
+            p.release(client_id)
+        finally:
+            p.close()
+
+    def test_pool_exhaustion_raises_glide_timeout_error(self):
+        config = _get_pool_client_config(False)
+        p = ClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
+        _wait_for_pool_ready(p, 1)
+        try:
+            client_id = p.acquire()
+            with pytest.raises(GlideTimeoutError, match="Pool exhausted"):
+                p.acquire(timeout=0)
             p.release(client_id)
         finally:
             p.close()

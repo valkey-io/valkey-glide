@@ -1,5 +1,6 @@
 # Copyright Valkey GLIDE Project Contributors - SPDX Identifier: Apache-2.0
 
+import builtins
 from typing import Optional, Type
 
 from glide_shared.protobuf.response_pb2 import RequestErrorType
@@ -36,6 +37,17 @@ class RequestError(GlideError):
 class TimeoutError(RequestError):
     """
     Errors that are thrown when a request times out.
+    """
+
+    pass
+
+
+class _PoolTimeoutError(builtins.TimeoutError, TimeoutError):
+    """
+    A client pool found no free client in time. It is also the builtin
+    TimeoutError, so a handler for either class catches it. The builtin base
+    comes first so that its C constructor builds the error, not GlideError's
+    Python __init__.
     """
 
     pass

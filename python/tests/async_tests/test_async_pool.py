@@ -39,6 +39,7 @@ from glide import (
 from glide import client_pool as client_pool_module
 from glide_shared._glide_ffi import _GlideFFI
 from glide_shared.exceptions import ClosingError
+from glide_shared.exceptions import TimeoutError as GlideTimeoutError
 
 from tests.utils.utils import check_if_server_version_lt
 from tests.utils.utils import get_standalone_address as _get_standalone_address
@@ -305,6 +306,18 @@ class TestAsyncClientPool:
                 await pool.acquire(timeout=0)
             assert time.monotonic() - start < 5.0
 
+            pool.release(client_id)
+        finally:
+            pool.close()
+
+    async def test_pool_exhaustion_raises_glide_timeout_error(self):
+        config = _get_pool_client_config(False)
+        pool = await AsyncClientPool.create(config, PoolConfig(max_size=1, min_idle=1))
+        await _wait_for_pool_ready(pool, 1)
+        try:
+            client_id = await pool.acquire()
+            with pytest.raises(GlideTimeoutError, match="Pool exhausted"):
+                await pool.acquire(timeout=0)
             pool.release(client_id)
         finally:
             pool.close()

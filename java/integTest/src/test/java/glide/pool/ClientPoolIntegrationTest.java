@@ -688,10 +688,10 @@ public class ClientPoolIntegrationTest {
             pool.acquire(Duration.ofMillis(500)).get(2, TimeUnit.SECONDS);
             fail("Should have thrown TimeoutException");
         } catch (java.util.concurrent.ExecutionException e) {
-            assertTrue(
-                    e.getCause() instanceof java.util.concurrent.TimeoutException
-                            || e.getCause().getMessage().contains("exhausted"),
-                    "Expected timeout, got: " + e.getCause());
+            assertInstanceOf(glide.api.models.exceptions.TimeoutException.class, e.getCause());
+            Throwable cause = e.getCause().getCause();
+            assertInstanceOf(java.util.concurrent.TimeoutException.class, cause);
+            assertEquals(cause.toString(), e.getCause().getMessage());
         }
 
         held.close();
