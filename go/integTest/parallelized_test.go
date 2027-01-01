@@ -24,12 +24,11 @@ func (suite *GlideTestSuite) TestParallelizedSetWithGC() {
 	})
 }
 
-// churnSink keeps the churn allocations reachable for a while, so the GC keeps running and freed memory is reused.
-var churnSink [1 << 16][]byte
-
 // churnAllocations fills small new allocations with 'X' until stop is closed, so memory a GC cycle frees is overwritten
-// right away.
+// right away. Its own sink keeps the latest allocations reachable for a while, so the GC keeps running and freed memory
+// is reused.
 func churnAllocations(seed int, stop <-chan struct{}) {
+	sink := make([][]byte, 1<<13)
 	for i := seed; ; i += 7 {
 		select {
 		case <-stop:
@@ -40,7 +39,7 @@ func churnAllocations(seed int, stop <-chan struct{}) {
 		for j := range b {
 			b[j] = 'X'
 		}
-		churnSink[i&(len(churnSink)-1)] = b
+		sink[i&(len(sink)-1)] = b
 	}
 }
 
