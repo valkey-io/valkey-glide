@@ -30,9 +30,14 @@ import weakref
 from dataclasses import dataclass
 from typing import Optional
 
-from glide_shared.config import BaseClientConfiguration
+from glide_shared.config import BaseClientConfiguration, _is_async_callable
 from glide_shared.connection_request import _create_sync_connection_request
-from glide_shared.exceptions import ClosingError
+from glide_shared.exceptions import ClosingError, ConfigurationError
+from glide_shared.ffi_helpers import (
+    _is_credential_provider_executing,
+    create_credential_provider_callback,
+    pool_exhausted_error,
+)
 
 from ._ffi_instance import _SYNC_FFI
 from .glide_client import BaseClient, GlideClient
@@ -61,7 +66,11 @@ class PoolConfig:
     """Request timeout for commands (ms)."""
 
     acquire_timeout_s: float = 5.0
-    """Maximum time to wait when pool is exhausted (seconds)."""
+    """Maximum time to wait when pool is exhausted (seconds).
+    After a client create fails, the pool waits 100 ms, doubling up to 2 s
+    while creates keep failing, before it tries another create. An acquire with a
+    shorter timeout than that wait can time out before the pool tries again,
+    even when the cause has cleared."""
 
     abandon_timeout_ms: int = 300_000
     """Maximum inactivity time for a borrowed client before the pool reclaims it (ms).
@@ -79,6 +88,11 @@ class ClientPool:
     - acquire-with-timeout retry loop (exponential backoff)
     - One GlideClient wrapper per borrow, failing once that borrow ends
     - Zero-overhead borrow() context manager
+
+    A custom credential provider must be a plain callable that returns
+    credentials. Only ``async def`` providers are rejected at construction. A
+    callable that returns an awaitable passes that check but fails on every
+    fetch, so the pool then fails to create clients.
     """
 
     __slots__ = (
@@ -92,6 +106,8 @@ class ClientPool:
         "_pool_id",
         "_cache_lock",
         "_create_pid",
+        "_credential_owner",
+        "__weakref__",  # the credential owner refers to the pool weakly
     )
 
     @classmethod
@@ -131,13 +147,14 @@ class ClientPool:
         client_config: BaseClientConfiguration,
         pool_config: Optional[PoolConfig] = None,
     ):
-        # Custom providers are direct-client-only; pools may use the default AWS chain.
+        # A custom provider is shared by every pooled client. The sync client
+        # cannot run an async provider.
         credentials = getattr(client_config, "credentials", None)
         iam_config = getattr(credentials, "iam_config", None)
-        if iam_config is not None and iam_config.credential_provider is not None:
-            raise ValueError(
-                "Pool clients cannot use a custom IAM credentials provider. "
-                "Configure IAM without a credential_provider to use the default AWS credential chain."
+        credential_provider = getattr(iam_config, "credential_provider", None)
+        if credential_provider is not None and _is_async_callable(credential_provider):
+            raise ConfigurationError(
+                "The sync client pool does not support async credential providers; use the async client pool"
             )
 
         if client_config.address_resolver is not None:
@@ -181,17 +198,36 @@ class ClientPool:
         # Create the Rust pool via FFI (SyncClient type)
         client_type = self._ffi.new("ClientType*")
         client_type._type = 1  # Sync = 1 (from ClientTypeEnum)
-        pool_id = self._lib.glide_pool_create(
-            self._pool_config.max_size,
-            self._pool_config.min_idle,
-            self._pool_config.idle_timeout_ms,
-            self._pool_config.request_timeout_ms,
-            self._pool_config.abandon_timeout_ms,
-            self._conn_req_bytes,
-            len(self._conn_req_bytes),
-            client_type,
+        # The owner is held strongly here and closed after glide_pool_destroy,
+        # so no pooled client can call a closed provider.
+        credential_callback, self._credential_owner = (
+            create_credential_provider_callback(
+                self._ffi,
+                credential_provider,
+                allow_async=False,
+                provider_owner=self,
+            )
         )
+        try:
+            # With a NULL provider this is glide_pool_create.
+            pool_id = self._lib.glide_pool_create_with_credential_provider(
+                self._pool_config.max_size,
+                self._pool_config.min_idle,
+                self._pool_config.idle_timeout_ms,
+                self._pool_config.request_timeout_ms,
+                self._pool_config.abandon_timeout_ms,
+                self._conn_req_bytes,
+                len(self._conn_req_bytes),
+                client_type,
+                credential_callback,
+                self._credential_owner.callback_id if self._credential_owner else 0,
+            )
+        except BaseException:
+            self._close_credential_owner()
+            raise
 
+        if pool_id < 0:
+            self._close_credential_owner()
         if pool_id == -1:
             raise ValueError("Invalid pool configuration")
         if pool_id < 0:
@@ -199,6 +235,12 @@ class ClientPool:
 
         self._pool_id = pool_id
         self._create_pid = os.getpid()
+
+    def _close_credential_owner(self) -> None:
+        owner = self._credential_owner
+        self._credential_owner = None
+        if owner is not None:
+            owner.close()
 
     def _check_same_process(self) -> None:
         if self._create_pid != os.getpid():
@@ -227,7 +269,10 @@ class ClientPool:
             borrow gets a new one, even of the same connection.
 
         Raises:
-            TimeoutError: If no client available within timeout.
+            TimeoutError: If no client available within timeout. When the
+                credential provider raised on its last call, that exception
+                is the cause, unless the pool already has all its clients and
+                either every one is borrowed or no provider call is running.
             RuntimeError: If pool is closed or invalid.
             ClosingError: If the pool was created before a fork().
         """
@@ -247,6 +292,10 @@ class ClientPool:
         if client_id == -2:
             raise RuntimeError("Invalid pool_id — pool was destroyed")
 
+        owner = self._credential_owner
+        cause = owner.last_error if owner is not None else None
+        if cause is not None:
+            raise pool_exhausted_error(timeout, self, owner, cause)
         raise TimeoutError(
             f"Pool exhausted: could not acquire client within {timeout}s"
         )
@@ -357,6 +406,10 @@ class ClientPool:
 
     def close(self) -> None:
         """Destroy the pool. All idle clients are closed."""
+        if _is_credential_provider_executing(self):
+            raise RuntimeError(
+                "Cannot close a pool from its own credential provider callback"
+            )
         if not self._closed:
             self._closed = True
             with self._cache_lock:
@@ -365,6 +418,8 @@ class ClientPool:
                         client._is_closed = True
                 self._client_cache.clear()
             self._lib.glide_pool_destroy(self._pool_id)
+            # Pool threads may call the provider until destroy returns.
+            self._close_credential_owner()
 
     def __enter__(self):
         return self

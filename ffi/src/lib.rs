@@ -966,8 +966,9 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 ) -> u8;
 
 /// Nullable custom AWS credential-provider callback accepted by
-/// [`create_client_with_credential_provider`], [`create_client_from_json`], and
-/// [`create_client_from_uri`]. Pass `None`/`NULL` to use the default AWS credential chain.
+/// [`create_client_with_credential_provider`], [`create_client_from_json`],
+/// [`create_client_from_uri`], and [`glide_pool_create_with_credential_provider`]. Pass
+/// `None`/`NULL` to use the default AWS credential chain.
 ///
 /// The Rust core invokes the callback whenever it needs fresh credentials to generate an IAM
 /// token, possibly many times while the client is active. All string outputs must be UTF-8. The
@@ -980,6 +981,8 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 /// blocking worker after the request fails or the client closes. While that invocation is still
 /// running, this provider rejects new logical fetches immediately instead of invoking or queueing
 /// another callback; callback admission resumes only after the timed-out invocation returns.
+/// A pool also counts the calls of its provider across all its clients: while `max_size` of them
+/// have not returned, every client of the pool rejects new fetches the same way.
 /// Providers must return promptly or cooperate with their own cancellation mechanism. Client close
 /// does not wait for such workers, and they no longer remain owned by the closed client's runtime.
 ///
@@ -995,7 +998,8 @@ type NonNullCredentialProviderCallback = unsafe extern "C-unwind" fn(
 /// All other status values are invalid.
 ///
 /// # Parameters
-/// * `client_id` - The client identifier passed to the client creation function.
+/// * `client_id` - The client identifier passed to the client creation function. Every client of
+///   a pool passes the pool's `credential_provider_id` instead.
 /// * `access_key_id_buf` - Buffer to write the AWS Access Key ID into.
 /// * `access_key_id_buf_len` - Capacity of `access_key_id_buf`.
 /// * `access_key_id_len` - Output: actual or required byte length of the AWS Access Key ID.
@@ -1057,14 +1061,24 @@ struct CredentialCallbackResult {
     expires_at_millis: i64,
 }
 
+/// A client's custom credential provider: the callback and, for a pooled client, one permit per
+/// call of the pool's provider that has not returned, shared by every client of the pool. A
+/// timed-out call keeps its permit until it returns, so a provider that never returns holds at
+/// most `max_size` blocked workers for the pool.
+pub(crate) type ClientCredentialProvider = (
+    NonNullCredentialProviderCallback,
+    Option<Arc<tokio::sync::Semaphore>>,
+);
+
 /// Wraps a C `CredentialProviderCallback` function pointer as a `glide_core::iam::CredentialsProvider`.
 struct FFICredentialsProvider {
     callback: NonNullCredentialProviderCallback,
     client_id: usize,
     invocation_in_progress: Arc<AtomicBool>,
+    shared_calls: Option<Arc<tokio::sync::Semaphore>>,
 }
 // SAFETY: The callback is a C function pointer safe to share across threads. The only mutable
-// provider state is synchronized through `invocation_in_progress`.
+// provider state is synchronized through `invocation_in_progress` and `shared_calls`.
 unsafe impl Send for FFICredentialsProvider {}
 unsafe impl Sync for FFICredentialsProvider {}
 
@@ -1287,6 +1301,14 @@ impl FFICredentialsProvider {
         // invoke the foreign callback a second time without interacting with this gate.
         let _invocation_guard =
             CredentialProviderInvocationGuard(Arc::clone(&self.invocation_in_progress));
+        let _shared_call_permit = match &self.shared_calls {
+            Some(calls) => Some(Arc::clone(calls).try_acquire_owned().map_err(|_| {
+                Self::credentials_error(
+                    "Too many calls of the pool's credential provider are still running",
+                )
+            })?),
+            None => None,
+        };
 
         let mut access_key_id_buf =
             Self::allocate_buffer(INITIAL_CREDENTIAL_BUFFER_SIZE, "access_key_id")?;
@@ -1553,6 +1575,7 @@ mod tests_ffi_credentials_provider {
             callback,
             client_id: 42,
             invocation_in_progress: Arc::new(AtomicBool::new(false)),
+            shared_calls: None,
         }
     }
 
@@ -3146,7 +3169,7 @@ fn create_client_internal(
     client_type: ClientType,
     pubsub_callback: PubSubCallback,
     address_resolver: AddressResolverCallback,
-    credential_provider: Option<NonNullCredentialProviderCallback>,
+    credential_provider: Option<ClientCredentialProvider>,
     client_id: usize,
     pipe_client_id: u64,
 ) -> Result<*const ClientAdapter, CreateClientError> {
@@ -3244,11 +3267,12 @@ fn create_client_internal(
             }));
         }
 
-        if let Some(callback) = credential_provider {
+        if let Some((callback, shared_calls)) = credential_provider {
             let provider = FFICredentialsProvider {
                 callback,
                 client_id,
                 invocation_in_progress: Arc::new(AtomicBool::new(false)),
+                shared_calls,
             };
             connection_request
                 .authentication_info
@@ -3379,7 +3403,7 @@ unsafe fn create_client_response(
         client_type.clone(),
         pubsub_callback,
         address_resolver,
-        credential_provider,
+        credential_provider.map(|callback| (callback, None)),
         client_id,
         client_id as u64,
     ))
@@ -4165,7 +4189,7 @@ pub unsafe extern "C-unwind" fn create_client_from_uri(
                 client_type.clone(),
                 pubsub_callback,
                 None,
-                credential_provider,
+                credential_provider.map(|callback| (callback, None)),
                 client_id,
                 0, // URI clients never use the async pipe.
             )

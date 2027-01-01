@@ -3,8 +3,8 @@
 """
 Async client-instance pool — FFI-based, backed by shared Rust pool.
 
-Same architecture as Python sync, Go, and Java pools. Uses the unified
-glide_pool_create with AsyncClient type. Responses route through the
+Same architecture as Python sync, Go, and Java pools. Uses
+glide_pool_create_with_credential_provider with AsyncClient type. Responses route through the
 shared async pipe (same as normal GlideClient.create() clients).
 """
 
@@ -22,9 +22,15 @@ import sniffio
 from glide_shared.config import (
     BaseClientConfiguration,
     GlideClusterClientConfiguration,
+    _is_async_callable,
 )
 from glide_shared.connection_request import _create_async_connection_request
-from glide_shared.exceptions import ClosingError
+from glide_shared.exceptions import ClosingError, ConfigurationError
+from glide_shared.ffi_helpers import (
+    _is_credential_provider_executing,
+    create_credential_provider_callback,
+    pool_exhausted_error,
+)
 
 from .glide_client import (
     _ASYNC_FFI,
@@ -51,6 +57,11 @@ class PoolConfig:
     idle_timeout_ms: int = 300_000
     request_timeout_ms: int = 5_000
     acquire_timeout_s: float = 5.0
+    """Maximum time to wait when pool is exhausted (seconds).
+    After a client create fails, the pool waits 100 ms, doubling up to 2 s
+    while creates keep failing, before it tries another create. An acquire with a
+    shorter timeout than that wait can time out before the pool tries again,
+    even when the cause has cleared."""
     abandon_timeout_ms: int = 300_000
     """Maximum inactivity time for a borrowed client before the pool reclaims it (ms).
     The timer resets on every command sent. The abandon monitor skips clients
@@ -60,7 +71,12 @@ class PoolConfig:
 
 
 class AsyncClientPool:
-    """FFI-based async client pool. Same Rust pool as all other languages."""
+    """FFI-based async client pool. Same Rust pool as all other languages.
+
+    An async credential provider runs on the event loop that created the pool,
+    which the pool holds by weak reference. If that loop is closed while the
+    pool is open, every credential refresh fails until the pool is closed.
+    """
 
     __slots__ = (
         "_ffi",
@@ -75,6 +91,8 @@ class AsyncClientPool:
         "_cache_lock",
         "_is_cluster",
         "_create_pid",
+        "_credential_owner",
+        "__weakref__",  # the credential owner refers to the pool weakly
     )
 
     @classmethod
@@ -115,14 +133,10 @@ class AsyncClientPool:
         client_config: BaseClientConfiguration,
         pool_config: Optional[PoolConfig] = None,
     ):
-        # Custom providers are direct-client-only; pools may use the default AWS chain.
+        # A custom provider is shared by every pooled client.
         credentials = getattr(client_config, "credentials", None)
         iam_config = getattr(credentials, "iam_config", None)
-        if iam_config is not None and iam_config.credential_provider is not None:
-            raise ValueError(
-                "Pool clients cannot use a custom IAM credentials provider. "
-                "Configure IAM without a credential_provider to use the default AWS credential chain."
-            )
+        credential_provider = getattr(iam_config, "credential_provider", None)
 
         if client_config.address_resolver is not None:
             raise ValueError(
@@ -193,21 +207,50 @@ class AsyncClientPool:
         client_type.async_client.failure_callback = self._lib.noop_failure_callback
         client_type.async_client.allow_stack_response = False
 
-        buf = self._ffi.from_buffer(self._conn_req_bytes)
-        pool_id = self._lib.glide_pool_create(
-            self._pool_config.max_size,
-            self._pool_config.min_idle,
-            self._pool_config.idle_timeout_ms,
-            self._pool_config.request_timeout_ms,
-            self._pool_config.abandon_timeout_ms,
-            self._ffi.cast("const uint8_t*", buf),
-            len(self._conn_req_bytes),
-            client_type,
+        # Pool threads call an async provider on the loop (or trio run) that
+        # created the pool, as a direct async client does. The owner is held
+        # here and closed after glide_pool_destroy.
+        event_loop, trio_token = _provider_runtime(credential_provider)
+        credential_callback, self._credential_owner = (
+            create_credential_provider_callback(
+                self._ffi,
+                credential_provider,
+                event_loop=event_loop,
+                trio_token=trio_token,
+                allow_async=True,
+                provider_owner=self,
+            )
         )
+
+        buf = self._ffi.from_buffer(self._conn_req_bytes)
+        try:
+            # With a NULL provider this is glide_pool_create.
+            pool_id = self._lib.glide_pool_create_with_credential_provider(
+                self._pool_config.max_size,
+                self._pool_config.min_idle,
+                self._pool_config.idle_timeout_ms,
+                self._pool_config.request_timeout_ms,
+                self._pool_config.abandon_timeout_ms,
+                self._ffi.cast("const uint8_t*", buf),
+                len(self._conn_req_bytes),
+                client_type,
+                credential_callback,
+                self._credential_owner.callback_id if self._credential_owner else 0,
+            )
+        except BaseException:
+            self._close_credential_owner()
+            raise
         if pool_id < 0:
+            self._close_credential_owner()
             raise RuntimeError(f"Failed to create pool: error code {pool_id}")
         self._pool_id = pool_id
         self._create_pid = os.getpid()
+
+    def _close_credential_owner(self) -> None:
+        owner = self._credential_owner
+        self._credential_owner = None
+        if owner is not None:
+            owner.close()
 
     def _check_same_process(self) -> None:
         if self._create_pid != os.getpid():
@@ -225,6 +268,14 @@ class AsyncClientPool:
         glide_pool_acquire_blocking to avoid blocking thread pool threads.
         Blocking threads prevents the event loop from draining the async pipe,
         which deadlocks the pool's release state reset.
+
+        Raises:
+            TimeoutError: If no client available within timeout. When the
+                credential provider raised on its last call, that exception
+                is the cause, unless the pool already has all its clients and
+                either every one is borrowed or no provider call is running.
+            RuntimeError: If pool is closed or invalid.
+            ClosingError: If the pool was created before a fork().
         """
         self._check_same_process()
         if self._closed:
@@ -247,6 +298,10 @@ class AsyncClientPool:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
+                owner = self._credential_owner
+                cause = owner.last_error if owner is not None else None
+                if cause is not None:
+                    raise pool_exhausted_error(timeout, self, owner, cause)
                 raise TimeoutError(
                     f"Pool exhausted: could not acquire client within {timeout}s"
                 )
@@ -367,6 +422,10 @@ class AsyncClientPool:
         return self.metrics()["total"]
 
     def close(self):
+        if _is_credential_provider_executing(self):
+            raise RuntimeError(
+                "Cannot close a pool from its own credential provider callback"
+            )
         if not self._closed:
             self._closed = True
             with self._cache_lock:
@@ -374,6 +433,8 @@ class AsyncClientPool:
                     _detach(client)
                 self._client_cache.clear()
             self._lib.glide_pool_destroy(self._pool_id)
+            # Pool threads may call the provider until destroy returns.
+            self._close_credential_owner()
 
     async def aclose(self):
         self.close()
@@ -390,6 +451,34 @@ class AsyncClientPool:
         # can race with active callbacks from the Rust side, causing segfaults.
         # Users must call close() explicitly or use async context manager.
         pass
+
+
+def _provider_runtime(credential_provider):
+    """The asyncio loop or trio token an async provider runs on, as ``(loop, token)``.
+
+    Same capture as ``BaseClient.create``. A pool built outside any running
+    loop cannot run an async provider, so that is rejected here instead of
+    failing on the first credential fetch.
+    """
+    if credential_provider is None:
+        return None, None
+    try:
+        is_asyncio = sniffio.current_async_library() == "asyncio"
+    except sniffio.AsyncLibraryNotFoundError:
+        is_asyncio = True
+    try:
+        if is_asyncio:
+            return asyncio.get_running_loop(), None
+        import trio
+
+        return None, trio.lowlevel.current_trio_token()
+    except RuntimeError:
+        if _is_async_callable(credential_provider):
+            raise ConfigurationError(
+                "An async credential provider needs a running event loop; "
+                "create the pool from async code"
+            ) from None
+        return None, None
 
 
 def _detach(client: BaseClient) -> None:

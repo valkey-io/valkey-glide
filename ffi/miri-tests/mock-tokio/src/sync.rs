@@ -7,3 +7,4 @@ pub mod mpsc {
 pub use mpsc::*;
 
 pub use tokio::sync::Notify;
+pub use tokio::sync::Semaphore;

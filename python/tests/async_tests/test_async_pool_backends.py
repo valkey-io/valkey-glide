@@ -23,6 +23,7 @@ from glide import (
 )
 from glide_shared.exceptions import ClosingError
 
+from tests.async_tests.test_async_pool import _AsyncCountingProvider, _iam_pool_config
 from tests.utils.utils import (
     get_standalone_address,
     require_cluster_addresses,
@@ -250,3 +251,20 @@ def test_borrow_in_later_event_loop_run(request, backend, borrow_in_first_run):
         assert anyio.run(_borrow, backend=backend) == b"PONG"
     finally:
         pools[0].close()
+
+
+@pytest.mark.anyio
+class TestPoolCredentialProviderBackends:
+    """An async provider runs on the loop or trio run that created the pool."""
+
+    async def test_async_provider_serves_a_pool(self, request):
+        provider = _AsyncCountingProvider()
+        config = _iam_pool_config(request, False, provider)
+        pool = await AsyncClientPool.create(config, PoolConfig(max_size=2, min_idle=2))
+        try:
+            with anyio.fail_after(15):
+                async with pool.borrow() as client:
+                    assert await client.ping() is not None
+            assert provider.calls >= 2
+        finally:
+            pool.close()

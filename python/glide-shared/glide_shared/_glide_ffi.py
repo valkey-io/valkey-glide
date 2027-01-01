@@ -540,6 +540,18 @@ class _GlideFFI:
                 size_t connection_request_len,
                 const ClientType* client_type
             );
+            int64_t glide_pool_create_with_credential_provider(
+                uint32_t max_size,
+                uint32_t min_idle,
+                uint64_t idle_timeout_ms,
+                uint64_t request_timeout_ms,
+                uint64_t abandon_timeout_ms,
+                const uint8_t* connection_request_ptr,
+                size_t connection_request_len,
+                const ClientType* client_type,
+                CredentialProviderCallback credential_provider,
+                uintptr_t credential_provider_id
+            );
             int64_t glide_pool_try_acquire(uint64_t pool_id);
             int64_t glide_pool_acquire_blocking(uint64_t pool_id, uint64_t timeout_ms);
             int32_t glide_pool_release(uint64_t pool_id, uint64_t lease_id);

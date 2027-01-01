@@ -9,7 +9,7 @@ import warnings
 import weakref
 from contextlib import contextmanager
 from enum import IntEnum
-from typing import Any, Iterator
+from typing import Any, Iterator, Optional
 
 from glide_shared._glide_ffi import GlideFFI as _GlideFFI_singleton
 
@@ -114,6 +114,15 @@ class _CredentialProviderCallbackOwner:
             self.provider_owner_ref = None
         self._lock = threading.Lock()
         self._closed = False
+        # What the provider raised on its last call, or None once a call
+        # succeeds. A pool names it when an acquire times out. Every exception
+        # in its chain or exception group is kept without its traceback,
+        # whose frames can hold the credentials.
+        self.last_error: Optional[BaseException] = None
+        # One entry per provider call that started after a failed call and
+        # has not returned. list.append and list.pop are atomic, so the
+        # trampoline keeps it without a lock.
+        self.calls_in_flight: list = []
         _credential_provider_owners.register(callback_id, self)
 
     def event_loop(self) -> Any:
@@ -831,17 +840,74 @@ def _get_credential_provider_trampoline(ffi: Any) -> Any:
             owner = _credential_provider_owners.get(int(client_id))
             if owner is None or not owner.is_open():
                 return _CREDENTIAL_CALLBACK_FAILURE
+            # Only a call after a failure can make a pool timeout name the
+            # provider, so calls on a healthy provider skip the count.
+            counted = owner.last_error is not None
+            if counted:
+                owner.calls_in_flight.append(None)
             try:
-                return _invoke_credential_provider_owner(ffi, owner, buffers)
-            except BaseException:
+                status = _invoke_credential_provider_owner(ffi, owner, buffers)
+            except BaseException as error:
+                owner.last_error = _without_tracebacks(error)
                 import logging
 
                 logging.getLogger(__name__).warning("IAM credential provider failed")
                 return _CREDENTIAL_CALLBACK_FAILURE
+            finally:
+                if counted:
+                    owner.calls_in_flight.pop()
+            if status == _CREDENTIAL_CALLBACK_SUCCESS:
+                owner.last_error = None
+            return status
 
         callback = ffi.callback("CredentialProviderCallback", trampoline)
         _credential_provider_trampolines[ffi_id] = (ffi, callback)
         return callback
+
+
+def _without_tracebacks(error: BaseException) -> BaseException:
+    """Clear the traceback of ``error`` and of every exception chained to it
+    or grouped in it."""
+    seen = set()
+    pending = [error]
+    while pending:
+        chained = pending.pop()
+        if id(chained) in seen:
+            continue
+        seen.add(id(chained))
+        chained.__traceback__ = None
+        cause = chained.__cause__
+        if cause is not None:
+            pending.append(cause)
+        context = chained.__context__
+        if context is not None and context is not cause:
+            pending.append(context)
+        members = getattr(chained, "exceptions", None)
+        if isinstance(members, tuple):
+            for member in members:
+                if isinstance(member, BaseException):
+                    pending.append(member)
+    return error
+
+
+def pool_exhausted_error(
+    timeout: float, pool: Any, credential_owner: Any, cause: BaseException
+) -> TimeoutError:
+    """The error a pool raises when no client came free within ``timeout``
+    and its credential provider raised ``cause`` on its last call.
+
+    The message says so and ``cause`` is the cause, unless the pool already
+    has all its clients and either every one is borrowed or no provider call
+    is running.
+    """
+    message = f"Pool exhausted: could not acquire client within {timeout}s"
+    # With every client borrowed, a running call is a token refresh, not a create.
+    count = pool.active_count if credential_owner.calls_in_flight else pool.total_count
+    if count >= pool._pool_config.max_size:
+        return TimeoutError(message)
+    error = TimeoutError(f"{message}; the credential provider failed on its last call")
+    error.__cause__ = cause
+    return error
 
 
 def create_credential_provider_callback(
@@ -883,6 +949,22 @@ def create_credential_provider_callback(
     return _get_credential_provider_trampoline(ffi), callback_owner
 
 
+def _encode_credential_fields(
+    access_key_id: str, secret_access_key: str, session_token: str
+) -> tuple:
+    """Encode the credential fields. The error for one that cannot be encoded
+    names no value: a UnicodeEncodeError would carry the whole field."""
+    try:
+        return (
+            access_key_id.encode(ENCODING),
+            secret_access_key.encode(ENCODING),
+            session_token.encode(ENCODING),
+        )
+    except UnicodeEncodeError:
+        pass
+    raise ValueError("Credential fields must be encodable as UTF-8")
+
+
 def _write_credentials_to_buffers(
     ffi,
     credentials,
@@ -922,15 +1004,11 @@ def _write_credentials_to_buffers(
     ):
         raise ValueError("expires_at_epoch_millis must be a signed 64-bit integer")
 
-    encoded_access_key_id = access_key_id.encode(ENCODING)
-    encoded_secret_access_key = secret_access_key.encode(ENCODING)
-    encoded_session_token = (
-        session_token.encode(ENCODING) if session_token is not None else b""
+    encoded_fields = _encode_credential_fields(
+        access_key_id, secret_access_key, session_token or ""
     )
-    encoded_fields = (
-        encoded_access_key_id,
-        encoded_secret_access_key,
-        encoded_session_token,
+    encoded_access_key_id, encoded_secret_access_key, encoded_session_token = (
+        encoded_fields
     )
     lengths = tuple(len(field) for field in encoded_fields)
 

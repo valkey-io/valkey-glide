@@ -3,6 +3,7 @@
 import asyncio
 import gc
 import os
+import sys
 import threading
 import warnings
 import weakref
@@ -29,6 +30,9 @@ from glide_shared.ffi_helpers import (
     create_credential_provider_callback,
 )
 from glide_sync.monitor_client import MonitorClient as SyncMonitorClient
+
+if sys.version_info < (3, 11):
+    from exceptiongroup import ExceptionGroup
 
 
 def _invoke_callback(callback, client_id, capacities=(64, 64, 64), fill=0xA5):
@@ -184,6 +188,91 @@ class TestCredentialProviderCallback:
         assert secret not in caplog.text
         owner.close()
         assert _invoke_callback(callback, owner.callback_id)[0] == 0
+
+    def test_an_unencodable_key_fails_with_an_error_that_holds_no_key(self):
+        callback, owner = create_credential_provider_callback(
+            GlideFFI.ffi, lambda: AwsCredentials("AKIAEXAMPLE\udcff", "secret")
+        )
+        assert owner is not None
+        assert _invoke_callback(callback, owner.callback_id)[0] == 0
+        assert "AKIAEXAMPLE" not in repr(owner.last_error)
+        assert owner.last_error.__context__ is None
+        owner.close()
+
+    def test_a_failure_keeps_no_traceback_in_its_exception_group(self):
+        def fetch():
+            raise OSError("vault is unreachable")
+
+        def provider():
+            failures = []
+            try:
+                fetch()
+            except OSError as error:
+                failures.append(error)
+            raise ExceptionGroup("credential fetch failed", failures)
+
+        callback, owner = create_credential_provider_callback(GlideFFI.ffi, provider)
+        assert owner is not None
+        assert _invoke_callback(callback, owner.callback_id)[0] == 0
+        assert owner.last_error.exceptions[0].__traceback__ is None
+        owner.close()
+
+    @pytest.mark.parametrize("link", ["cause", "context", "member"])
+    def test_a_failure_chained_to_an_unraised_group_keeps_no_traceback(self, link):
+        failures = []
+
+        def provider():
+            try:
+                raise OSError("vault is unreachable")
+            except OSError as error:
+                failures.append(error)
+            group = ExceptionGroup("credential fetches failed", failures)
+            if link == "cause":
+                raise RuntimeError("no credentials") from group
+            if link == "member":
+                raise ExceptionGroup("no credentials", [group])
+            failure = RuntimeError("no credentials")
+            failure.__context__ = group
+            raise failure
+
+        callback, owner = create_credential_provider_callback(GlideFFI.ffi, provider)
+        assert owner is not None
+        assert _invoke_callback(callback, owner.callback_id)[0] == 0
+        assert failures[0].__traceback__ is None
+        owner.close()
+
+    def test_a_failure_with_a_cause_keeps_no_traceback_in_its_context(self):
+        def provider():
+            try:
+                raise OSError("vault is unreachable")
+            except OSError as error:
+                try:
+                    raise KeyError("no cached credentials")
+                except KeyError:
+                    raise RuntimeError("no credentials") from error
+
+        callback, owner = create_credential_provider_callback(GlideFFI.ffi, provider)
+        assert owner is not None
+        assert _invoke_callback(callback, owner.callback_id)[0] == 0
+        assert owner.last_error.__context__.__traceback__ is None
+        owner.close()
+
+    def test_a_failure_whose_chain_loops_keeps_no_traceback(self):
+        def provider():
+            try:
+                raise OSError("vault is unreachable")
+            except OSError as error:
+                try:
+                    raise RuntimeError("retry failed") from error
+                except RuntimeError:
+                    raise error
+
+        callback, owner = create_credential_provider_callback(GlideFFI.ffi, provider)
+        assert owner is not None
+        assert _invoke_callback(callback, owner.callback_id)[0] == 0
+        assert owner.last_error.__context__.__cause__ is owner.last_error
+        assert owner.last_error.__context__.__traceback__ is None
+        owner.close()
 
     def test_sync_callback_disposes_awaitable_result(self):
         async def result():

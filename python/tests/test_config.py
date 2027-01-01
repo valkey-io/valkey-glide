@@ -67,7 +67,7 @@ def test_connection_request_lib_name(
 # the underlying Rust pool. They must route it through the same helpers the
 # direct clients use, so pooled clients report the same lib-name (default,
 # user-configured, and with client_info_tag appended). These are unit tests: the
-# native glide_pool_create call is stubbed so only the Python
+# native glide_pool_create_with_credential_provider call is stubbed so only the Python
 # connection-request-building path runs — no server required. End-to-end
 # coverage lives in the pool integration suites (test_async_pool.py /
 # test_sync_pool.py).
@@ -92,7 +92,7 @@ class _FakeLib:
     noop_success_callback = object()
     noop_failure_callback = object()
 
-    def glide_pool_create(self, *_args, **_kwargs):
+    def glide_pool_create_with_credential_provider(self, *_args, **_kwargs):
         return 1  # positive id => "pool created"; no real pool is started
 
     def init_async_pipe(self, *_args, **_kwargs):
