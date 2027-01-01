@@ -3566,15 +3566,13 @@ mod standalone_client_tests {
     /// A reply to `SELECT` or `CLIENT SETNAME` for a state that clears is retried: creation
     /// succeeds on the second connection.
     #[rstest]
+    #[case::select_loading("SELECT", "LOADING Valkey is loading the dataset in memory")]
+    #[case::setname_max_clients("CLIENT", "ERR max number of clients reached")]
     #[serial_test::parallel]
     #[timeout(SHORT_STANDALONE_TEST_TIMEOUT)]
     fn test_client_creation_retries_transient_setup_replies(
-        #[values("SELECT", "CLIENT")] command: &str,
-        #[values(
-            "LOADING Valkey is loading the dataset in memory",
-            "ERR max number of clients reached"
-        )]
-        reply: &str,
+        #[case] command: &str,
+        #[case] reply: &str,
     ) {
         let server = ServerMock::new_with_command_scripts_accepting_reconnects(
             create_primary_responses(),
