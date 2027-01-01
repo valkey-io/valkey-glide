@@ -1581,6 +1581,40 @@ describe("GlideClusterClient", () => {
     );
 
     it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
+        "cluster transaction SELECT switches every node_%p",
+        async (protocol) => {
+            if (cluster.checkIfServerVersionLessThan("9.0.0")) return;
+
+            const client = await GlideClusterClient.createClient(
+                getClientConfigurationOption(cluster.getAddresses(), protocol),
+            );
+
+            try {
+                const key = `{${getRandomKey()}}k`;
+                const batch = new ClusterBatch(true);
+                batch.customCommand(["SELECT", "1"]);
+                batch.set(key, "value");
+                batch.get(key);
+
+                const results = await client.exec(batch, true);
+                expect(results).toEqual(["OK", "OK", "value"]);
+
+                const info = (await client.customCommand(["CLIENT", "INFO"], {
+                    route: "allNodes",
+                })) as GlideRecord<string>;
+
+                expect(info.length).toBeGreaterThan(1);
+
+                for (const entry of info) {
+                    expect(entry.value).toMatch(/\bdb=1\b/);
+                }
+            } finally {
+                client.close();
+            }
+        },
+        TIMEOUT,
+    );
+    it.each([ProtocolVersion.RESP2, ProtocolVersion.RESP3])(
         "flushdb flushall dbsize test_%p",
         async (protocol) => {
             const client = await GlideClusterClient.createClient(
