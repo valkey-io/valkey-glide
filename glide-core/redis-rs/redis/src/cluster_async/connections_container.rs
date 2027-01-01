@@ -2,13 +2,15 @@ use crate::cluster_async::ConnectionFuture;
 use crate::cluster_routing::{OtherNodes, Route, ShardAddrs, SlotAddr};
 use crate::cluster_slotmap::{ReadFromReplicaStrategy, SlotMap, SlotMapValue};
 use crate::cluster_topology::TopologyHash;
+use crate::RedisResult;
+use dashmap::mapref::multiple::RefMulti;
 use dashmap::DashMap;
 use futures::FutureExt;
 use glide_telemetry::Telemetry;
 use rand::seq::IteratorRandom;
 use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use tracing::debug;
@@ -310,9 +312,18 @@ impl RefreshConnectionStates {
     }
 }
 
+/// One removal in [`ConnectionsContainer::unconnected_nodes`], whose low 32 bits count the
+/// unconnected slot-map nodes.
+const NODE_REMOVAL: u64 = 1 << 32;
+
 pub(crate) struct ConnectionsContainer<Connection> {
     connection_map: DashMap<String, ClusterNode<Connection>>,
-    pub(crate) slot_map: SlotMap,
+    slot_map: SlotMap,
+    /// The slot-map nodes with no entry in `connection_map` (low 32 bits), and a count of removals
+    /// from `connection_map` (high 32 bits). The node count may be too high while a connection is
+    /// added or removed, never too low, so a fan-out that reads zero knows every node is connected.
+    /// It is recounted whenever the slot map or `connection_map` changes through `&mut self`.
+    unconnected_nodes: AtomicU64,
     pub(crate) read_from_replica_strategy: ReadFromReplicaStrategy,
     topology_hash: TopologyHash,
     pub(crate) refresh_conn_state: RefreshConnectionStates,
@@ -330,6 +341,7 @@ impl<Connection> Default for ConnectionsContainer<Connection> {
         Self {
             connection_map: Default::default(),
             slot_map: Default::default(),
+            unconnected_nodes: AtomicU64::new(0),
             read_from_replica_strategy: ReadFromReplicaStrategy::AlwaysFromPrimary,
             topology_hash: 0,
             refresh_conn_state: Default::default(),
@@ -355,13 +367,55 @@ where
         let count = count_connections!(&connection_map);
         Telemetry::incr_total_connections(count);
 
-        Self {
+        let mut container = Self {
             connection_map,
             slot_map,
+            unconnected_nodes: AtomicU64::new(0),
             read_from_replica_strategy,
             topology_hash,
             refresh_conn_state: Default::default(),
-        }
+        };
+        container.recount_unconnected_nodes();
+        container
+    }
+
+    pub(crate) fn slot_map(&self) -> &SlotMap {
+        &self.slot_map
+    }
+
+    /// See [`SlotMap::update_slot_range`], which adds no node to the slot map.
+    pub(crate) fn update_slot_range(
+        &mut self,
+        slot: u16,
+        shard_addrs: Arc<ShardAddrs>,
+    ) -> RedisResult<()> {
+        self.slot_map.update_slot_range(slot, shard_addrs)
+    }
+
+    /// See [`SlotMap::add_new_primary`].
+    pub(crate) fn add_new_primary(
+        &mut self,
+        slot: u16,
+        node_addr: Arc<String>,
+        ip_addr: Option<IpAddr>,
+    ) -> RedisResult<()> {
+        let result = self.slot_map.add_new_primary(slot, node_addr, ip_addr);
+        self.recount_unconnected_nodes();
+        result
+    }
+
+    fn recount_unconnected_nodes(&mut self) {
+        let unconnected = self
+            .slot_map
+            .nodes_map()
+            .iter()
+            .filter(|node| !self.connection_map.contains_key(node.key().as_str()))
+            .count();
+        *self.unconnected_nodes.get_mut() = unconnected as u64;
+    }
+
+    fn is_slot_map_node(&self, address: &String) -> bool {
+        self.slot_map.nodes_map().contains_key(address)
     }
 
     /// Returns an iterator over the nodes in the `slot_map`, yielding tuples of
@@ -382,6 +436,7 @@ where
     ) {
         let conn_count_before = count_connections!(&self.connection_map);
         self.connection_map.extend(other_connection_map.0);
+        self.recount_unconnected_nodes();
         let conn_count_after = count_connections!(&self.connection_map);
         // Update the number of connections by the difference
         Telemetry::incr_total_connections(conn_count_after.saturating_sub(conn_count_before));
@@ -790,6 +845,27 @@ where
             .flat_map(|addr| self.connection_for_address(&addr))
     }
 
+    /// `targets` applied to the connections of all nodes (only primaries if `primaries_only`),
+    /// or `None` if a slot-map node has no connection, or lost it while `targets` ran. This costs
+    /// two reads of one counter more than the walk itself.
+    pub(crate) fn with_every_node_connected<R>(
+        &self,
+        primaries_only: bool,
+        targets: impl FnOnce(&mut dyn Iterator<Item = ConnectionAndAddress<Connection>>) -> R,
+    ) -> Option<R> {
+        let before = self.unconnected_nodes.load(Ordering::Acquire);
+        if before as u32 != 0 {
+            return None;
+        }
+        let result = if primaries_only {
+            targets(&mut self.all_primary_connections())
+        } else {
+            targets(&mut self.all_node_connections())
+        };
+        // A removal the walk saw was counted before it happened.
+        (self.unconnected_nodes.load(Ordering::Acquire) == before).then_some(result)
+    }
+
     /// The connections of all nodes (only primaries if `primaries_only`), and
     /// the slot-map nodes among them with no connection, which
     /// `all_node_connections` and `all_primary_connections` skip. Each address
@@ -907,15 +983,28 @@ where
             // We are replacing a node. Reduce the counter by the number of connections managed by
             // the old connection
             Telemetry::decr_total_connections(old_conn.connections_count());
+        } else if self.is_slot_map_node(&address) {
+            // Uncounted only after the node is in the map.
+            self.unconnected_nodes.fetch_sub(1, Ordering::AcqRel);
         };
         address
     }
 
     pub(crate) fn remove_node(&self, address: &String) -> Option<ClusterNode<Connection>> {
+        // Counted before the node leaves the map, so a fan-out that finds it missing sees the
+        // count change.
+        let counted = self.is_slot_map_node(address);
+        if counted {
+            self.unconnected_nodes
+                .fetch_add(NODE_REMOVAL + 1, Ordering::AcqRel);
+        }
         if let Some((_key, old_conn)) = self.connection_map.remove(address) {
             Telemetry::decr_total_connections(old_conn.connections_count());
             Some(old_conn)
         } else {
+            if counted {
+                self.unconnected_nodes.fetch_sub(1, Ordering::AcqRel);
+            }
             None
         }
     }
@@ -924,8 +1013,12 @@ where
         self.connection_map.len()
     }
 
-    pub(crate) fn connection_map(&self) -> &DashMap<String, ClusterNode<Connection>> {
-        &self.connection_map
+    /// The connected nodes. Nodes are added and removed only through the methods that keep
+    /// `unconnected_nodes` exact.
+    pub(crate) fn connected_nodes(
+        &self,
+    ) -> impl Iterator<Item = RefMulti<'_, String, ClusterNode<Connection>>> {
+        self.connection_map.iter()
     }
 
     pub(crate) fn get_current_topology_hash(&self) -> TopologyHash {
@@ -1088,14 +1181,12 @@ mod tests {
             create_cluster_node(33, use_management_connections, Some("use-1a".to_string())),
         );
 
-        ConnectionsContainer {
+        ConnectionsContainer::new(
             slot_map,
-            connection_map,
-            read_from_replica_strategy: strategy
-                .unwrap_or(ReadFromReplicaStrategy::AZAffinity("use-1a".to_string())),
-            topology_hash: 0,
-            refresh_conn_state: Default::default(),
-        }
+            ConnectionsMap(connection_map),
+            strategy.unwrap_or(ReadFromReplicaStrategy::AZAffinity("use-1a".to_string())),
+            0,
+        )
     }
 
     fn create_container_with_strategy(
@@ -1147,13 +1238,7 @@ mod tests {
             create_cluster_node(32, use_management_connections, None),
         );
 
-        ConnectionsContainer {
-            slot_map,
-            connection_map,
-            read_from_replica_strategy: strategy,
-            topology_hash: 0,
-            refresh_conn_state: Default::default(),
-        }
+        ConnectionsContainer::new(slot_map, ConnectionsMap(connection_map), strategy, 0)
     }
 
     fn create_container() -> ConnectionsContainer<usize> {
@@ -2127,6 +2212,124 @@ mod tests {
         container.remove_node(&address);
 
         assert!(!container.is_primary(&address));
+    }
+
+    fn node(connection: usize) -> ClusterNode<usize> {
+        create_cluster_node(connection, false, None)
+    }
+
+    #[test]
+    fn every_node_connected_follows_slot_map_node_connections() {
+        type Change = fn(&mut ConnectionsContainer<usize>);
+        let cases: [(&str, Change, bool); 10] = [
+            ("no change", |_| {}, true),
+            (
+                "connection drops",
+                |c| {
+                    c.remove_node(&"replica2-1".into());
+                },
+                false,
+            ),
+            (
+                "connection drops twice, then reconnects",
+                |c| {
+                    c.remove_node(&"primary1".into());
+                    c.remove_node(&"primary1".into());
+                    c.replace_or_add_connection_for_address("primary1", node(1));
+                },
+                true,
+            ),
+            (
+                "connection is replaced, then drops",
+                |c| {
+                    c.replace_or_add_connection_for_address("primary1", node(1));
+                    c.remove_node(&"primary1".into());
+                },
+                false,
+            ),
+            (
+                "node outside the slot map connects",
+                |c| {
+                    c.replace_or_add_connection_for_address("foobar", node(7));
+                },
+                true,
+            ),
+            (
+                "node outside the slot map connects and drops",
+                |c| {
+                    c.replace_or_add_connection_for_address("foobar", node(7));
+                    c.remove_node(&"foobar".into());
+                },
+                true,
+            ),
+            (
+                "refresh brings back a dropped connection",
+                |c| {
+                    c.remove_node(&"primary3".into());
+                    c.extend_connection_map(ConnectionsMap(DashMap::from_iter([(
+                        "primary3".to_owned(),
+                        node(3),
+                    )])));
+                },
+                true,
+            ),
+            (
+                "refresh finds a node it cannot connect to",
+                |c| {
+                    *c = ConnectionsContainer::new(
+                        SlotMap::new(
+                            vec![Slot::new(1, 1000, "primary4".to_owned(), Vec::new())],
+                            HashMap::new(),
+                            ReadFromReplicaStrategy::AlwaysFromPrimary,
+                        ),
+                        ConnectionsMap(DashMap::new()),
+                        ReadFromReplicaStrategy::AlwaysFromPrimary,
+                        0,
+                    )
+                },
+                false,
+            ),
+            (
+                "MOVED to an unconnected node",
+                |c| {
+                    c.add_new_primary(1, Arc::new("primary4".to_owned()), None)
+                        .unwrap();
+                },
+                false,
+            ),
+            (
+                "MOVED to an unconnected node, which then connects",
+                |c| {
+                    c.add_new_primary(1, Arc::new("primary4".to_owned()), None)
+                        .unwrap();
+                    c.replace_or_add_connection_for_address("primary4", node(4));
+                },
+                true,
+            ),
+        ];
+        for (case, change, expected) in cases {
+            let mut container = create_container();
+            change(&mut container);
+            for primaries_only in [false, true] {
+                let connected = container
+                    .with_every_node_connected(primaries_only, |_| ())
+                    .is_some();
+                assert_eq!(
+                    connected, expected,
+                    "{case}, primaries only: {primaries_only}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_node_connected_is_none_when_a_connection_drops_during_the_walk() {
+        let container = create_container();
+        let targets = container.with_every_node_connected(false, |connections| {
+            container.remove_node(&"primary1".into());
+            connections.count()
+        });
+        assert_eq!(targets, None);
     }
 
     #[test]

@@ -151,6 +151,16 @@ fn no_fan_out_connections_error() -> RedisError {
     ))
 }
 
+/// The error for a command that must reach every node of an all-nodes or all-primaries fan-out
+/// while the slot map lists `unconnected` nodes that have no connection.
+pub(crate) fn unconnected_nodes_error(unconnected: &[String]) -> RedisError {
+    RedisError::from((
+        ErrorKind::ConnectionNotFoundForRoute,
+        "No connection to a node the command must reach",
+        unconnected.join(", "),
+    ))
+}
+
 /// `now + timeout`, or about 30 years from now when that overflows, as it does for the
 /// `Duration::MAX` that an unset `connection_timeout` becomes. `tokio::time::timeout` has the same
 /// fallback.
@@ -926,7 +936,7 @@ impl<C: Connect + Clone + Send + 'static> Connections<C> {
             }
         }
         self.refresh_conn_state.clear_refresh_state();
-        for node in self.connection_map().iter() {
+        for node in self.connected_nodes() {
             kill_node(&node);
         }
     }
@@ -1035,7 +1045,7 @@ where
         let ip = host.parse::<IpAddr>().ok()?;
         let conn_lock = self.conn_lock.read();
         conn_lock
-            .slot_map
+            .slot_map()
             .node_address_for_ip_and_port(ip, port)
             .map(|node_address| (*node_address).clone())
     }
@@ -1123,7 +1133,7 @@ where
     pub(crate) async fn slots_of_address(&self, node_address: Arc<String>) -> Vec<u16> {
         self.conn_lock
             .read()
-            .slot_map
+            .slot_map()
             .get_slots_of_node(node_address)
     }
 
@@ -2796,7 +2806,7 @@ where
         {
             let connections_container = inner.conn_lock.read();
 
-            all_nodes_with_slots = connections_container.slot_map.all_node_addresses();
+            all_nodes_with_slots = connections_container.slot_map().all_node_addresses();
 
             connections_container
                 .all_node_connections()
@@ -4021,7 +4031,7 @@ where
         let old_topology_hash = write_guard.get_current_topology_hash();
         let reconnecting =
             std::mem::take(&mut write_guard.refresh_conn_state.refresh_address_in_progress);
-        new_slots.carry_over_ips_from(&write_guard.slot_map);
+        new_slots.carry_over_ips_from(write_guard.slot_map());
         let read_from_replicas =
             inner.get_cluster_param(|params| params.read_from_replicas.clone());
         write_guard.container = ConnectionsContainer::new(
@@ -4036,7 +4046,7 @@ where
         // Since handle_topology_refresh is sync, no other task can benefit from us
         // holding a read lock instead - hence, we continue with the write lock.
         if let Some(sync) = &inner.glide_connection_options.pubsub_synchronizer {
-            sync.handle_topology_refresh(&write_guard.slot_map);
+            sync.handle_topology_refresh(write_guard.slot_map());
         }
 
         log_info_lazy!(
@@ -4084,7 +4094,7 @@ where
             );
             return Ok(());
         }
-        let curr_shard_addrs = inner.conn_lock.read().slot_map.shard_addrs_for_slot(slot);
+        let curr_shard_addrs = inner.conn_lock.read().slot_map().shard_addrs_for_slot(slot);
         // let curr_shard_addrs = connections_container.slot_map.shard_addrs_for_slot(slot);
         // Check if the new primary is part of the current shard and update if required
         if let Some(curr_shard_addrs) = curr_shard_addrs {
@@ -4122,9 +4132,7 @@ where
                         "Scenario 3 (Slot Migration): slot={}, new_primary={} is an existing primary in another shard",
                         slot, new_primary));
                     drop(nodes_iter);
-                    return wlock_conn_container
-                        .slot_map
-                        .update_slot_range(slot, shard_addrs_arc.clone());
+                    return wlock_conn_container.update_slot_range(slot, shard_addrs_arc.clone());
                 } else {
                     // Scenario 4: The MOVED error redirects to `new_primary` which is known as a replica in a shard that doesn’t own `slot`.
                     // Remove the replica from its existing shard and treat it as a new node in a new shard.
@@ -4133,11 +4141,7 @@ where
                         slot, new_primary));
                     shard_addrs_arc.remove_replica(new_primary.clone())?;
                     drop(nodes_iter);
-                    return wlock_conn_container.slot_map.add_new_primary(
-                        slot,
-                        new_primary,
-                        ip_addr,
-                    );
+                    return wlock_conn_container.add_new_primary(slot, new_primary, ip_addr);
                 }
             }
         }
@@ -4147,9 +4151,7 @@ where
         log_info_rate_limited!("moved_error", 10, format!(
             "Scenario 5 (New Node): slot={}, new_primary={} is unknown, adding as new shard primary",
             slot, new_primary));
-        wlock_conn_container
-            .slot_map
-            .add_new_primary(slot, new_primary, None)
+        wlock_conn_container.add_new_primary(slot, new_primary, None)
     }
 
     async fn execute_on_multiple_nodes<'a>(
@@ -4213,7 +4215,8 @@ where
         }
         let partial_results =
             cmd.allow_partial_results() && routing.allows_partial_results(response_policy);
-        let (receivers, requests): (Vec<_>, Vec<_>);
+        let primaries_only = matches!(routing, MultipleNodeRoutingInfo::AllMasters);
+        let channels;
         {
             let connections_container = core.conn_lock.read();
             if connections_container.is_empty() {
@@ -4227,40 +4230,15 @@ where
                 ));
             }
 
-            (receivers, requests) = match routing {
-                // Partial results also report the slot-map nodes that have no
-                // connection, which the default path skips.
-                MultipleNodeRoutingInfo::AllNodes | MultipleNodeRoutingInfo::AllMasters
-                    if partial_results =>
-                {
-                    let primaries_only = matches!(routing, MultipleNodeRoutingInfo::AllMasters);
-                    let (connections, unconnected) =
-                        connections_container.connections_and_unconnected_nodes(primaries_only);
-                    // With no node reachable, fail as the default path does, so
-                    // the request refreshes slots and retries.
-                    if connections.is_empty() {
-                        return OperationResult::Err((
-                            OperationTarget::FanOut,
-                            no_fan_out_connections_error(),
-                        ));
-                    }
-                    into_channels(
-                        connections
-                            .into_iter()
-                            .map(|tuple| Ok((cmd.clone(), by_connection(tuple))))
-                            .chain(unconnected.into_iter().map(Err)),
-                    )
+            channels = match routing {
+                // `None` if a slot-map node has no connection.
+                MultipleNodeRoutingInfo::AllNodes | MultipleNodeRoutingInfo::AllMasters => {
+                    connections_container.with_every_node_connected(primaries_only, |connections| {
+                        into_channels(
+                            connections.map(|tuple| Ok((cmd.clone(), by_connection(tuple)))),
+                        )
+                    })
                 }
-                MultipleNodeRoutingInfo::AllNodes => into_channels(
-                    connections_container
-                        .all_node_connections()
-                        .map(|tuple| Ok((cmd.clone(), by_connection(tuple)))),
-                ),
-                MultipleNodeRoutingInfo::AllMasters => into_channels(
-                    connections_container
-                        .all_primary_connections()
-                        .map(|tuple| Ok((cmd.clone(), by_connection(tuple)))),
-                ),
                 MultipleNodeRoutingInfo::MultiSlot((slots, _)) => {
                     // multi_shard never emits an empty slots vec, so an empty
                     // one here is a caller bug, not a connectivity failure.
@@ -4285,7 +4263,7 @@ where
                     // when a replica answers the part, or by an empty address when no node owns
                     // the slot.
                     let keyed_by_node = ResponsePolicy::keys_replies_by_node(response_policy);
-                    into_channels(slots.iter().map(|(route, indices)| {
+                    Some(into_channels(slots.iter().map(|(route, indices)| {
                         let address = if keyed_by_node {
                             connections_container
                                 .address_for_route(route)
@@ -4306,10 +4284,56 @@ where
                             Arc::new(new_cmd),
                             (address, InternalSingleNodeRouting::SpecificNode(*route)),
                         ))
-                    }))
+                    })))
                 }
             };
         }
+        let (receivers, requests) = match channels {
+            Some(channels) => channels,
+            None => {
+                let (connections, unconnected) = if partial_results {
+                    core.conn_lock
+                        .read()
+                        .connections_and_unconnected_nodes(primaries_only)
+                } else {
+                    let (connections, unconnected) =
+                        Self::fan_out_connections(&core, cmd, primaries_only).await;
+                    // Only a policy that takes the first success can answer without every node.
+                    // Any other command fails before it is sent rather than return a result from
+                    // some of the nodes. With no node connected, it fails below, and is retried.
+                    if !connections.is_empty()
+                        && !unconnected.is_empty()
+                        && !matches!(
+                            response_policy,
+                            Some(ResponsePolicy::OneSucceeded)
+                                | Some(ResponsePolicy::FirstSucceededNonEmptyOrAllEmpty)
+                        )
+                    {
+                        Self::refresh_slots_in_background(&core);
+                        return OperationResult::Err((
+                            OperationTarget::FatalError,
+                            unconnected_nodes_error(&unconnected),
+                        ));
+                    }
+                    (connections, unconnected)
+                };
+                // With no node reachable, fail so the request refreshes slots and retries.
+                if connections.is_empty() {
+                    return OperationResult::Err((
+                        OperationTarget::FanOut,
+                        no_fan_out_connections_error(),
+                    ));
+                }
+                // Each slot-map node with no connection gets an error entry, which partial
+                // results report and a policy that takes the first success skips.
+                into_channels(
+                    connections
+                        .into_iter()
+                        .map(|tuple| Ok((cmd.clone(), by_connection(tuple))))
+                        .chain(unconnected.into_iter().map(Err)),
+                )
+            }
+        };
         // The sub-commands of a multi-slot command have already retried on their own, so the
         // command is not retried again, as a scan is not.
         let target = if matches!(routing, MultipleNodeRoutingInfo::MultiSlot(_)) {
@@ -4332,26 +4356,82 @@ where
         let result = if partial_results {
             let collected = Self::collect_partial_results(receivers, fan_out_deadline).await;
             if matches!(collected, Ok((_, true))) {
-                // The node may have failed over, so ask for a throttled slot
-                // refresh in the background. The command is not retried.
-                let mut connections = core.conn_lock.write();
-                if !connections.closed
-                    && connections
-                        .background_refresh
-                        .as_ref()
-                        .map_or(true, JoinHandle::is_finished)
-                {
-                    connections.background_refresh = Some(Self::spawn_refresh_slots_task(
-                        core.clone(),
-                        &RefreshPolicy::Throttable,
-                    ));
-                }
+                // The command is not retried.
+                Self::refresh_slots_in_background(&core);
             }
             collected.map(|(value, _)| value)
         } else {
             Self::aggregate_results(receivers, routing, response_policy).await
         };
         result.map(Response::Single).map_err(|err| (target, err))
+    }
+
+    /// The connections of all nodes (only primaries if `primaries_only`) that `cmd` goes to, and
+    /// the slot-map nodes among them that have no connection. While every unconnected node is in
+    /// its first reconnect attempt, waits for those attempts and looks again, as single-node
+    /// routing does, so a connection that is coming back does not fail the command.
+    pub(crate) async fn fan_out_connections(
+        core: &Core<C>,
+        cmd: &Cmd,
+        primaries_only: bool,
+    ) -> (Vec<ConnectionAndAddress<ConnectionFuture<C>>>, Vec<String>) {
+        // AUTH only re-authenticates the connections the client has. A node with no connection
+        // authenticates with the stored credentials when it reconnects, so it is left out.
+        let connected_only = cmd
+            .arg_idx(0)
+            .is_some_and(|name| name.eq_ignore_ascii_case(b"AUTH"));
+        loop {
+            let reconnects = {
+                let container = core.conn_lock.read();
+                if let Some(connections) = container
+                    .with_every_node_connected(primaries_only, |connections| connections.collect())
+                {
+                    return (connections, Vec::new());
+                }
+                if connected_only {
+                    let connections = if primaries_only {
+                        container.all_primary_connections().collect()
+                    } else {
+                        container.all_node_connections().collect()
+                    };
+                    return (connections, Vec::new());
+                }
+                let (connections, unconnected) =
+                    container.connections_and_unconnected_nodes(primaries_only);
+                // Register for each notification under the same read guard as the lookup, so
+                // that no refresh-state change can fire a notifier in between.
+                let reconnects: Option<Vec<_>> = unconnected
+                    .iter()
+                    .map(|address| {
+                        container
+                            .notifier_for_address(address)
+                            .map(|notifier| notifier.notified_owned())
+                    })
+                    .collect();
+                match reconnects {
+                    Some(reconnects) if !reconnects.is_empty() => reconnects,
+                    _ => return (connections, unconnected),
+                }
+            };
+            future::join_all(reconnects).await;
+        }
+    }
+
+    /// Asks for a throttled slot refresh in the background, unless one is running or the client
+    /// is closed, because a node that did not answer may have failed over.
+    pub(crate) fn refresh_slots_in_background(core: &Core<C>) {
+        let mut connections = core.conn_lock.write();
+        if !connections.closed
+            && connections
+                .background_refresh
+                .as_ref()
+                .map_or(true, JoinHandle::is_finished)
+        {
+            connections.background_refresh = Some(Self::spawn_refresh_slots_task(
+                core.clone(),
+                &RefreshPolicy::Throttable,
+            ));
+        }
     }
 
     pub(crate) async fn try_cmd_request(
@@ -5998,7 +6078,7 @@ where
 
         // Resolve canonical address using the lookup chain:
         let canonical_addr = if conn_lock
-            .slot_map
+            .slot_map()
             .nodes_map()
             .contains_key(&original_addr_key)
             || conn_lock.connection_for_address(original_addr).is_some()
@@ -6010,7 +6090,7 @@ where
                 // Step 2: IP-based match
                 .and_then(|addr| {
                     conn_lock
-                        .slot_map
+                        .slot_map()
                         .node_address_for_ip(addr.ip())
                         .map(|a| (*a).clone())
                 })
@@ -7288,8 +7368,8 @@ mod circular_moved_address_normalization_tests {
             async { panic!("connection must not be polled") }
                 .boxed()
                 .shared();
-        core.conn_lock.write().connection_map().insert(
-            "connection-only:6379".to_owned(),
+        core.conn_lock.read().replace_or_add_connection_for_address(
+            "connection-only:6379",
             ClusterNode::new(
                 ConnectionDetails {
                     conn,
@@ -9239,6 +9319,83 @@ pub(super) mod refresh_task_resolution_tests {
         assert!(matches!(target, OperationTarget::FanOut), "{target:?}");
     }
 
+    /// Like `core_with_two_connected_primaries`, with no connection to the second primary 6382.
+    fn core_with_unconnected_second_primary() -> Arc<InnerCore<RecordingConnection>> {
+        let core = core_with_slots(
+            vec![
+                Slot::new(0, 8191, "resolved-node:6381".to_owned(), vec![]),
+                Slot::new(8192, 16383, "resolved-node:6382".to_owned(), vec![]),
+            ],
+            ReadFromReplicaStrategy::AlwaysFromPrimary,
+        );
+        complete_refresh(&core, "resolved-node:6381", 6381);
+        core
+    }
+
+    #[tokio::test]
+    async fn all_primaries_cmd_waits_for_a_reconnect_in_progress() {
+        use futures::FutureExt;
+
+        let core = core_with_unconnected_second_primary();
+        insert_in_progress_refresh(&core, "resolved-node:6382", false);
+        let mut command = start_fan_out(&core, Arc::new(crate::cmd("DBSIZE")));
+        assert!(sent_parts(&core).is_empty(), "sent before the reconnect");
+
+        complete_refresh(&core, "resolved-node:6382", 6382);
+        assert!((&mut command).now_or_never().is_none());
+        assert_eq!(sent_parts(&core).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn auth_is_sent_to_the_connected_primaries_only() {
+        use futures::FutureExt;
+
+        // The unconnected primary authenticates with the stored credentials when it reconnects.
+        let core = core_with_unconnected_second_primary();
+        let mut auth = crate::cmd("AUTH");
+        auth.arg("password");
+        let command = start_fan_out(&core, Arc::new(auth));
+        for part in sent_parts(&core) {
+            let _ = part.sender.send(Ok(Response::Single(Value::Okay)));
+        }
+
+        assert!(matches!(
+            command.now_or_never(),
+            Some(Ok(Response::Single(Value::Okay)))
+        ));
+    }
+
+    #[tokio::test]
+    async fn first_success_policies_count_an_unconnected_primary_as_failed() {
+        // SCRIPT KILL needs one primary to succeed. RANDOMKEY must not report an empty database
+        // while a primary that may hold keys is not reached.
+        for (cmd, reply, expected) in [
+            (
+                crate::cmd("SCRIPT").arg("KILL").clone(),
+                Value::Okay,
+                Ok(Value::Okay),
+            ),
+            (
+                crate::cmd("RANDOMKEY"),
+                Value::Nil,
+                Err(ErrorKind::ConnectionNotFoundForRoute),
+            ),
+        ] {
+            let core = core_with_unconnected_second_primary();
+            let command = start_fan_out(&core, Arc::new(cmd));
+            for part in sent_parts(&core) {
+                let _ = part.sender.send(Ok(Response::Single(reply.clone())));
+            }
+
+            let result = match command.await {
+                Ok(Response::Single(value)) => Ok(value),
+                Ok(_) => panic!("expected a single reply"),
+                Err((_, err)) => Err(err.kind()),
+            };
+            assert_eq!(result, expected);
+        }
+    }
+
     #[tokio::test]
     async fn multi_slot_parts_hold_the_command_inflight_slot() {
         // A multi-slot command's parts hold its inflight slot, so the slot is not released while a
@@ -9483,10 +9640,15 @@ pub(super) mod refresh_task_resolution_tests {
         let _guard = gated_test_guard().await;
         let core = core_with_non_idempotent_resolver();
         let address = "resolved-node:6381";
-        core.conn_lock.write().slot_map = SlotMap::new(
-            vec![Slot::new(0, 16383, address.to_owned(), vec![])],
-            HashMap::new(),
+        core.conn_lock.write().container = ConnectionsContainer::new(
+            SlotMap::new(
+                vec![Slot::new(0, 16383, address.to_owned(), vec![])],
+                HashMap::new(),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+            ),
+            ConnectionsMap(DashMap::new()),
             ReadFromReplicaStrategy::AlwaysFromPrimary,
+            0,
         );
         let route = Route::new(0, SlotAddr::Master);
 
@@ -9599,10 +9761,15 @@ pub(super) mod refresh_task_resolution_tests {
         let _guard = gated_test_guard().await;
         let core = core_with_non_idempotent_resolver();
         let address = "resolved-node:6381";
-        core.conn_lock.write().slot_map = SlotMap::new(
-            vec![Slot::new(0, 16383, address.to_owned(), vec![])],
-            HashMap::new(),
+        core.conn_lock.write().container = ConnectionsContainer::new(
+            SlotMap::new(
+                vec![Slot::new(0, 16383, address.to_owned(), vec![])],
+                HashMap::new(),
+                ReadFromReplicaStrategy::AlwaysFromPrimary,
+            ),
+            ConnectionsMap(DashMap::new()),
             ReadFromReplicaStrategy::AlwaysFromPrimary,
+            0,
         );
         let route = Route::new(0, SlotAddr::Master);
 
