@@ -4,8 +4,11 @@ package glide
 
 import (
 	"context"
+	"os"
+	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -548,4 +551,38 @@ func TestSpanCreationSelection_InvalidTraceStateFallsBackToPointer(t *testing.T)
 	source, _, parentSpanPtr := otel.selectSpanParent(context.Background())
 	assert.Equal(t, spanParentPointer, source)
 	assert.Equal(t, fallbackSpanPtr, parentSpanPtr)
+}
+
+// TestGetOtelInstance_Concurrent checks that the first calls to GetOtelInstance can be made concurrently.
+// They run in a child process, because earlier tests in the parent process may already have called it.
+// The data race is only detected when the test runs with -race. Comparing the pointers alone cannot detect
+// a second allocation, because OpenTelemetry is a zero-size type.
+func TestGetOtelInstance_Concurrent(t *testing.T) {
+	const childEnv = "GLIDE_TEST_OTEL_INSTANCE_CHILD"
+	if os.Getenv(childEnv) != "1" {
+		cmd := exec.Command(os.Args[0], "-test.run=^"+t.Name()+"$", "-test.timeout=1m")
+		cmd.Env = append(os.Environ(), childEnv+"=1")
+		output, err := cmd.CombinedOutput()
+		require.NoError(t, err, "child process failed:\n%s", output)
+		return
+	}
+
+	instances := make([]*OpenTelemetry, 10)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range instances {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			instances[i] = GetOtelInstance()
+		}()
+	}
+	close(start)
+	wg.Wait()
+
+	require.NotNil(t, instances[0])
+	for _, instance := range instances[1:] {
+		assert.Same(t, instances[0], instance)
+	}
 }
