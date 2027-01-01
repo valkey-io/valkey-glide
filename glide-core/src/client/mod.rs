@@ -24,6 +24,7 @@ use redis::cache::{
 use redis::cluster_async::ClusterConnection;
 use redis::cluster_routing::{
     MultipleNodeRoutingInfo, ResponsePolicy, Routable, Route, RoutingInfo, SingleNodeRoutingInfo,
+    SlotAddr,
 };
 use redis::cluster_slotmap::ReadFromReplicaStrategy;
 use redis::{
@@ -1993,10 +1994,12 @@ impl Client {
         }
     }
 
-    /// Dispatch for the pool release reset: takes an in-flight slot but skips the
-    /// circuit breaker, which would refuse the reset locally and discard a client
-    /// whose connection is fine, and the tracking and IAM reconcile that serve
-    /// borrower commands.
+    /// Dispatch for the pool release reset and for the `SELECT` that follows a
+    /// cluster batch whose `SELECT` ran on one node (`select_on_every_cluster_node`):
+    /// takes an in-flight slot but skips the circuit breaker, which would refuse the
+    /// command locally (discarding a pooled client whose connection is fine, or
+    /// leaving the other nodes on the old database), and the tracking and IAM
+    /// reconcile that serve caller commands.
     async fn send_reset_command(
         &mut self,
         cmd: &mut Cmd,
@@ -2966,8 +2969,14 @@ impl Client {
             let unpacked =
                 raw_values.and_then(|values| Client::unpack_transaction_values(values, offset));
             if let Ok(Some(values)) = &unpacked {
-                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
+                let db = self
+                    .apply_batch_connection_state_changes(pipeline, values, &db_changes)
                     .await;
+                if let Some(db) = db
+                    && self.is_cluster_mode()
+                {
+                    self.select_on_every_cluster_node(db).await;
+                }
             }
             let result = match unpacked {
                 Ok(Some(values)) => Client::convert_pipeline_values_to_expected_types(
@@ -3060,6 +3069,13 @@ impl Client {
             if !db_changes.is_empty() {
                 self.shared.db_maybe_dirty.store(true, Ordering::Release);
             }
+            // An unrouted cluster `SELECT` or `RESET` already reaches every node; a
+            // routed one reaches only its node, like a transaction's.
+            let db_change_on_one_node = self.is_cluster
+                && (matches!(routing, Some(RoutingInfo::SingleNode(_)))
+                    || db_changes
+                        .iter()
+                        .any(|(idx, _)| pipeline.command_route(*idx).is_some()));
             let client = self.get_or_initialize_client().await?;
 
             let command_count = pipeline.cmd_iter().count();
@@ -3117,8 +3133,14 @@ impl Client {
             )
             .await;
             if let Ok(values) = &raw_values {
-                self.apply_batch_connection_state_changes(pipeline, values, &db_changes)
+                let db = self
+                    .apply_batch_connection_state_changes(pipeline, values, &db_changes)
                     .await;
+                if let Some(db) = db
+                    && db_change_on_one_node
+                {
+                    self.select_on_every_cluster_node(db).await;
+                }
             }
             let result = raw_values.and_then(|values| {
                 Client::convert_pipeline_values_to_expected_types(
@@ -4958,7 +4980,9 @@ impl Client {
     ///
     /// The batch replies are applied by
     /// [`Self::apply_batch_connection_state_changes`], which also tracks the
-    /// connection state cleared by `RESET` and resyncs replica databases.
+    /// connection state cleared by `RESET` and resyncs standalone replica
+    /// databases; a cluster change that ran on one node is sent to every node by
+    /// [`Self::select_on_every_cluster_node`].
     fn batch_db_changes(&self, pipeline: &redis::Pipeline) -> Vec<(usize, u32)> {
         pipeline
             .cmd_iter()
@@ -4991,13 +5015,20 @@ impl Client {
     /// (`unresettable`); an unrecorded `AUTH`, `HELLO` or `CLIENT SETNAME` stays
     /// on it too. For a too-deep reply, redis-rs has already dropped the batch's
     /// other replies.
+    ///
+    /// Returns the database of the batch's last successful `SELECT` or `RESET`,
+    /// unless the batch selected back to the database the client recorded before
+    /// it (`SELECT 1` ... `SELECT 0`) and that last change reached every node the
+    /// batch's other changes did: then no node moved, and it returns `None`.
     async fn apply_batch_connection_state_changes(
         &mut self,
         pipeline: &redis::Pipeline,
         values: &[Value],
         db_changes: &[(usize, u32)],
-    ) {
+    ) -> Option<u32> {
+        let recorded_database = self.current_database();
         let mut last_database = None;
+        let mut last_change = None;
         for (idx, cmd) in pipeline.cmd_iter().enumerate() {
             if !needs_post_hook(name_bytes(&CmdName::of(cmd))) {
                 continue;
@@ -5013,11 +5044,13 @@ impl Client {
                     );
                 }
                 last_database = Some(0);
+                last_change = Some(idx);
             } else if self.is_select_command(cmd)
                 && matches!(reply, Value::Okay)
                 && let Some((_, db)) = db_changes.iter().find(|(change_idx, _)| *change_idx == idx)
             {
                 last_database = Some(*db);
+                last_change = Some(idx);
             } else if self.is_hello_command(cmd) && Self::batch_hello_reply_applied(reply) {
                 if let Err(error) = self.handle_hello_command(cmd).await {
                     log_warn(
@@ -5042,10 +5075,51 @@ impl Client {
                 );
             }
         }
-        // The primary has already executed the batch. Replicas need only its
-        // final database, even when it includes several successful changes.
+        // The primary has already executed the batch. The other nodes need only
+        // its final database, even when it includes several successful changes:
+        // standalone replicas get it here, the other cluster nodes in
+        // `select_on_every_cluster_node` when the change ran on one node.
         if let Some(db) = last_database {
             self.apply_batch_db_change(db).await;
+        }
+        // The last change reached every node the others did when it has no route of
+        // its own (it ran on every node the batch reached), or when all changes name
+        // the same primary or address.
+        let last_route = last_change.and_then(|idx| pipeline.command_route(idx));
+        let changes_ran_together = last_route.is_none_or(|route| {
+            let one_node = match route {
+                SingleNodeRoutingInfo::SpecificNode(route) => route.slot_addr() == SlotAddr::Master,
+                SingleNodeRoutingInfo::ByAddress { .. } => true,
+                _ => false,
+            };
+            one_node
+                && db_changes
+                    .iter()
+                    .all(|(idx, _)| pipeline.command_route(*idx) == Some(route))
+        });
+        last_database.filter(|db| *db != recorded_database || !changes_ran_together)
+    }
+
+    /// A cluster transaction runs on one node, and so does a `SELECT` or `RESET` in
+    /// a batch routed to one node, so it moved only that node's connection. Send
+    /// `SELECT db` to every node, replicas included, the way `select()` does, so the
+    /// batch returns with every connection on the database the client recorded.
+    /// Its post-hook records `db` again.
+    ///
+    /// It is part of the batch the server already ran, so it skips the circuit
+    /// breaker like the pool release reset, but it needs its own in-flight slot and
+    /// has its own request timeout, after the batch's. A failure is logged rather
+    /// than returned: a node whose connection dropped reconnects on the recorded
+    /// database, and one that rejected the `SELECT` or timed out stays on the old
+    /// one.
+    async fn select_on_every_cluster_node(&mut self, db: u32) {
+        let mut select = redis::cmd("SELECT");
+        select.arg(db);
+        if let Err(error) = self.send_reset_command(&mut select, None).await {
+            log_warn(
+                "select_on_every_cluster_node",
+                format!("failed to select database {db} on every node after a batch: {error}"),
+            );
         }
     }
 
@@ -7572,6 +7646,80 @@ mod tests {
             client.batch_db_changes(&pipeline),
             vec![(0, 3), (2, 0), (3, 5)]
         );
+    }
+
+    /// A batch that selects back to the recorded database (`SELECT 1` ... `SELECT 0`)
+    /// moved no node when its last change reached every node the first did, so it
+    /// reports no database change and a cluster batch skips the follow-up `SELECT`
+    /// to every node. When the last change has a route that may name another node,
+    /// it still reports the change.
+    #[rstest::rstest]
+    #[case::unrouted("unrouted", None)]
+    #[case::same_primary("same_primary", None)]
+    #[case::one_routed("one_routed", Some(0))]
+    #[case::routed_then_unrouted("routed_then_unrouted", None)]
+    #[case::random_routes("random_routes", Some(0))]
+    #[case::same_address("same_address", None)]
+    #[case::same_replica("same_replica", Some(0))]
+    fn batch_that_selects_back_reports_no_database_change(
+        #[case] routes: &str,
+        #[case] expected: Option<u32>,
+    ) {
+        use redis::Value;
+        use redis::cluster_routing::{Route, SingleNodeRoutingInfo, SlotAddr};
+
+        let primary = SingleNodeRoutingInfo::SpecificNode(Route::new(5, SlotAddr::Master));
+        let (first_route, last_route) = match routes {
+            "unrouted" => (None, None),
+            "same_primary" => (Some(primary.clone()), Some(primary)),
+            "one_routed" => (None, Some(primary)),
+            "routed_then_unrouted" => (Some(primary), None),
+            "random_routes" => (
+                Some(SingleNodeRoutingInfo::Random),
+                Some(SingleNodeRoutingInfo::Random),
+            ),
+            "same_address" => {
+                let address = SingleNodeRoutingInfo::ByAddress {
+                    host: "127.0.0.1".to_string(),
+                    port: 6379,
+                };
+                (Some(address.clone()), Some(address))
+            }
+            "same_replica" => {
+                let replica =
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(5, SlotAddr::ReplicaRequired));
+                (Some(replica.clone()), Some(replica))
+            }
+            other => unreachable!("unknown case {other}"),
+        };
+        let mut client = create_test_client(); // recorded on db 0, lazy (no network)
+        let rt = borrow_test_runtime();
+        fn add_select(
+            pipeline: &mut redis::Pipeline,
+            db: u32,
+            route: Option<SingleNodeRoutingInfo>,
+        ) {
+            let mut select = redis::cmd("SELECT");
+            select.arg(db);
+            match route {
+                Some(route) => pipeline.add_command_with_route(select, route),
+                None => pipeline.add_command(select),
+            };
+        }
+        let mut pipeline = redis::pipe();
+        add_select(&mut pipeline, 1, first_route);
+        pipeline.cmd("SET").arg("k").arg("v");
+        add_select(&mut pipeline, 0, last_route);
+        let db_changes = client.batch_db_changes(&pipeline);
+        let values = [Value::Okay, Value::Okay, Value::Okay];
+
+        let changed = rt.block_on(client.apply_batch_connection_state_changes(
+            &pipeline,
+            &values,
+            &db_changes,
+        ));
+
+        assert_eq!(changed, expected);
     }
 
     #[test]
