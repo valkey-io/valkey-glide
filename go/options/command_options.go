@@ -185,6 +185,9 @@ type Expiry struct {
 	Type      constants.ExpiryType
 	Duration  uint64
 	Timestamp time.Time
+	// fractionalDuration is set by NewExpiryIn to a duration that is not whole milliseconds. Duration truncates it (to 0
+	// below 1 ms), so ToArgs sends this instead, with its fraction.
+	fractionalDuration time.Duration
 }
 
 // isExpiryTypeSeconds checks if the expiry type should be in seconds
@@ -192,7 +195,8 @@ func isExpiryTypeSeconds(duration time.Duration) bool {
 	return duration%time.Second == 0
 }
 
-// NewExpiryIn creates a new Expiry with a duration from now
+// NewExpiryIn creates a new Expiry with a duration from now. Whole seconds are sent as EX and whole milliseconds as PX.
+// Any other duration is sent as PX with its fraction ("PX 0.5"), which the server rejects.
 func NewExpiryIn(duration time.Duration) *Expiry {
 	dur := int(duration.Milliseconds())
 	expiryType := constants.Milliseconds
@@ -200,10 +204,14 @@ func NewExpiryIn(duration time.Duration) *Expiry {
 		expiryType = constants.Seconds
 		dur = int(duration.Seconds())
 	}
-	return &Expiry{
+	expiry := &Expiry{
 		Type:     expiryType,
 		Duration: uint64(dur),
 	}
+	if duration%time.Millisecond != 0 {
+		expiry.fractionalDuration = duration
+	}
+	return expiry
 }
 
 // NewExpiryAt creates a new Expiry with a specific timestamp
@@ -242,7 +250,12 @@ func (ex *Expiry) SetType(expiryType constants.ExpiryType) *Expiry {
 // Callers are responsible for rejecting expiry types that their command does not support.
 func (ex *Expiry) ToArgs() ([]string, error) {
 	switch ex.Type {
-	case constants.Seconds, constants.Milliseconds, constants.UnixSeconds, constants.UnixMilliseconds:
+	case constants.Milliseconds:
+		if ex.fractionalDuration != 0 {
+			return []string{string(ex.Type), utils.DurationToMillisecondsString(ex.fractionalDuration)}, nil
+		}
+		fallthrough
+	case constants.Seconds, constants.UnixSeconds, constants.UnixMilliseconds:
 		return []string{string(ex.Type), strconv.FormatUint(ex.GetTime(), 10)}, nil
 	case constants.KeepExisting, constants.Persist:
 		return []string{string(ex.Type)}, nil

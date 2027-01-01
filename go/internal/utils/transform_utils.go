@@ -36,6 +36,15 @@ func DurationToSecondsString(d time.Duration) string {
 	return FloatToString(d.Seconds())
 }
 
+// DurationToMillisecondsString formats d as milliseconds the way DurationToSecondsString formats seconds: whole
+// milliseconds become an integer, and any other duration keeps its fraction ("0.5"), which the server rejects.
+func DurationToMillisecondsString(d time.Duration) string {
+	if d%time.Millisecond == 0 {
+		return IntToString(int64(d / time.Millisecond))
+	}
+	return FloatToString(float64(d) / float64(time.Millisecond))
+}
+
 // ConvertMapToKeyValueStringArray converts a map of string keys and values to a slice of the initial key followed by the
 // key-value pairs.
 func ConvertMapToKeyValueStringArray(key string, args map[string]string) []string {

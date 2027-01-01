@@ -1021,7 +1021,7 @@ func (b *BaseBatch[T]) HGetDel(key string, fields []string) *T {
 // Field expirations will only be cleared by commands that delete or overwrite the contents of the hash fields, including HDEL
 // and HSET commands. This means that all the operations that conceptually alter the value stored at a hash key's field without
 // replacing it with a new one will leave the TTL untouched.
-// You can clear the TTL of a specific field by specifying 0 for the `seconds` argument.
+// A duration of 0 deletes the fields. To clear a field's TTL instead, use HPersist.
 //
 // Note:
 //
@@ -1036,7 +1036,7 @@ func (b *BaseBatch[T]) HGetDel(key string, fields []string) *T {
 // Parameters:
 //
 //	key        - The key of the hash.
-//	expireTime - The expiration time as a duration.
+//	expireTime - The expiration time as a duration. Must be whole seconds; use HPExpire for sub-second precision.
 //	fields     - The fields to set expiration for.
 //	options    - Optional arguments for the command, see [options.HExpireOptions].
 //
@@ -1103,7 +1103,7 @@ func (b *BaseBatch[T]) HExpireAt(key string, expireTime time.Time, fields []stri
 // Parameters:
 //
 //	key        - The key of the hash.
-//	expireTime - The expiration time as a duration.
+//	expireTime - The expiration time as a duration. Must be whole milliseconds.
 //	fields     - The fields to set expiration for.
 //	options    - Optional arguments for the command, see [options.HExpireOptions].
 //
@@ -2689,7 +2689,7 @@ func (b *BaseBatch[T]) ExpireAtWithOptions(
 // Parameters:
 //
 //	key - The key to set timeout on it.
-//	expireTime - Duration for the key to expire.
+//	expireTime - Duration for the key to expire. Must be whole milliseconds.
 //
 // Command Response:
 //
@@ -2698,7 +2698,12 @@ func (b *BaseBatch[T]) ExpireAtWithOptions(
 //
 // [valkey.io]: https://valkey.io/commands/pexpire/
 func (b *BaseBatch[T]) PExpire(key string, expireTime time.Duration) *T {
-	return b.addCmdAndTypeChecker(C.PExpire, []string{key, utils.IntToString(expireTime.Milliseconds())}, reflect.Bool, false)
+	return b.addCmdAndTypeChecker(
+		C.PExpire,
+		[]string{key, utils.DurationToMillisecondsString(expireTime)},
+		reflect.Bool,
+		false,
+	)
 }
 
 // Sets a timeout on key in milliseconds. After the timeout has expired, the key will automatically be deleted.
@@ -2711,7 +2716,7 @@ func (b *BaseBatch[T]) PExpire(key string, expireTime time.Duration) *T {
 // Parameters:
 //
 //	key - The key to set timeout on it.
-//	expireTime - Duration for the key to expire.
+//	expireTime - Duration for the key to expire. Must be whole milliseconds.
 //	expireCondition - The option to set expiry, see [constants.ExpireCondition].
 //
 // Command Response:
@@ -2727,7 +2732,7 @@ func (b *BaseBatch[T]) PExpireWithOptions(key string, expireTime time.Duration, 
 	}
 	return b.addCmdAndTypeChecker(
 		C.PExpire,
-		[]string{key, utils.IntToString(expireTime.Milliseconds()), expireConditionStr},
+		[]string{key, utils.DurationToMillisecondsString(expireTime), expireConditionStr},
 		reflect.Bool,
 		false,
 	)

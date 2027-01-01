@@ -87,6 +87,26 @@ func TestExpiryToArgs(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid expiry type")
 }
 
+// A duration that is not whole milliseconds must not be truncated: below 1 ms that sends PX 0, which deletes the value.
+func TestNewExpiryIn_DurationIsNotTruncatedToTheUnit(t *testing.T) {
+	tests := []struct {
+		duration time.Duration
+		expected []string
+	}{
+		{2 * time.Second, []string{"EX", "2"}},
+		{500 * time.Millisecond, []string{"PX", "500"}},
+		{500 * time.Microsecond, []string{"PX", "0.5"}},
+		{1500 * time.Microsecond, []string{"PX", "1.5"}},
+	}
+	for _, test := range tests {
+		t.Run(test.duration.String(), func(t *testing.T) {
+			args, err := NewExpiryIn(test.duration).ToArgs()
+			assert.NoError(t, err)
+			assert.Equal(t, test.expected, args)
+		})
+	}
+}
+
 func TestHSetExOptionsToArgs_PersistNotSupported(t *testing.T) {
 	opts := NewHSetExOptions().SetExpiry(NewExpiryPersist())
 	_, err := opts.ToArgs()

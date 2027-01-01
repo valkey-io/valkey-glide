@@ -2451,7 +2451,7 @@ func (client *baseClient) HGetDel(ctx context.Context, key string, fields []stri
 // Field expirations will only be cleared by commands that delete or overwrite the contents of the hash fields, including HDEL
 // and HSET commands. This means that all the operations that conceptually alter the value stored at a hash key's field without
 // replacing it with a new one will leave the TTL untouched.
-// You can clear the TTL of a specific field by specifying 0 for the `seconds` argument.
+// A duration of 0 deletes the fields. To clear a field's TTL instead, use HPersist.
 //
 // Note:
 //
@@ -2467,7 +2467,7 @@ func (client *baseClient) HGetDel(ctx context.Context, key string, fields []stri
 //
 //	ctx        - The context for controlling the command execution.
 //	key        - The key of the hash.
-//	expireTime - The expiration time as a duration.
+//	expireTime - The expiration time as a duration. Must be whole seconds; use HPExpire for sub-second precision.
 //	fields     - The fields to set expiration for.
 //	options    - Optional arguments for the command, see [options.HExpireOptions].
 //
@@ -2560,7 +2560,7 @@ func (client *baseClient) HExpireAt(
 //
 //	ctx        - The context for controlling the command execution.
 //	key        - The key of the hash.
-//	expireTime - The expiration time as a duration.
+//	expireTime - The expiration time as a duration. Must be whole milliseconds.
 //	fields     - The fields to set expiration for.
 //	options    - Optional arguments for the command, see [options.HExpireOptions].
 //
@@ -4585,7 +4585,7 @@ func (client *baseClient) ExpireAtWithOptions(
 //
 //	ctx - The context for controlling the command execution.
 //	key - The key to set timeout on it.
-//	expireTime - Duration for the key to expire.
+//	expireTime - Duration for the key to expire. Must be whole milliseconds.
 //
 // Return value:
 //
@@ -4594,7 +4594,7 @@ func (client *baseClient) ExpireAtWithOptions(
 //
 // [valkey.io]: https://valkey.io/commands/pexpire/
 func (client *baseClient) PExpire(ctx context.Context, key string, expireTime time.Duration) (bool, error) {
-	result, err := client.executeCommand(ctx, C.PExpire, []string{key, utils.IntToString(expireTime.Milliseconds())})
+	result, err := client.executeCommand(ctx, C.PExpire, []string{key, utils.DurationToMillisecondsString(expireTime)})
 	if err != nil {
 		return models.DefaultBoolResponse, err
 	}
@@ -4612,7 +4612,7 @@ func (client *baseClient) PExpire(ctx context.Context, key string, expireTime ti
 //
 //	ctx - The context for controlling the command execution.
 //	key - The key to set timeout on it.
-//	expireTime - Duration for the key to expire
+//	expireTime - Duration for the key to expire. Must be whole milliseconds.
 //	option - The option to set expiry, see [options.ExpireCondition].
 //
 // Return value:
@@ -4634,7 +4634,7 @@ func (client *baseClient) PExpireWithOptions(
 	result, err := client.executeCommand(
 		ctx,
 		C.PExpire,
-		[]string{key, utils.IntToString(expireTime.Milliseconds()), expireConditionStr},
+		[]string{key, utils.DurationToMillisecondsString(expireTime), expireConditionStr},
 	)
 	if err != nil {
 		return models.DefaultBoolResponse, err

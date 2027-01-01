@@ -119,25 +119,27 @@ func BuildHExpireArgs(
 		return nil, errors.New("fields array cannot be empty")
 	}
 
-	var timeValue int64
+	var timeArg string
 	switch t := expireTime.(type) {
 	case time.Duration:
+		// A duration that is not a whole number of the command's unit keeps its fraction, so the server rejects it.
+		// Truncating would turn a sub-unit duration into 0, which deletes the fields.
 		if useMilliseconds {
-			timeValue = t.Milliseconds()
+			timeArg = utils.DurationToMillisecondsString(t)
 		} else {
-			timeValue = int64(t.Seconds())
+			timeArg = utils.DurationToSecondsString(t)
 		}
 	case time.Time:
 		if useMilliseconds {
-			timeValue = t.UnixMilli()
+			timeArg = utils.IntToString(t.UnixMilli())
 		} else {
-			timeValue = t.Unix()
+			timeArg = utils.IntToString(t.Unix())
 		}
 	default:
 		return nil, errors.New("expireTime must be either time.Duration or time.Time")
 	}
 
-	args := []string{key, utils.IntToString(timeValue)}
+	args := []string{key, timeArg}
 
 	optionArgs, err := opts.ToArgs()
 	if err != nil {
