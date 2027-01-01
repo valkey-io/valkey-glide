@@ -1300,6 +1300,48 @@ impl<C> From<InternalSingleNodeRouting<C>> for InternalRoutingInfo<C> {
     }
 }
 
+/// What `get_connection` looks a connection up for. When the route's owner has no connection,
+/// the command decides whether to wait for a reconnect and whether another node may get it.
+pub(crate) enum ConnectionFor<'a> {
+    /// A command, or `None` when there is none to decide by.
+    Cmd(Option<&'a Cmd>),
+    /// A pipeline sent as a whole to one node. It goes where the command
+    /// [`restricting_cmd_in`] picks would go on its own, or, when it picks none, where a key
+    /// command would.
+    Pipeline(&'a crate::Pipeline),
+}
+
+/// Whether a command whose slot's owner has no connection waits for a reconnect to the owner in
+/// progress: a key command (see [`RoutingInfo::is_key_routing_command`]), a command routed by a
+/// slot argument or a scan. Any other command, such as FLUSHALL with a route, fails at once.
+fn waits_for_owner(name: &[u8]) -> bool {
+    RoutingInfo::is_key_routing_command(name)
+        || RoutingInfo::is_slot_argument_command(name)
+        || is_cursor_cmd(name)
+}
+
+/// The first command of `pipeline` that waits for its slot's owner and that
+/// [`RoutingInfo::other_nodes`] does not let every node get, such as a key scan, CLUSTER
+/// COUNTKEYSINSLOT or a script called with no keys. On its own that command stays off the
+/// random-node fallback, so the pipeline does too. A command that does not wait, such as PING,
+/// is skipped, so that the pipeline still waits for a reconnect in progress. A slot assignment
+/// (see [`RoutingInfo::is_slot_assignment_command`]) may still reach any node, so it is picked
+/// only when no other command qualifies.
+fn restricting_cmd_in(pipeline: &crate::Pipeline) -> Option<&Cmd> {
+    let mut assignment = None;
+    for cmd in pipeline.cmd_iter().map(|cmd| &**cmd) {
+        let Some(name) = cmd.command() else { continue };
+        if !waits_for_owner(&name) || RoutingInfo::other_nodes(cmd) == OtherNodes::Redirect {
+            continue;
+        }
+        if !RoutingInfo::is_slot_assignment_command(&name) {
+            return Some(cmd);
+        }
+        assignment.get_or_insert(cmd);
+    }
+    assignment
+}
+
 #[derive(Clone, Default)]
 pub(crate) enum InternalSingleNodeRouting<C> {
     #[default]
@@ -4378,9 +4420,10 @@ where
 
         let asking = routing.requires_asking();
         let asking_in_same_write = asking && C::sends_asking_with_command();
-        let (address, mut conn) = Self::get_connection(routing, core, Some(cmd.clone()))
-            .await
-            .map_err(|err| (OperationTarget::NotFound, err))?;
+        let (address, mut conn) =
+            Self::get_connection(routing, core, ConnectionFor::Cmd(Some(&*cmd)))
+                .await
+                .map_err(|err| (OperationTarget::NotFound, err))?;
         if asking && !asking_in_same_write {
             // A connection that has not opted in gets `ASKING` as a request of its own.
             let _ = conn.req_packed_command(&crate::cmd::cmd("ASKING")).await;
@@ -4410,7 +4453,7 @@ where
     }
 
     async fn try_pipeline_request(
-        pipeline: Arc<crate::Pipeline>,
+        pipeline: &crate::Pipeline,
         offset: usize,
         count: usize,
         conn: impl Future<Output = RedisResult<(String, C)>>,
@@ -4427,7 +4470,7 @@ where
                 .store(crate::cmd::PHASE_SENT, std::sync::atomic::Ordering::Release);
         }
 
-        conn.req_packed_commands(&pipeline, offset, count, None)
+        conn.req_packed_commands(pipeline, offset, count, None)
             .await
             .map(Response::Multiple)
             .map_err(|err| (OperationTarget::Node { address }, err))
@@ -4466,9 +4509,9 @@ where
                     let connection = Self::get_connection(
                         route.unwrap_or(InternalSingleNodeRouting::Random),
                         core,
-                        Self::cursor_cmd_in(&pipeline),
+                        ConnectionFor::Pipeline(&pipeline),
                     );
-                    Self::try_pipeline_request(pipeline, offset, count, async move {
+                    Self::try_pipeline_request(&pipeline, offset, count, async move {
                         let (address, mut conn) = connection.await?;
                         if asking && !asking_in_same_write {
                             // A connection that has not opted in gets `ASKING` as a request
@@ -4676,19 +4719,10 @@ where
         final_responses
     }
 
-    /// The first cursor command of `pipeline`. A pipeline reaches `get_connection` without a
-    /// command, so this lets it keep a cursor command off the random-node fallback.
-    pub(crate) fn cursor_cmd_in(pipeline: &crate::Pipeline) -> Option<Arc<Cmd>> {
-        pipeline
-            .cmd_iter()
-            .find(|cmd| cmd.arg_idx(0).is_some_and(is_cursor_cmd))
-            .cloned()
-    }
-
     pub(crate) async fn get_connection(
         routing: InternalSingleNodeRouting<C>,
         core: Core<C>,
-        cmd: Option<Arc<Cmd>>,
+        request: ConnectionFor<'_>,
     ) -> RedisResult<(String, C)> {
         let routing = match routing {
             InternalSingleNodeRouting::RandomPrimary => {
@@ -4741,13 +4775,16 @@ where
                 if let Some(conn_check) = conn_check {
                     conn_check
                 } else {
-                    // Step 2: Handle cases where no connection is found for the route.
-                    // - For key-based commands, attempt redirection to a random node,
-                    //   hopefully to be redirected afterwards by a MOVED error.
-                    // - For any other command, avoid attempting redirection to a random node
-                    //   as it wouldn't result in MOVED hints and can lead to unwanted results
-                    //   (e.g., sending management command to a different node than the user asked for); instead, raise the error.
-                    let routable_cmd = cmd.as_deref().and_then(|cmd| cmd.command());
+                    // Step 2: No connection is found for the route. A command that waits for the
+                    // owner (`waits_for_owner`) waits for a reconnect in progress, then goes to a
+                    // random node only if that node redirects it with MOVED
+                    // (`RoutingInfo::other_nodes`). Any other command fails. A pipeline's commands
+                    // are parsed only here.
+                    let cmd = match request {
+                        ConnectionFor::Cmd(cmd) => cmd,
+                        ConnectionFor::Pipeline(pipeline) => restricting_cmd_in(pipeline),
+                    };
+                    let routable_cmd = cmd.and_then(|cmd| cmd.command());
                     let not_found = || -> RedisError {
                         (
                             ErrorKind::ConnectionNotFoundForRoute,
@@ -4756,14 +4793,11 @@ where
                         )
                             .into()
                     };
-                    // A command routed by its keys, its slot argument or its cursor waits for a
-                    // pending reconnect of the owner; where it may go without one is decided after
-                    // the wait. Any other command, such as FLUSHALL with a route, fails at once.
-                    if routable_cmd.as_deref().is_some_and(|name| {
-                        !RoutingInfo::is_key_routing_command(name)
-                            && !RoutingInfo::is_slot_argument_command(name)
-                            && !is_cursor_cmd(name)
-                    }) {
+                    // Where a command that waits may go without its owner is decided after the wait.
+                    if routable_cmd
+                        .as_deref()
+                        .is_some_and(|name| !waits_for_owner(name))
+                    {
                         return Err(not_found());
                     }
 
@@ -4810,7 +4844,6 @@ where
                     if let Some(found) = conn_option {
                         ConnectionCheck::Found(found)
                     } else if cmd
-                        .as_deref()
                         .is_some_and(|cmd| RoutingInfo::other_nodes(cmd) != OtherNodes::Redirect)
                         && !(routable_cmd
                             .as_deref()
@@ -9266,7 +9299,7 @@ pub(super) mod refresh_task_resolution_tests {
         Box::pin(ClusterConnInner::get_connection(
             InternalSingleNodeRouting::ByAddress(address.to_owned()),
             core.clone(),
-            None,
+            ConnectionFor::Cmd(None),
         ))
     }
 
@@ -9471,7 +9504,7 @@ pub(super) mod refresh_task_resolution_tests {
         Box::pin(ClusterConnInner::get_connection(
             InternalSingleNodeRouting::SpecificNode(route),
             core.clone(),
-            None,
+            ConnectionFor::Cmd(None),
         ))
     }
 
@@ -9528,7 +9561,7 @@ pub(super) mod refresh_task_resolution_tests {
                 Box::pin(ClusterConnInner::get_connection(
                     InternalSingleNodeRouting::SpecificNode(route),
                     core.clone(),
-                    Some(scan.clone()),
+                    ConnectionFor::Cmd(Some(&*scan)),
                 ))
             };
 
@@ -9573,7 +9606,7 @@ pub(super) mod refresh_task_resolution_tests {
             let mut pending = Box::pin(ClusterConnInner::get_connection(
                 InternalSingleNodeRouting::SpecificNode(route),
                 core.clone(),
-                Some(Arc::new(command)),
+                ConnectionFor::Cmd(Some(&command)),
             ));
             assert!((&mut pending).now_or_never().is_none(), "{name}");
             complete_refresh(&core, address, 6381);
@@ -9583,12 +9616,47 @@ pub(super) mod refresh_task_resolution_tests {
     }
 
     #[test]
-    fn cursor_cmd_in_finds_a_cursor_command() {
+    fn restricting_cmd_in_finds_a_cursor_command() {
         let mut pipeline = crate::Pipeline::new();
         pipeline.get("key");
-        assert!(ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).is_none());
+        assert!(restricting_cmd_in(&pipeline).is_none());
         pipeline.cmd("hscan").arg("key").arg("0");
-        assert!(ClusterConnInner::<RecordingConnection>::cursor_cmd_in(&pipeline).is_some());
+        assert!(restricting_cmd_in(&pipeline).is_some());
+    }
+
+    #[test]
+    fn restricting_cmd_in_skips_a_command_that_does_not_wait() {
+        // PING with a route fails at once on its own, without waiting for a reconnect to the
+        // owner in progress. A batch that holds it must still wait, as before.
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.cmd("PING");
+        assert!(restricting_cmd_in(&pipeline).is_none());
+    }
+
+    #[test]
+    fn restricting_cmd_in_prefers_a_command_that_is_not_a_slot_assignment() {
+        // ADDSLOTS of a slot with no listed owner may reach any node, but SCAN may not, so the
+        // batch must go where SCAN would, whichever comes first.
+        let addslots = crate::cmd("CLUSTER").arg("ADDSLOTS").arg(12182).clone();
+        let scan = crate::cmd("SCAN").arg(17).clone();
+        for cmds in [[&addslots, &scan], [&scan, &addslots]] {
+            let mut pipeline = crate::Pipeline::new();
+            for cmd in cmds {
+                pipeline.add_command(cmd.clone());
+            }
+            let picked = restricting_cmd_in(&pipeline).and_then(|cmd| cmd.command());
+            assert_eq!(picked.as_deref(), Some(&b"SCAN"[..]));
+        }
+    }
+
+    #[test]
+    fn restricting_cmd_in_picks_a_slot_assignment_when_nothing_else_restricts() {
+        // ADDSLOTS alone fails when the slot's listed owner has no connection, so a batch that
+        // holds it must too.
+        let mut pipeline = crate::Pipeline::new();
+        pipeline.cmd("CLUSTER").arg("ADDSLOTS").arg(12182);
+        let picked = restricting_cmd_in(&pipeline).and_then(|cmd| cmd.command());
+        assert_eq!(picked.as_deref(), Some(&b"CLUSTER ADDSLOTS"[..]));
     }
 
     #[tokio::test]

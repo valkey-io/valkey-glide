@@ -42,7 +42,7 @@
 
 use crate::aio::ConnectionLike;
 use crate::cluster_async::{
-    ClusterConnInner, Connect, InnerCore, InternalSingleNodeRouting, RefreshPolicy,
+    ClusterConnInner, Connect, ConnectionFor, InnerCore, InternalSingleNodeRouting, RefreshPolicy,
 };
 use crate::cluster_routing::SlotAddr;
 use crate::cluster_topology::SLOT_SIZE;
@@ -703,7 +703,7 @@ where
     let (_, mut conn) = ClusterConnInner::get_connection(
         InternalSingleNodeRouting::ByAddress(scan_state.address_in_scan.to_string()),
         core,
-        None,
+        ConnectionFor::Cmd(None),
     )
     .await?;
     let mut scan_command = cmd("SCAN");
