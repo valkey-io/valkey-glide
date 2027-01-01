@@ -4,6 +4,7 @@ package options
 
 import (
 	"errors"
+	"math"
 	"strconv"
 	"time"
 
@@ -243,7 +244,14 @@ func (ex *Expiry) SetType(expiryType constants.ExpiryType) *Expiry {
 func (ex *Expiry) ToArgs() ([]string, error) {
 	switch ex.Type {
 	case constants.Seconds, constants.Milliseconds, constants.UnixSeconds, constants.UnixMilliseconds:
-		return []string{string(ex.Type), strconv.FormatUint(ex.GetTime(), 10)}, nil
+		value := ex.GetTime()
+		// A negative duration or pre-1970 timestamp wraps to a uint64 above math.MaxInt64, which every server rejects
+		// with an out-of-range error that doesn't mention the sign. A constant message keeps this cold path out of the
+		// function's stack frame.
+		if value > math.MaxInt64 {
+			return nil, errors.New("invalid expiry: must not be negative")
+		}
+		return []string{string(ex.Type), strconv.FormatUint(value, 10)}, nil
 	case constants.KeepExisting, constants.Persist:
 		return []string{string(ex.Type)}, nil
 	default:

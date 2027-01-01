@@ -4874,7 +4874,7 @@ func (b *BaseBatch[T]) GetBit(key string, offset int64) *T {
 // Parameters:
 //
 //	numberOfReplicas - The number of replicas to reach.
-//	timeout - The timeout value. A value of `0` will block indefinitely.
+//	timeout - The timeout value. A value of `0` will block indefinitely, and a positive value below 1 ms waits for 1 ms.
 //
 // Command Response:
 //
@@ -4884,7 +4884,7 @@ func (b *BaseBatch[T]) GetBit(key string, offset int64) *T {
 func (b *BaseBatch[T]) Wait(numberOfReplicas int64, timeout time.Duration) *T {
 	return b.addCmdAndTypeChecker(
 		C.Wait,
-		[]string{utils.IntToString(numberOfReplicas), utils.IntToString(timeout.Milliseconds())},
+		[]string{utils.IntToString(numberOfReplicas), utils.IntToString(utils.BlockingTimeoutMilliseconds(timeout))},
 		reflect.Int64,
 		false,
 	)

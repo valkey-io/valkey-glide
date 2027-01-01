@@ -87,6 +87,16 @@ func TestExpiryToArgs(t *testing.T) {
 	assert.ErrorContains(t, err, "invalid expiry type")
 }
 
+func TestExpiryToArgs_NegativeDurationIsRejected(t *testing.T) {
+	// Whole seconds become EX, anything else PX.
+	for _, duration := range []time.Duration{-time.Second, -1500 * time.Millisecond} {
+		t.Run(duration.String(), func(t *testing.T) {
+			_, err := NewExpiryIn(duration).ToArgs()
+			assert.EqualError(t, err, "invalid expiry: must not be negative")
+		})
+	}
+}
+
 func TestHSetExOptionsToArgs_PersistNotSupported(t *testing.T) {
 	opts := NewHSetExOptions().SetExpiry(NewExpiryPersist())
 	_, err := opts.ToArgs()

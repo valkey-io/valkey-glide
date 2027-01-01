@@ -4,7 +4,6 @@ package utils
 
 import (
 	"errors"
-	"fmt"
 	"math"
 	"strconv"
 	"time"
@@ -34,6 +33,16 @@ func DurationToSecondsString(d time.Duration) string {
 		return IntToString(int64(d / time.Second))
 	}
 	return FloatToString(d.Seconds())
+}
+
+// BlockingTimeoutMilliseconds converts a blocking timeout to whole milliseconds, for XREAD BLOCK and WAIT, which read 0
+// as "block forever". A positive timeout below 1 ms becomes 1 ms instead of 0.
+func BlockingTimeoutMilliseconds(timeout time.Duration) int64 {
+	ms := timeout.Milliseconds()
+	if ms == 0 && timeout > 0 {
+		return 1
+	}
+	return ms
 }
 
 // ConvertMapToKeyValueStringArray converts a map of string keys and values to a slice of the initial key followed by the
@@ -96,24 +105,6 @@ func Concat(slices ...[]string) []string {
 	}
 
 	return newSlice
-}
-
-func ToString(v any) (string, bool) {
-	switch val := v.(type) {
-	case string:
-		return val, true
-	case []byte:
-		return string(val), true
-	case int64:
-		return strconv.FormatInt(val, 10), true
-	case float64:
-		// These parameters result in the same formatting rules as Sprintf().
-		return strconv.FormatFloat(val, 'g', -1, 64), true
-	case int:
-		return strconv.Itoa(val), true
-	default:
-		return fmt.Sprintf("%v", val), true
-	}
 }
 
 // Convert to and perform bound checks for uint32 representation for milliseconds

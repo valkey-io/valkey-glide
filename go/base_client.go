@@ -7349,7 +7349,7 @@ func (client *baseClient) GetBit(ctx context.Context, key string, offset int64) 
 //
 //	ctx - The context for controlling the command execution.
 //	numberOfReplicas - The number of replicas to reach.
-//	timeout - The timeout value. A value of `0` will block indefinitely.
+//	timeout - The timeout value. A value of `0` will block indefinitely, and a positive value below 1 ms waits for 1 ms.
 //
 // Return value:
 //
@@ -7360,7 +7360,7 @@ func (client *baseClient) Wait(ctx context.Context, numberOfReplicas int64, time
 	result, err := client.executeCommand(
 		ctx,
 		C.Wait,
-		[]string{utils.IntToString(numberOfReplicas), utils.IntToString(timeout.Milliseconds())},
+		[]string{utils.IntToString(numberOfReplicas), utils.IntToString(utils.BlockingTimeoutMilliseconds(timeout))},
 	)
 	if err != nil {
 		return models.DefaultIntResponse, err
