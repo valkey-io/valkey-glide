@@ -868,47 +868,20 @@ def _get_credential_provider_trampoline(ffi: Any) -> Any:
 def _without_tracebacks(error: BaseException) -> BaseException:
     """Clear the traceback of ``error`` and of every exception chained to it
     or grouped in it."""
-    # A raised exception keeps its traceback until this walk clears it, so a
-    # traceback marks one not yet visited. Meeting one without a traceback
-    # (never raised, or already visited) needs the walk that tracks ids.
-    error.__traceback__ = None
+    seen = set()
     pending = [error]
     while pending:
-        node = pending.pop()
-        cause = node.__cause__
-        context = node.__context__
-        if cause is not None:
-            if cause.__traceback__ is None:
-                return _without_tracebacks_by_id(error)
-            cause.__traceback__ = None
-            pending.append(cause)
-        if context is not None and context is not cause:
-            if context.__traceback__ is None:
-                return _without_tracebacks_by_id(error)
-            context.__traceback__ = None
-            pending.append(context)
-        members = getattr(node, "exceptions", None)
-        if isinstance(members, tuple):
-            for member in members:
-                if isinstance(member, BaseException):
-                    if member.__traceback__ is None:
-                        return _without_tracebacks_by_id(error)
-                    member.__traceback__ = None
-                    pending.append(member)
-    return error
-
-
-def _without_tracebacks_by_id(error: BaseException) -> BaseException:
-    """Like ``_without_tracebacks``, tracking visited exceptions by id."""
-    seen = set()
-    pending: list = [error]
-    while pending:
         chained = pending.pop()
-        if chained is None or id(chained) in seen:
+        if id(chained) in seen:
             continue
         seen.add(id(chained))
         chained.__traceback__ = None
-        pending += (chained.__cause__, chained.__context__)
+        cause = chained.__cause__
+        if cause is not None:
+            pending.append(cause)
+        context = chained.__context__
+        if context is not None and context is not cause:
+            pending.append(context)
         members = getattr(chained, "exceptions", None)
         if isinstance(members, tuple):
             for member in members:
