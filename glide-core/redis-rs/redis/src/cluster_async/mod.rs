@@ -151,6 +151,15 @@ fn no_fan_out_connections_error() -> RedisError {
     ))
 }
 
+/// The error of a request sent to `address` when the connection map has no connection to it.
+fn connection_not_found(address: String) -> RedisError {
+    RedisError::from((
+        ErrorKind::ConnectionNotFoundForRoute,
+        "Requested connection not found",
+        address,
+    ))
+}
+
 /// `now + timeout`, or about 30 years from now when that overflows, as it does for the
 /// `Duration::MAX` that an unset `connection_timeout` becomes. `tokio::time::timeout` has the same
 /// fallback.
@@ -2132,7 +2141,7 @@ where
                 self.respond(Ok(item));
                 Next::Done.into()
             }
-            Err((target, err)) => {
+            Err((target, mut err)) => {
                 let request = this.request.as_mut().unwrap();
                 // TODO - would be nice if we didn't need to repeat this code twice, with & without retries.
                 // A fatal error is not retried, but it still reconnects when every connection is
@@ -2151,6 +2160,19 @@ where
                     {
                         let core = this.core.clone();
                         let moved_redirect = core.resolve_redirect_node(err.redirect_node());
+                        // A MOVED to a node with no connection, as when the slot's owner is down:
+                        // the tries alternate between a node that answers this MOVED and the
+                        // redirect, which finds no connection, so the last one depends on the
+                        // number of retries. Return the redirect's error either way.
+                        if let Some(redirect) = moved_redirect.as_ref().filter(|redirect| {
+                            !core
+                                .conn_lock
+                                .read()
+                                .connection_map()
+                                .contains_key(redirect.address.as_str())
+                        }) {
+                            err = connection_not_found(redirect.address.clone());
+                        }
                         match target {
                             // Out of retries, but still replace the connection to the node that
                             // redirects to itself, so that later requests don't reuse it.
@@ -4862,12 +4884,7 @@ where
                 if let Some((address, conn)) = conn_option {
                     return Ok((address, conn.await));
                 } else {
-                    return Err((
-                        ErrorKind::ConnectionNotFoundForRoute,
-                        "Requested connection not found",
-                        address,
-                    )
-                        .into());
+                    return Err(connection_not_found(address));
                 }
             }
         };
@@ -4925,12 +4942,7 @@ where
                     );
                     (address, conn.await)
                 } else {
-                    return Err((
-                        ErrorKind::ConnectionNotFoundForRoute,
-                        "Requested connection not found",
-                        address,
-                    )
-                        .into());
+                    return Err(connection_not_found(address));
                 }
             }
             ConnectionCheck::RandomConnection => {

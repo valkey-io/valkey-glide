@@ -1416,6 +1416,19 @@ where
                             );
                             continue;
                         }
+                        // A MOVED to a node with no connection, as when the slot's owner is
+                        // down: answer with the connection error, as a command sent on its own
+                        // does.
+                        Err(err) if matches!(retry_method, RetryMethod::MovedRedirect) => {
+                            add_pipeline_result(
+                                pipeline_responses,
+                                index,
+                                inner_index,
+                                Value::ServerError(ServerError::from_error_keeping_kind(err)),
+                                address,
+                            )?;
+                            continue;
+                        }
                         Err(err) => error.append_detail(&err.into()), // Failed to get a connection.
                     }
                 }
