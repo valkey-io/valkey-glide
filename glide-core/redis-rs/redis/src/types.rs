@@ -501,9 +501,10 @@ impl ServerError {
     }
 }
 
+// An I/O `TimedOut` error, so it is a timeout like every other timeout the client reports.
 impl From<tokio::time::error::Elapsed> for RedisError {
     fn from(_: tokio::time::error::Elapsed) -> Self {
-        RedisError::from((ErrorKind::IoError, "Operation timed out"))
+        io::Error::from(io::ErrorKind::TimedOut).into()
     }
 }
 

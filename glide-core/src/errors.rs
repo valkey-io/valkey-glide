@@ -66,6 +66,17 @@ mod tests {
         assert_eq!(error_type(&err), RequestErrorType::CircuitBreakerOpen);
     }
 
+    #[tokio::test]
+    async fn tokio_timeout_is_a_timeout_error() {
+        let elapsed = tokio::time::timeout(std::time::Duration::ZERO, std::future::pending::<()>())
+            .await
+            .expect_err("a future that never finishes times out");
+        assert_eq!(
+            error_type(&RedisError::from(elapsed)),
+            RequestErrorType::Timeout
+        );
+    }
+
     /// An error reply exactly as the parser builds it from the wire.
     fn server_reply(wire: &[u8]) -> RedisError {
         redis::parse_redis_value(wire)
