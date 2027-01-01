@@ -11162,7 +11162,7 @@ class TestClusterRoutes:
     async def test_cluster_route_by_binary_slot_key(
         self, glide_client: GlideClusterClient, in_batch: bool
     ):
-        # Not valid UTF-8 and holds a NUL byte; its slot is 13048.
+        # Not valid UTF-8 and holds a NUL byte.
         key = b"\xff\xfe\x00binary-1"
         slot = await glide_client.custom_command(["CLUSTER", "KEYSLOT", key])
         assert isinstance(slot, int)
