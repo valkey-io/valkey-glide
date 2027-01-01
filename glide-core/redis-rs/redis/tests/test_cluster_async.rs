@@ -9280,15 +9280,23 @@ mod cluster_async {
         // In a lasting outage (#8223), 6380 owns the slot of "key1" and refuses every command, and
         // the other nodes redirect "key1" to it. A command's tries alternate between a node that
         // answers MOVED and the redirect, which finds no connection, so with 2 retries its last
-        // try gets the MOVED. A batch entry gets the MOVED and then finds no connection for the
-        // redirect. Either way the caller must get the connection error the redirect gets.
-        for (name, batch) in [
+        // try gets the MOVED. A batch entry, or the part of a batch's MGET for that slot, gets the
+        // MOVED and then finds no connection for the redirect. In each case the caller must get
+        // the connection error the redirect gets.
+        for (name, keys, batch) in [
             (
                 "test_async_cluster_moved_to_unconnected_owner_fails_with_connection_error",
+                &["key1"][..],
                 false,
             ),
             (
                 "test_async_cluster_moved_to_unconnected_owner_fails_batch_with_connection_error",
+                &["key1"][..],
+                true,
+            ),
+            (
+                "test_async_cluster_moved_to_unconnected_owner_fails_batch_mget_with_connection_error",
+                &["key1", "foo"][..],
                 true,
             ),
         ] {
@@ -9303,23 +9311,23 @@ mod cluster_async {
                         format!("-MOVED 9189 {name}:6380\r\n").as_bytes(),
                     ));
                 }
-                panic!("unexpected command {received_cmd:?}");
+                // The MGET part for "foo".
+                Err(Ok(Value::Array(vec![Value::Nil])))
             });
 
-            // Slot 9189.
+            // "key1" is in slot 9189, "foo" in slot 12182.
+            let command = cmd(if keys.len() > 1 { "MGET" } else { "GET" })
+                .arg(keys)
+                .clone();
             let err = if batch {
                 let mut pipe = redis::pipe();
-                pipe.get("key1");
+                pipe.add_command(command);
                 runtime
                     .block_on(pipe.query_async::<_, Vec<Value>>(&mut connection))
                     .unwrap_err()
             } else {
                 runtime
-                    .block_on(
-                        cmd("GET")
-                            .arg("key1")
-                            .query_async::<_, Option<String>>(&mut connection),
-                    )
+                    .block_on(command.query_async::<_, Option<String>>(&mut connection))
                     .unwrap_err()
             };
             assert_eq!(

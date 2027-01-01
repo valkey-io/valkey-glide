@@ -4674,7 +4674,9 @@ where
                     response_policy,
                 ) {
                     Ok(value) => value,
-                    Err(err) => Value::ServerError(err.into()),
+                    // A part's connection error stays a connection error, as a single-node
+                    // entry's does.
+                    Err(err) => Value::ServerError(ServerError::from_error_keeping_kind(err)),
                 };
 
                 final_responses.push(aggregated_response);
@@ -6768,12 +6770,13 @@ mod pipeline_routing_tests {
             ),
         );
 
+        // The node's error is returned as the node sent it.
         assert_eq!(
             responses,
             vec![
                 Value::ServerError(ServerError::KnownError {
                     kind: ServerErrorKind::Moved,
-                    detail: Some("An error was signalled by the server: 127.0.0.1".to_string()),
+                    detail: Some("127.0.0.1".to_string()),
                 }),
                 Value::BulkString(b"unchanged".to_vec().into()),
             ]

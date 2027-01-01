@@ -489,6 +489,11 @@ impl ServerError {
         let (code, detail) = match error.repr {
             ErrorRepr::IoError(err) => (format!("IoError {:?}", err.kind()), err.to_string()),
             ErrorRepr::WithDescription(kind, desc) => (kind.to_string(), desc.to_string()),
+            // An error restored from a kept one already carries this description, which
+            // converting back adds again.
+            ErrorRepr::WithDescriptionAndDetail(kind, CLIENT_ERROR_DESCRIPTION, detail) => {
+                (kind.to_string(), detail)
+            }
             ErrorRepr::WithDescriptionAndDetail(kind, desc, detail) => {
                 (kind.to_string(), format!("{desc}: {detail}"))
             }
@@ -2762,6 +2767,19 @@ pub trait AddressResolver: Send + Sync + std::fmt::Debug {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keeping_a_restored_connection_error_again_leaves_it_unchanged() {
+        // A batch entry's error is kept, restored when its multi-node command is aggregated,
+        // and kept again.
+        let kept = ServerError::from_error_keeping_kind(RedisError::from((
+            ErrorKind::ConnectionNotFoundForRoute,
+            "Requested connection not found",
+            "127.0.0.1:6380".to_string(),
+        )));
+        let kept_again = ServerError::from_error_keeping_kind(RedisError::from(kept.clone()));
+        assert_eq!(kept_again, kept);
+    }
 
     #[test]
     fn is_tls_certificate_error_checks_the_wrapped_io_error() {
