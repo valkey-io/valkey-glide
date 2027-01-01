@@ -7,8 +7,9 @@ use std::{
     task::{Context, Poll},
 };
 
-/// Holds the spawned future and polls it only when awaited, so fire-and-forget
-/// tasks such as pubsub listeners are dropped unpolled.
+/// Holds a spawned task that `Runtime::spawn` did not finish in its one poll,
+/// or the output of one it did. A pending task such as a pubsub listener is
+/// polled again only when awaited.
 pub struct JoinHandle<T> {
     pub(crate) future: Pin<Box<dyn Future<Output = T> + Send>>,
 }
