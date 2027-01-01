@@ -20,6 +20,7 @@ use glide_telemetry::GlideOpenTelemetry;
 use rand::prelude::IteratorRandom;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::io;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::RecvError;
@@ -878,20 +879,24 @@ fn process_pipeline_responses(
                 RetryMethod::NoRetry,
             ),
 
-            // If we received a redis error, we will convert it to a ServerError and append it to the relevant indices
+            // If we received a redis error, we will convert it to a ServerError and append it to the relevant indices.
+            // A connection error stays a connection error, as it does for a command sent on its own.
             Ok(Err(err)) => {
                 let retry_method = err.retry_method();
-                (err.into(), retry_method)
+                (ServerError::from_error_keeping_kind(err), retry_method)
             }
             // If we received a receive (connection) error, we will create a ServerError and append it to the relevant indices.
             // If the pipeline retry strategy is set to retry connection errors, we will retry the commands, if not, we will trigger reconnection.
             Err(err) => (
-                ServerError::ExtensionError {
-                    code: ("BrokenPipe".to_string()),
-                    detail: (Some(format!(
-                        "Cluster: Failed to receive command response from internal sender. {err:?}"
-                    ))),
-                },
+                ServerError::from_error_keeping_kind(
+                    io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        format!(
+                            "Cluster: Failed to receive command response from internal sender. {err:?}"
+                        ),
+                    )
+                    .into(),
+                ),
                 if pipeline_retry_strategy.retry_connection_error {
                     RetryMethod::ReconnectAndRetry
                 } else {
@@ -1414,6 +1419,19 @@ where
                                 matches!(retry_method, RetryMethod::AskRedirect),
                                 true,
                             );
+                            continue;
+                        }
+                        // A MOVED to a node with no connection, as when the slot's owner is
+                        // down: answer with the connection error, as a command sent on its own
+                        // does.
+                        Err(err) if matches!(retry_method, RetryMethod::MovedRedirect) => {
+                            add_pipeline_result(
+                                pipeline_responses,
+                                index,
+                                inner_index,
+                                Value::ServerError(ServerError::from_error_keeping_kind(err)),
+                                address,
+                            )?;
                             continue;
                         }
                         Err(err) => error.append_detail(&err.into()), // Failed to get a connection.
@@ -2102,6 +2120,26 @@ mod tests {
                 new_a
             );
         }
+    }
+
+    #[tokio::test]
+    async fn batch_entry_whose_reply_is_lost_fails_with_connection_error() {
+        // The node's task drops the reply sender without answering.
+        let (sender, receiver) = oneshot::channel::<RedisResult<Response>>();
+        drop(sender);
+        let mut responses: PipelineResponses = vec![Vec::new()];
+        process_pipeline_responses(
+            &mut responses,
+            vec![receiver.await],
+            vec![("node:6379".to_string(), vec![(0, None, false)])],
+            PipelineRetryStrategy::default(),
+        )
+        .unwrap();
+        let Value::ServerError(err) = &responses[0][0].1 else {
+            panic!("expected an error, got {responses:?}");
+        };
+        let err = RedisError::from(err.clone());
+        assert!(err.is_unrecoverable_error(), "{err:?}");
     }
 
     #[test]

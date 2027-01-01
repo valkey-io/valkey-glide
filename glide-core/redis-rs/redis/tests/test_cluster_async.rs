@@ -7298,9 +7298,9 @@ mod cluster_async {
         );
         // The server may have applied the write before the error, so the batch
         // is not sent again and the error goes back to the caller. A non-atomic
-        // batch gives each command the node's error, so it fails with code `IoError`.
+        // batch gives each command the node's error, so it fails with the I/O error.
         let err = result.unwrap_err();
-        assert_eq!(err.code(), Some("IoError"), "{err:?}");
+        assert_eq!(err.kind(), ErrorKind::IoError, "{err:?}");
         assert_eq!(received, 1);
     }
 
@@ -8737,7 +8737,7 @@ mod cluster_async {
                 async_connection: mut connection,
                 handler: _handler,
                 ..
-            } = env_with_slots(name, three_shards(), true, move |_, _| {
+            } = env_with_slots(name, three_shards(), true, 1, move |_, _| {
                 counter.fetch_add(1, Ordering::Relaxed);
                 Err(Ok(Value::Int(0)))
             });
@@ -8766,7 +8766,7 @@ mod cluster_async {
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = env_with_slots(name, three_shards(), true, |_, _| Err(Ok(Value::Okay)));
+        } = env_with_slots(name, three_shards(), true, 1, |_, _| Err(Ok(Value::Okay)));
         let route = RoutingInfo::SingleNode(SingleNodeRoutingInfo::RandomPrimary);
         for command in ["EVALSHA", "FCALL"] {
             let script = redis::cmd(command).arg("name").arg(0).clone();
@@ -8792,7 +8792,7 @@ mod cluster_async {
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = env_with_slots(name, slots, true, |_, _| Err(Ok(Value::Okay)));
+        } = env_with_slots(name, slots, true, 1, |_, _| Err(Ok(Value::Okay)));
         for (args, reaches_a_node) in [
             (vec!["ADDSLOTS", "12182"], true),
             (vec!["SETSLOT", "12182", "NODE", "id"], true),
@@ -8894,7 +8894,7 @@ mod cluster_async {
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = env_with_slots(name, slots, false, move |_, _| {
+        } = env_with_slots(name, slots, false, 1, move |_, _| {
             sent_clone.fetch_add(1, Ordering::Relaxed);
             Err(Ok(Value::Nil))
         });
@@ -9072,17 +9072,18 @@ mod cluster_async {
         }))
     }
 
-    /// A client that retries once with a 1 ms wait between tries. When `refuse_6380` is set, 6380
-    /// refuses every command, so the client never gets a connection to it. The startup commands
-    /// get `slots`, and every other command goes to `handler`.
+    /// A client that retries `retries` times with a 1 ms wait between tries. When `refuse_6380`
+    /// is set, 6380 refuses every command, so the client never gets a connection to it. The
+    /// startup commands get `slots`, and every other command goes to `handler`.
     fn env_with_slots(
         name: &'static str,
         slots: Vec<MockSlotRange>,
         refuse_6380: bool,
+        retries: u32,
         handler: impl Fn(&[u8], u16) -> Result<(), RedisResult<Value>> + Send + Sync + 'static,
     ) -> MockEnv {
         let builder = ClusterClient::builder(vec![&*format!("redis://{name}")])
-            .retries(1)
+            .retries(retries)
             .min_retry_wait(1)
             .max_retry_wait(2);
         MockEnv::with_client_builder(builder, name, move |received_cmd: &[u8], port| {
@@ -9115,7 +9116,7 @@ mod cluster_async {
             async_connection: mut connection,
             handler: _handler,
             ..
-        } = env_with_slots(name, slots, true, move |received_cmd: &[u8], port| {
+        } = env_with_slots(name, slots, true, 1, move |received_cmd: &[u8], port| {
             if port == 6379 && contains_slice(received_cmd, b"key1") {
                 return Err(parse_redis_value(
                     format!("-MOVED 9189 {name}:6381\r\n").as_bytes(),
@@ -9165,6 +9166,7 @@ mod cluster_async {
                 name,
                 three_shards(),
                 true,
+                1,
                 move |received_cmd: &[u8], port| {
                     if port == 6379 && contains_slice(received_cmd, b"key1") {
                         return Err(parse_redis_value(
@@ -9240,6 +9242,7 @@ mod cluster_async {
                 name,
                 three_shards(),
                 owner_down,
+                1,
                 move |received_cmd: &[u8], _| {
                     if contains_slice(received_cmd, b"key1") {
                         let attempt = attempts_clone.fetch_add(1, Ordering::Relaxed);
@@ -9269,6 +9272,101 @@ mod cluster_async {
             assert_eq!(err.kind(), expected, "{name}: {err:?}");
             assert_eq!(other_part_sent.load(Ordering::Relaxed), 1, "{name}");
         }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_moved_to_unconnected_owner_fails_with_connection_error() {
+        // In a lasting outage (#8223), 6380 owns the slot of "key1" and refuses every command, and
+        // the other nodes redirect "key1" to it. A command's tries alternate between a node that
+        // answers MOVED and the redirect, which finds no connection, so with 2 retries its last
+        // try gets the MOVED. A batch entry, or the part of a batch's MGET for that slot, gets the
+        // MOVED and then finds no connection for the redirect. In each case the caller must get
+        // the connection error the redirect gets.
+        for (name, keys, batch) in [
+            (
+                "test_async_cluster_moved_to_unconnected_owner_fails_with_connection_error",
+                &["key1"][..],
+                false,
+            ),
+            (
+                "test_async_cluster_moved_to_unconnected_owner_fails_batch_with_connection_error",
+                &["key1"][..],
+                true,
+            ),
+            (
+                "test_async_cluster_moved_to_unconnected_owner_fails_batch_mget_with_connection_error",
+                &["key1", "foo"][..],
+                true,
+            ),
+        ] {
+            let MockEnv {
+                runtime,
+                async_connection: mut connection,
+                handler: _handler,
+                ..
+            } = env_with_slots(name, three_shards(), true, 2, move |received_cmd, _| {
+                if contains_slice(received_cmd, b"key1") {
+                    return Err(parse_redis_value(
+                        format!("-MOVED 9189 {name}:6380\r\n").as_bytes(),
+                    ));
+                }
+                // The MGET part for "foo".
+                Err(Ok(Value::Array(vec![Value::Nil])))
+            });
+
+            // "key1" is in slot 9189, "foo" in slot 12182.
+            let command = cmd(if keys.len() > 1 { "MGET" } else { "GET" })
+                .arg(keys)
+                .clone();
+            let err = if batch {
+                let mut pipe = redis::pipe();
+                pipe.add_command(command);
+                runtime
+                    .block_on(pipe.query_async::<_, Vec<Value>>(&mut connection))
+                    .unwrap_err()
+            } else {
+                runtime
+                    .block_on(command.query_async::<_, Option<String>>(&mut connection))
+                    .unwrap_err()
+            };
+            assert_eq!(
+                err.kind(),
+                ErrorKind::ConnectionNotFoundForRoute,
+                "{name}: {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_entry_on_failed_connection_fails_with_connection_error() {
+        // The connection to the owner of "key1" breaks while the client sends the batch, which is
+        // not retried by default. The entry must fail with a connection error, as the same command
+        // sent alone does.
+        let name =
+            "test_async_cluster_batch_entry_on_failed_connection_fails_with_connection_error";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, three_shards(), false, 1, |received_cmd, _| {
+            if contains_slice(received_cmd, b"key1") {
+                return Err(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )
+                .into()));
+            }
+            Err(Ok(Value::Nil))
+        });
+
+        let mut pipe = redis::pipe();
+        pipe.get("key1");
+        let err = runtime
+            .block_on(pipe.query_async::<_, Vec<Value>>(&mut connection))
+            .unwrap_err();
+        assert!(err.is_unrecoverable_error(), "{err:?}");
     }
 
     #[test]
