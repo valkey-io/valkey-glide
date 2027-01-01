@@ -9115,6 +9115,7 @@ mod tests {
                 name: b"PING",
                 received: received.clone(),
                 release: Arc::new(Notify::new()),
+                reply: None,
             }),
         ));
         let address = NodeAddress {
