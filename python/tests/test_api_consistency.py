@@ -175,6 +175,10 @@ EXCLUDED_TESTS = {
         "test_sync_mget_into_buffers_cross_slot",
         # Sync FFI result path only; the async paths never wrote failed commands to stderr
         "test_sync_failed_command_writes_nothing_to_stderr",
+        # The reply converter these cover is the native module both clients load
+        "test_sync_unhashable_map_key_raises_type_error",
+        "test_sync_set_of_unhashable_members_is_a_list",
+        "test_sync_command_info",
         # Pool blocking test nested helper functions (sync-only threading pattern)
         "blocking_worker",
         "fast_worker",

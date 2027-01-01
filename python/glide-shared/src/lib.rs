@@ -91,6 +91,25 @@ unsafe fn get_exceptions_attr(
         .0
 }
 
+/// A list of the `len` nodes at `items`, or null with the conversion error set.
+unsafe fn list_of(items: *const CommandResponse, len: isize) -> *mut ffi::PyObject {
+    unsafe {
+        let list = ffi::PyList_New(len);
+        if list.is_null() {
+            return std::ptr::null_mut();
+        }
+        for i in 0..len {
+            let item = convert(items.offset(i));
+            if item.is_null() {
+                ffi::Py_DECREF(list);
+                return std::ptr::null_mut();
+            }
+            ffi::PyList_SetItem(list, i, item);
+        }
+        list
+    }
+}
+
 /// Response type values — must match ffi/src/lib.rs `ResponseType` enum exactly.
 /// If you add or change variants, you must also update the ResponseType enum in ffi/src/lib.rs
 /// and the CFFI declarations in python/glide-shared/glide_shared/_glide_ffi.py.
@@ -117,22 +136,7 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
         2 => unsafe { ffi::PyFloat_FromDouble(r.float_value) },
         3 => unsafe { ffi::PyBool_FromLong(r.bool_value as std::ffi::c_long) },
         4 => unsafe { ffi::PyBytes_FromStringAndSize(r.string_value, r.string_value_len as isize) },
-        5 => unsafe {
-            let len = r.array_value_len as isize;
-            let list = ffi::PyList_New(len);
-            if list.is_null() {
-                return std::ptr::null_mut();
-            }
-            for i in 0..len {
-                let item = convert(r.array_value.offset(i));
-                if item.is_null() {
-                    ffi::Py_DECREF(list);
-                    return std::ptr::null_mut();
-                }
-                ffi::PyList_SetItem(list, i, item);
-            }
-            list
-        },
+        5 => unsafe { list_of(r.array_value, r.array_value_len as isize) },
         6 => unsafe {
             // Map — wrapper layout: array_value[i].map_key / .map_value
             let n = r.array_value_len as isize;
@@ -153,7 +157,14 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
                     ffi::Py_DECREF(dict);
                     return std::ptr::null_mut();
                 }
-                ffi::PyDict_SetItem(dict, key, val);
+                // Fails with the TypeError a dict raises for a key it cannot hash, such as a
+                // RESP3 map key that is itself a map, array or set.
+                if ffi::PyDict_SetItem(dict, key, val) < 0 {
+                    ffi::Py_DECREF(key);
+                    ffi::Py_DECREF(val);
+                    ffi::Py_DECREF(dict);
+                    return std::ptr::null_mut();
+                }
                 ffi::Py_DECREF(key);
                 ffi::Py_DECREF(val);
             }
@@ -171,7 +182,17 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
                     ffi::Py_DECREF(set);
                     return std::ptr::null_mut();
                 }
-                ffi::PySet_Add(set, item);
+                if ffi::PySet_Add(set, item) < 0 {
+                    ffi::Py_DECREF(item);
+                    ffi::Py_DECREF(set);
+                    if ffi::PyErr_ExceptionMatches(ffi::PyExc_TypeError) != 0 {
+                        // A member Python can't hash, such as a map: return the members as a
+                        // list, the shape the same reply has over RESP2.
+                        ffi::PyErr_Clear();
+                        return list_of(r.sets_value, len);
+                    }
+                    return std::ptr::null_mut();
+                }
                 ffi::Py_DECREF(item);
             }
             set
@@ -241,21 +262,24 @@ unsafe fn convert(resp: *const CommandResponse) -> *mut ffi::PyObject {
 }
 
 /// Parse a CommandResponse and return (result, arena_ptr).
-/// The caller must call free_response_arena(arena_ptr) when done.
+/// Raises the error that stopped the conversion, such as the TypeError for a map key Python
+/// can't hash. The caller still owns the reply and must free its arena, whether or not this
+/// raises.
 #[pyfunction]
-fn parse_response(py: Python<'_>, ptr: usize) -> (PyObject, usize) {
+fn parse_response(py: Python<'_>, ptr: usize) -> PyResult<(PyObject, usize)> {
     if ptr == 0 {
-        return (py.None(), 0);
+        return Ok((py.None(), 0));
     }
     let resp = ptr as *const CommandResponse;
     let arena_ptr = unsafe { (*resp).arena_ptr as usize };
     let raw = unsafe { convert(resp) };
-    let obj = if raw.is_null() {
-        py.None()
-    } else {
-        unsafe { Bound::from_owned_ptr(py, raw).unbind() }
-    };
-    (obj, arena_ptr)
+    if raw.is_null() {
+        return Err(PyErr::take(py).unwrap_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("failed to convert the reply")
+        }));
+    }
+    let obj = unsafe { Bound::from_owned_ptr(py, raw).unbind() };
+    Ok((obj, arena_ptr))
 }
 
 #[pymodule(gil_used = false)]
