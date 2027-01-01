@@ -73,6 +73,11 @@ public class Jedis extends BaseJedis {
         super(true, glideClient, config);
     }
 
+    /** Pooled Jedis that connects on first use; see {@link GlideJedisFactory}. */
+    Jedis(String host, int port, JedisClientConfig config, boolean pooled) {
+        super(true, host, port, config, pooled);
+    }
+
     public Jedis(Connection connection) {
         super(true, connection);
     }

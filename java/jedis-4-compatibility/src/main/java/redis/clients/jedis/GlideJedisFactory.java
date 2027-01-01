@@ -22,4 +22,9 @@ public class GlideJedisFactory extends AbstractGlideJedisFactory<Jedis> {
     protected Jedis createJedis(GlideClient glideClient, JedisClientConfig clientConfig) {
         return new Jedis(glideClient, clientConfig);
     }
+
+    @Override
+    protected Jedis createUnconnectedJedis(String host, int port, JedisClientConfig clientConfig) {
+        return new Jedis(host, port, clientConfig, true);
+    }
 }

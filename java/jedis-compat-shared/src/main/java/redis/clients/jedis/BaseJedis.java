@@ -32,6 +32,12 @@ public abstract class BaseJedis extends AbstractGlideJedis {
         super(jedis5, host, port, config);
     }
 
+    /** Creates a Jedis that connects on first use; see {@link AbstractGlideJedisFactory}. */
+    protected BaseJedis(
+            boolean jedis5, String host, int port, JedisClientConfig config, boolean pooled) {
+        super(jedis5, host, port, config, pooled);
+    }
+
     protected BaseJedis(
             boolean jedis5,
             String host,
