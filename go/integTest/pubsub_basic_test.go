@@ -26,6 +26,53 @@ func (suite *GlideTestSuite) TestPubSub_Basic_ChannelSubscription() {
 	}
 }
 
+// TestPubSub_Basic_MessageDuringClientCreation checks that a client subscribed through its configuration receives a
+// message published while it is still being created. Under the race detector it also checks that the message handler is
+// in place before the client can receive messages (https://github.com/valkey-io/valkey-glide/issues/7821).
+func (suite *GlideTestSuite) TestPubSub_Basic_MessageDuringClientCreation() {
+	for _, clientType := range []ClientType{StandaloneClient, ClusterClient} {
+		for _, withCallback := range []bool{false, true} {
+			suite.T().Run(fmt.Sprintf("%s callback=%t", clientType.String(), withCallback), func(t *testing.T) {
+				channel := fmt.Sprintf("creation-%d", time.Now().UnixNano())
+				publisher := suite.createAnyClient(clientType, nil)
+				stop, done := make(chan struct{}), make(chan struct{})
+				go func() {
+					defer close(done)
+					ticker := time.NewTicker(time.Millisecond)
+					defer ticker.Stop()
+					for {
+						select {
+						case <-stop:
+							return
+						case <-ticker.C:
+							_ = suite.PublishMessage(publisher, clientType, channel, "payload", false)
+						}
+					}
+				}()
+				defer func() { close(stop); <-done }()
+
+				receiver := suite.CreatePubSubReceiver(
+					clientType, []ChannelDefn{{Channel: channel, Mode: ExactMode}}, 1, withCallback, ConfigMethod, t)
+				if withCallback {
+					require.Eventually(t, func() bool {
+						_, ok := callbackCtx.Load("1-" + channel)
+						return ok
+					}, 10*time.Second, 10*time.Millisecond)
+					return
+				}
+				queue, err := receiver.(PubSubQueuer).GetQueue()
+				require.NoError(t, err)
+				select {
+				case msg := <-queue.WaitForMessage():
+					assert.Equal(t, "payload", msg.Message)
+				case <-time.After(10 * time.Second):
+					t.Fatal("no message delivered to the queue")
+				}
+			})
+		}
+	}
+}
+
 // TestPubSub_Basic_MultipleSubscribers tests message delivery to multiple subscribers
 func (suite *GlideTestSuite) TestPubSub_Basic_MultipleSubscribers() {
 	tests := CreateStandardTestCases("test-multi-channel", "test multi message", true)
