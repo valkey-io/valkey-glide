@@ -1687,10 +1687,6 @@ impl Client {
         };
         let password = background_password(&config);
         let (mut wrapper, cert_material) = self.connect_lazy_config(config, push_sender).await?;
-        // Read-only and static discovery build a client even when every node failed.
-        if let ClientWrapper::Standalone(client) = &wrapper {
-            client.ensure_connected_node()?;
-        }
         {
             let mut guard = self.internal_client.write().await;
             let Some(lazy) = self.background_placeholder(&guard) else {

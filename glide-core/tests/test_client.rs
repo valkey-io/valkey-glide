@@ -1370,7 +1370,7 @@ pub(crate) mod shared_client_tests {
     #[serial_test::serial]
     #[timeout(SHORT_CLUSTER_TEST_TIMEOUT)]
     fn test_background_connect_reports_the_last_attempt_error(
-        // Static discovery creates a client even when every node failed AUTH.
+        // Static discovery skips role detection, so only the connect errors fail its creation.
         #[values(false, true)] static_discovery: bool,
     ) {
         block_on_all(async {
@@ -7364,7 +7364,6 @@ pub(crate) mod shared_client_tests {
             |cmd| cmd.spawn().expect("Failed to spawn server"),
         );
         let addr = server.get_client_addr();
-        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let (host, port) = match &addr {
             redis::ConnectionAddr::TcpTls { host, port, .. } => (host.clone(), *port),
             other => panic!("Expected a TLS test server address, got: {other:?}"),
