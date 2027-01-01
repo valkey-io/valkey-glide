@@ -11,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import glide.api.GlideClient;
 import glide.api.models.exceptions.ClosingException;
+import glide.api.models.exceptions.ConnectionException;
 import glide.api.models.exceptions.RequestException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
@@ -45,9 +46,9 @@ public class AsyncRegistryTest {
         assertEquals(0, AsyncRegistry.getActiveFutureCount());
         assertEquals(0, AsyncRegistry.getPendingTimeoutCount());
 
-        assertClosingException(f1, "test error");
-        assertClosingException(f2, "test error");
-        assertClosingException(f3, "test error");
+        assertFailsWith(ClosingException.class, f1, "test error");
+        assertFailsWith(ClosingException.class, f2, "test error");
+        assertFailsWith(ClosingException.class, f3, "test error");
     }
 
     @Test
@@ -58,7 +59,7 @@ public class AsyncRegistryTest {
         AsyncRegistry.failAllWithError(null);
 
         assertTrue(f.isCompletedExceptionally());
-        assertClosingException(f, "Native callback infrastructure failed");
+        assertFailsWith(ClosingException.class, f, "Native callback infrastructure failed");
     }
 
     @Test
@@ -69,7 +70,7 @@ public class AsyncRegistryTest {
         AsyncRegistry.failAllWithError("");
 
         assertTrue(f.isCompletedExceptionally());
-        assertClosingException(f, "Native callback infrastructure failed");
+        assertFailsWith(ClosingException.class, f, "Native callback infrastructure failed");
     }
 
     @Test
@@ -126,7 +127,8 @@ public class AsyncRegistryTest {
 
         // Future should be completed exceptionally
         assertTrue(f.isCompletedExceptionally());
-        assertClosingException(f, "Client is shutting down, cannot register new requests");
+        assertFailsWith(
+                ClosingException.class, f, "Client is shutting down, cannot register new requests");
 
         // Should not be added to active futures
         assertEquals(0, AsyncRegistry.getActiveFutureCount());
@@ -282,15 +284,29 @@ public class AsyncRegistryTest {
                 "pooled client must not share the direct client's inflight counter");
     }
 
-    private static void assertClosingException(CompletableFuture<?> future, String expectedMessage) {
-        try {
-            future.get();
-        } catch (ExecutionException e) {
-            assertInstanceOf(ClosingException.class, e.getCause());
-            assertEquals(expectedMessage, e.getCause().getMessage());
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            throw new AssertionError("Unexpected interruption", e);
-        }
+    @Test
+    void completeCallbackWithErrorCode_disconnect_completesWithConnectionException() {
+        CompletableFuture<Object> future = new CompletableFuture<>();
+        long correlationId = AsyncRegistry.register(future, 0, 1L, 0L);
+
+        // Error code 3 is RequestErrorType::Disconnect: the client has no usable connection for the
+        // request. It stays open and reconnects, so this must surface as ConnectionException
+        // (retryable), not ClosingException (client closed and unusable).
+        String message =
+                "Received connection error `Failed to receive a response due to a fatal error -"
+                        + " FatalReceiveError: channel closed`. Will attempt to reconnect";
+        boolean completed = AsyncRegistry.completeCallbackWithErrorCode(correlationId, 3, message);
+
+        assertTrue(completed);
+        assertFailsWith(ConnectionException.class, future, message);
+    }
+
+    private static void assertFailsWith(
+            Class<? extends Exception> expectedType,
+            CompletableFuture<?> future,
+            String expectedMessage) {
+        ExecutionException e = assertThrows(ExecutionException.class, future::get);
+        assertInstanceOf(expectedType, e.getCause());
+        assertEquals(expectedMessage, e.getCause().getMessage());
     }
 }
