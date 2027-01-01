@@ -5020,8 +5020,8 @@ impl Client {
     ///
     /// Returns the database of the batch's last successful `SELECT` or `RESET`,
     /// unless the batch selected back to the database the client recorded before
-    /// it (`SELECT 1` ... `SELECT 0`) and all its changes ran on the same nodes:
-    /// then no node moved, and it returns `None`.
+    /// it (`SELECT 1` ... `SELECT 0`) and that last change reached every node the
+    /// batch's other changes did: then no node moved, and it returns `None`.
     async fn apply_batch_connection_state_changes(
         &mut self,
         pipeline: &redis::Pipeline,
@@ -5030,6 +5030,7 @@ impl Client {
     ) -> Option<u32> {
         let recorded_database = self.current_database();
         let mut last_database = None;
+        let mut last_change = None;
         for (idx, cmd) in pipeline.cmd_iter().enumerate() {
             if !needs_post_hook(name_bytes(&CmdName::of(cmd))) {
                 continue;
@@ -5045,11 +5046,13 @@ impl Client {
                     );
                 }
                 last_database = Some(0);
+                last_change = Some(idx);
             } else if self.is_select_command(cmd)
                 && matches!(reply, Value::Okay)
                 && let Some((_, db)) = db_changes.iter().find(|(change_idx, _)| *change_idx == idx)
             {
                 last_database = Some(*db);
+                last_change = Some(idx);
             } else if self.is_hello_command(cmd) && Self::batch_hello_reply_applied(reply) {
                 if let Err(error) = self.handle_hello_command(cmd).await {
                     log_warn(
@@ -5081,20 +5084,21 @@ impl Client {
         if let Some(db) = last_database {
             self.apply_batch_db_change(db).await;
         }
-        // The changes ran on the same nodes when none has its own route, or when
-        // all name the same primary or address.
-        let first_route = db_changes
-            .first()
-            .and_then(|(idx, _)| pipeline.command_route(*idx));
-        let one_node = first_route.is_none_or(|route| match route {
-            SingleNodeRoutingInfo::SpecificNode(route) => route.slot_addr() == SlotAddr::Master,
-            SingleNodeRoutingInfo::ByAddress { .. } => true,
-            _ => false,
+        // The last change reached every node the others did when it has no route of
+        // its own (it ran on every node the batch reached), or when all changes name
+        // the same primary or address.
+        let last_route = last_change.and_then(|idx| pipeline.command_route(idx));
+        let changes_ran_together = last_route.is_none_or(|route| {
+            let one_node = match route {
+                SingleNodeRoutingInfo::SpecificNode(route) => route.slot_addr() == SlotAddr::Master,
+                SingleNodeRoutingInfo::ByAddress { .. } => true,
+                _ => false,
+            };
+            one_node
+                && db_changes
+                    .iter()
+                    .all(|(idx, _)| pipeline.command_route(*idx) == Some(route))
         });
-        let changes_ran_together = one_node
-            && db_changes
-                .iter()
-                .all(|(idx, _)| pipeline.command_route(*idx) == first_route);
         last_database.filter(|db| *db != recorded_database || !changes_ran_together)
     }
 
@@ -7641,15 +7645,18 @@ mod tests {
     }
 
     /// A batch that selects back to the recorded database (`SELECT 1` ... `SELECT 0`)
-    /// moved no node when all its changes ran on the same nodes, so it reports no
-    /// database change and a cluster batch skips the follow-up `SELECT` to every
-    /// node. When a change has its own route that may name another node, it still
-    /// reports the change.
+    /// moved no node when its last change reached every node the first did, so it
+    /// reports no database change and a cluster batch skips the follow-up `SELECT`
+    /// to every node. When the last change has a route that may name another node,
+    /// it still reports the change.
     #[rstest::rstest]
     #[case::unrouted("unrouted", None)]
     #[case::same_primary("same_primary", None)]
     #[case::one_routed("one_routed", Some(0))]
+    #[case::routed_then_unrouted("routed_then_unrouted", None)]
     #[case::random_routes("random_routes", Some(0))]
+    #[case::same_address("same_address", None)]
+    #[case::same_replica("same_replica", Some(0))]
     fn batch_that_selects_back_reports_no_database_change(
         #[case] routes: &str,
         #[case] expected: Option<u32>,
@@ -7662,10 +7669,24 @@ mod tests {
             "unrouted" => (None, None),
             "same_primary" => (Some(primary.clone()), Some(primary)),
             "one_routed" => (None, Some(primary)),
-            _ => (
+            "routed_then_unrouted" => (Some(primary), None),
+            "random_routes" => (
                 Some(SingleNodeRoutingInfo::Random),
                 Some(SingleNodeRoutingInfo::Random),
             ),
+            "same_address" => {
+                let address = SingleNodeRoutingInfo::ByAddress {
+                    host: "127.0.0.1".to_string(),
+                    port: 6379,
+                };
+                (Some(address.clone()), Some(address))
+            }
+            "same_replica" => {
+                let replica =
+                    SingleNodeRoutingInfo::SpecificNode(Route::new(5, SlotAddr::ReplicaRequired));
+                (Some(replica.clone()), Some(replica))
+            }
+            other => unreachable!("unknown case {other}"),
         };
         let mut client = create_test_client(); // recorded on db 0, lazy (no network)
         let rt = borrow_test_runtime();
