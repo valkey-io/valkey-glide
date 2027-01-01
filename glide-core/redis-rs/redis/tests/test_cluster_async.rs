@@ -7298,9 +7298,9 @@ mod cluster_async {
         );
         // The server may have applied the write before the error, so the batch
         // is not sent again and the error goes back to the caller. A non-atomic
-        // batch gives each command the node's error, so it fails with code `IoError`.
+        // batch gives each command the node's error, so it fails with the I/O error.
         let err = result.unwrap_err();
-        assert_eq!(err.code(), Some("IoError"), "{err:?}");
+        assert_eq!(err.kind(), ErrorKind::IoError, "{err:?}");
         assert_eq!(received, 1);
     }
 
@@ -9336,6 +9336,37 @@ mod cluster_async {
                 "{name}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    #[serial_test::parallel(otel)]
+    fn test_async_cluster_batch_entry_on_failed_connection_fails_with_connection_error() {
+        // The connection to the owner of "key1" breaks while the client sends the batch, which is
+        // not retried by default. The entry must fail with a connection error, as the same command
+        // sent alone does.
+        let name =
+            "test_async_cluster_batch_entry_on_failed_connection_fails_with_connection_error";
+        let MockEnv {
+            runtime,
+            async_connection: mut connection,
+            handler: _handler,
+            ..
+        } = env_with_slots(name, three_shards(), false, 1, |received_cmd, _| {
+            if contains_slice(received_cmd, b"key1") {
+                return Err(Err(std::io::Error::from(
+                    std::io::ErrorKind::ConnectionReset,
+                )
+                .into()));
+            }
+            Err(Ok(Value::Nil))
+        });
+
+        let mut pipe = redis::pipe();
+        pipe.get("key1");
+        let err = runtime
+            .block_on(pipe.query_async::<_, Vec<Value>>(&mut connection))
+            .unwrap_err();
+        assert!(err.is_unrecoverable_error(), "{err:?}");
     }
 
     #[test]
