@@ -144,7 +144,7 @@ type spanContextKeyType struct{}
 var SpanContextKey = spanContextKeyType{}
 
 var (
-	otelInstance         *OpenTelemetry
+	otelInstance         = &OpenTelemetry{}
 	otelConfig           *OpenTelemetryConfig
 	otelInitialized      bool = false
 	spanContextExtractor func(context.Context) (SpanContext, bool)
@@ -182,9 +182,6 @@ type OpenTelemetry struct{}
 
 // GetOtelInstance returns the singleton OpenTelemetry instance.
 func GetOtelInstance() *OpenTelemetry {
-	if otelInstance == nil {
-		otelInstance = &OpenTelemetry{}
-	}
 	return otelInstance
 }
 
