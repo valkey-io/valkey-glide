@@ -2702,10 +2702,13 @@ pub(crate) mod scope_pool_tests {
             mut spawn: impl FnMut() -> Self,
         ) -> Result<Self, String> {
             const ATTEMPTS: usize = 5;
+            // Readiness is polled, so a generous deadline costs nothing on a healthy runner but
+            // keeps a heavily loaded one (many parallel servers starting) from timing out.
+            const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
             for attempt in 1..=ATTEMPTS {
                 let mut server = spawn();
                 let addr = SocketAddr::new(host, server.port);
-                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+                let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
                 match server.wait_for_owner(addr, deadline).await {
                     Ok(()) => return Ok(server),
                     Err(problem) => {
