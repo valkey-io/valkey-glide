@@ -13,6 +13,7 @@ import {
     GlideClient,
     GlideClientConfiguration,
     ServiceType,
+    TimeoutError,
 } from "..";
 import { ValkeyCluster } from "../../utils/TestUtils.js";
 import { connection_request } from "../build-ts/ProtobufMessage";
@@ -260,10 +261,17 @@ describe("ClientPool", () => {
                 });
                 await waitForIdle(pool);
 
-                const client = await pool.acquire();
-                await expect(pool.acquire(0.5)).rejects.toThrow(/exhausted/);
-                await pool.release(client);
-                pool.close();
+                try {
+                    const client = await pool.acquire();
+                    const error = await pool
+                        .acquire(0.5)
+                        .catch((e: unknown) => e);
+                    expect(error).toBeInstanceOf(TimeoutError);
+                    expect((error as Error).message).toMatch(/exhausted/);
+                    await pool.release(client);
+                } finally {
+                    pool.close();
+                }
             },
             TIMEOUT,
         );

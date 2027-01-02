@@ -24,7 +24,7 @@ from glide_shared.config import (
     GlideClusterClientConfiguration,
 )
 from glide_shared.connection_request import _create_async_connection_request
-from glide_shared.exceptions import ClosingError
+from glide_shared.exceptions import ClosingError, _PoolTimeoutError
 
 from .glide_client import (
     _ASYNC_FFI,
@@ -225,6 +225,10 @@ class AsyncClientPool:
         glide_pool_acquire_blocking to avoid blocking thread pool threads.
         Blocking threads prevents the event loop from draining the async pipe,
         which deadlocks the pool's release state reset.
+
+        Raises:
+            TimeoutError: GLIDE's, if no client is free within the timeout. It is
+                also the builtin TimeoutError.
         """
         self._check_same_process()
         if self._closed:
@@ -247,7 +251,7 @@ class AsyncClientPool:
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(
+                raise _PoolTimeoutError(
                     f"Pool exhausted: could not acquire client within {timeout}s"
                 )
 

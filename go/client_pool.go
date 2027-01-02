@@ -220,6 +220,7 @@ func (p *ClientPool) Acquire(ctx context.Context) (int64, error) {
 }
 
 // AcquireWithTimeout borrows a client from the pool with a custom timeout.
+// If no client is free in time, it returns a [*TimeoutError].
 func (p *ClientPool) AcquireWithTimeout(ctx context.Context, timeout time.Duration) (int64, error) {
 	if p.closed {
 		return -1, errors.New("pool is closed")
@@ -245,7 +246,7 @@ func (p *ClientPool) AcquireWithTimeout(ctx context.Context, timeout time.Durati
 
 		remaining := time.Until(deadline)
 		if remaining <= 0 {
-			return -1, errors.New("pool exhausted: timed out waiting for a client")
+			return -1, NewTimeoutError("pool exhausted: timed out waiting for a client")
 		}
 
 		sleep := backoff

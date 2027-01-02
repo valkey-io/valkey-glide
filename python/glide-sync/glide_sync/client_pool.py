@@ -32,7 +32,7 @@ from typing import Optional
 
 from glide_shared.config import BaseClientConfiguration
 from glide_shared.connection_request import _create_sync_connection_request
-from glide_shared.exceptions import ClosingError
+from glide_shared.exceptions import ClosingError, _PoolTimeoutError
 
 from ._ffi_instance import _SYNC_FFI
 from .glide_client import BaseClient, GlideClient
@@ -227,7 +227,8 @@ class ClientPool:
             borrow gets a new one, even of the same connection.
 
         Raises:
-            TimeoutError: If no client available within timeout.
+            TimeoutError: GLIDE's, if no client is free within the timeout. It
+                is also the builtin TimeoutError.
             RuntimeError: If pool is closed or invalid.
             ClosingError: If the pool was created before a fork().
         """
@@ -247,7 +248,7 @@ class ClientPool:
         if client_id == -2:
             raise RuntimeError("Invalid pool_id — pool was destroyed")
 
-        raise TimeoutError(
+        raise _PoolTimeoutError(
             f"Pool exhausted: could not acquire client within {timeout}s"
         )
 

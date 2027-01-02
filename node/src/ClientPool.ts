@@ -31,7 +31,7 @@
 import type { BaseClient, BaseClientConfiguration } from "./BaseClient";
 import { GlideClient } from "./GlideClient";
 import type { GlideClientConfiguration } from "./GlideClient";
-import { toClientCreationError } from "./Errors";
+import { TimeoutError, toClientCreationError } from "./Errors";
 import { GlideClusterClient } from "./GlideClusterClient";
 import type { GlideClusterClientConfiguration } from "./GlideClusterClient";
 import { clearScopeConnectionRequest } from "./ScopeInternal";
@@ -212,6 +212,7 @@ export class ClientPool {
      * Acquire a client from the pool.
      *
      * Returns a real GlideClient or GlideClusterClient with the full command API.
+     * Rejects with a {@link TimeoutError} if no client is free within the timeout.
      */
     async acquire(timeout?: number): Promise<BaseClient> {
         if (this.closed) {
@@ -254,7 +255,7 @@ export class ClientPool {
         }
 
         if (result === -1) {
-            throw new Error(
+            throw new TimeoutError(
                 `Pool exhausted: could not acquire client within ${timeoutMs / 1000}s`,
             );
         }

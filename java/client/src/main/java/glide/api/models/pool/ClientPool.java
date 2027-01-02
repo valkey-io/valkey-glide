@@ -8,6 +8,7 @@ import glide.api.models.configuration.GlideClientConfiguration;
 import glide.api.models.configuration.GlideClusterClientConfiguration;
 import glide.api.models.configuration.ServerCredentials;
 import glide.api.models.exceptions.ClosingException;
+import glide.api.models.exceptions.TimeoutException;
 import glide.ffi.resolvers.GlidePoolResolver;
 import glide.internal.GlideNativeBridge;
 import glide.managers.ConnectionManager;
@@ -163,6 +164,9 @@ public class ClientPool implements AutoCloseable {
      *
      * <p>The returned {@link PooledGlideClient} implements AutoCloseable — its close() returns the
      * client to the pool instead of destroying the native connection.
+     *
+     * <p>If no client is free within the timeout, the future fails with a {@link TimeoutException}
+     * whose cause is a {@link java.util.concurrent.TimeoutException}.
      */
     public CompletableFuture<PooledGlideClient> acquire(Duration timeout) {
         CompletableFuture<PooledGlideClient> result = new CompletableFuture<>();
@@ -213,9 +217,14 @@ public class ClientPool implements AutoCloseable {
                                 backoffMs = Math.min(backoffMs * 2, 50);
                             }
 
-                            throw new RuntimeException(
+                            java.util.concurrent.TimeoutException cause =
                                     new java.util.concurrent.TimeoutException(
-                                            "Pool exhausted: could not acquire within " + timeout));
+                                            "Pool exhausted: could not acquire within " + timeout);
+                            // getMessage() is the cause's toString(), as for a
+                            // RuntimeException that wraps the cause.
+                            TimeoutException exhausted = new TimeoutException(cause.toString());
+                            exhausted.initCause(cause);
+                            throw exhausted;
                         })
                 .whenComplete(
                         (client, error) -> {

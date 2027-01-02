@@ -291,7 +291,8 @@ func (suite *GlideTestSuite) TestPoolExhaustionTimeout() {
 			id1, _ := pool.Acquire(ctx)
 
 			_, err := pool.AcquireWithTimeout(ctx, 500*time.Millisecond)
-			assert.Error(t, err)
+			var timeoutErr *glide.TimeoutError
+			assert.ErrorAs(t, err, &timeoutErr)
 			assert.Contains(t, err.Error(), "timed out")
 
 			pool.Release(id1)
